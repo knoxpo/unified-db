@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
 };
 
 use db_core::{
@@ -153,11 +154,32 @@ enum SourceKind {
         ordinal_column: Option<String>,
     },
     /// A CTE or derived-table result, materialized once under the query budgets.
-    Derived(Relation),
+    Derived(Rc<LabeledResult>),
 }
 
-/// Materialized CTE results visible to a query and its nested queries.
-type Ctes = BTreeMap<String, LabeledResult>;
+/// Materialized CTE results visible to a query and its nested queries. Results are shared,
+/// never copied per reference, and every relation that stays alive while later parts of
+/// the statement run counts against one statement-wide byte budget.
+#[derive(Clone, Default)]
+struct Ctes {
+    results: BTreeMap<String, Rc<LabeledResult>>,
+    /// Estimated bytes of materialized relations alive in this and enclosing scopes.
+    held: usize,
+}
+
+impl Ctes {
+    fn hold(&mut self, tx: &Transaction, result: &LabeledResult) -> Result<()> {
+        self.held = result
+            .relation
+            .rows
+            .iter()
+            .fold(self.held, |bytes, row| bytes.saturating_add(row_bytes(row)));
+        if self.held > tx.limits().transaction_bytes {
+            return Err(Error::ResourceLimit("SQL materialized relations".into()));
+        }
+        Ok(())
+    }
+}
 
 impl Source {
     fn table(&self) -> Result<&Table> {
@@ -219,20 +241,20 @@ fn table_factor(tx: &Transaction, factor: &TableFactor) -> Result<Source> {
     })
 }
 
-fn derived_source(alias: String, result: LabeledResult) -> Result<Source> {
+fn derived_source(alias: String, result: Rc<LabeledResult>) -> Result<Source> {
     if alias.is_empty() || alias.len() > 128 {
         return Err(Error::ResourceLimit("table alias bytes".into()));
     }
     Ok(Source {
-        scope: Scope::derived(&alias, result.columns),
-        kind: SourceKind::Derived(result.relation),
+        scope: Scope::derived(&alias, result.columns.iter().cloned()),
+        kind: SourceKind::Derived(result),
         alias,
         join: None,
     })
 }
 
 /// An unqualified plain table reference that names a visible CTE.
-fn cte_reference<'a>(factor: &TableFactor, ctes: &'a Ctes) -> Option<(String, &'a LabeledResult)> {
+fn cte_reference(factor: &TableFactor, ctes: &Ctes) -> Option<(String, Rc<LabeledResult>)> {
     let TableFactor::Table {
         name,
         alias,
@@ -261,7 +283,7 @@ fn cte_reference<'a>(factor: &TableFactor, ctes: &'a Ctes) -> Option<(String, &'
         return None;
     }
     let name = ident(name);
-    let result = ctes.get(&name)?;
+    let result = ctes.results.get(&name)?.clone();
     Some((
         alias.as_ref().map_or(name, |alias| ident(&alias.name)),
         result,
@@ -273,11 +295,11 @@ fn query_factor(
     factor: &TableFactor,
     preceding: &Scope,
     params: &[Datum],
-    ctes: &Ctes,
+    ctes: &mut Ctes,
     explain: bool,
 ) -> Result<Source> {
     if let Some((alias, result)) = cte_reference(factor, ctes) {
-        return derived_source(alias, result.clone());
+        return derived_source(alias, result);
     }
     if let TableFactor::Derived {
         lateral: false,
@@ -292,7 +314,9 @@ fn query_factor(
             ));
         }
         let result = select_with(tx, subquery, params, false, ctes)?;
-        return derived_source(ident(&alias.name), result);
+        // This relation stays alive while the remaining sources are materialized.
+        ctes.hold(tx, &result)?;
+        return derived_source(ident(&alias.name), Rc::new(result));
     }
     let TableFactor::UNNEST {
         alias,
@@ -369,6 +393,7 @@ fn sources(
     ctes: &Ctes,
     explain: bool,
 ) -> Result<(Vec<Source>, Scope)> {
+    let ctes = &mut ctes.clone();
     let mut sources: Vec<Source> = Vec::new();
     let mut scope = Scope::default();
     for from in from {
@@ -582,8 +607,10 @@ fn load_sources(
             left_fields.extend(source.scope.fields.iter().cloned());
             continue;
         }
-        let mut right = if let SourceKind::Derived(relation) = &source.kind {
-            relation.clone()
+        let mut right = if let SourceKind::Derived(result) = &source.kind {
+            // One transient copy, renamed below; charged like the scan it replaces.
+            tx.charge(result.relation.rows.len() as u64)?;
+            result.relation.clone()
         } else {
             let table = &source.table()?.name;
             match access {
@@ -780,7 +807,7 @@ fn select(
     params: &[Datum],
     explain: bool,
 ) -> Result<LabeledResult> {
-    select_with(tx, query, params, explain, &Ctes::new())
+    select_with(tx, query, params, explain, &Ctes::default())
 }
 
 /// UNION [ALL], INTERSECT and EXCEPT over materialized operands, compared by position.
@@ -828,7 +855,9 @@ fn set_body(
         }
     };
     let left = set_body(tx, left, params, ctes)?;
-    let right = set_body(tx, right, params, ctes)?;
+    let mut holding = ctes.clone();
+    holding.hold(tx, &left)?;
+    let right = set_body(tx, right, params, &holding)?;
     if left.columns.len() != right.columns.len() {
         return Err(Error::Validation("set operation arity".into()));
     }
@@ -940,7 +969,8 @@ fn select_with(
             }
             // A CTE sees outer and earlier CTEs, never itself.
             let result = select_with(tx, &cte.query, params, false, &local)?;
-            local.insert(name, result);
+            local.hold(tx, &result)?;
+            local.results.insert(name, Rc::new(result));
         }
         &local
     } else {

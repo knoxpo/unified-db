@@ -30,11 +30,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(input) = std::str::from_utf8(data) else {
         return;
     };
-    let query = if input
-        .trim_start()
-        .to_ascii_uppercase()
-        .starts_with("SELECT ")
-    {
+    let head = input.trim_start().to_ascii_uppercase();
+    // CTEs are read-only query forms too; anything else is wrapped as a SELECT list.
+    let query = if head.starts_with("SELECT ") || head.starts_with("WITH ") {
         input.to_owned()
     } else {
         format!("SELECT {input}")

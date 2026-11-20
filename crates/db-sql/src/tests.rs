@@ -2295,3 +2295,79 @@ fn index_and_composite_key_lookups_match_reference_scans() {
     assert!(!own.rows.contains(&vec![Value::Int(3)]));
     writer.rollback().unwrap();
 }
+
+#[test]
+fn materialized_relations_share_one_statement_byte_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path(), [17; 32])
+        .unwrap()
+        .with_limits(db_core::Limits {
+            transaction_bytes: 64 * 1024,
+            ..db_core::Limits::default()
+        });
+    run(
+        &db,
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)",
+        &[],
+    );
+    // Five rows of about 5 KiB: one copy fits the 64 KiB budget, three copies do not.
+    for id in 0..5 {
+        run(
+            &db,
+            "INSERT INTO blobs VALUES ($1, $2)",
+            &[Value::Int(id), Value::Text("x".repeat(5 * 1024))],
+        );
+    }
+    let attempt = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.map(|result| result.rows)
+    };
+    let limit = |sql: &str| {
+        assert!(
+            matches!(attempt(sql), Err(Error::ResourceLimit(_))),
+            "{sql}"
+        );
+    };
+    // A CTE referenced twice is held once; the join output has its own budget.
+    assert_eq!(
+        attempt(
+            "WITH w AS (SELECT id, body FROM blobs) \
+             SELECT a.id AS id FROM w a JOIN w b ON a.id = b.id WHERE a.id = 0"
+        )
+        .unwrap(),
+        vec![vec![Value::Int(0)]]
+    );
+    // Separate materializations alive together count against one budget, at every level.
+    limit(
+        "SELECT a.id AS id FROM (SELECT id, body FROM blobs) AS a \
+         JOIN (SELECT id, body FROM blobs) AS b ON a.id = b.id \
+         JOIN (SELECT id, body FROM blobs) AS c ON b.id = c.id WHERE a.id = 0",
+    );
+    limit(
+        "WITH a AS (SELECT id, body FROM blobs), b AS (SELECT id, body FROM blobs), \
+         c AS (SELECT id, body FROM blobs) SELECT id FROM a WHERE id = 0",
+    );
+    limit(
+        "WITH a AS (SELECT id, body FROM blobs), b AS (SELECT id, body FROM blobs) \
+         SELECT d.id AS id FROM (SELECT id, body FROM blobs) AS d WHERE d.id = 0",
+    );
+    limit(
+        "WITH a AS (SELECT id, body FROM blobs), b AS (SELECT id, body FROM blobs) \
+         SELECT id FROM (SELECT id FROM (SELECT id, body FROM blobs) AS inner_d) AS outer_d",
+    );
+    limit(
+        "SELECT id FROM (SELECT id, body FROM blobs UNION ALL SELECT id, body FROM blobs \
+         UNION ALL SELECT id, body FROM blobs) AS u",
+    );
+    // Narrow projections stay well inside the budget.
+    assert_eq!(
+        attempt(
+            "WITH a AS (SELECT id FROM blobs), b AS (SELECT id FROM blobs), c AS (SELECT id FROM blobs) \
+             SELECT COUNT(*) AS n FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id"
+        )
+        .unwrap(),
+        vec![vec![Value::Int(5)]]
+    );
+}
