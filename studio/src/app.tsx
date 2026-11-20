@@ -56,6 +56,7 @@ import { ResourcePanel, type ResourceSample } from "./ResourcePanel";
 import { RecordForm } from "./RecordForm";
 import { CollectionForm, type NativeTable } from "./CollectionForm";
 import { IndexManager } from "./IndexManager";
+import { Relationships } from "./RelationshipForm";
 import { HierarchyManager } from "./HierarchyManager";
 import { ModelPanels, type ModelWorkspace } from "./ModelPanels";
 import { ActionInspector } from "./ActionInspector";
@@ -1370,25 +1371,18 @@ function App() {
           )}
           {workspace === "relational" && view === "graph" && (
             <>
-              <div className="collection-tool-actions">
-                {capabilities?.admin && (
-                  <button
-                    className="button compact"
-                    onClick={() => setCollection({})}
-                  >
-                    <Plus size={14} />
-                    Node / edge collection
-                  </button>
-                )}
-                <button
-                  className="button compact"
-                  disabled={!nativeTable}
-                  onClick={prepareInsert}
-                >
-                  <Plus size={14} />
-                  Insert record
-                </button>
-              </div>
+              {nativeTable && (
+                <Relationships
+                  tables={nativeTables}
+                  selected={nativeTable.name}
+                  admin={!!capabilities?.admin && !!adminCatalog}
+                  catalogEpoch={adminCatalog?.catalog_epoch}
+                  securityEpoch={adminCatalog?.security_epoch}
+                  busy={nativeBusy}
+                  run={runCollection}
+                  onSaved={changed}
+                />
+              )}
               <GraphExplorer
                 tables={graphTables}
                 data={graph}

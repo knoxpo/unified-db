@@ -81,6 +81,7 @@ fn fixture() -> Database {
         StoragePolicy::MemoryOnly,
     );
     table.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "a".into(),
         to_table: "a".into(),
         from_columns: vec!["src".into()],

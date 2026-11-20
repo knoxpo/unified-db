@@ -154,6 +154,13 @@ pub enum SchemaChange {
         foreign_keys: Vec<ForeignKey>,
         checks: Vec<Expr>,
     },
+    /// Sets, replaces or removes the graph endpoints of an existing collection. Existing
+    /// rows are revalidated against the new endpoints and adjacency is rebuilt; removing
+    /// the definition keeps the records.
+    Edge {
+        table: String,
+        edge: Option<EdgeType>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchemaMigration {

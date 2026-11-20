@@ -89,6 +89,7 @@ fn setup(path: Path, initial: &State) -> (tempfile::TempDir, Database) {
                 nullable: false,
             }));
         records.edge = Some(EdgeType {
+            on_delete: Default::default(),
             from_table: "vertices".into(),
             to_table: "vertices".into(),
             from_columns: vec!["source".into()],

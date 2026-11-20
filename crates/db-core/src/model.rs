@@ -248,11 +248,22 @@ impl StoragePolicy {
         }
     }
 }
+/// What happens to referencing rows when the referenced row is deleted. Updates of a
+/// referenced key are always restricted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReferentialAction {
+    #[default]
+    Restrict,
+    Cascade,
+    SetNull,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForeignKey {
     pub columns: Vec<String>,
     pub parent_table: String,
     pub parent_columns: Vec<String>,
+    #[serde(default)]
+    pub on_delete: ReferentialAction,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EdgeType {
@@ -260,6 +271,9 @@ pub struct EdgeType {
     pub to_table: String,
     pub from_columns: Vec<String>,
     pub to_columns: Vec<String>,
+    /// `Restrict` or `Cascade`; endpoints are never null.
+    #[serde(default)]
+    pub on_delete: ReferentialAction,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchIndex {

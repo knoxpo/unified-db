@@ -175,6 +175,7 @@ fn hidden_parent_constraints_require_explicit_probe_authority() {
         StoragePolicy::Durable,
     );
     child.foreign_keys.push(ForeignKey {
+        on_delete: Default::default(),
         columns: vec!["parent".into()],
         parent_table: "parents".into(),
         parent_columns: vec!["id".into()],

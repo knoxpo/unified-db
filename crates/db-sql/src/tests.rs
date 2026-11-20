@@ -684,6 +684,7 @@ fn search_and_graph_functions_compose_with_join_and_json_predicates() {
         db_core::StoragePolicy::Durable,
     );
     edge.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "suppliers".into(),
         to_table: "products".into(),
         from_columns: vec!["supplier".into()],
@@ -3279,4 +3280,59 @@ fn index_range_scans_match_reference_scans() {
     assert!(low.rows.contains(&vec![Value::Int(7)]));
     writer.rollback().unwrap();
     db.check_integrity().unwrap();
+}
+
+#[test]
+fn on_delete_actions_from_sql_cascade_null_and_reject_unsupported_forms() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL REFERENCES owners(id) ON DELETE CASCADE)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE loans (id INTEGER PRIMARY KEY, owner INTEGER, FOREIGN KEY (owner) REFERENCES owners(id) ON DELETE SET NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE EDGE TYPE knows (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL) FROM owners(a) TO owners(b) ON DELETE CASCADE",
+        &[],
+    );
+    run(&database, "INSERT INTO owners VALUES (1), (2)", &[]);
+    run(&database, "INSERT INTO items VALUES (1, 1), (2, 2)", &[]);
+    run(&database, "INSERT INTO loans VALUES (1, 1), (2, 2)", &[]);
+    run(
+        &database,
+        "INSERT INTO knows VALUES (1, 1, 2), (2, 2, 2)",
+        &[],
+    );
+    run(&database, "DELETE FROM owners WHERE id = 1", &[]);
+    let session = database.admin_session("catalog");
+    let mut tx = database.begin(&session).unwrap();
+    assert_eq!(tx.scan("items").unwrap().rows.len(), 1);
+    assert_eq!(tx.scan("knows").unwrap().rows.len(), 1);
+    let loans = tx.scan("loans").unwrap().rows;
+    assert_eq!(loans.len(), 2);
+    assert_eq!(
+        loans
+            .iter()
+            .filter(|r| r.values()["owner"] == Value::Null)
+            .count(),
+        1
+    );
+    for unsupported in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, o INTEGER REFERENCES owners(id) ON DELETE SET DEFAULT)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, o INTEGER REFERENCES owners(id) ON UPDATE CASCADE)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, o INTEGER NOT NULL REFERENCES owners(id) ON DELETE SET NULL)",
+    ] {
+        let mut tx = database.begin(&session).unwrap();
+        assert!(execute(&mut tx, unsupported, &[]).is_err(), "{unsupported}");
+    }
 }

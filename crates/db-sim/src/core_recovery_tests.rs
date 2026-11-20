@@ -121,6 +121,7 @@ fn setup(path: &Path, seed: u64) -> (Database, CommitReceipt) {
         StoragePolicy::Durable,
     );
     supplies.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "suppliers".into(),
         to_table: "products".into(),
         from_columns: vec!["supplier".into()],

@@ -924,6 +924,17 @@ fn create_edge(tx: &mut Transaction, tokens: &mut Tokens) -> Result<()> {
     tokens.expect("TO")?;
     let to_table = tokens.resource_name(tx)?;
     let to_columns = identifier_list(&tokens.parentheses()?)?;
+    let on_delete = if tokens.eat("ON") {
+        tokens.expect("DELETE")?;
+        if tokens.eat("CASCADE") {
+            db_core::ReferentialAction::Cascade
+        } else {
+            tokens.expect("RESTRICT")?;
+            db_core::ReferentialAction::Restrict
+        }
+    } else {
+        db_core::ReferentialAction::Restrict
+    };
     let storage = if tokens.eat("WITH") {
         let mut policy = Tokens {
             tokens: tokens.parentheses()?,
@@ -985,6 +996,7 @@ fn create_edge(tx: &mut Transaction, tokens: &mut Tokens) -> Result<()> {
     }
     let mut table = Table::new(name, fields, primary_key, storage);
     table.edge = Some(EdgeType {
+        on_delete,
         from_table,
         to_table,
         from_columns,

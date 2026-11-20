@@ -492,6 +492,7 @@ fn constraint_probe_authority_cannot_be_borrowed_from_a_failed_grant() {
         .unwrap();
     let mut child = table("children", StoragePolicy::Durable);
     child.foreign_keys.push(ForeignKey {
+        on_delete: Default::default(),
         columns: vec!["id".into()],
         parent_table: "parents".into(),
         parent_columns: vec!["id".into()],
@@ -670,6 +671,7 @@ fn populated_rename_rewrites_structural_dependencies_without_touching_literals()
     tx.create_table(nodes).unwrap();
     let mut child = table("children", StoragePolicy::Durable);
     child.foreign_keys.push(ForeignKey {
+        on_delete: Default::default(),
         columns: vec!["id".into()],
         parent_table: "nodes".into(),
         parent_columns: vec!["id".into()],
@@ -681,6 +683,7 @@ fn populated_rename_rewrites_structural_dependencies_without_touching_literals()
         column("to_id", DataType::Int),
     ]);
     edges.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "nodes".into(),
         to_table: "nodes".into(),
         from_columns: vec!["from_id".into()],
@@ -1501,6 +1504,7 @@ fn graph_discovery_reveals_only_readable_endpoint_identities() {
         StoragePolicy::Durable,
     );
     edges.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "nodes".into(),
         to_table: "nodes".into(),
         from_columns: vec!["src".into()],

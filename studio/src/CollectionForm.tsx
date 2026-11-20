@@ -9,12 +9,14 @@ type ForeignKey = {
   columns: string[];
   parent_table: string;
   parent_columns: string[];
+  on_delete?: "Restrict" | "Cascade" | "SetNull";
 };
 type Edge = {
   from_table: string;
   to_table: string;
   from_columns: string[];
   to_columns: string[];
+  on_delete?: "Restrict" | "Cascade" | "SetNull";
 };
 export interface NativeTable {
   name: string;
@@ -1232,7 +1234,7 @@ export function CollectionForm({
                   {table.edge
                     ? `${table.edge.from_table} (${table.edge.from_columns.join(", ")}) → ${table.edge.to_table} (${table.edge.to_columns.join(", ")})`
                     : "No graph endpoint definition."}{" "}
-                  Endpoint definitions are preserved during migration.
+                  Change endpoints from the Relationships tab.
                 </p>
               ) : (
                 <>

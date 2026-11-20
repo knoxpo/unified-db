@@ -189,12 +189,6 @@ fn validate_check(check: &ast::CheckConstraint) -> Result<()> {
 fn foreign_key(tx: &Transaction, fk: &ast::ForeignKeyConstraint) -> Result<ForeignKey> {
     if fk.characteristics.is_some()
         || fk.match_kind.is_some()
-        || fk.on_delete.as_ref().is_some_and(|action| {
-            !matches!(
-                action,
-                ast::ReferentialAction::Restrict | ast::ReferentialAction::NoAction
-            )
-        })
         || fk.on_update.as_ref().is_some_and(|action| {
             !matches!(
                 action,
@@ -203,13 +197,24 @@ fn foreign_key(tx: &Transaction, fk: &ast::ForeignKeyConstraint) -> Result<Forei
         })
     {
         return Err(unsupported(
-            "only immediate RESTRICT foreign keys are supported",
+            "only immediate foreign keys with ON DELETE RESTRICT, CASCADE or SET NULL and ON UPDATE RESTRICT are supported",
         ));
     }
     if fk.referred_columns.is_empty() {
         return Err(unsupported("foreign keys must name referenced columns"));
     }
+    let on_delete = match fk.on_delete {
+        None | Some(ast::ReferentialAction::Restrict | ast::ReferentialAction::NoAction) => {
+            db_core::ReferentialAction::Restrict
+        }
+        Some(ast::ReferentialAction::Cascade) => db_core::ReferentialAction::Cascade,
+        Some(ast::ReferentialAction::SetNull) => db_core::ReferentialAction::SetNull,
+        Some(ast::ReferentialAction::SetDefault) => {
+            return Err(unsupported("ON DELETE SET DEFAULT"));
+        }
+    };
     Ok(ForeignKey {
+        on_delete,
         columns: fk.columns.iter().map(ident).collect(),
         parent_table: table_name(tx, &fk.foreign_table)?,
         parent_columns: fk.referred_columns.iter().map(ident).collect(),

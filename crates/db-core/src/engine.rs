@@ -576,6 +576,7 @@ impl Database {
             savepoints: vec![],
             control: Provenance::Durable,
             depth: 0,
+            deferred_constraints: false,
             started: Instant::now(),
             statement_started: Instant::now(),
             work: 0,
@@ -961,6 +962,8 @@ pub struct Transaction {
     request_digest: Option<[u8; 32]>,
     audit_operation: Option<String>,
     audit_success: bool,
+    /// Set while a delete applies referential actions; constraints are checked once at the end.
+    deferred_constraints: bool,
     pending_files: BTreeMap<String, object_storage::PendingFile>,
 }
 impl Transaction {
@@ -1303,6 +1306,7 @@ impl Transaction {
                     }
                 }
             }
+            validate_referential_actions(&table)?;
             validate_initial_indexes(&mut table)?;
             tx.working.next_id += 1;
             table.id = tx.working.next_id;
@@ -1955,40 +1959,146 @@ impl Transaction {
     }
     pub fn delete_labeled(&mut self, table: &str, key: &Key, p: Provenance) -> Result<bool> {
         self.statement(|tx| {
-            let t = tx.table(table)?;
-            tx.policy(table, true)?;
-            tx.durable_effect(p, t.storage)?;
-            tx.read_tables.insert(table.into());
-            let k = record_key(&t, &tx.session.tenant, key)?;
-            let Some(r) = tx.working.records.get(&k).cloned() else {
-                return Ok(false);
-            };
-            if tx.authorized(&t, &r, true)?.is_none() {
-                return Ok(false);
+            // Referential actions leave dangling references until every affected row is
+            // handled, so the whole delete is validated once, after the last action.
+            let outer = !std::mem::replace(&mut tx.deferred_constraints, true);
+            let deleted = tx.delete_row(table, key, p, false);
+            if outer {
+                tx.deferred_constraints = false;
             }
-            tx.mutation_policy(&t, Some(&r), None)?;
-            let mut row = LabeledRow::input(r.row.clone());
-            tx.fire_triggers(
-                table,
-                TriggerEvent::Delete,
-                TriggerTiming::Before,
-                Some(r.row.clone()),
-                &mut row,
-            )?;
-            replace_record(&mut tx.working, k.clone(), None);
-            tx.writes.insert(k);
-            tx.write_tables.insert(table.into());
-            tx.validate_all_constraints()?;
-            tx.fire_triggers(
-                table,
-                TriggerEvent::Delete,
-                TriggerTiming::After,
-                Some(r.row.clone()),
-                &mut row,
-            )?;
-            tx.durable_effect(p, t.storage)?;
-            Ok(true)
+            let deleted = deleted?;
+            if deleted && outer {
+                tx.validate_all_constraints()?;
+            }
+            Ok(deleted)
         })
+    }
+    fn delete_row(
+        &mut self,
+        table: &str,
+        key: &Key,
+        p: Provenance,
+        cascaded: bool,
+    ) -> Result<bool> {
+        let t = self.table(table)?;
+        self.policy(table, true)?;
+        self.durable_effect(p, t.storage)?;
+        self.read_tables.insert(table.into());
+        let k = record_key(&t, &self.session.tenant, key)?;
+        let Some(r) = self.working.records.get(&k).cloned() else {
+            return Ok(false);
+        };
+        if self.authorized(&t, &r, true)?.is_none() {
+            // A cascade never skips a referencing row this session may not delete.
+            return if cascaded {
+                Err(Error::Constraint)
+            } else {
+                Ok(false)
+            };
+        }
+        self.mutation_policy(&t, Some(&r), None)?;
+        let mut row = LabeledRow::input(r.row.clone());
+        self.fire_triggers(
+            table,
+            TriggerEvent::Delete,
+            TriggerTiming::Before,
+            Some(r.row.clone()),
+            &mut row,
+        )?;
+        replace_record(&mut self.working, k.clone(), None);
+        self.writes.insert(k);
+        self.write_tables.insert(table.into());
+        self.referential_actions(&t.name, &r, p)?;
+        self.fire_triggers(
+            table,
+            TriggerEvent::Delete,
+            TriggerTiming::After,
+            Some(r.row.clone()),
+            &mut row,
+        )?;
+        self.durable_effect(p, t.storage)?;
+        Ok(true)
+    }
+    /// Applies `ON DELETE CASCADE` / `SET NULL` for rows referencing `deleted`. Every affected
+    /// row goes through the ordinary delete or update path, so policies, triggers, provenance
+    /// and conflict fences apply to it exactly as to a direct statement.
+    fn referential_actions(
+        &mut self,
+        parent: &str,
+        deleted: &StoredRow,
+        p: Provenance,
+    ) -> Result<()> {
+        let mut targets = Vec::new();
+        for child in self.working.tables.values() {
+            for fk in &child.foreign_keys {
+                if fk.parent_table != parent || fk.on_delete == ReferentialAction::Restrict {
+                    continue;
+                }
+                let key = fk
+                    .parent_columns
+                    .iter()
+                    .map(|c| deleted.row.get(c).cloned().unwrap_or(Value::Null))
+                    .collect::<Vec<_>>();
+                if !key.contains(&Value::Null) {
+                    targets.push((child.name.clone(), fk.columns.clone(), key, fk.on_delete));
+                }
+            }
+            if let Some(edge) = &child.edge
+                && edge.on_delete == ReferentialAction::Cascade
+            {
+                for (name, columns) in [
+                    (&edge.from_table, &edge.from_columns),
+                    (&edge.to_table, &edge.to_columns),
+                ] {
+                    if name == parent {
+                        targets.push((
+                            child.name.clone(),
+                            columns.clone(),
+                            deleted.key.clone(),
+                            ReferentialAction::Cascade,
+                        ));
+                    }
+                }
+            }
+        }
+        for (child, columns, key, action) in targets {
+            let t = self.table(&child)?;
+            self.read_tables.insert(child.clone());
+            // ponytail: full scan of the referencing collection per deleted row, like the
+            // constraint pass; use an ordered index or adjacency lookup if cascades get hot.
+            let rows = self
+                .working
+                .records
+                .values()
+                .filter(|r| r.table == child && r.tenant == deleted.tenant)
+                .cloned()
+                .collect::<Vec<_>>();
+            for candidate in rows {
+                self.charge(1)?;
+                if !columns
+                    .iter()
+                    .map(|c| candidate.row.get(c))
+                    .eq(key.iter().map(Some))
+                {
+                    continue;
+                }
+                // An earlier action in this delete may already have removed or changed it.
+                let k = record_key(&t, &candidate.tenant, &candidate.key)?;
+                let Some(current) = self.working.records.get(&k).cloned() else {
+                    continue;
+                };
+                if action == ReferentialAction::Cascade {
+                    self.delete_row(&child, &current.key, p, true)?;
+                } else {
+                    let mut next = current.row.clone();
+                    for c in &columns {
+                        next.insert(c.clone(), Value::Null);
+                    }
+                    self.mutate_inner(&child, LabeledRow::input(next), false)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub fn compare_and_set(
         &mut self,
@@ -2012,6 +2122,9 @@ impl Transaction {
         })
     }
     fn validate_constraints_for(&mut self, table: &str) -> Result<()> {
+        if self.deferred_constraints {
+            return Ok(());
+        }
         let t = self.table(table)?;
         let rows = self
             .working
@@ -3046,6 +3159,31 @@ fn orderable(t: &DataType) -> bool {
         DataType::Domain { base, .. } => orderable(base),
         _ => true,
     }
+}
+/// `SET NULL` needs nullable non-key columns; edge endpoints are never null.
+pub(crate) fn validate_referential_actions(table: &Table) -> Result<()> {
+    for fk in &table.foreign_keys {
+        if fk.on_delete == ReferentialAction::SetNull
+            && fk.columns.iter().any(|c| {
+                table.primary_key.contains(c)
+                    || table.columns.iter().any(|x| &x.name == c && !x.nullable)
+            })
+        {
+            return Err(Error::Validation(
+                "SET NULL foreign-key columns must be nullable and outside the primary key".into(),
+            ));
+        }
+    }
+    if table
+        .edge
+        .as_ref()
+        .is_some_and(|e| e.on_delete == ReferentialAction::SetNull)
+    {
+        return Err(Error::Validation(
+            "edge endpoints cannot be set null; use RESTRICT or CASCADE".into(),
+        ));
+    }
+    Ok(())
 }
 fn validate_initial_indexes(t: &mut Table) -> Result<()> {
     let columns = &t.columns;

@@ -1327,6 +1327,7 @@ mod tests {
         let parent = table("parent");
         let mut child = table("child");
         child.foreign_keys.push(ForeignKey {
+            on_delete: Default::default(),
             columns: vec!["id".into()],
             parent_table: "parent".into(),
             parent_columns: vec!["id".into()],
@@ -1337,6 +1338,7 @@ mod tests {
         });
         let mut edges = table("edges");
         edges.edge = Some(EdgeType {
+            on_delete: Default::default(),
             from_table: "parent".into(),
             to_table: "parent".into(),
             from_columns: vec!["id".into()],
@@ -1457,12 +1459,14 @@ mod tests {
         let parent = table("parent");
         let mut child = table("child");
         child.foreign_keys.push(ForeignKey {
+            on_delete: Default::default(),
             columns: vec!["title".into()],
             parent_table: "parent".into(),
             parent_columns: vec!["title".into()],
         });
         let mut edge = table("edge");
         edge.edge = Some(EdgeType {
+            on_delete: Default::default(),
             from_table: "parent".into(),
             to_table: "parent".into(),
             from_columns: vec!["id".into()],

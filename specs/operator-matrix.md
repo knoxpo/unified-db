@@ -26,6 +26,7 @@ compatibility is claimed.
 | JSON DDL | Named schema registration and bound JSON types | Published validation subset only |
 | Custom types | Named enums and pure VALUE-check domains, including arrays and routine signatures | No arbitrary user-defined binary types |
 | Model DDL | Typed edge and full-text definitions | Native endpoint/index contracts apply |
+| Referential actions | `REFERENCES ... ON DELETE RESTRICT \| CASCADE \| SET NULL`; `CREATE EDGE TYPE ... ON DELETE RESTRICT \| CASCADE`. Cascaded deletes and nulling updates run through the ordinary row path: policies, triggers, provenance, conflict fences and the work budget apply to every affected row, and the whole delete is validated once | `ON UPDATE` is RESTRICT only; no SET DEFAULT, MATCH or deferred constraints. A cascade onto a row the session may not delete fails the statement. SET NULL needs nullable non-key columns. Referencing rows are found by collection scan |
 | EXPLAIN | Supported SELECT description, including primary-key lookup and bounded join strategy rules | EXPLAIN ANALYZE and runtime cardinalities are not exposed as unrestricted diagnostics |
 | Procedural SQL | Typed routines, CALL, and row-trigger definitions | Narrow CORE_SQL grammar (legacy KERNEL_SQL spelling accepted); no dynamic SQL, arbitrary I/O, definer rights or autonomous transactions |
 

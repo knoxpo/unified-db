@@ -8,7 +8,7 @@ import {
   collectionDraft,
   buildCollectionDraft,
 } from "./CollectionForm";
-import { indexOperation, IndexManager } from "./IndexManager";
+import { indexOperation, IndexManager, replaceIndex } from "./IndexManager";
 import { filterSelectOptions } from "./Select";
 const table: any = {
   name: "reports.items",
@@ -179,7 +179,30 @@ test("index forms preserve explicit key order, validate JSON fields and show a b
     }),
   );
   expect(html).toContain('aria-label="Collection indexes"');
-  expect(html).toContain('aria-label="Index key order"');
+  // The create and edit form opens in a dialog, not inline under the table.
+  expect(html).toContain("Create index");
+  expect(html).not.toContain('aria-label="Index key order"');
+});
+test("editing an index drops it, creates the new definition and restores the original on failure", async () => {
+  const original = {
+    kind: "Ordered",
+    value: { name: "by_doc", columns: ["doc"], unique: false, state: "Ready" },
+  };
+  const next = { CreateIndex: { table: "t", index: { name: "by_doc" } } };
+  const sent: any[] = [];
+  await replaceIndex(async (op) => void sent.push(op), "t", original, next);
+  expect(sent).toEqual([{ DropIndex: { table: "t", name: "by_doc" } }, next]);
+  sent.length = 0;
+  const failing = async (op: any) => {
+    sent.push(op);
+    if (op === next) throw Error("duplicate key");
+  };
+  await expect(replaceIndex(failing, "t", original, next)).rejects.toThrow(
+    "original index was restored",
+  );
+  expect(sent[2]).toEqual({
+    CreateIndex: { table: "t", index: original.value },
+  });
 });
 test("search filtering preserves exact values and performs no remote work", () => {
   const choices = [

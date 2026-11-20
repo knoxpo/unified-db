@@ -22,9 +22,9 @@ release; do not replace pending results with estimates.
 | R01 One core | Core facade and all adapters | Cross-interface canonical identity and commit outcome, A01 | Pending |
 | R02 Rust native | Workspace dependency graph | No independent authoritative database service, A01 | Pending |
 | R03 Catalog and types | Versioned descriptors and codecs | Stable identity, atomic DDL, dependency invalidation, A02/A12 | Pending |
-| R04 Relational core | SQL compiler and core executor | Supported syntax/types, nulls, overflow, joins, constraints, A02/A04 | Partial: exact mixed-scale numeric ordering and fallible sorting verified; complete operator vectors remain open |
+| R04 Relational core | SQL compiler and core executor | Supported syntax/types, nulls, overflow, joins, constraints, A02/A04 | Partial: exact mixed-scale numeric ordering and fallible sorting verified; ON DELETE CASCADE/SET NULL covered by targeted tests only, not by seeded concurrent histories; complete operator vectors remain open |
 | R05 Direct KV | Core transaction facade | Lookup, put, delete, scans, multi-get, CAS parity, A01/A02/A09 | Pending |
-| R06 Native graph | Canonical edge rows and adjacency | Endpoint races, tenant checks, cycles and budgets, A03/A05 | Partial: 100 histories each for edge insert/update/delete with canonical/adjacency parity; broader graph cases remain open |
+| R06 Native graph | Canonical edge rows and adjacency | Endpoint races, tenant checks, cycles and budgets, A03/A05 | Partial: 100 histories each for edge insert/update/delete with canonical/adjacency parity; endpoint changes on existing collections and cascading edge deletes covered by targeted tests only; broader graph cases remain open |
 | R07 JSON validation | Schema registry and mutation pipeline | Positive/negative subset vectors, structured safe errors, A02/A03 | Partial: 53 value vectors, 8 invalid and 4 unsupported definitions; versioned native/SQL rollback, reference and exact-object recovery checks pass; full subset qualification remains open |
 | R08 Queryable JSON | Expression evaluator and JSON indexes | Missing/null, numeric semantics, containment and array oracle, A03/A05 | Pending |
 | R09 Lexical search | Native postings and ranking | Term/phrase/boolean/prefix and authorized BM25 oracle, A05/A09 | Pending |

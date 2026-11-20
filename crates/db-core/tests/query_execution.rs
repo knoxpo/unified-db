@@ -357,6 +357,7 @@ fn graph_adjacency_matches_authorized_bfs_for_cycles_directions_and_snapshots() 
         StoragePolicy::MemoryOnly,
     );
     edges.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "nodes".into(),
         to_table: "nodes".into(),
         from_columns: vec!["src".into()],

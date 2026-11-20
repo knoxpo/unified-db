@@ -968,6 +968,7 @@ fn graph_identity_includes_collection_when_endpoint_keys_match() {
         StoragePolicy::Durable,
     );
     edge.edge = Some(db_core::EdgeType {
+        on_delete: Default::default(),
         from_table: "suppliers".into(),
         to_table: "products".into(),
         from_columns: vec!["supplier".into()],
@@ -1166,6 +1167,7 @@ fn cross_model_indexes_share_overlay_snapshot_commit_and_restore() {
         StoragePolicy::Durable,
     );
     edge.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "suppliers".into(),
         to_table: "products".into(),
         from_columns: vec!["supplier".into()],
@@ -1479,12 +1481,14 @@ fn native_ddl_rejects_missing_foreign_key_and_invalid_edge_columns() {
     setup.commit("parent").unwrap();
     let mut bad_fk = table("bad_fk", StoragePolicy::Durable);
     bad_fk.foreign_keys.push(db_core::ForeignKey {
+        on_delete: Default::default(),
         columns: vec!["missing".into()],
         parent_table: "parents".into(),
         parent_columns: vec!["id".into()],
     });
     let mut bad_edge = table("bad_edge", StoragePolicy::Durable);
     bad_edge.edge = Some(db_core::EdgeType {
+        on_delete: Default::default(),
         from_table: "parents".into(),
         to_table: "parents".into(),
         from_columns: vec!["id".into()],
@@ -1492,6 +1496,7 @@ fn native_ddl_rejects_missing_foreign_key_and_invalid_edge_columns() {
     });
     let mut wrong_type = table("wrong_type", StoragePolicy::Durable);
     wrong_type.edge = Some(db_core::EdgeType {
+        on_delete: Default::default(),
         from_table: "parents".into(),
         to_table: "parents".into(),
         from_columns: vec!["value".into()],

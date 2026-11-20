@@ -368,6 +368,11 @@ impl Transaction {
                     }
                     affected.insert(format!("table:{name}"));
                 }
+                SchemaChange::Edge { table, edge } => {
+                    let name = resolve(table, &aliases);
+                    find_table(&mut catalog, &name)?.edge = edge.clone();
+                    affected.insert(format!("table:{name}"));
+                }
                 SchemaChange::DropColumn { table, column } => {
                     let name = resolve(table, &aliases);
                     let deps = dependencies::dependencies(&catalog, &name, Some(column))?;
@@ -530,6 +535,7 @@ impl Transaction {
                     }
                 }
             }
+            validate_referential_actions(table)?;
             let mut validated = table.clone();
             validate_initial_indexes(&mut validated)?;
         }
@@ -686,6 +692,7 @@ mod tests {
         tx.create_table(collection("parent", storage)).unwrap();
         let mut child = collection("child", storage);
         child.foreign_keys.push(ForeignKey {
+            on_delete: Default::default(),
             columns: vec!["id".into()],
             parent_table: "parent".into(),
             parent_columns: vec!["id".into()],
@@ -698,6 +705,7 @@ mod tests {
             storage,
         );
         edge.edge = Some(EdgeType {
+            on_delete: Default::default(),
             from_table: "parent".into(),
             to_table: "parent".into(),
             from_columns: vec!["from_id".into()],

@@ -201,6 +201,7 @@ fn fixture(path: &Path, rows: usize, limits: &Limits) -> Result<(Database, Sessi
         StoragePolicy::Durable,
     );
     edges.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "suppliers".into(),
         to_table: "products".into(),
         from_columns: vec!["supplier".into()],

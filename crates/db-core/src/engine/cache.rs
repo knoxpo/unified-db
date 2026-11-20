@@ -568,6 +568,7 @@ mod tests {
                         .unwrap()
                         .foreign_keys
                         .push(ForeignKey {
+                            on_delete: Default::default(),
                             columns: vec!["id".into()],
                             parent_table: "other".into(),
                             parent_columns: vec!["id".into()],
@@ -576,6 +577,7 @@ mod tests {
                 "incoming" => {
                     let mut table = collection("other", StoragePolicy::MemoryOnly);
                     table.foreign_keys.push(ForeignKey {
+                        on_delete: Default::default(),
                         columns: vec!["id".into()],
                         parent_table: "cache".into(),
                         parent_columns: vec!["id".into()],
@@ -584,6 +586,7 @@ mod tests {
                 }
                 "edge" => {
                     candidate.tables.get_mut("cache").unwrap().edge = Some(EdgeType {
+                        on_delete: Default::default(),
                         from_table: "other".into(),
                         to_table: "other".into(),
                         from_columns: vec!["id".into()],
@@ -593,6 +596,7 @@ mod tests {
                 "endpoint" => {
                     let mut table = collection("other", StoragePolicy::MemoryOnly);
                     table.edge = Some(EdgeType {
+                        on_delete: Default::default(),
                         from_table: "cache".into(),
                         to_table: "cache".into(),
                         from_columns: vec!["id".into()],
@@ -618,6 +622,7 @@ mod tests {
         let mut tx = db.begin(&admin).unwrap();
         let mut child = collection("child", StoragePolicy::MemoryOnly);
         child.foreign_keys.push(ForeignKey {
+            on_delete: Default::default(),
             columns: vec!["id".into()],
             parent_table: "cache".into(),
             parent_columns: vec!["id".into()],

@@ -124,6 +124,7 @@ fn fixture(path: &Path, rows: usize) -> Result<(Database, Session), db_core::Err
         StoragePolicy::Durable,
     );
     edges.edge = Some(EdgeType {
+        on_delete: Default::default(),
         from_table: "suppliers".into(),
         to_table: "docs".into(),
         from_columns: vec!["src".into()],

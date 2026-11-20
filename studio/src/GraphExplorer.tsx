@@ -203,7 +203,7 @@ export function GraphExplorer({
           <GitFork size={30} />
           <h2>No readable edge collections</h2>
           <p>
-            Create a collection with typed endpoints to explore its graph.
+            Use New relationship above to add a graph edge between collections.
             Adjacency structures are maintained automatically by the core.
           </p>
         </div>
