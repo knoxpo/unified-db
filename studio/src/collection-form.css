@@ -14,10 +14,10 @@
   max-width: none;
   max-height: calc(100dvh - 32px);
   padding: 0;
-  border: 1px solid var(--line, var(--line));
+  border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
-  color: var(--ink, var(--ink));
+  color: var(--ink);
   box-shadow: 0 24px 100px var(--shadow);
   font: 12px var(--sans, system-ui);
   overflow: hidden;
@@ -38,7 +38,7 @@
   padding: 14px 18px;
 }
 .collection-form > header {
-  border-bottom: 1px solid var(--line, var(--line));
+  border-bottom: 1px solid var(--line);
   justify-content: space-between;
 }
 .collection-form > header > div {
@@ -58,7 +58,7 @@
   line-height: 1.5;
 }
 .collection-form > footer {
-  border-top: 1px solid var(--line, var(--line));
+  border-top: 1px solid var(--line);
   background: var(--surface-2);
 }
 .collection-form > footer > span {

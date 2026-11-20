@@ -13,7 +13,7 @@
   gap: 12px;
   min-height: 51px;
   padding: 9px 16px;
-  border-bottom: 1px solid var(--line, var(--line));
+  border-bottom: 1px solid var(--line);
   background: var(--surface);
   flex-shrink: 0;
   flex-wrap: wrap;

@@ -3,7 +3,7 @@
   color: var(--ink);
 }
 .resource-panel--compact {
-  border-top: 1px solid var(--line, var(--line));
+  border-top: 1px solid var(--line);
   padding: 10px 5px;
   display: flex;
   flex-direction: column;
@@ -94,7 +94,7 @@
   min-height: 56px;
   flex-shrink: 0;
   padding: 12px 18px;
-  border-bottom: 1px solid var(--line, var(--line));
+  border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
 .rp-heading > div {
