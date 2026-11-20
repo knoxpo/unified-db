@@ -184,12 +184,19 @@ function Meter({ ratio, label }: { ratio: number | null; label: string }) {
   );
 }
 
+/** `backup-YYYYMMDD-HHMMSS` in UTC: a simple name the server accepts as a file name. */
+function defaultBackupName() {
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+  return `backup-${stamp.replace("T", "-")}`;
+}
+
 export function ResourcePanel({
   sample,
   history,
   compact = false,
   heading = true,
   onCheckpoint,
+  onBackup,
 }: {
   sample: ResourceSample | null;
   history: ResourceSample[];
@@ -197,8 +204,12 @@ export function ResourcePanel({
   heading?: boolean;
   /** Administrators only; the server authorizes the request again. */
   onCheckpoint?: () => Promise<unknown>;
+  /** Administrators only. The name is a file name inside the server's backup root. */
+  onBackup?: (destination: string) => Promise<unknown>;
 }) {
   const [checkpoint, setCheckpoint] = useState("");
+  const [backupName, setBackupName] = useState(defaultBackupName);
+  const [backup, setBackup] = useState("");
   if (!sample)
     return (
       <section
@@ -423,6 +434,40 @@ export function ResourcePanel({
                 </button>
                 <span role="status">{checkpoint}</span>
               </p>
+            )}
+            {onBackup && (
+              <form
+                className="rp-action"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  setBackup("Backing up…");
+                  onBackup(backupName).then(
+                    () =>
+                      setBackup(`Backup ${backupName} written and verified`),
+                    (error) => setBackup(String(error)),
+                  );
+                }}
+              >
+                <label className="input-group">
+                  <input
+                    aria-label="Backup name"
+                    value={backupName}
+                    required
+                    maxLength={128}
+                    pattern="[A-Za-z0-9._\-]+"
+                    title="Letters, digits, dot, dash and underscore"
+                    onChange={(event) => setBackupName(event.target.value)}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="button compact"
+                  disabled={backup === "Backing up…"}
+                >
+                  Back up now
+                </button>
+                <span role="status">{backup}</span>
+              </form>
             )}
           </article>
         </div>

@@ -1329,6 +1329,12 @@ function App() {
                     ? () => runNative("Checkpoint", undefined, false)
                     : undefined
                 }
+                onBackup={
+                  capabilities?.admin
+                    ? (destination) =>
+                        runNative({ Backup: { destination } }, undefined, false)
+                    : undefined
+                }
               />
             </>
           )}

@@ -154,6 +154,7 @@ function SchemaNode({
               </label>
               <button
                 type="button"
+                aria-label={`Remove property ${key}`}
                 onClick={() => change(schemaProperty(value, key, true))}
               >
                 Remove property
