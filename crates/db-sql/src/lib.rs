@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sqlparser::{
     ast::Statement,
     dialect::GenericDialect,
+    keywords::Keyword,
     parser::Parser,
     tokenizer::{Token, Tokenizer},
 };
@@ -120,6 +121,65 @@ fn parse(sql: &str) -> Result<Statement> {
             }
             positional += 1;
             *value = format!("${positional}");
+        }
+    }
+    // Infix and postfix chains parse iteratively into a left-deep tree, so the parser's
+    // recursion limit does not bound their depth, while binding and dropping the tree
+    // recurse. Bound the tokens between separators at each parenthesis level instead.
+    let mut runs = vec![0usize];
+    for token in &tokens {
+        match token {
+            Token::Whitespace(_) => {}
+            Token::LParen => runs.push(0),
+            Token::RParen if runs.len() > 1 => {
+                runs.pop();
+            }
+            Token::Comma | Token::SemiColon => {
+                if let Some(run) = runs.last_mut() {
+                    *run = 0;
+                }
+            }
+            // Clause keywords end an expression too, so long statements stay unaffected.
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && matches!(
+                        word.keyword,
+                        Keyword::SELECT
+                            | Keyword::FROM
+                            | Keyword::WHERE
+                            | Keyword::GROUP
+                            | Keyword::HAVING
+                            | Keyword::ORDER
+                            | Keyword::LIMIT
+                            | Keyword::OFFSET
+                            | Keyword::JOIN
+                            | Keyword::ON
+                            | Keyword::SET
+                            | Keyword::VALUES
+                            | Keyword::RETURNING
+                            | Keyword::UNION
+                            | Keyword::INTERSECT
+                            | Keyword::EXCEPT
+                            | Keyword::WHEN
+                            | Keyword::THEN
+                            | Keyword::ELSE
+                            | Keyword::AS
+                    ) =>
+            {
+                if let Some(run) = runs.last_mut() {
+                    *run = 0;
+                }
+            }
+            _ => {
+                if let Some(run) = runs.last_mut() {
+                    *run += 1;
+                    if *run > 512 {
+                        return Err(Error::ResourceLimit(
+                            "SQL tokens in one unseparated expression".into(),
+                        ));
+                    }
+                }
+            }
         }
     }
     let mut parser = Parser::new(&GenericDialect {})

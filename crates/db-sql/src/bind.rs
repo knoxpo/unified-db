@@ -202,6 +202,7 @@ pub(crate) struct Binder<'a> {
     pub subqueries: Option<&'a Subqueries>,
     /// Subqueries met during binding that still have to be executed.
     pub missing: Vec<ast::Query>,
+    depth: usize,
 }
 
 impl<'a> Binder<'a> {
@@ -216,6 +217,7 @@ impl<'a> Binder<'a> {
             raw_columns: false,
             subqueries: None,
             missing: vec![],
+            depth: 0,
         }
     }
 
@@ -233,6 +235,18 @@ impl<'a> Binder<'a> {
     }
 
     pub fn bind(&mut self, expression: &ast::Expr) -> Result<Expr> {
+        // Evaluation stops at 64 nested expressions, so a deeper tree could never run;
+        // refuse it before recursing through it.
+        if self.depth >= 64 {
+            return Err(Error::ResourceLimit("SQL expression nesting".into()));
+        }
+        self.depth += 1;
+        let bound = self.bind_inner(expression);
+        self.depth -= 1;
+        bound
+    }
+
+    fn bind_inner(&mut self, expression: &ast::Expr) -> Result<Expr> {
         match expression {
             ast::Expr::Identifier(name) => {
                 if !self.raw_columns && name.value.contains('.') {

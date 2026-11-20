@@ -2705,3 +2705,93 @@ fn subquery_expressions_keep_authorization_and_volatile_provenance() {
         vec![vec![Value::Text("a".into())]]
     );
 }
+
+#[test]
+fn deep_operator_chains_are_rejected_before_they_exhaust_the_stack() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    run(&db, "INSERT INTO t VALUES (1, 1)", &[]);
+    let attempt = |sql: String| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, &sql, &[]);
+        tx.rollback().unwrap();
+        result
+    };
+    // The coverage-guided fuzzer found this shape: a long left-deep infix chain overflowed
+    // the binder's stack. Run on a small stack so a regression fails here, not only under
+    // a sanitizer.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                for terms in [100, 250, 500, 2_000, 4_000] {
+                    for operator in [" - ", " AND n = ", " || "] {
+                        let chain = vec!["1"; terms].join(operator);
+                        for sql in [
+                            format!("SELECT {chain} AS v FROM t"),
+                            format!("SELECT id FROM t WHERE n = {chain}"),
+                            format!("UPDATE t SET n = {chain} WHERE id = 1"),
+                            format!("DELETE FROM t WHERE n = {chain}"),
+                            format!("SELECT id FROM t WHERE n IN (SELECT {chain} FROM t)"),
+                        ] {
+                            assert!(
+                                matches!(attempt(sql), Err(Error::ResourceLimit(_))),
+                                "{terms} terms of {operator:?}"
+                            );
+                        }
+                    }
+                }
+                // Far beyond the binder's depth: refused from the token stream, before a
+                // tree that deep is ever built.
+                for sql in [
+                    format!("SELECT {} AS v FROM t", vec!["1"; 200_000].join(" - ")),
+                    format!(
+                        "SELECT {} AS v FROM t",
+                        vec!["n"; 200_000].join("::INTEGER")
+                    ),
+                    format!(
+                        "SELECT id FROM t WHERE {}",
+                        vec!["n = 1"; 100_000].join(" OR ")
+                    ),
+                ] {
+                    assert!(matches!(attempt(sql), Err(Error::ResourceLimit(_))));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+    // Ordinary wide statements are unaffected: separators reset the bound.
+    let values: Vec<_> = (2..600).map(|i| format!("({i}, {i})")).collect();
+    run(
+        &db,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+        &[],
+    );
+    let list: Vec<_> = (0..600).map(|i| i.to_string()).collect();
+    assert_eq!(
+        run(
+            &db,
+            &format!(
+                "SELECT COUNT(*) AS c FROM t WHERE id IN ({})",
+                list.join(", ")
+            ),
+            &[]
+        )
+        .rows,
+        vec![vec![Value::Int(599)]]
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 AS v FROM t WHERE id = 1 AND n = 1 AND id < 5",
+            &[]
+        )
+        .rows,
+        vec![vec![Value::Int(55)]]
+    );
+}
