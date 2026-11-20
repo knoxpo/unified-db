@@ -196,6 +196,8 @@ pub enum Operation {
         query: String,
         limit: usize,
     },
+    /// Text search with filters, facets, ordering, paging and highlights.
+    SearchRequest(crate::SearchRequest),
     Traverse {
         table: String,
         start: Key,
@@ -297,6 +299,7 @@ pub enum Output {
     },
     Records(Vec<Row>),
     Search(Vec<WireSearchHit>),
+    SearchResponse(WireSearchResponse),
     Receipt(CommitReceipt),
     Outcome(Option<CommitReceipt>),
     Status(DatabaseStatus),
@@ -324,6 +327,21 @@ pub struct WireSearchHit {
     pub key: Key,
     pub row: Row,
     pub score: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireSearchResponseHit {
+    pub key: Key,
+    pub row: Row,
+    pub score: f64,
+    #[serde(default)]
+    pub highlights: Vec<crate::SearchHighlight>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireSearchResponse {
+    pub hits: Vec<WireSearchResponseHit>,
+    /// Matches after filters, before paging.
+    pub total: u64,
+    pub facets: Vec<crate::FacetResult>,
 }
 pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> std::io::Result<T> {
     let mut length = [0; 4];

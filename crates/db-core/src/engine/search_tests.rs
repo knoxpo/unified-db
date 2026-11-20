@@ -337,3 +337,361 @@ fn sql_search_scores_are_computed_once_per_statement_and_follow_writes() {
         "memo must not outlive its statement"
     );
 }
+
+fn request(query: &str) -> SearchRequest {
+    SearchRequest {
+        table: "docs".into(),
+        index: "text".into(),
+        query: query.into(),
+        filters: vec![],
+        facets: vec![],
+        sort: SearchSort::Score,
+        offset: 0,
+        limit: 1_000,
+        after: None,
+        highlight: vec![],
+    }
+}
+
+fn text_value(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+#[test]
+fn structured_search_counts_filters_sorts_and_pages_exactly() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let all = tx
+        .search("docs", "text", "cotton OR linen", usize::MAX)
+        .unwrap()
+        .hits;
+    assert!(all.len() > 30);
+    let kind = |hit: &SearchHit| hit.row.values()["kind"].clone();
+    let id = |hit: &SearchHit| match hit.key[0] {
+        Value::Int(id) => id,
+        _ => unreachable!(),
+    };
+
+    // No filters: the same hits in the same order, and the total is the match count.
+    let plain = tx.search_request(&request("cotton OR linen")).unwrap();
+    assert_eq!(plain.total as usize, all.len());
+    assert_eq!(
+        plain
+            .hits
+            .iter()
+            .map(|h| (h.hit.key.clone(), h.hit.score.to_bits()))
+            .collect::<Vec<_>>(),
+        all.iter()
+            .map(|h| (h.key.clone(), h.score.to_bits()))
+            .collect::<Vec<_>>()
+    );
+
+    // Facet counts equal a hand count over the reference match set.
+    let mut faceted = request("cotton OR linen");
+    faceted.limit = 5;
+    faceted.facets = vec![
+        SearchFacet::Terms {
+            field: "kind".into(),
+            size: 2,
+        },
+        SearchFacet::Ranges {
+            field: "id".into(),
+            bounds: vec![
+                Value::Int(0),
+                Value::Int(50),
+                Value::Int(100),
+                Value::Int(120),
+            ],
+        },
+    ];
+    let response = tx.search_request(&faceted).unwrap();
+    assert_eq!(response.hits.len(), 5);
+    assert_eq!(response.total as usize, all.len());
+    let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    for hit in &all {
+        let Value::Text(kind) = kind(hit) else {
+            unreachable!()
+        };
+        *by_kind.entry(kind).or_default() += 1;
+    }
+    let mut expected: Vec<_> = by_kind.into_iter().collect();
+    expected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let terms = &response.facets[0];
+    assert_eq!(terms.other_values, 1);
+    assert_eq!(
+        terms
+            .buckets
+            .iter()
+            .map(|b| (b.value.clone(), b.count))
+            .collect::<Vec<_>>(),
+        expected[..2]
+            .iter()
+            .map(|(k, c)| (text_value(k), *c))
+            .collect::<Vec<_>>()
+    );
+    let ranges = &response.facets[1];
+    for (bucket, (low, high)) in ranges.buckets.iter().zip([(0, 50), (50, 100), (100, 120)]) {
+        assert_eq!(bucket.value, Value::Int(low));
+        assert_eq!(bucket.upper, Some(Value::Int(high)));
+        assert_eq!(
+            bucket.count as usize,
+            all.iter().filter(|h| (low..high).contains(&id(h))).count()
+        );
+    }
+
+    // Filters narrow hits, total and facets together, and leave scores untouched.
+    let mut filtered = request("cotton OR linen");
+    filtered.filters = vec![
+        SearchFilter::In {
+            field: "kind".into(),
+            values: vec![text_value("k0"), text_value("k2")],
+        },
+        SearchFilter::Range {
+            field: "id".into(),
+            lower: Some((Value::Int(20), true)),
+            upper: Some((Value::Int(120), false)),
+        },
+    ];
+    filtered.facets = vec![SearchFacet::Terms {
+        field: "kind".into(),
+        size: 10,
+    }];
+    let narrowed = tx.search_request(&filtered).unwrap();
+    let expected: Vec<_> = all
+        .iter()
+        .filter(|h| kind(h) != text_value("k1") && (20..120).contains(&id(h)))
+        .collect();
+    assert!(!expected.is_empty() && expected.len() < all.len());
+    assert_eq!(narrowed.total as usize, expected.len());
+    assert_eq!(
+        narrowed
+            .hits
+            .iter()
+            .map(|h| (h.hit.key.clone(), h.hit.score.to_bits()))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|h| (h.key.clone(), h.score.to_bits()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        narrowed.facets[0]
+            .buckets
+            .iter()
+            .map(|b| b.count)
+            .sum::<u64>(),
+        narrowed.total
+    );
+    assert!(
+        narrowed.facets[0]
+            .buckets
+            .iter()
+            .all(|b| b.value != text_value("k1"))
+    );
+    let mut none = request("cotton");
+    none.filters = vec![SearchFilter::Equals {
+        field: "kind".into(),
+        value: text_value("nope"),
+    }];
+    let none = tx.search_request(&none).unwrap();
+    assert!(none.hits.is_empty() && none.total == 0);
+
+    // Sorting by a column, both directions, with the key as tie-break.
+    for descending in [false, true] {
+        let mut sorted = request("cotton OR linen");
+        sorted.sort = SearchSort::Field {
+            field: "kind".into(),
+            descending,
+        };
+        let sorted = tx.search_request(&sorted).unwrap();
+        let mut expected: Vec<_> = all.iter().map(|h| (kind(h), id(h))).collect();
+        expected.sort_by(|a, b| {
+            let (Value::Text(x), Value::Text(y)) = (&a.0, &b.0) else {
+                unreachable!()
+            };
+            let kinds = if descending { y.cmp(x) } else { x.cmp(y) };
+            kinds.then_with(|| a.1.cmp(&b.1))
+        });
+        assert_eq!(
+            sorted
+                .hits
+                .iter()
+                .map(|h| (kind(&h.hit), id(&h.hit)))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    // Paging by offset and by continuation key both walk every hit exactly once.
+    let mut by_offset = Vec::new();
+    let mut by_key = Vec::new();
+    let mut after = None;
+    for page in 0.. {
+        let mut paged = request("cotton OR linen");
+        paged.limit = 7;
+        paged.offset = page * 7;
+        let offset_page = tx.search_request(&paged).unwrap().hits;
+        paged.offset = 0;
+        paged.after = after.clone();
+        let key_page = tx.search_request(&paged).unwrap().hits;
+        assert_eq!(offset_page.len(), key_page.len());
+        if offset_page.is_empty() {
+            break;
+        }
+        after = key_page.last().map(|h| h.hit.key.clone());
+        by_offset.extend(offset_page.into_iter().map(|h| h.hit.key));
+        by_key.extend(key_page.into_iter().map(|h| h.hit.key));
+    }
+    let expected: Vec<_> = all.iter().map(|h| h.key.clone()).collect();
+    assert_eq!(by_offset, expected);
+    assert_eq!(by_key, expected);
+
+    // Bounds and malformed requests fail instead of answering partially.
+    let fails = |tx: &mut Transaction, edit: &dyn Fn(&mut SearchRequest)| {
+        let mut bad = request("cotton");
+        edit(&mut bad);
+        tx.search_request(&bad).unwrap_err()
+    };
+    assert!(matches!(
+        fails(&mut tx, &|r| r.limit = 1_001),
+        Error::ResourceLimit(_)
+    ));
+    assert!(matches!(
+        fails(&mut tx, &|r| r.facets = vec![SearchFacet::Terms {
+            field: "kind".into(),
+            size: 0
+        }]),
+        Error::ResourceLimit(_)
+    ));
+    assert!(matches!(
+        fails(&mut tx, &|r| r.facets = vec![SearchFacet::Ranges {
+            field: "id".into(),
+            bounds: vec![Value::Int(5), Value::Int(5)],
+        }]),
+        Error::Validation(_)
+    ));
+    assert!(matches!(
+        fails(&mut tx, &|r| r.filters = vec![SearchFilter::Equals {
+            field: "missing".into(),
+            value: Value::Int(1),
+        }]),
+        Error::Validation(_)
+    ));
+    assert!(matches!(
+        fails(&mut tx, &|r| r.filters = vec![SearchFilter::Equals {
+            field: "id".into(),
+            value: text_value("not a number"),
+        }]),
+        Error::Validation(_)
+    ));
+    assert!(matches!(
+        fails(&mut tx, &|r| r.after = Some(vec![Value::Int(-1)])),
+        Error::Validation(_)
+    ));
+    assert!(matches!(
+        fails(&mut tx, &|r| {
+            r.after = Some(vec![Value::Int(1)]);
+            r.offset = 1;
+        }),
+        Error::ResourceLimit(_)
+    ));
+}
+
+#[test]
+fn structured_search_never_counts_or_reads_what_the_caller_cannot() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    let read = AccessPolicy {
+        read: true,
+        ..AccessPolicy::default()
+    };
+    admin
+        .grant(
+            "filtered",
+            "t",
+            "docs",
+            AccessPolicy {
+                using: Some(Expr::eq(
+                    Expr::column("kind"),
+                    Expr::Literal(text_value("k1")),
+                )),
+                ..read.clone()
+            },
+        )
+        .unwrap();
+    admin
+        .grant(
+            "masked",
+            "t",
+            "docs",
+            AccessPolicy {
+                denied_fields: ["kind".into()].into_iter().collect(),
+                ..read
+            },
+        )
+        .unwrap();
+    admin.commit("grants").unwrap();
+    let mut faceted = request("cotton OR linen");
+    faceted.facets = vec![SearchFacet::Terms {
+        field: "kind".into(),
+        size: 10,
+    }];
+    let everyone = db
+        .begin(&db.admin_session("t"))
+        .unwrap()
+        .search_request(&faceted)
+        .unwrap();
+    assert_eq!(everyone.facets[0].buckets.len(), 3);
+
+    // A row condition: totals and buckets describe the visible rows only.
+    let mut filtered = db.begin(&db.session("filtered", "t")).unwrap();
+    let visible = filtered.search_request(&faceted).unwrap();
+    assert!(visible.total > 0 && visible.total < everyone.total);
+    assert_eq!(visible.facets[0].buckets.len(), 1);
+    assert_eq!(visible.facets[0].buckets[0].value, text_value("k1"));
+    assert_eq!(visible.facets[0].buckets[0].count, visible.total);
+
+    // A denied column cannot be filtered, counted or sorted, whatever the answer would be.
+    for edit in [
+        (&|r: &mut SearchRequest| {
+            r.filters = vec![SearchFilter::Equals {
+                field: "kind".into(),
+                value: text_value("k1"),
+            }]
+        }) as &dyn Fn(&mut SearchRequest),
+        &|r| {
+            r.facets = vec![SearchFacet::Terms {
+                field: "kind".into(),
+                size: 3,
+            }]
+        },
+        &|r| {
+            r.sort = SearchSort::Field {
+                field: "kind".into(),
+                descending: false,
+            }
+        },
+    ] {
+        let mut masked = db.begin(&db.session("masked", "t")).unwrap();
+        let mut denied = request("cotton");
+        edit(&mut denied);
+        assert_eq!(masked.search_request(&denied).unwrap_err(), Error::Denied);
+    }
+    let mut masked = db.begin(&db.session("masked", "t")).unwrap();
+    let allowed = masked.search_request(&request("cotton")).unwrap();
+    assert!(allowed.total > 0);
+    assert!(
+        allowed
+            .hits
+            .iter()
+            .all(|h| !h.hit.row.fields.contains_key("kind"))
+    );
+    // No grant at all: denied before anything is counted.
+    let mut stranger = db.begin(&db.session("stranger", "t")).unwrap();
+    assert_eq!(
+        stranger.search_request(&request("cotton")).unwrap_err(),
+        Error::Denied
+    );
+}

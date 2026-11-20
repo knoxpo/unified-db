@@ -22,6 +22,7 @@ mod object_storage_tests;
 mod roles;
 #[cfg(test)]
 mod search_tests;
+mod search;
 mod shared_state;
 mod system_catalog;
 #[cfg(test)]
@@ -29,6 +30,10 @@ mod transaction_state_tests;
 use management::decode_scope;
 use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
 
+pub use search::{
+    FacetBucket, FacetResult, SearchFacet, SearchFilter, SearchHighlight, SearchRequest,
+    SearchResponse, SearchResponseHit, SearchSort,
+};
 #[derive(Clone)]
 pub struct Session {
     pub(crate) principal: String,

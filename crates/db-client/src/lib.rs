@@ -226,6 +226,18 @@ impl Client {
         response.result.map_err(ClientError::Database)
     }
 
+    /// Text search with filters, facet counts, ordering, paging and highlights.
+    pub fn search(
+        &mut self,
+        transaction: Option<u64>,
+        request: db_core::SearchRequest,
+    ) -> Result<wire::WireSearchResponse> {
+        match self.execute(transaction, request_id(), Operation::SearchRequest(request))? {
+            Output::SearchResponse(response) => Ok(response),
+            _ => Err(ClientError::Protocol("expected a search response")),
+        }
+    }
+
     pub fn begin(&mut self) -> Result<u64> {
         match self.execute(None, request_id(), Operation::Begin)? {
             Output::Transaction(id) => Ok(id),

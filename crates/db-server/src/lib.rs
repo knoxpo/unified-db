@@ -1716,6 +1716,23 @@ fn execute(tx: &mut Transaction, operation: &Operation) -> db_core::Result<Outpu
                 })
                 .collect(),
         )),
+        Operation::SearchRequest(request) => {
+            let response = tx.search_request(request)?;
+            Ok(Output::SearchResponse(db_core::wire::WireSearchResponse {
+                hits: response
+                    .hits
+                    .into_iter()
+                    .map(|found| db_core::wire::WireSearchResponseHit {
+                        key: found.hit.key,
+                        row: found.hit.row.values(),
+                        score: found.hit.score,
+                        highlights: found.highlights,
+                    })
+                    .collect(),
+                total: response.total,
+                facets: response.facets,
+            }))
+        }
         Operation::Traverse {
             table,
             start,
@@ -1835,7 +1852,7 @@ fn operation_family(operation: &Operation) -> &'static str {
         Operation::GraphExplore { .. } | Operation::Traverse { .. } | Operation::GraphCatalog => {
             "graph"
         }
-        Operation::Search { .. } => "search",
+        Operation::Search { .. } | Operation::SearchRequest(_) => "search",
         Operation::CreateTable(_)
         | Operation::CreateIndex { .. }
         | Operation::CreateJsonIndex { .. }
