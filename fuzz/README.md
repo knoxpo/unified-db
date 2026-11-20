@@ -4,7 +4,9 @@ Campaigns ran on 20 November 2026, 1,800 seconds each (see `../specs/evidence.md
 The first `json`, `wire` and `sql` runs were clean. A second `sql` run found a
 binder stack overflow on a deep infix chain; it is fixed, kept in
 `regressions/sql-deep-operator-chain.sql`, and a third run was clean. These are
-first passes, not a sustained campaign. The `sql` target passes `SELECT` and
+first passes, not a sustained campaign. On 21 November a `search` target
+(query language and analyzers through the structured request) was added and ran
+1,800 seconds clean. The `sql` target passes `SELECT` and
 `WITH` input through and wraps anything else as a SELECT list. The `sql` fixture needs a disk-backed database;
 `Database::memory()` cannot commit its durable table.
 

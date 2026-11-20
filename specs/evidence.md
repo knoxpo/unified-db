@@ -2,6 +2,67 @@
 
 Results below describe executed checks, not release certification.
 
+## Full-text search: postings, facets, analyzers, highlighting: 21 November 2026
+
+"Full-text search" now means the capability set below, not the earlier term match.
+The work is on branch `search` (four commits ending at `e061a78`) and is not
+merged. That commit was checked out alone into a clean worktree and passed
+`cargo fmt --all -- --check`, strict all-target workspace Clippy,
+`cargo test --workspace --locked` (**393 passed, zero failed, three ignored**
+opt-in gates) and the `db-sql` catalog example. Studio passed `bun run check`
+and `bun test` (136 passed).
+
+- **Postings and page selection.** A caller who sees every row unmodified is
+  answered from stored postings with maintained document-count and field-length
+  statistics; only the requested page is ordered. The exhaustive scan remains
+  the reference and the path for row-policy callers, masked JSON paths, hidden
+  key columns and unnarrowed negations. A differential test requires identical
+  keys, bit-identical scores and equal labels across 22 queries and four limits,
+  repeated after own writes, on a pinned snapshot, after rebuild, and after
+  checkpoint plus reopen. Statistics always equal a full recount.
+- **One search per SQL statement.** `SEARCH_MATCH`/`SEARCH_SCORE` cost a fixed
+  amount per row after the first evaluation and follow a write inside the
+  statement.
+- **Structured request.** Filters, term and range facets, ordering, offset and
+  continuation paging and totals match hand counts over the reference match set.
+  Row-policy callers get totals and buckets for visible rows only; a denied
+  column cannot be filtered, counted or sorted. One mutual-TLS test covers the
+  wire operation for an admin and an ungranted reader.
+- **Analyzers and query language.** Published Snowball vectors for four
+  languages, accent folding, fuzzy matching against a full-table edit distance,
+  wildcard matching against a definition table, precedence and grouping, boosts
+  as exact multiples, synonyms, bounded nesting, and decoding of an index
+  definition written before analyzers existed. Postings and reference paths
+  agree for every new term kind.
+- **Highlighting.** Scalar-offset ranges select exactly the matching words,
+  including stemmed, folded, prefix, wildcard and fuzzy matches.
+- **Studio.** Exercised against a throwaway profile in a browser: a query with
+  stemming, folding and a fuzzy term marked the expected words; enabling a facet
+  and clicking a bucket narrowed five hits to two with a removable chip; light
+  and dark themes were legible.
+
+Two defects were found and fixed before this entry. An automated review of the
+structured-request commit showed index and field names were validated before
+read authority, letting an unauthorized caller probe them; both search entry
+points now check read authority first. A new test showed an unknown analyzer
+name was accepted when an index had no stop words.
+
+The new `search` fuzz target (query language plus four analyzers, with
+highlighting) ran 8,864,057 inputs in 1,801 seconds with exit status 0, no
+artifact and a 750 MB peak RSS. Its log is in
+[search evidence](evidence/search-2026-11-21/).
+
+Not executed or not provided: no latency or memory measurement of any search
+path; the `sql`, `json` and `wire` fuzz targets were not rerun on this branch;
+the one fuzz pass is 30 minutes on one host; Studio has no component render
+tests and only one table was exercised by hand; facets, filters and highlights
+are applied after the full scored match set is built, so broad queries still do
+work proportional to all matches; phrase slop, per-field analyzers, index-time
+synonyms, nested or date-histogram aggregations and Elasticsearch request
+compatibility do not exist. `rust-stemmers` and `unicode-normalization` were
+added and the lockfile remains unaudited. Linux, 10 GiB restore, security audit
+and physical-durability gates were not rerun.
+
 ## Storage settings UI repair: 20 November 2026
 
 Storage now has a separate administrator workspace with Connections, File fields,

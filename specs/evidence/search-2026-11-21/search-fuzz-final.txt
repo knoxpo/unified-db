@@ -1,0 +1,9 @@
+     Running `target/aarch64-apple-darwin/release/search -artifact_prefix=/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/fuzz/artifacts/search/ -max_total_time=1800 -max_len=4096 -timeout=5 -rss_limit_mb=2048 -seed=20261123 -print_final_stats=1 /Users/nayanhathiwala/Developer/Web
+INFO: Running with entropic power schedule (0xFF, 100).
+Done 8864057 runs in 1801 second(s)
+stat::number_of_executed_units: 8864057
+stat::average_exec_per_sec:     4921
+stat::new_units_added:          23713
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              750
+exit=0
