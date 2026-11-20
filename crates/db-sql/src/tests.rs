@@ -1665,7 +1665,8 @@ fn drop_statements_use_core_drop_paths_and_reject_dependents() {
         fails("DROP INDEX IF EXISTS items_n ON items"),
         Error::Unsupported(_)
     ));
-    assert!(matches!(fails("DROP TABLE items"), Error::Unsupported(_)));
+    // A table with an index and a trigger needs an explicit CASCADE.
+    assert!(matches!(fails("DROP TABLE items"), Error::Validation(_)));
     assert_eq!(fails("DROP INDEX missing ON items"), Error::NotFound);
     // A routine still used by a trigger cannot be dropped without CASCADE.
     assert_eq!(fails("DROP FUNCTION keep_row"), Error::Constraint);
@@ -2794,4 +2795,251 @@ fn deep_operator_chains_are_rejected_before_they_exhaust_the_stack() {
         .rows,
         vec![vec![Value::Int(55)]]
     );
+}
+
+#[test]
+fn drop_table_uses_the_migration_path_and_survives_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open(directory.path(), [17; 32]).unwrap();
+        run(&db, "CREATE TABLE parents (id INTEGER PRIMARY KEY)", &[]);
+        run(
+            &db,
+            "CREATE TABLE children (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parents(id))",
+            &[],
+        );
+        run(
+            &db,
+            "CREATE TABLE loose (id INTEGER PRIMARY KEY, n INTEGER)",
+            &[],
+        );
+        run(&db, "CREATE INDEX loose_n ON loose (n)", &[]);
+        run(&db, "INSERT INTO parents VALUES (1)", &[]);
+        run(&db, "INSERT INTO children VALUES (1, 1)", &[]);
+        run(&db, "INSERT INTO loose VALUES (1, 1), (2, 2)", &[]);
+        run(&db, "GRANT SELECT ON loose TO reader", &[]);
+        let fails = |session: db_core::Session, sql: &str| {
+            let mut tx = db.begin(&session).unwrap();
+            let result = execute(&mut tx, sql, &[]);
+            tx.rollback().unwrap();
+            result.unwrap_err()
+        };
+        let admin = || db.admin_session("catalog");
+        // A referenced table is kept unless CASCADE is explicit; only admins may drop.
+        assert!(matches!(
+            fails(admin(), "DROP TABLE parents"),
+            Error::Validation(_)
+        ));
+        assert_eq!(fails(admin(), "DROP TABLE missing"), Error::NotFound);
+        assert_eq!(
+            fails(db.session("reader", "catalog"), "DROP TABLE loose"),
+            Error::Denied
+        );
+        for sql in [
+            "DROP TABLE IF EXISTS loose",
+            "DROP TABLE loose, parents",
+            "DROP TEMPORARY TABLE loose",
+        ] {
+            assert!(
+                matches!(fails(admin(), sql), Error::Unsupported(_)),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            run(&db, "SELECT COUNT(*) AS c FROM parents", &[]).rows,
+            vec![vec![Value::Int(1)]]
+        );
+        // A rolled-back drop changes nothing.
+        let mut tx = db.begin(&admin()).unwrap();
+        // Its index and grant are dependencies too: the core wants CASCADE spelled out.
+        assert!(matches!(
+            execute(&mut tx, "DROP TABLE loose", &[]).unwrap_err(),
+            Error::Validation(_)
+        ));
+        tx.rollback().unwrap();
+        let mut tx = db.begin(&admin()).unwrap();
+        execute(&mut tx, "DROP TABLE loose CASCADE", &[]).unwrap();
+        assert_eq!(
+            execute(&mut tx, "SELECT id FROM loose", &[]).unwrap_err(),
+            Error::NotFound
+        );
+        tx.rollback().unwrap();
+        assert_eq!(
+            run(&db, "SELECT COUNT(*) AS c FROM loose", &[]).rows,
+            vec![vec![Value::Int(2)]]
+        );
+
+        run(&db, "DROP TABLE loose CASCADE", &[]);
+        run(&db, "DROP TABLE children", &[]);
+        run(&db, "DROP TABLE parents", &[]);
+        assert_eq!(fails(admin(), "SELECT id FROM loose"), Error::NotFound);
+        // The name is free again and carries no rows, index or grant from before.
+        run(
+            &db,
+            "CREATE TABLE loose (id INTEGER PRIMARY KEY, n INTEGER)",
+            &[],
+        );
+        assert_eq!(
+            run(&db, "SELECT COUNT(*) AS c FROM loose", &[]).rows,
+            vec![vec![Value::Int(0)]]
+        );
+        let tx = db.begin(&admin()).unwrap();
+        assert!(tx.table("loose").unwrap().indexes.is_empty());
+        drop(tx);
+        assert_eq!(
+            fails(db.session("reader", "catalog"), "SELECT id FROM loose"),
+            Error::Denied
+        );
+        db.check_integrity().unwrap();
+    }
+    let db = Database::open(directory.path(), [17; 32]).unwrap();
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(&mut tx, "SELECT id FROM parents", &[]).unwrap_err(),
+        Error::NotFound
+    );
+    tx.rollback().unwrap();
+    assert_eq!(
+        run(&db, "SELECT COUNT(*) AS c FROM loose", &[]).rows,
+        vec![vec![Value::Int(0)]]
+    );
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn grant_and_revoke_change_only_the_two_table_privileges() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, secret TEXT)",
+        &[],
+    );
+    run(&db, "CREATE TABLE other (id TEXT PRIMARY KEY)", &[]);
+    run(&db, "INSERT INTO notes VALUES ('a', 'one', 's')", &[]);
+    let attempt = |principal: &str, tenant: &str, sql: &str| {
+        let mut tx = db.begin(&db.session(principal, tenant)).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        if result.is_ok() {
+            tx.rollback().unwrap();
+        }
+        result.map(|result| result.rows.len())
+    };
+    let read = "SELECT id FROM notes";
+    let write = "UPDATE notes SET body = 'x' WHERE id = 'a'";
+    // Default deny, then exactly what was granted, for the named principal and tenant only.
+    assert_eq!(attempt("ana", "catalog", read), Err(Error::Denied));
+    run(&db, "GRANT SELECT ON notes TO ana", &[]);
+    assert_eq!(attempt("ana", "catalog", read), Ok(1));
+    assert_eq!(attempt("ana", "catalog", write), Err(Error::Denied));
+    assert_eq!(
+        attempt("ana", "catalog", "SELECT id FROM other"),
+        Err(Error::Denied)
+    );
+    assert_eq!(attempt("bo", "catalog", read), Err(Error::Denied));
+    assert_eq!(attempt("ana", "elsewhere", read), Err(Error::Denied));
+    run(
+        &db,
+        "GRANT INSERT, UPDATE, DELETE ON TABLE notes TO ana",
+        &[],
+    );
+    assert_eq!(attempt("ana", "catalog", write), Ok(0));
+    run(&db, "REVOKE INSERT, UPDATE, DELETE ON notes FROM ana", &[]);
+    assert_eq!(attempt("ana", "catalog", write), Err(Error::Denied));
+    assert_eq!(attempt("ana", "catalog", read), Ok(1));
+    run(&db, "GRANT ALL ON notes, other TO bo, cy", &[]);
+    for principal in ["bo", "cy"] {
+        assert_eq!(attempt(principal, "catalog", write), Ok(0));
+        assert_eq!(attempt(principal, "catalog", "SELECT id FROM other"), Ok(0));
+    }
+    run(&db, "REVOKE ALL PRIVILEGES ON notes FROM bo", &[]);
+    assert_eq!(attempt("bo", "catalog", read), Err(Error::Denied));
+    assert_eq!(attempt("bo", "catalog", "SELECT id FROM other"), Ok(0));
+    assert_eq!(attempt("cy", "catalog", read), Ok(1));
+
+    // Row conditions and field denials set natively survive GRANT and REVOKE.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "dee",
+            "catalog",
+            "notes",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                using: Some(db_core::Expr::eq(
+                    db_core::Expr::column("id"),
+                    db_core::Expr::Literal(Value::Text("zzz".into())),
+                )),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("native-policy").unwrap();
+    run(&db, "REVOKE SELECT ON notes FROM dee", &[]);
+    assert_eq!(attempt("dee", "catalog", read), Err(Error::Denied));
+    run(&db, "GRANT SELECT ON notes TO dee", &[]);
+    assert_eq!(attempt("dee", "catalog", read), Ok(0));
+    assert_eq!(
+        attempt("dee", "catalog", "SELECT secret FROM notes"),
+        Err(Error::Denied)
+    );
+
+    let fails = |principal: Option<&str>, sql: &str| {
+        let session = match principal {
+            Some(principal) => db.session(principal, "catalog"),
+            None => db.admin_session("catalog"),
+        };
+        let mut tx = db.begin(&session).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    // Only an admin grants; a grantee cannot pass privileges on or widen its own.
+    assert_eq!(
+        fails(Some("cy"), "GRANT SELECT ON notes TO bo"),
+        Error::Denied
+    );
+    assert_eq!(
+        fails(Some("ana"), "GRANT ALL ON notes TO ana"),
+        Error::Denied
+    );
+    assert_eq!(
+        fails(Some("cy"), "REVOKE SELECT ON notes FROM ana"),
+        Error::Denied
+    );
+    assert_eq!(
+        fails(None, "GRANT SELECT ON missing TO ana"),
+        Error::NotFound
+    );
+    // The core refuses write without read unless constraint probing is explicit.
+    assert!(matches!(
+        fails(None, "GRANT INSERT, UPDATE, DELETE ON other TO ana"),
+        Error::Validation(_)
+    ));
+    assert!(matches!(
+        fails(None, "REVOKE SELECT ON notes FROM cy"),
+        Error::Validation(_)
+    ));
+    for sql in [
+        "GRANT INSERT ON notes TO ana",
+        "GRANT UPDATE, DELETE ON notes TO ana",
+        "GRANT SELECT (body) ON notes TO ana",
+        "GRANT SELECT ON notes TO ana WITH GRANT OPTION",
+        "GRANT SELECT ON notes TO ROLE readers",
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO ana",
+        "GRANT USAGE ON notes TO ana",
+        "REVOKE GRANT OPTION FOR SELECT ON notes FROM ana",
+        "REVOKE SELECT ON notes FROM ana CASCADE",
+    ] {
+        assert!(
+            matches!(
+                fails(None, sql),
+                Error::Unsupported(_) | Error::Validation(_)
+            ),
+            "{sql}"
+        );
+    }
+    assert_eq!(attempt("ana", "catalog", read), Ok(1));
+    assert_eq!(attempt("ana", "catalog", write), Err(Error::Denied));
+    db.check_integrity().unwrap();
 }

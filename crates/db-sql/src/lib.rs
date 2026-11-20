@@ -5,7 +5,8 @@
 //! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
 //! column-only RETURNING, primary-key ON CONFLICT, non-recursive CTEs,
 //! uncorrelated derived tables and IN/EXISTS/scalar subqueries,
-//! UNION [ALL]/INTERSECT/EXCEPT, and DROP INDEX/FUNCTION/PROCEDURE/TRIGGER.
+//! UNION [ALL]/INTERSECT/EXCEPT, DROP TABLE/INDEX/FUNCTION/PROCEDURE/TRIGGER,
+//! and table-level GRANT/REVOKE.
 //! Unsupported syntax is rejected explicitly, including windows, recursive
 //! CTEs, correlated subqueries, and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.

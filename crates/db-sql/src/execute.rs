@@ -124,6 +124,48 @@ pub(crate) fn run(
             tx.drop_routine(&object_name(name)?, cascade)?;
             Ok(LabeledResult::affected(0))
         }
+        Statement::Drop {
+            object_type: ast::ObjectType::Table,
+            if_exists: false,
+            names,
+            cascade,
+            restrict: _,
+            purge: false,
+            temporary: false,
+            table: None,
+        } => {
+            let [name] = names.as_slice() else {
+                return Err(unsupported("DROP TABLE of several tables"));
+            };
+            let table = table_name(tx, name)?;
+            // The core migration path owns dependency checks, cascade and grant cleanup.
+            // ponytail: reads the whole admin catalog for its two epochs.
+            let catalog = tx.admin_catalog()?;
+            tx.apply_migration(&db_core::SchemaMigration {
+                catalog_epoch: catalog.catalog_epoch,
+                security_epoch: catalog.security_epoch,
+                changes: vec![db_core::SchemaChange::DropTable { table }],
+                cascade: *cascade,
+            })?;
+            Ok(LabeledResult::affected(0))
+        }
+        Statement::Grant(ast::Grant {
+            privileges,
+            objects,
+            grantees,
+            with_grant_option: false,
+            as_grantor: None,
+            granted_by: None,
+            current_grants: None,
+        }) => table_privileges(tx, privileges, objects.as_ref(), grantees, true),
+        Statement::Revoke(ast::Revoke {
+            grant_option_for: false,
+            privileges,
+            objects,
+            grantees,
+            granted_by: None,
+            cascade: None,
+        }) => table_privileges(tx, privileges, objects.as_ref(), grantees, false),
         Statement::DropTrigger(ast::DropTrigger {
             if_exists: false,
             trigger_name,
@@ -137,6 +179,86 @@ pub(crate) fn run(
             "SQL statement; transaction control uses the native session protocol",
         )),
     }
+}
+
+/// GRANT and REVOKE of table privileges for principals in the session's tenant.
+///
+/// The core has two table privileges: read and write. SELECT is read; INSERT, UPDATE and
+/// DELETE are one write privilege and must be named together. The existing policy's row
+/// conditions and field denials are kept; only the two flags change.
+fn table_privileges(
+    tx: &mut Transaction,
+    privileges: &ast::Privileges,
+    objects: Option<&ast::GrantObjects>,
+    grantees: &[ast::Grantee],
+    grant: bool,
+) -> Result<LabeledResult> {
+    let (read, write) = match privileges {
+        ast::Privileges::All { .. } => (true, true),
+        ast::Privileges::Actions(actions) => {
+            let (mut select, mut insert, mut update, mut delete) = (false, false, false, false);
+            for action in actions {
+                match action {
+                    ast::Action::Select { columns: None } => select = true,
+                    ast::Action::Insert { columns: None } => insert = true,
+                    ast::Action::Update { columns: None } => update = true,
+                    ast::Action::Delete => delete = true,
+                    _ => {
+                        return Err(unsupported(
+                            "privilege; use SELECT, INSERT with UPDATE and DELETE, or ALL",
+                        ));
+                    }
+                }
+            }
+            if insert != update || update != delete {
+                return Err(unsupported(
+                    "INSERT, UPDATE and DELETE are one write privilege; name all three",
+                ));
+            }
+            (select, insert)
+        }
+    };
+    let Some(ast::GrantObjects::Tables(tables)) = objects else {
+        return Err(unsupported("GRANT and REVOKE apply to named tables"));
+    };
+    let mut principals = Vec::new();
+    for grantee in grantees {
+        let ast::Grantee {
+            grantee_type: ast::GranteesType::None,
+            name: Some(ast::GranteeName::ObjectName(name)),
+        } = grantee
+        else {
+            return Err(unsupported(
+                "grantee; name a principal, roles are managed natively",
+            ));
+        };
+        principals.push(object_name(name)?);
+    }
+    let catalog = tx.admin_catalog()?;
+    let tenant = tx.tenant().to_owned();
+    for table in tables {
+        let table = table_name(tx, table)?;
+        for principal in &principals {
+            let mut policy = catalog
+                .grants
+                .iter()
+                .find(|existing| {
+                    &existing.principal == principal
+                        && existing.tenant == tenant
+                        && existing.resource == table
+                })
+                .map(|existing| existing.policy.clone())
+                .unwrap_or_default();
+            if read {
+                policy.read = grant;
+            }
+            if write {
+                policy.write = grant;
+            }
+            tx.grant(principal, &tenant, &table, policy)?;
+        }
+    }
+    Ok(LabeledResult::affected(0))
 }
 
 struct Source {
