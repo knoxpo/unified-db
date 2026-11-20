@@ -8,6 +8,68 @@ use sqlparser::ast::{
 
 use crate::unsupported;
 
+/// One executed uncorrelated subquery. Its values live at the end of the statement's
+/// parameter list, so they keep their provenance like any other parameter.
+pub(crate) struct Precomputed {
+    pub columns: usize,
+    /// Parameter indexes of the single column's values; empty unless `columns == 1`.
+    pub values: std::ops::Range<usize>,
+    /// Parameter index of a boolean: whether the subquery returned any row.
+    pub exists: usize,
+    /// Parameter index of a NULL carrying the subquery's provenance.
+    pub null: usize,
+}
+
+/// Precomputed subqueries keyed by their SQL text: within one statement and snapshot,
+/// identical uncorrelated text has one result.
+pub(crate) type Subqueries = BTreeMap<String, Precomputed>;
+
+/// `value IN (items)`, lowered to a balanced OR of equalities.
+fn membership(
+    value: Expr,
+    items: Vec<Expr>,
+    count: usize,
+    negated: bool,
+    empty: Expr,
+) -> Result<Expr> {
+    if count > 1024 || expression_bytes(&value).saturating_mul(count) > 16 * 1024 * 1024 {
+        return Err(Error::ResourceLimit(
+            "IN list elements or expanded expression bytes".into(),
+        ));
+    }
+    let mut conditions: Vec<Expr> = items
+        .into_iter()
+        .map(|item| Expr::Binary {
+            left: Box::new(value.clone()),
+            op: BinaryOp::Eq,
+            right: Box::new(item),
+        })
+        .collect();
+    // Keep lowering depth logarithmic; parser depth limits do not bound list length.
+    while conditions.len() > 1 {
+        let mut next = Vec::with_capacity(conditions.len().div_ceil(2));
+        let mut items = conditions.into_iter();
+        while let Some(left) = items.next() {
+            next.push(if let Some(right) = items.next() {
+                Expr::Binary {
+                    left: Box::new(left),
+                    op: BinaryOp::Or,
+                    right: Box::new(right),
+                }
+            } else {
+                left
+            });
+        }
+        conditions = next;
+    }
+    let result = conditions.pop().unwrap_or(empty);
+    Ok(if negated {
+        Expr::Not(Box::new(result))
+    } else {
+        result
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Scope {
     pub fields: Vec<String>,
@@ -136,6 +198,10 @@ pub(crate) struct Binder<'a> {
     pub next_parameter: usize,
     pub allow_aggregates: bool,
     pub raw_columns: bool,
+    /// Precomputed uncorrelated subqueries; `None` where subquery expressions are rejected.
+    pub subqueries: Option<&'a Subqueries>,
+    /// Subqueries met during binding that still have to be executed.
+    pub missing: Vec<ast::Query>,
 }
 
 impl<'a> Binder<'a> {
@@ -148,7 +214,22 @@ impl<'a> Binder<'a> {
             next_parameter: 0,
             allow_aggregates: false,
             raw_columns: false,
+            subqueries: None,
+            missing: vec![],
         }
+    }
+
+    fn precomputed(&mut self, query: &ast::Query) -> Result<Option<&'a Precomputed>> {
+        let Some(subqueries) = self.subqueries else {
+            return Err(unsupported(
+                "subquery expression here; supported in SELECT, UPDATE and DELETE clauses other than JOIN ... ON",
+            ));
+        };
+        let found = subqueries.get(&query.to_string());
+        if found.is_none() {
+            self.missing.push(query.clone());
+        }
+        Ok(found)
     }
 
     pub fn bind(&mut self, expression: &ast::Expr) -> Result<Expr> {
@@ -280,46 +361,73 @@ impl<'a> Binder<'a> {
                 negated,
             } => {
                 let value = self.bind(expr)?;
-                if list.len() > 1024
-                    || expression_bytes(&value).saturating_mul(list.len()) > 16 * 1024 * 1024
-                {
-                    return Err(Error::ResourceLimit(
-                        "IN list elements or expanded expression bytes".into(),
+                let mut items = Vec::with_capacity(list.len().min(1024));
+                if list.len() <= 1024 {
+                    for item in list {
+                        items.push(self.bind(item)?);
+                    }
+                }
+                membership(
+                    value,
+                    items,
+                    list.len(),
+                    *negated,
+                    Expr::Literal(Value::Bool(false)),
+                )
+            }
+            ast::Expr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                let value = self.bind(expr)?;
+                let Some(result) = self.precomputed(subquery)? else {
+                    return Ok(Expr::Literal(Value::Null));
+                };
+                if result.columns != 1 {
+                    return Err(Error::Validation(
+                        "IN subquery must return one column".into(),
                     ));
                 }
-                let mut conditions = Vec::with_capacity(list.len());
-                for item in list {
-                    conditions.push(Expr::Binary {
-                        left: Box::new(value.clone()),
-                        op: BinaryOp::Eq,
-                        right: Box::new(self.bind(item)?),
-                    });
-                }
-                // Keep lowering depth logarithmic; parser depth limits do not bound list length.
-                while conditions.len() > 1 {
-                    let mut next = Vec::with_capacity(conditions.len().div_ceil(2));
-                    let mut items = conditions.into_iter();
-                    while let Some(left) = items.next() {
-                        next.push(if let Some(right) = items.next() {
-                            Expr::Binary {
-                                left: Box::new(left),
-                                op: BinaryOp::Or,
-                                right: Box::new(right),
-                            }
-                        } else {
-                            left
-                        });
-                    }
-                    conditions = next;
-                }
-                let result = conditions
-                    .pop()
-                    .unwrap_or(Expr::Literal(Value::Bool(false)));
+                // ponytail: lowered to the bounded IN-list form, so at most 1,024 values;
+                // join against a derived table for larger sets (hash join).
+                let items = result.values.clone().map(Expr::Param).collect();
+                // An empty result is false for every row and keeps the subquery's label.
+                membership(
+                    value,
+                    items,
+                    result.values.len(),
+                    *negated,
+                    Expr::Param(result.exists),
+                )
+            }
+            ast::Expr::Exists { subquery, negated } => {
+                let Some(result) = self.precomputed(subquery)? else {
+                    return Ok(Expr::Literal(Value::Null));
+                };
+                let exists = Expr::Param(result.exists);
                 Ok(if *negated {
-                    Expr::Not(Box::new(result))
+                    Expr::Not(Box::new(exists))
                 } else {
-                    result
+                    exists
                 })
+            }
+            ast::Expr::Subquery(subquery) => {
+                let Some(result) = self.precomputed(subquery)? else {
+                    return Ok(Expr::Literal(Value::Null));
+                };
+                if result.columns != 1 {
+                    return Err(Error::Validation(
+                        "scalar subquery must return one column".into(),
+                    ));
+                }
+                match result.values.len() {
+                    0 => Ok(Expr::Param(result.null)),
+                    1 => Ok(Expr::Param(result.values.start)),
+                    _ => Err(Error::Validation(
+                        "scalar subquery returned more than one row".into(),
+                    )),
+                }
             }
             ast::Expr::Function(function) => self.function(function),
             ast::Expr::Cast {

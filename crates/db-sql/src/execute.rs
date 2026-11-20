@@ -16,8 +16,8 @@ use sqlparser::ast::{
 use crate::{
     LabeledResult,
     bind::{
-        Aggregate, Binder, Scope, assignment_name, columns, ident, object_name, qualifier_name,
-        table_name,
+        Aggregate, Binder, Precomputed, Scope, Subqueries, assignment_name, columns, ident,
+        object_name, qualifier_name, table_name,
     },
     ddl, singleton, unsupported,
 };
@@ -990,8 +990,81 @@ fn select_with(
         _ => return Err(unsupported("query body")),
     };
     validate_query(query, select)?;
+    select_body(tx, query, select, params, explain, ctes, None)
+}
+
+/// Executes the uncorrelated subqueries a binder met and appends their values to the
+/// statement parameters, where they keep row and relation provenance.
+fn resolve_subqueries(
+    tx: &mut Transaction,
+    missing: Vec<ast::Query>,
+    params: &[Datum],
+    ctes: &mut Ctes,
+    subqueries: &mut Subqueries,
+    extended: &mut Vec<Datum>,
+) -> Result<()> {
+    for query in missing {
+        let text = query.to_string();
+        if subqueries.contains_key(&text) {
+            continue;
+        }
+        // The subquery sees the caller's parameters and CTEs, never the outer row.
+        let result = select_with(tx, &query, params, false, ctes)?;
+        ctes.hold(tx, &result)?;
+        let mut provenance = result.relation.provenance;
+        for row in &result.relation.rows {
+            provenance = provenance.union(row.provenance());
+        }
+        // Whether and what the subquery returned decides the outer result.
+        tx.observe_control(provenance);
+        let columns = result.columns.len();
+        let start = extended.len();
+        if let [column] = result.columns.as_slice() {
+            for row in &result.relation.rows {
+                let value = row
+                    .fields
+                    .get(column)
+                    .ok_or_else(|| Error::Validation("missing projected field".into()))?;
+                extended.push(Datum::derived(
+                    value.value().clone(),
+                    [value.provenance(), row.provenance, provenance],
+                ));
+            }
+        }
+        let values = start..extended.len();
+        extended.push(Datum::derived(
+            Value::Bool(!result.relation.rows.is_empty()),
+            [provenance],
+        ));
+        extended.push(Datum::derived(Value::Null, [provenance]));
+        subqueries.insert(
+            text,
+            Precomputed {
+                columns,
+                values,
+                exists: extended.len() - 2,
+                null: extended.len() - 1,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn select_body(
+    tx: &mut Transaction,
+    query: &ast::Query,
+    select: &ast::Select,
+    params: &[Datum],
+    explain: bool,
+    ctes: &Ctes,
+    resolved: Option<&Subqueries>,
+) -> Result<LabeledResult> {
     let (sources, scope) = sources(tx, &select.from, params, ctes, explain)?;
+    let unresolved = Subqueries::new();
     let mut binder = Binder::new(&scope, Some(tx), params);
+    if !explain {
+        binder.subqueries = Some(resolved.unwrap_or(&unresolved));
+    }
     let predicate = select
         .selection
         .as_ref()
@@ -1163,7 +1236,35 @@ fn select_with(
         }
     }
     let aggregates = std::mem::take(&mut binder.aggregates);
+    let missing = std::mem::take(&mut binder.missing);
     drop(binder);
+    if !missing.is_empty() {
+        if resolved.is_some() {
+            return Err(Error::Validation("unresolved subquery expression".into()));
+        }
+        // ponytail: binding restarts with the subquery values as parameters, so derived
+        // tables in FROM are materialized a second time; bind once if that shows up.
+        let mut held = ctes.clone();
+        let mut extended = params.to_vec();
+        let mut subqueries = Subqueries::new();
+        resolve_subqueries(
+            tx,
+            missing,
+            params,
+            &mut held,
+            &mut subqueries,
+            &mut extended,
+        )?;
+        return select_body(
+            tx,
+            query,
+            select,
+            &extended,
+            false,
+            &held,
+            Some(&subqueries),
+        );
+    }
     let grouped = !aggregates.is_empty() || !group.is_empty();
     if grouped {
         for expression in projections
@@ -2086,31 +2187,50 @@ fn update_rows(
         return Err(unsupported("UPDATE options or joins"));
     }
     let source = table_factor(tx, &update.table.relation)?;
-    let mut binder = Binder::new(&source.scope, Some(tx), params);
-    let predicate = update
-        .selection
-        .as_ref()
-        .map(|expr| binder.bind(expr))
-        .transpose()?;
-    let mut assignments = Vec::new();
-    for assignment in &update.assignments {
-        let AssignmentTarget::ColumnName(name) = &assignment.target else {
-            return Err(unsupported("tuple UPDATE assignment"));
-        };
-        let resolved = source.scope.resolve(&assignment_name(name)?, None)?;
-        let column = resolved
-            .strip_prefix(&format!("{}.", source.alias))
-            .ok_or_else(|| Error::Validation("unknown UPDATE column".into()))?
-            .to_string();
-        if !source.table()?.columns.iter().any(|c| c.name == column) {
-            return Err(Error::Validation("unknown UPDATE column".into()));
+    let mut held = Ctes::default();
+    let mut extended = params.to_vec();
+    let mut subqueries = Subqueries::new();
+    let (predicate, assignments) = loop {
+        let mut binder = Binder::new(&source.scope, Some(tx), &extended);
+        binder.subqueries = Some(&subqueries);
+        let predicate = update
+            .selection
+            .as_ref()
+            .map(|expr| binder.bind(expr))
+            .transpose()?;
+        let mut assignments = Vec::new();
+        for assignment in &update.assignments {
+            let AssignmentTarget::ColumnName(name) = &assignment.target else {
+                return Err(unsupported("tuple UPDATE assignment"));
+            };
+            let resolved = source.scope.resolve(&assignment_name(name)?, None)?;
+            let column = resolved
+                .strip_prefix(&format!("{}.", source.alias))
+                .ok_or_else(|| Error::Validation("unknown UPDATE column".into()))?
+                .to_string();
+            if !source.table()?.columns.iter().any(|c| c.name == column) {
+                return Err(Error::Validation("unknown UPDATE column".into()));
+            }
+            if assignments.iter().any(|(name, _)| name == &column) {
+                return Err(Error::Validation("duplicate UPDATE assignment".into()));
+            }
+            assignments.push((column, binder.bind(&assignment.value)?));
         }
-        if assignments.iter().any(|(name, _)| name == &column) {
-            return Err(Error::Validation("duplicate UPDATE assignment".into()));
+        let missing = std::mem::take(&mut binder.missing);
+        drop(binder);
+        if missing.is_empty() {
+            break (predicate, assignments);
         }
-        assignments.push((column, binder.bind(&assignment.value)?));
-    }
-    drop(binder);
+        resolve_subqueries(
+            tx,
+            missing,
+            params,
+            &mut held,
+            &mut subqueries,
+            &mut extended,
+        )?;
+    };
+    let params = extended.as_slice();
     let relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
     tx.observe_control(relation.provenance);
     let mut returning = Returning::new(tx, source.table()?, update.returning.as_deref())?;
@@ -2174,11 +2294,32 @@ fn delete_rows(
         return Err(unsupported("DELETE joins"));
     }
     let source = table_factor(tx, &from.relation)?;
-    let predicate = delete
-        .selection
-        .as_ref()
-        .map(|expr| Binder::new(&source.scope, Some(tx), params).bind(expr))
-        .transpose()?;
+    let mut held = Ctes::default();
+    let mut extended = params.to_vec();
+    let mut subqueries = Subqueries::new();
+    let predicate = loop {
+        let mut binder = Binder::new(&source.scope, Some(tx), &extended);
+        binder.subqueries = Some(&subqueries);
+        let predicate = delete
+            .selection
+            .as_ref()
+            .map(|expr| binder.bind(expr))
+            .transpose()?;
+        let missing = std::mem::take(&mut binder.missing);
+        drop(binder);
+        if missing.is_empty() {
+            break predicate;
+        }
+        resolve_subqueries(
+            tx,
+            missing,
+            params,
+            &mut held,
+            &mut subqueries,
+            &mut extended,
+        )?;
+    };
+    let params = extended.as_slice();
     let relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
     tx.observe_control(relation.provenance);
     let mut returning = Returning::new(tx, source.table()?, delete.returning.as_deref())?;

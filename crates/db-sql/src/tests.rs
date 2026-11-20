@@ -755,7 +755,7 @@ fn unsupported_constructs_and_ambiguous_columns_never_succeed_silently() {
         "SELECT id FROM products UNION SELECT id FROM products ORDER BY id",
         "WITH RECURSIVE r AS (SELECT id FROM products) SELECT id FROM r",
         "WITH r (x) AS (SELECT id FROM products) SELECT x FROM r",
-        "SELECT id FROM products WHERE id IN (SELECT id FROM products)",
+        "SELECT id FROM products p WHERE EXISTS (SELECT 1 FROM suppliers s WHERE s.id = p.supplier_id)",
         "SELECT id FROM products, LATERAL (SELECT 1 AS one) AS l",
         "EXPLAIN SELECT id FROM (SELECT id FROM products) AS d",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT DO NOTHING",
@@ -2369,5 +2369,339 @@ fn materialized_relations_share_one_statement_byte_budget() {
         )
         .unwrap(),
         vec![vec![Value::Int(5)]]
+    );
+}
+
+#[test]
+fn uncorrelated_subquery_expressions_match_hand_computed_results() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    run(&db, "CREATE TABLE empty (id INTEGER PRIMARY KEY)", &[]);
+    run(
+        &db,
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (4, NULL)",
+        &[],
+    );
+    run(&db, "INSERT INTO b VALUES (1, 20), (2, 30), (3, NULL)", &[]);
+    let ids = |sql: &str, params: &[Value]| ints(run(&db, sql, params));
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE n IN (SELECT n FROM b) ORDER BY id",
+            &[]
+        ),
+        [[2], [3]]
+    );
+    // Three-valued logic: a NULL in the subquery makes NOT IN unknown, never true.
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE n NOT IN (SELECT n FROM b) ORDER BY id",
+            &[]
+        ),
+        Vec::<Vec<i64>>::new()
+    );
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE n NOT IN (SELECT n FROM b WHERE n IS NOT NULL) ORDER BY id",
+            &[]
+        ),
+        [[1]]
+    );
+    // An empty subquery: IN is false and NOT IN is true for every row, NULL included.
+    assert_eq!(
+        ids("SELECT id FROM a WHERE n IN (SELECT id FROM empty)", &[]),
+        Vec::<Vec<i64>>::new()
+    );
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE n NOT IN (SELECT id FROM empty) ORDER BY id",
+            &[]
+        ),
+        [[1], [2], [3], [4]]
+    );
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE n = 30) AND id < 3 ORDER BY id",
+            &[]
+        ),
+        [[1], [2]]
+    );
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM empty) AND id = 1",
+            &[]
+        ),
+        [[1]]
+    );
+    assert_eq!(
+        ids("SELECT id FROM a WHERE EXISTS (SELECT 1 FROM empty)", &[]),
+        Vec::<Vec<i64>>::new()
+    );
+    // Scalar subqueries: one row is its value, no row is NULL, in any clause.
+    assert_eq!(
+        ids("SELECT id FROM a WHERE n = (SELECT MAX(n) FROM b)", &[]),
+        [[3]]
+    );
+    assert_eq!(
+        ids("SELECT id FROM a WHERE n = (SELECT id FROM empty)", &[]),
+        Vec::<Vec<i64>>::new()
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT (SELECT id FROM empty) AS missing FROM a WHERE id = 1",
+            &[]
+        )
+        .rows,
+        vec![vec![Value::Null]]
+    );
+    assert_eq!(
+        ids(
+            "SELECT id, (SELECT COUNT(*) FROM b) AS total FROM a WHERE id <= 2 ORDER BY id",
+            &[]
+        ),
+        [[1, 3], [2, 3]]
+    );
+    assert_eq!(
+        ids(
+            "SELECT n, COUNT(*) AS c FROM a WHERE n IS NOT NULL GROUP BY n \
+             HAVING n > (SELECT MIN(n) FROM b) ORDER BY n",
+            &[]
+        ),
+        [[30, 1]]
+    );
+    // Parameters in both numbering styles reach the subquery; CTEs are visible to it;
+    // identical subquery text is evaluated once and reused.
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE n IN (SELECT n FROM b WHERE n >= $1) AND id > $2 ORDER BY id",
+            &[Value::Int(30), Value::Int(0)]
+        ),
+        [[3]]
+    );
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE id > ? AND n IN (SELECT n FROM b)",
+            &[Value::Int(2)]
+        ),
+        [[3]]
+    );
+    assert_eq!(
+        ids(
+            "WITH big AS (SELECT n FROM b WHERE n > 20) \
+             SELECT id FROM a WHERE n IN (SELECT n FROM big) OR n = (SELECT MIN(n) FROM a) ORDER BY id",
+            &[]
+        ),
+        [[1], [3]]
+    );
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE n IN (SELECT n FROM b) AND id IN (SELECT id FROM a WHERE n IN (SELECT n FROM b)) ORDER BY id",
+            &[]
+        ),
+        [[2], [3]]
+    );
+    // Writes: the subquery is evaluated before any row changes, even over the same table.
+    assert_eq!(
+        run(
+            &db,
+            "UPDATE a SET n = (SELECT MAX(n) FROM b) WHERE id IN (SELECT id FROM a WHERE n IS NULL)",
+            &[]
+        )
+        .affected,
+        1
+    );
+    assert_eq!(ids("SELECT n FROM a WHERE id = 4", &[]), [[30]]);
+    assert_eq!(
+        run(
+            &db,
+            "DELETE FROM a WHERE n IN (SELECT n FROM a WHERE n >= 30)",
+            &[]
+        )
+        .affected,
+        2
+    );
+    assert_eq!(ids("SELECT id FROM a ORDER BY id", &[]), [[1], [2]]);
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    for sql in [
+        // Correlated references are not in the subquery's scope.
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.n = a.n)",
+        "SELECT id FROM a WHERE n = (SELECT n FROM b)",
+        "SELECT id FROM a WHERE n = (SELECT id, n FROM b WHERE id = 1)",
+        "SELECT id FROM a WHERE n IN (SELECT id, n FROM b)",
+        "SELECT a.id FROM a JOIN b ON a.n IN (SELECT n FROM b)",
+        "EXPLAIN SELECT id FROM a WHERE n IN (SELECT n FROM b)",
+        "INSERT INTO a VALUES (9, (SELECT MAX(n) FROM b))",
+    ] {
+        fails(sql);
+    }
+    assert!(matches!(
+        fails("SELECT a.id FROM a JOIN b ON a.n IN (SELECT n FROM b)"),
+        Error::Unsupported(_)
+    ));
+    assert!(matches!(
+        fails("EXPLAIN SELECT id FROM a WHERE n IN (SELECT n FROM b)"),
+        Error::Unsupported(_)
+    ));
+    // IN over a subquery shares the IN-list bound.
+    run(&db, "CREATE TABLE many (id INTEGER PRIMARY KEY)", &[]);
+    let values: Vec<_> = (0..1025).map(|i| format!("({i})")).collect();
+    run(
+        &db,
+        &format!("INSERT INTO many VALUES {}", values.join(", ")),
+        &[],
+    );
+    assert!(matches!(
+        fails("SELECT id FROM a WHERE id IN (SELECT id FROM many)"),
+        Error::ResourceLimit(_)
+    ));
+    assert_eq!(
+        ids(
+            "SELECT id FROM a WHERE id IN (SELECT id FROM many WHERE id < 1024) ORDER BY id",
+            &[]
+        ),
+        [[1], [2]]
+    );
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn subquery_expressions_keep_authorization_and_volatile_provenance() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE secrets (id TEXT PRIMARY KEY, public TEXT, secret TEXT)",
+        &[],
+    );
+    run(&db, "INSERT INTO secrets VALUES ('a', 'p', 's')", &[]);
+    run(&db, "CREATE TABLE open (id TEXT PRIMARY KEY)", &[]);
+    run(&db, "INSERT INTO open VALUES ('a')", &[]);
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "secrets",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin
+        .create_table(db_core::Table::new(
+            "sessions",
+            vec![db_core::Column {
+                name: "id".into(),
+                data_type: db_core::DataType::Text,
+                nullable: false,
+            }],
+            vec!["id".into()],
+            db_core::StoragePolicy::MemoryOnly,
+        ))
+        .unwrap();
+    admin.commit("subquery-setup").unwrap();
+    // A subquery cannot probe a denied field or an ungranted table, even when its
+    // result would only decide membership.
+    for sql in [
+        "SELECT id FROM secrets WHERE id IN (SELECT id FROM secrets WHERE secret = 's')",
+        "SELECT id FROM secrets WHERE EXISTS (SELECT 1 FROM secrets WHERE secret = 's')",
+        "SELECT (SELECT secret FROM secrets) AS leaked FROM secrets",
+        "SELECT id FROM secrets WHERE id IN (SELECT id FROM open)",
+        "SELECT id FROM secrets WHERE EXISTS (SELECT 1 FROM open)",
+    ] {
+        let mut reader = db.begin(&db.session("reader", "catalog")).unwrap();
+        assert_eq!(
+            execute(&mut reader, sql, &[]).unwrap_err(),
+            Error::Denied,
+            "{sql}"
+        );
+        reader.rollback().unwrap();
+    }
+    let mut reader = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut reader,
+            "SELECT public FROM secrets WHERE id IN (SELECT id FROM secrets)",
+            &[]
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::Text("p".into())]]
+    );
+    reader.rollback().unwrap();
+
+    // Volatile data reached through a subquery labels the whole outer result, whether the
+    // subquery returned rows or not.
+    for populated in [false, true] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        if populated {
+            tx.insert(
+                "sessions",
+                db_core::Row::from([("id".into(), Value::Text("a".into()))]),
+            )
+            .unwrap();
+        }
+        for sql in [
+            "SELECT id FROM open WHERE id IN (SELECT id FROM sessions)",
+            "SELECT id FROM open WHERE id NOT IN (SELECT id FROM sessions)",
+            "SELECT id FROM open WHERE EXISTS (SELECT 1 FROM sessions)",
+            "SELECT id FROM open WHERE NOT EXISTS (SELECT 1 FROM sessions)",
+            "SELECT (SELECT id FROM sessions) AS s FROM open",
+            "SELECT COUNT(*) AS c FROM open WHERE id = (SELECT id FROM sessions)",
+        ] {
+            let result = crate::execute_labeled(&mut tx, sql, &[]).unwrap();
+            assert_eq!(
+                result.relation.provenance,
+                Provenance::Volatile,
+                "{sql} populated={populated}"
+            );
+            for row in &result.relation.rows {
+                assert_eq!(
+                    row.provenance(),
+                    Provenance::Volatile,
+                    "{sql} populated={populated}"
+                );
+            }
+        }
+        tx.rollback().unwrap();
+    }
+    // A volatile subquery can neither supply nor decide a durable write.
+    for sql in [
+        "INSERT INTO open SELECT (SELECT id FROM sessions) AS id FROM open",
+        "INSERT INTO open SELECT 'b' AS id FROM open WHERE NOT EXISTS (SELECT 1 FROM sessions)",
+        "UPDATE secrets SET public = (SELECT id FROM sessions) WHERE id = 'a'",
+        "UPDATE secrets SET public = 'x' WHERE NOT EXISTS (SELECT 1 FROM sessions)",
+        "DELETE FROM open WHERE id NOT IN (SELECT id FROM sessions)",
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let statement = crate::execute_labeled(&mut tx, sql, &[]);
+        assert!(
+            statement.is_err() || tx.commit("volatile-subquery-write").is_err(),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        run(&db, "SELECT id, public FROM secrets", &[]).rows,
+        vec![vec![Value::Text("a".into()), Value::Text("p".into())]]
+    );
+    assert_eq!(
+        run(&db, "SELECT id FROM open", &[]).rows,
+        vec![vec![Value::Text("a".into())]]
     );
 }

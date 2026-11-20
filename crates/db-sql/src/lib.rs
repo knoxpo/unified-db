@@ -4,10 +4,10 @@
 //! inner/left/right/cross joins, predicates, grouping, COUNT/SUM/AVG/MIN/MAX,
 //! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
 //! column-only RETURNING, primary-key ON CONFLICT, non-recursive CTEs,
-//! uncorrelated derived tables, UNION [ALL]/INTERSECT/EXCEPT, and
-//! DROP INDEX/FUNCTION/PROCEDURE/TRIGGER.
+//! uncorrelated derived tables and IN/EXISTS/scalar subqueries,
+//! UNION [ALL]/INTERSECT/EXCEPT, and DROP INDEX/FUNCTION/PROCEDURE/TRIGGER.
 //! Unsupported syntax is rejected explicitly, including windows, recursive
-//! CTEs, subquery expressions, and dialect-specific DML options.
+//! CTEs, correlated subqueries, and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.
 
 mod bind;

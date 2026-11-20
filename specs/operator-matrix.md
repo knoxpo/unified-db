@@ -13,7 +13,7 @@ compatibility is claimed.
 | Parameters | Positional `$1` and `?` with typed values | No named SQL parameters |
 | SELECT | Expressions, aliases, qualified columns, wildcards, DISTINCT | Unique output names required; use aliases |
 | Joins | INNER, LEFT, RIGHT table joins and CROSS; ON predicates; correlated INNER/LEFT UNNEST | No FULL, RIGHT UNNEST, NATURAL, USING or general lateral subqueries |
-| Predicates | Comparisons, AND/OR/NOT, NULL tests, BETWEEN, IN lists | No correlated subqueries or general subquery expressions |
+| Predicates | Comparisons, AND/OR/NOT, NULL tests, BETWEEN, IN lists; uncorrelated `IN (SELECT)`, `EXISTS (SELECT)` and scalar `(SELECT)` in SELECT, UPDATE and DELETE clauses | No correlated subqueries; none in JOIN ... ON, INSERT VALUES or EXPLAIN; IN subqueries share the 1,024-value IN-list bound |
 | Arithmetic | Checked integer/decimal arithmetic; finite floats | Overflow and division by zero are errors |
 | Aggregates | COUNT, SUM, AVG, MIN, MAX; scalar GROUP BY keys and HAVING | Selected nonaggregate subtrees must match group keys; no windows/ROLLUP/CUBE |
 | Array expansion | UNNEST of one native/JSON-expanded array, alias, optional WITH ORDINALITY | No multi-array expansion or WITH OFFSET; row/byte/work budgets apply |
@@ -33,8 +33,12 @@ row, byte and work budgets and compared by column position; NULLs are one value
 in set operations. ORDER BY or LIMIT directly on a set operation is rejected:
 wrap it in a derived table. Authorization, field denial and volatile provenance
 apply inside each operand and are carried by the materialized rows. EXPLAIN
-rejects these sources. `WITH RECURSIVE`, CTE column lists, `INTERSECT ALL`,
-`EXCEPT ALL`, LATERAL, subquery expressions (scalar, `IN`, `EXISTS`), windows,
+rejects these sources. Uncorrelated subquery expressions run once before
+the outer statement binds; identical subquery text is evaluated once. Their
+values keep row and relation provenance, an empty result keeps the subquery's
+label, a scalar subquery with no row is NULL and with several rows is an error,
+and `NOT IN` follows three-valued logic. `WITH RECURSIVE`, CTE column lists, `INTERSECT ALL`,
+`EXCEPT ALL`, LATERAL, correlated subqueries, windows,
 broad SQL casts, and PostgreSQL/COPY compatibility are not implemented. Supply UUID, timestamp,
 bytes, arrays and other supported native types through typed parameters where
 the SQL literal/cast surface does not provide them.
