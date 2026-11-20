@@ -20,12 +20,14 @@ mod object_storage;
 #[cfg(test)]
 mod object_storage_tests;
 mod roles;
+#[cfg(test)]
+mod search_tests;
 mod shared_state;
 mod system_catalog;
 #[cfg(test)]
 mod transaction_state_tests;
 use management::decode_scope;
-use shared_state::{Access, Records, Shared, retain_audit, retain_map};
+use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
 
 #[derive(Clone)]
 pub struct Session {
@@ -142,6 +144,9 @@ struct State {
     expired_receipts: Shared<Vec<u8>>,
     #[serde(skip)]
     access: Access,
+    /// Document counts and summed field lengths for search, maintained with `access`.
+    #[serde(skip)]
+    text_stats: TextStats,
 }
 
 /// Read statements and savepoints pin one immutable root; mutation owns a detached state.
@@ -185,6 +190,7 @@ impl Default for State {
             audit: Default::default(),
             expired_receipts: Default::default(),
             access: Default::default(),
+            text_stats: Default::default(),
         }
     }
 }
@@ -486,6 +492,7 @@ impl Database {
             return Err(Error::Corruption);
         }
         state.access = build_access(&state);
+        state.text_stats = build_text_stats(&state);
         let db = Self {
             inner: Arc::new(Mutex::new(Inner {
                 snapshots: Vec::new(),
@@ -590,6 +597,7 @@ impl Database {
             audit_operation: None,
             audit_success: true,
             pending_files: BTreeMap::new(),
+            search_memo: None,
         })
     }
     pub fn lookup_receipt(&self, session: &Session, id: &str) -> Result<Option<CommitReceipt>> {
@@ -965,6 +973,8 @@ pub struct Transaction {
     /// Set while a delete applies referential actions; constraints are checked once at the end.
     deferred_constraints: bool,
     pending_files: BTreeMap<String, object_storage::PendingFile>,
+    /// Scores of the last SQL search query; see `search_score`.
+    search_memo: Option<SearchMemo>,
 }
 impl Transaction {
     pub fn bind_request_digest(&mut self, digest: [u8; 32]) {
@@ -1136,6 +1146,7 @@ impl Transaction {
         if outer {
             self.control = Provenance::Durable;
             self.statement_started = Instant::now();
+            self.search_memo = None;
         }
         let point = self.capture(0);
         self.depth += 1;
@@ -1155,6 +1166,7 @@ impl Transaction {
         }
         if outer {
             self.control = Provenance::Durable;
+            self.search_memo = None;
         }
         result
     }
@@ -1532,6 +1544,7 @@ impl Transaction {
             self.writes.insert(k);
         }
         self.working.access = build_access(&self.working);
+        self.working.text_stats = build_text_stats(&self.working);
         self.metadata = true;
         self.validate_all_constraints()?;
         Ok(())
@@ -2472,6 +2485,7 @@ impl Transaction {
         if self.metadata {
             // Schema changes can replace table identities and every row's derived entries.
             next.access = build_access(&next);
+            next.text_stats = build_text_stats(&next);
         }
         let next = Arc::new(next);
         cache::expiry_compatible(&next)?;
@@ -3369,6 +3383,29 @@ fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
     }
 }
 
+/// Search statistics one row contributes: one document for its table and tenant, and its
+/// token count for every indexed text field. Zero lengths are not recorded.
+fn visit_text_stats(t: &Table, r: &StoredRow, mut visit: impl FnMut(String, u64)) {
+    let prefix = format!("{}:{}:", t.id, hex(r.tenant.as_bytes()));
+    visit(format!("{prefix}n"), 1);
+    for (scope, length) in &r.derived.lengths {
+        if *length > 0 {
+            visit(format!("{prefix}l:{scope}"), *length as u64);
+        }
+    }
+}
+fn build_text_stats(s: &State) -> TextStats {
+    let mut stats = TextStats::new();
+    for r in s.records.values() {
+        if let Some(t) = s.tables.get(&r.table) {
+            visit_text_stats(t, r, |entry, amount| {
+                *stats.entry(entry).or_default() += amount
+            });
+        }
+    }
+    stats
+}
+
 /// Canonical row and its mandatory derived references always change together.
 fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
     let old = if let Some(row) = &row {
@@ -3379,6 +3416,15 @@ fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
     if let Some(old) = old
         && let Some(table) = state.tables.get(&old.table)
     {
+        visit_text_stats(table, &old, |entry, amount| {
+            let empty = state.text_stats.get_mut(&entry).is_some_and(|total| {
+                *total = total.saturating_sub(amount);
+                *total == 0
+            });
+            if empty {
+                state.text_stats.remove(&entry);
+            }
+        });
         visit_access_keys(table, &old, |entry| {
             let empty = state.access.get_mut(&entry).is_some_and(|references| {
                 references.remove(&key);
@@ -3392,6 +3438,9 @@ fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
     if let Some(row) = row
         && let Some(table) = state.tables.get(&row.table)
     {
+        visit_text_stats(table, &row, |entry, amount| {
+            *state.text_stats.entry(entry).or_default() += amount;
+        });
         visit_access_keys(table, &row, |entry| {
             state.access.entry(entry).or_default().insert(key.clone());
         });
@@ -3466,14 +3515,69 @@ pub struct SearchResults {
     pub hits: Vec<SearchHit>,
     pub provenance: Provenance,
 }
+/// Scores of one SQL search query, reused while a statement evaluates it row by row.
+struct SearchMemo {
+    table: String,
+    index: String,
+    query: String,
+    /// The record set the scores were computed from; any row write replaces its root.
+    records: Records,
+    control: Provenance,
+    scores: BTreeMap<Vec<u8>, f64>,
+    provenance: Provenance,
+}
 impl Transaction {
+    /// Score of one row for a search query, or `None` when it does not match.
+    ///
+    /// SQL evaluates `SEARCH_MATCH`/`SEARCH_SCORE` once per row. The full result is kept
+    /// for the current statement and reused only while the same query runs against an
+    /// unchanged record set and control label, so a write between rows recomputes it.
+    pub(crate) fn search_score(
+        &mut self,
+        table: &str,
+        index: &str,
+        query: &str,
+        key: &Key,
+    ) -> Result<(Option<f64>, Provenance)> {
+        let fresh = self.search_memo.as_ref().is_some_and(|memo| {
+            memo.table == table
+                && memo.index == index
+                && memo.query == query
+                && memo.control == self.control
+                && memo.records.ptr_eq(&self.working.records)
+        });
+        if !fresh {
+            self.search_memo = None;
+            let results = self.search(table, index, query, usize::MAX)?;
+            let mut scores = BTreeMap::new();
+            for hit in &results.hits {
+                scores.insert(encode_key(&hit.key)?, hit.score);
+            }
+            self.search_memo = Some(SearchMemo {
+                table: table.into(),
+                index: index.into(),
+                query: query.into(),
+                records: self.working.records.clone(),
+                control: self.control,
+                scores,
+                provenance: results.provenance,
+            });
+        }
+        let memo = self.search_memo.as_ref().ok_or(Error::Corruption)?;
+        let score = encode_key(key)
+            .ok()
+            .and_then(|key| memo.scores.get(&key).copied());
+        Ok((score, memo.provenance))
+    }
+
     fn search_inner(
         &mut self,
         table: &str,
         index: &str,
         query: &str,
         limit: usize,
-    ) -> Result<SearchResults> {
+        force_reference: bool,
+    ) -> Result<(SearchResults, bool)> {
         let t = self.table(table)?;
         let i = t
             .search
@@ -3484,24 +3588,253 @@ impl Transaction {
         for f in i.fields.keys() {
             self.check_field(table, f)?;
         }
+        let policy = self.policy(table, false)?;
+        let parsed = SearchQuery::parse(query)?
+            .analyze(&i)
+            .ok_or_else(|| Error::Validation("query has no searchable terms".into()))?;
+        // Postings and maintained statistics describe every stored row of the tenant. They
+        // are exact only for a caller who sees every row unmodified; a row condition, a
+        // masked JSON path or a hidden key column keeps the scan over the authorized subset.
+        let whole_corpus = policy.using.is_none()
+            && policy.denied_paths.is_empty()
+            && !t
+                .primary_key
+                .iter()
+                .any(|c| t.hidden_fields.contains(c) || policy.denied_fields.contains(c));
+        if whole_corpus
+            && !force_reference
+            && let Some(candidates) = self.search_candidates(&t, &i, &parsed)?
+        {
+            return Ok((
+                self.search_postings(&t, &i, &parsed, candidates, limit)?,
+                true,
+            ));
+        }
+        Ok((self.search_reference(table, &t, &i, &parsed, limit)?, false))
+    }
+
+    /// Record keys whose search-field postings hold a word matching `term`, per field.
+    fn search_postings_for(
+        &mut self,
+        t: &Table,
+        i: &SearchIndex,
+        field: &str,
+        term: &SearchTerm,
+    ) -> Result<imbl::OrdSet<String>> {
+        let base = format!(
+            "{}{}:{field}:",
+            access_prefix(t, &self.session.tenant, "text"),
+            i.name
+        );
+        let start = format!("{base}{}", term.word);
+        self.charge(1)?;
+        if !term.prefix {
+            return Ok(self.working.access.get(&start).cloned().unwrap_or_default());
+        }
+        let mut found = imbl::OrdSet::new();
+        let mut entries = 0u64;
+        for (entry, references) in self.working.access.range(start.clone()..) {
+            if !entry.starts_with(&start) {
+                break;
+            }
+            entries += 1;
+            found = found.union(references.clone());
+        }
+        self.charge(entries)?;
+        Ok(found)
+    }
+
+    /// A superset of the matching records from postings alone, or `None` when the query
+    /// needs the whole corpus (a negation not narrowed by a conjunction).
+    fn search_candidates(
+        &mut self,
+        t: &Table,
+        i: &SearchIndex,
+        query: &SearchQuery,
+    ) -> Result<Option<imbl::OrdSet<String>>> {
+        let fields = |scope: &Option<String>| -> Vec<String> {
+            i.fields
+                .keys()
+                .filter(|f| scope.as_ref().is_none_or(|s| s == *f))
+                .cloned()
+                .collect()
+        };
+        Ok(match query {
+            SearchQuery::Term(term) => {
+                let mut found = imbl::OrdSet::new();
+                for field in fields(&term.field) {
+                    found = found.union(self.search_postings_for(t, i, &field, term)?);
+                }
+                Some(found)
+            }
+            SearchQuery::Phrase { field, words } => {
+                // Every phrase match holds its first significant word; positions are
+                // verified on the candidates.
+                let mut found = imbl::OrdSet::new();
+                if let Some(word) = words.iter().find(|w| !i.stop_words.contains(*w)) {
+                    let term = SearchTerm {
+                        field: field.clone(),
+                        word: word.clone(),
+                        prefix: false,
+                    };
+                    for field in fields(field) {
+                        found = found.union(self.search_postings_for(t, i, &field, &term)?);
+                    }
+                }
+                Some(found)
+            }
+            SearchQuery::And(a, b) => {
+                match (
+                    self.search_candidates(t, i, a)?,
+                    self.search_candidates(t, i, b)?,
+                ) {
+                    (Some(a), Some(b)) => Some(a.intersection(b)),
+                    (Some(found), None) | (None, Some(found)) => Some(found),
+                    (None, None) => None,
+                }
+            }
+            SearchQuery::Or(a, b) => {
+                match (
+                    self.search_candidates(t, i, a)?,
+                    self.search_candidates(t, i, b)?,
+                ) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    _ => None,
+                }
+            }
+            SearchQuery::Not(_) => None,
+        })
+    }
+
+    /// Search over postings for a caller who sees the whole tenant corpus. Candidates are
+    /// confirmed with the same matcher and scored with the same formula as the reference
+    /// scan; document frequencies come from posting sizes and lengths from `text_stats`.
+    fn search_postings(
+        &mut self,
+        t: &Table,
+        i: &SearchIndex,
+        parsed: &SearchQuery,
+        candidates: imbl::OrdSet<String>,
+        limit: usize,
+    ) -> Result<SearchResults> {
+        self.charge(1)?;
+        self.read_tables.insert(t.name.clone());
+        let mut matching = Vec::new();
+        for key in &candidates {
+            self.charge(1)?;
+            if let Some(stored) = self.working.records.get(key)
+                && parsed.matches(i, &stored.derived)
+            {
+                matching.push(stored.clone());
+            }
+        }
+        let stats = format!("{}:{}:", t.id, hex(self.session.tenant.as_bytes()));
+        let n = self
+            .working
+            .text_stats
+            .get(&format!("{stats}n"))
+            .copied()
+            .unwrap_or(0) as f64;
+        let terms = parsed.terms();
+        let mut statistics = Vec::new();
+        if !matching.is_empty() {
+            for (field, weight) in &i.fields {
+                let scope = format!("{}:{field}", i.name);
+                let total_length = self
+                    .working
+                    .text_stats
+                    .get(&format!("{stats}l:{scope}"))
+                    .copied()
+                    .unwrap_or(0) as f64;
+                let mut idfs = Vec::new();
+                for term in terms
+                    .iter()
+                    .filter(|term| term.field.as_ref().is_none_or(|f| f == field))
+                {
+                    let df = self.search_postings_for(t, i, field, term)?.len() as f64;
+                    idfs.push((term, (1.0 + (n - df + 0.5) / (df + 0.5)).ln()));
+                }
+                statistics.push((scope, *weight, total_length / n.max(1.0), idfs));
+            }
+        }
+        let mut scored = Vec::with_capacity(matching.len());
+        for stored in matching {
+            self.charge(1)?;
+            let derived = &stored.derived;
+            let mut score = 0.0;
+            for (scope, weight, avg, terms) in &statistics {
+                let length = *derived.lengths.get(scope).unwrap_or(&0) as f64;
+                for (term, idf) in terms {
+                    let frequency = derived.terms.get(scope).map_or(0, |p| {
+                        p.iter()
+                            .filter(|(w, _)| term.matches(w))
+                            .map(|(_, v)| v.len())
+                            .sum::<usize>()
+                    }) as f64;
+                    if frequency == 0.0 {
+                        continue;
+                    }
+                    score += weight * idf * (frequency * (i.k1 + 1.0))
+                        / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0)));
+                }
+            }
+            scored.push((score, encode_key(&stored.key).unwrap_or_default(), stored));
+        }
+        let order = |a: &(f64, Vec<u8>, Arc<StoredRow>), b: &(f64, Vec<u8>, Arc<StoredRow>)| {
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        };
+        // Only the requested page is ordered and materialized.
+        if limit < scored.len() {
+            if limit > 0 {
+                scored.select_nth_unstable_by(limit - 1, order);
+            }
+            scored.truncate(limit);
+        }
+        scored.sort_by(order);
+        let mut provenance = t.storage.provenance();
+        let mut hits = Vec::with_capacity(scored.len());
+        for (score, _, stored) in scored {
+            self.charge(1)?;
+            let row = self
+                .authorized(t, &stored, false)?
+                .ok_or(Error::Corruption)?;
+            provenance = provenance.union(row.provenance);
+            hits.push(SearchHit {
+                key: stored.key.clone(),
+                row,
+                score,
+            });
+        }
+        Ok(SearchResults {
+            hits,
+            provenance: provenance.union(self.control),
+        })
+    }
+
+    /// The exhaustive reference: scan the authorized rows, match and score each one.
+    fn search_reference(
+        &mut self,
+        table: &str,
+        t: &Table,
+        i: &SearchIndex,
+        parsed: &SearchQuery,
+        limit: usize,
+    ) -> Result<SearchResults> {
         let relation = self.scan(table)?;
         let mut docs = Vec::new();
         for row in relation.rows {
             let key = t.key(&row.values())?;
-            let k = record_key(&t, &self.session.tenant, &key)?;
+            let k = record_key(t, &self.session.tenant, &key)?;
             let stored = self.working.records.get(&k).ok_or(Error::Corruption)?;
             docs.push((key, row, stored.clone()));
         }
-        let parsed = SearchQuery::parse(query)?
-            .analyze(&i)
-            .ok_or_else(|| Error::Validation("query has no searchable terms".into()))?;
         let terms = parsed.terms();
         let mut hits = Vec::new();
         let n = docs.len() as f64;
         let mut matching = Vec::new();
         for (position, (_, _, stored)) in docs.iter().enumerate() {
             self.charge(1)?;
-            if parsed.matches(&i, &stored.derived) {
+            if parsed.matches(i, &stored.derived) {
                 matching.push(position);
             }
         }
@@ -3899,7 +4232,9 @@ impl Transaction {
         limit: usize,
     ) -> Result<SearchResults> {
         let p = self.table(table)?.storage.provenance();
-        let result = self.search_inner(table, index, query, limit);
+        let result = self
+            .search_inner(table, index, query, limit, false)
+            .map(|(results, _)| results);
         if result.is_err() {
             self.observe_control(p);
         }

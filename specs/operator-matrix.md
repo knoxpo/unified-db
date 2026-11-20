@@ -111,9 +111,16 @@ claimed.
   bounded prefixes and exact snapshot BM25 over authorized records. The initial
   analyzer is `unicode_v1`. Advanced stemming, synonyms, fuzzy search,
   highlighting and facets are deferred.
-  BM25 field lengths and document frequencies are computed once per query over
-  its authorized snapshot corpus. Search still scans that corpus and sorts all
-  exact hits before truncation; posting-based candidate pruning is deferred.
+  A caller who sees every row of the table unmodified is answered from stored
+  postings: candidates come from posting sets, are confirmed by the same matcher,
+  and are scored with document frequencies from posting sizes and field lengths
+  from statistics maintained with the postings. Only the requested page is
+  ordered and materialized. A row condition, a masked JSON path, a hidden key
+  column, or a negation that no conjunction narrows keeps the exhaustive scan
+  over the authorized subset, so restricted callers never receive tenant-wide
+  statistics. Both paths return identical keys, scores and labels. SQL
+  `SEARCH_MATCH`/`SEARCH_SCORE` evaluate one search per statement and reuse it
+  per row until a row write or a changed control label.
 - Routines support typed parameters/results, local values, conditions, bounded
   table iteration, calls, returns, safe errors and database mutations in their
   supported subset. SQL functions are read-only. Row triggers run in explicit

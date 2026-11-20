@@ -3,6 +3,7 @@ use std::ops::{Deref, DerefMut};
 
 pub(super) type Records = imbl::OrdMap<String, Arc<StoredRow>>;
 pub(super) type Access = imbl::OrdMap<String, imbl::OrdSet<String>>;
+pub(super) type TextStats = imbl::OrdMap<String, u64>;
 type Schemas = BTreeMap<String, BTreeMap<u64, serde_json::Value>>;
 
 /// Metadata is shared by ordinary writes; explicit metadata edits detach their own container.

@@ -134,6 +134,16 @@ and multi-stage outer joins; fewer inspected rows/pairs for selective workloads.
 
 ### 3. Improve full-text candidate selection and top-K
 
+Implemented: postings-based candidate selection with the existing matcher as the
+confirming step, maintained document-count and field-length statistics, partial
+selection of the requested page, and one search per SQL statement. The exhaustive
+scan remains the path for restricted callers and unnarrowed negations, and is the
+oracle: a differential test requires bit-identical scores across terms, boolean
+forms, field scopes, prefixes, phrases, limits, own writes, pinned snapshots,
+index rebuild, checkpoint and reopen. Not done: lowering search to a relation for
+joins, prefix expansion bounds beyond work charging, WAND pruning, and any latency
+measurement. The text below is the original plan.
+
 SQL SEARCH_MATCH/SEARCH_SCORE currently execute a search per scalar evaluation;
 GRAPH_EXISTS similarly traverses per evaluation. For composed SQL, lower safe
 constant-scope searches/traversals into a labeled relation or membership join

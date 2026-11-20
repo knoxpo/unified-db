@@ -115,6 +115,7 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
         next.table_versions.insert(table, next.sequence);
     }
     next.access = build_access(&next);
+    next.text_stats = build_text_stats(&next);
     let deadline = next_expiry(&next);
     // Publication is one in-memory snapshot swap. No WAL, receipt, audit, or checkpoint operation.
     inner.state = Arc::new(next);

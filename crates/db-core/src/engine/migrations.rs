@@ -643,6 +643,7 @@ impl Transaction {
         self.working.routine_source_stale = catalog.routine_source_stale.into();
         self.working.triggers = catalog.triggers.into();
         self.working.access = build_access(&self.working);
+        self.working.text_stats = build_text_stats(&self.working);
         self.validate_all_constraints()?;
         self.metadata = true;
         self.security = true;

@@ -312,6 +312,7 @@ impl Database {
             "description":"Certificate identities and root administrator authority are configured on the host."}),
         )?;
         tx.working.access = build_access(&tx.working);
+        tx.working.text_stats = build_text_stats(&tx.working);
         tx.validate_all_constraints()?;
         tx.commit("system-catalog-build")?;
         database.read_only = true;

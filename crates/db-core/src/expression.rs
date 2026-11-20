@@ -198,19 +198,18 @@ impl Transaction {
                     Value::Array(k) => k.clone(),
                     v => vec![v.clone()],
                 };
-                let hits = self.search(
+                let (score, searched) = self.search_score(
                     table.value().text()?,
                     index.value().text()?,
                     q.value().text()?,
-                    usize::MAX,
+                    &key,
                 )?;
-                let hit = hits.hits.iter().find(|h| h.key == key);
                 let v = if n == "SEARCH_MATCH" {
-                    Value::Bool(hit.is_some())
+                    Value::Bool(score.is_some())
                 } else {
-                    hit.map_or(Value::Null, |h| Value::Float(h.score))
+                    score.map_or(Value::Null, Value::Float)
                 };
-                return Ok(Datum::derived(v, [p, hits.provenance]));
+                return Ok(Datum::derived(v, [p, searched]));
             }
             ("GRAPH_EXISTS", [edge, from, to, hops]) => {
                 let from = match from.value() {
