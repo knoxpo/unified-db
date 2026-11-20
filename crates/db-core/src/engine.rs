@@ -3778,4 +3778,109 @@ impl Transaction {
         }
         result
     }
+    /// Rows whose ordered-index key starts with `prefix` and whose next key column lies
+    /// within the bounds (`true` = inclusive). Rows are authorized like a scan and the
+    /// whole table is fenced for conflicts; NULL keys are never indexed, so they are absent.
+    pub fn range_index(
+        &mut self,
+        table: &str,
+        index: &str,
+        prefix: &Key,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+    ) -> Result<Relation> {
+        let p = self.table(table)?.storage.provenance();
+        let result = self.range_index_inner(table, index, prefix, lower, upper);
+        if result.is_err() {
+            self.observe_control(p);
+        }
+        result
+    }
+    fn range_index_inner(
+        &mut self,
+        table: &str,
+        index: &str,
+        prefix: &Key,
+        lower: Option<(&Value, bool)>,
+        upper: Option<(&Value, bool)>,
+    ) -> Result<Relation> {
+        self.charge(1)?;
+        let t = self.table(table)?;
+        let columns = t
+            .indexes
+            .iter()
+            .find(|i| i.name == index && i.state == IndexState::Ready)
+            .map(|i| i.columns.clone())
+            .ok_or(Error::NotFound)?;
+        let bounded = lower.is_some() || upper.is_some();
+        if prefix.len() + usize::from(bounded) > columns.len() {
+            return Err(Error::Validation("index range arity".into()));
+        }
+        for c in &columns {
+            self.check_field(table, c)?;
+        }
+        self.policy(table, false)?;
+        self.read_tables.insert(table.into());
+        if prefix.contains(&Value::Null)
+            || lower.is_some_and(|(v, _)| v == &Value::Null)
+            || upper.is_some_and(|(v, _)| v == &Value::Null)
+        {
+            return Err(Error::Unsupported("NULL index key; use a scan".into()));
+        }
+        let base = format!(
+            "{}{index}:",
+            access_prefix(&t, &self.session.tenant, "ordered")
+        );
+        let edge = |next: Option<&Value>| -> Result<String> {
+            let mut key = prefix.clone();
+            key.extend(next.cloned());
+            Ok(format!("{base}{}", hex(&encode_key(&key)?)))
+        };
+        // Entries are hex of an order-preserving, prefix-free key encoding. Hex digits sort
+        // below 'g', so appending it steps just past every entry that extends a key.
+        let past = |mut entry: String| {
+            entry.push('g');
+            entry
+        };
+        let start = match lower {
+            None => edge(None)?,
+            Some((value, true)) => edge(Some(value))?,
+            Some((value, false)) => past(edge(Some(value))?),
+        };
+        let end = match upper {
+            None => past(edge(None)?),
+            Some((value, true)) => past(edge(Some(value))?),
+            Some((value, false)) => edge(Some(value))?,
+        };
+        let mut result = Relation {
+            rows: vec![],
+            provenance: t.storage.provenance(),
+        };
+        if start < end {
+            let mut refs = Vec::new();
+            for (_, entries) in self.working.access.range(start..end) {
+                refs.extend(entries.iter().cloned());
+                if refs.len() > self.database.limits.rows {
+                    return Err(Error::ResourceLimit("index range rows".into()));
+                }
+            }
+            let mut bytes = 0usize;
+            for k in &refs {
+                self.charge(1)?;
+                let Some(r) = self.working.records.get(k).cloned() else {
+                    continue;
+                };
+                bytes = bytes.saturating_add(crate::model::estimate_row(&r.row));
+                if bytes > self.database.limits.transaction_bytes {
+                    return Err(Error::ResourceLimit("index range memory".into()));
+                }
+                if let Some(row) = self.authorized(&t, &r, false)? {
+                    result.provenance = result.provenance.union(row.provenance);
+                    result.rows.push(row);
+                }
+            }
+        }
+        result.provenance = result.provenance.union(self.control);
+        Ok(result)
+    }
 }

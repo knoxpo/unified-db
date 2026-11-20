@@ -53,7 +53,12 @@ index. A unique index is preferred, then the widest key. AND evaluates both
 operands, so a lookup is used only when no conjunct can raise an error on any
 row; any function call, OR, column-to-column comparison, mixed numeric scale or
 volatile parameter keeps the scan. The complete predicate is still evaluated on
-returned rows. Range predicates alone, JSON-path indexes and joined queries do
+returned rows. When no exact key applies, the longest equality prefix of a
+ready ordered index is used, narrowed by `<`, `<=`, `>`, `>=` bounds on the
+index column after it; at least a prefix or one bound must narrow the read.
+Rows with NULL in any index column have no index entry, so such a range is
+chosen only when every index column the predicate does not force non-null is
+declared NOT NULL. Primary-key ranges, JSON-path indexes and joined queries do
 not select an index. SQL equality joins between
 columns on opposite sides use a bounded hash lookup for compatible scalars,
 including exact integer/decimal equality and signed floating zero. NULL never

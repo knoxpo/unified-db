@@ -12,6 +12,7 @@ durability acknowledgement rules are unchanged by this work.
 | --- | --- | --- | --- |
 | `SELECT ... WHERE pk = value` | Scan all records for the table, then filter | Core point relation lookup for a compatible one-column key; recheck the SQL predicate | Read transactions now share a root; composite keys, expressions and mixed numeric encodings use the scan |
 | `SELECT ... WHERE indexed = value AND ...` | Scan all records for the table, then filter | Exact ordered-index or composite primary-key lookup when the WHERE clause is a conjunction of type-exact column comparisons and the equalities cover the whole key; recheck the complete predicate | Single table only; a conjunct that could raise (calls, OR, column-to-column, mixed scales, volatile parameters) keeps the scan because AND evaluates both operands; no range scans or JSON-path indexes; latency not measured |
+| `SELECT ... WHERE indexed > low AND indexed < high` | Scan all records for the table, then filter | Ordered-index range read over the order-preserving key encoding, after any equality prefix; recheck the complete predicate | Single table; same error-free-conjunction rule; unconstrained index columns must be NOT NULL; no primary-key ranges; work is proportional to the entries in range plus authorization; latency not measured |
 | INNER / LEFT / RIGHT equality join | Compare every left/right pair | Hash the right input's compatible scalar equality keys; probe once per left row; evaluate the original equality on candidates | Expected O(L + R + K), where K includes duplicate output matches; skew and large output still cost work; inputs are materialized |
 | RIGHT JOIN | Unsupported | Preserve unmatched right rows and NULL-pad every preceding source field | General ON predicates use nested loops; RIGHT UNNEST and FULL JOIN remain unsupported |
 | Full-text BM25 | Recompute corpus averages and document frequencies inside each hit's scoring loop | Compute statistics once over the authorized snapshot corpus; share immutable stored postings while scoring | Corpus scan, exact phrase/prefix checks and full hit sort remain |
@@ -98,11 +99,17 @@ outstanding; current evidence measures elapsed operation latency.
 
 ### 2. Add a small physical planner for composed SQL
 
-First rule implemented: single-table exact access selection for composite primary
-keys and ready ordered indexes, checked against unindexed reference scans across
-NULLs, duplicates, missing keys, row policies, field denial and own writes. Typed
-plan nodes, predicate pushdown below joins, join reordering, build-side choice,
-indexed nested loops, merge joins, range and JSON-path access remain open. The
+First rules implemented: single-table exact access selection for composite primary
+keys and ready ordered indexes, and ordered-index range access (equality prefix plus
+bounds on the next index column) through a core range read over the order-preserving
+key encoding. Both are checked against unindexed reference scans across NULLs,
+duplicates, missing keys, empty and inverted ranges, text, decimal and float keys,
+row policies, field denial and own writes. That comparison caught one defect before
+it was recorded as working: a prefix-only read of a composite index omitted rows
+whose later index column was NULL, because such rows have no index entry; ranges
+now require those columns to be NOT NULL. Typed plan nodes, predicate pushdown
+below joins, join reordering, build-side choice, indexed nested loops, merge joins,
+primary-key ranges and JSON-path access remain open. The
 existing benchmark has no secondary-index SQL profile, so no timing is recorded.
 
 Represent scan, point lookup, ordered/JSON lookup, filter, join, aggregate, sort

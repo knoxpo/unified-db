@@ -579,9 +579,22 @@ fn sources(
 }
 
 /// Exact access chosen for a single-table SELECT instead of a full scan.
+// One value exists per statement, so the wide range variant is not worth boxing.
+#[allow(clippy::large_enum_variant)]
 enum Access {
     Primary(Key),
-    Index { name: String, key: Key },
+    Index {
+        name: String,
+        key: Key,
+    },
+    /// Equality on a leading part of an ordered index, then optional bounds
+    /// (`true` = inclusive) on its next column.
+    Range {
+        name: String,
+        prefix: Key,
+        lower: Option<(Value, bool)>,
+        upper: Option<(Value, bool)>,
+    },
 }
 
 fn conjuncts<'a>(expression: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -658,6 +671,9 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
         _ => None,
     };
     let mut equalities: BTreeMap<String, Value> = BTreeMap::new();
+    // First lower and upper bound per column; further bounds are rechecked as filters.
+    let mut lowers: BTreeMap<String, (Value, bool)> = BTreeMap::new();
+    let mut uppers: BTreeMap<String, (Value, bool)> = BTreeMap::new();
     for part in parts {
         match part {
             Expr::Binary { left, op, right } => {
@@ -666,19 +682,35 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
                     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => true,
                     _ => return None,
                 };
-                let (column, value) = match (local(left), local(right)) {
+                // `flipped`: the constant is on the left, so the comparison reads backwards.
+                let (column, value, flipped) = match (local(left), local(right)) {
                     (Some(column), None) => {
                         let value = exact_constant(table, &column, right, params, ordering)?;
-                        (column, value)
+                        (column, value, false)
                     }
                     (None, Some(column)) => {
                         let value = exact_constant(table, &column, left, params, ordering)?;
-                        (column, value)
+                        (column, value, true)
                     }
                     _ => return None,
                 };
-                if *op == BinaryOp::Eq {
-                    equalities.entry(column).or_insert_with(|| value.clone());
+                match (op, flipped) {
+                    (BinaryOp::Eq, _) => {
+                        equalities.entry(column).or_insert_with(|| value.clone());
+                    }
+                    (BinaryOp::Gt, false) | (BinaryOp::Lt, true) => {
+                        lowers.entry(column).or_insert((value.clone(), false));
+                    }
+                    (BinaryOp::Ge, false) | (BinaryOp::Le, true) => {
+                        lowers.entry(column).or_insert((value.clone(), true));
+                    }
+                    (BinaryOp::Lt, false) | (BinaryOp::Gt, true) => {
+                        uppers.entry(column).or_insert((value.clone(), false));
+                    }
+                    (BinaryOp::Le, false) | (BinaryOp::Ge, true) => {
+                        uppers.entry(column).or_insert((value.clone(), true));
+                    }
+                    _ => {}
                 }
             }
             Expr::IsNull(inner) => {
@@ -702,16 +734,56 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
     if let Some(key) = key(&table.primary_key) {
         return Some(Access::Primary(key));
     }
+    let ready = || {
+        table
+            .indexes
+            .iter()
+            .filter(|index| index.state == IndexState::Ready && !index.columns.is_empty())
+    };
     // A unique index returns at most one row; prefer it, then the widest key.
-    table
-        .indexes
-        .iter()
-        .filter(|index| index.state == IndexState::Ready && !index.columns.is_empty())
+    if let Some((index, key)) = ready()
         .filter_map(|index| Some((index, key(&index.columns)?)))
         .max_by_key(|(index, key)| (index.unique, key.len()))
-        .map(|(index, key)| Access::Index {
+    {
+        return Some(Access::Index {
             name: index.name.clone(),
             key,
+        });
+    }
+    // Otherwise the longest equality prefix of an index, narrowed by bounds on the column
+    // after it. Something must narrow: a prefix, or at least one bound.
+    ready()
+        .filter_map(|index| {
+            let prefix: Key = index
+                .columns
+                .iter()
+                .map_while(|column| equalities.get(column).cloned())
+                .collect();
+            let next = index.columns.get(prefix.len())?;
+            let (lower, upper) = (lowers.get(next).cloned(), uppers.get(next).cloned());
+            let bounds = usize::from(lower.is_some()) + usize::from(upper.is_some());
+            // A row with NULL in any index column has no index entry. Equalities and
+            // bounds force their columns non-null; every other index column must be
+            // declared NOT NULL or the index would hide rows the scan returns.
+            let forced = prefix.len() + usize::from(bounds > 0);
+            let may_be_null = |column: &String| {
+                table
+                    .columns
+                    .iter()
+                    .find(|c| &c.name == column)
+                    .is_none_or(|c| c.nullable)
+            };
+            if index.columns[forced..].iter().any(may_be_null) {
+                return None;
+            }
+            (prefix.len() + bounds > 0).then_some((index, prefix, lower, upper, bounds))
+        })
+        .max_by_key(|(_, prefix, _, _, bounds)| (prefix.len(), *bounds))
+        .map(|(index, prefix, lower, upper, _)| Access::Range {
+            name: index.name.clone(),
+            prefix,
+            lower,
+            upper,
         })
 }
 
@@ -738,6 +810,18 @@ fn load_sources(
             match access {
                 Some(Access::Primary(key)) => tx.lookup_primary(table, key)?,
                 Some(Access::Index { name, key }) => tx.lookup_index(table, name, key)?,
+                Some(Access::Range {
+                    name,
+                    prefix,
+                    lower,
+                    upper,
+                }) => tx.range_index(
+                    table,
+                    name,
+                    prefix,
+                    lower.as_ref().map(|(value, inclusive)| (value, *inclusive)),
+                    upper.as_ref().map(|(value, inclusive)| (value, *inclusive)),
+                )?,
                 None => tx.scan(table)?,
             }
         };
@@ -1437,6 +1521,10 @@ fn select_body(
                 SourceKind::Table(table) => match &point {
                     Some(Access::Index { name, .. }) => format!(
                         "Ordered-index lookup {name} on {} (exact key; predicate rechecked; transaction snapshot)",
+                        table.name
+                    ),
+                    Some(Access::Range { name, .. }) => format!(
+                        "Ordered-index range {name} on {} (key prefix and bounds; predicate rechecked; transaction snapshot)",
                         table.name
                     ),
                     Some(Access::Primary(_)) => format!(

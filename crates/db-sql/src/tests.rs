@@ -2175,8 +2175,10 @@ fn index_and_composite_key_lookups_match_reference_scans() {
         ("n = 3 AND LENGTH(cat) > 1", "Scan indexed"),
         ("n = 3 AND cat = code", "Scan indexed"),
         ("n IS NULL", "Scan indexed"),
-        ("n < 3", "Scan indexed"),
+        ("n < 3", "Ordered-index range indexed_n"),
+        // Rows with a NULL `n` have no entry in the (cat, n) index: prefix alone must scan.
         ("cat = 'c1'", "Scan indexed"),
+        ("id > 100", "Scan indexed"),
         ("NOT (n = 3)", "Scan indexed"),
     ] {
         let indexed = format!("SELECT id, n, cat, code FROM indexed WHERE {predicate}");
@@ -3041,5 +3043,240 @@ fn grant_and_revoke_change_only_the_two_table_privileges() {
     }
     assert_eq!(attempt("ana", "catalog", read), Ok(1));
     assert_eq!(attempt("ana", "catalog", write), Err(Error::Denied));
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn index_range_scans_match_reference_scans() {
+    let (_directory, db) = database();
+    // `plain` has no secondary index, so every query on it is the reference scan.
+    for table in ["ranged", "plain"] {
+        run(
+            &db,
+            &format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, cat TEXT NOT NULL, \
+                 word TEXT, price DECIMAL(10, 2), ratio DOUBLE)"
+            ),
+            &[],
+        );
+        let words = ["", "a", "ab", "abc", "b", "ba", "zz"];
+        for i in 0..240i64 {
+            let n = if i % 13 == 0 {
+                Value::Null
+            } else {
+                Value::Int(i % 17 - 8)
+            };
+            let word = if i % 19 == 0 {
+                Value::Null
+            } else {
+                Value::Text(words[(i % 7) as usize].into())
+            };
+            run(
+                &db,
+                &format!("INSERT INTO {table} VALUES ($1, $2, $3, $4, $5, $6)"),
+                &[
+                    Value::Int(i),
+                    n,
+                    Value::Text(format!("c{}", i % 4)),
+                    word,
+                    Value::Decimal {
+                        coefficient: i128::from(i % 23 - 11) * 25,
+                        scale: 2,
+                    },
+                    Value::Float((i % 9 - 4) as f64 * 0.5),
+                ],
+            );
+        }
+    }
+    for (name, columns) in [
+        ("ranged_n", "n"),
+        ("ranged_word", "word"),
+        ("ranged_price", "price"),
+        ("ranged_ratio", "ratio"),
+        ("ranged_cat_n", "cat, n"),
+    ] {
+        run(
+            &db,
+            &format!("CREATE INDEX {name} ON ranged ({columns})"),
+            &[],
+        );
+    }
+    let p = [
+        Value::Int(-3),
+        Value::Int(4),
+        Value::Text("ab".into()),
+        Value::Decimal {
+            coefficient: -50,
+            scale: 2,
+        },
+        Value::Float(0.5),
+    ];
+    for (predicate, operator) in [
+        ("n > 3", "Ordered-index range ranged_n"),
+        ("n >= 3", "Ordered-index range ranged_n"),
+        ("n < -3", "Ordered-index range ranged_n"),
+        ("n <= -3", "Ordered-index range ranged_n"),
+        ("n > $1 AND n <= $2", "Ordered-index range ranged_n"),
+        ("$1 < n AND $2 >= n", "Ordered-index range ranged_n"),
+        ("n >= 0 AND n < 0", "Ordered-index range ranged_n"),
+        ("n > 5 AND n < 2", "Ordered-index range ranged_n"),
+        ("n > 100", "Ordered-index range ranged_n"),
+        ("n < -100", "Ordered-index range ranged_n"),
+        ("n >= -8 AND n <= 8", "Ordered-index range ranged_n"),
+        (
+            "n > 2 AND n > 5 AND n < 7 AND id <> 0",
+            "Ordered-index range ranged_n",
+        ),
+        (
+            "n > 2 AND cat IS NOT NULL AND id >= 0",
+            "Ordered-index range ranged_n",
+        ),
+        ("word > 'a'", "Ordered-index range ranged_word"),
+        (
+            "word >= 'a' AND word < 'b'",
+            "Ordered-index range ranged_word",
+        ),
+        ("word > ''", "Ordered-index range ranged_word"),
+        ("word >= ''", "Ordered-index range ranged_word"),
+        ("word < 'ab'", "Ordered-index range ranged_word"),
+        ("word <= $3", "Ordered-index range ranged_word"),
+        (
+            "word > 'abc' AND word <= 'zz'",
+            "Ordered-index range ranged_word",
+        ),
+        ("price > $4", "Ordered-index range ranged_price"),
+        (
+            "price >= -0.50 AND price < 1.25",
+            "Ordered-index range ranged_price",
+        ),
+        ("ratio > $5", "Ordered-index range ranged_ratio"),
+        (
+            "ratio >= $5 AND ratio <= $5",
+            "Ordered-index range ranged_ratio",
+        ),
+        ("cat = 'c1'", "Scan ranged"),
+        ("cat = 'c1' AND n > 0", "Ordered-index range ranged_cat_n"),
+        (
+            "cat = 'c2' AND n >= -2 AND n < 3",
+            "Ordered-index range ranged_cat_n",
+        ),
+        ("n <= 0 AND cat = 'c3'", "Ordered-index range ranged_cat_n"),
+        (
+            "cat = 'missing' AND n > 0",
+            "Ordered-index range ranged_cat_n",
+        ),
+        // Exact key lookups still win over ranges.
+        ("n = 3 AND n > 0", "Ordered-index lookup ranged_n"),
+        (
+            "cat = 'c1' AND n = 2 AND n < 5",
+            "Ordered-index lookup ranged_cat_n",
+        ),
+        // Mixed numeric scale or type, a fallible conjunct, OR, or a NULL bound: scan.
+        ("price > 1", "Scan ranged"),
+        ("price > 1.5", "Scan ranged"),
+        ("n > 1.5", "Scan ranged"),
+        ("n > 3 OR n < -3", "Scan ranged"),
+        ("n > 3 AND LENGTH(cat) > 1", "Scan ranged"),
+        ("n > NULL", "Scan ranged"),
+        ("cat > 'c1'", "Scan ranged"),
+        ("id > 100 AND id < 120", "Scan ranged"),
+    ] {
+        let ranged = format!("SELECT id, n, cat, word, price, ratio FROM ranged WHERE {predicate}");
+        let reference =
+            format!("SELECT id, n, cat, word, price, ratio FROM plain WHERE {predicate}");
+        let chosen = plan(&db, &ranged, &p);
+        assert!(chosen.starts_with(operator), "{predicate}: {chosen}");
+        assert_eq!(
+            sorted_rows(run(&db, &ranged, &p)),
+            sorted_rows(run(&db, &reference, &p)),
+            "{predicate}"
+        );
+    }
+    // Ordering, limits and aggregates over a range agree with the reference.
+    for tail in [
+        "WHERE n > 0 ORDER BY n DESC, id LIMIT 7",
+        "WHERE word >= 'a' AND word < 'c' ORDER BY word, id LIMIT 5 OFFSET 3",
+        "WHERE cat = 'c0' AND n >= 0 ORDER BY id",
+    ] {
+        assert_eq!(
+            run(&db, &format!("SELECT id FROM ranged {tail}"), &[]).rows,
+            run(&db, &format!("SELECT id FROM plain {tail}"), &[]).rows,
+            "{tail}"
+        );
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT COUNT(*) AS c, MIN(n) AS lo, MAX(n) AS hi FROM ranged WHERE n > -2 AND n < 6",
+            &[]
+        )
+        .rows,
+        run(
+            &db,
+            "SELECT COUNT(*) AS c, MIN(n) AS lo, MAX(n) AS hi FROM plain WHERE n > -2 AND n < 6",
+            &[]
+        )
+        .rows
+    );
+
+    // Row policy and field denial hold on the range path; own writes are visible.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    for (principal, denied) in [("filtered", None), ("blind", Some("n"))] {
+        admin
+            .grant(
+                principal,
+                "catalog",
+                "ranged",
+                AccessPolicy {
+                    read: true,
+                    using: Some(db_core::Expr::eq(
+                        db_core::Expr::column("cat"),
+                        db_core::Expr::Literal(Value::Text("c1".into())),
+                    )),
+                    denied_fields: denied.into_iter().map(String::from).collect(),
+                    ..AccessPolicy::default()
+                },
+            )
+            .unwrap();
+    }
+    admin.commit("range-grants").unwrap();
+    let mut filtered = db.begin(&db.session("filtered", "catalog")).unwrap();
+    let visible = execute(&mut filtered, "SELECT id, cat FROM ranged WHERE n > 0", &[]).unwrap();
+    assert_eq!(
+        visible.rows.len(),
+        run(&db, "SELECT id FROM plain WHERE n > 0 AND cat = 'c1'", &[])
+            .rows
+            .len()
+    );
+    assert!(!visible.rows.is_empty());
+    assert!(
+        visible
+            .rows
+            .iter()
+            .all(|row| row[1] == Value::Text("c1".into()))
+    );
+    filtered.rollback().unwrap();
+    let mut blind = db.begin(&db.session("blind", "catalog")).unwrap();
+    assert_eq!(
+        execute(&mut blind, "SELECT id FROM ranged WHERE n > 0", &[]).unwrap_err(),
+        Error::Denied
+    );
+    blind.rollback().unwrap();
+    let mut writer = db.begin(&db.admin_session("catalog")).unwrap();
+    execute(
+        &mut writer,
+        "INSERT INTO ranged VALUES (1000, 7, 'c9', 'new', 1.00, $1)",
+        &[Value::Float(0.5)],
+    )
+    .unwrap();
+    execute(&mut writer, "UPDATE ranged SET n = -8 WHERE id = 7", &[]).unwrap();
+    execute(&mut writer, "DELETE FROM ranged WHERE id = 24", &[]).unwrap();
+    let own = execute(&mut writer, "SELECT id FROM ranged WHERE n >= 7", &[]).unwrap();
+    assert!(own.rows.contains(&vec![Value::Int(1000)]));
+    assert!(!own.rows.contains(&vec![Value::Int(7)]));
+    assert!(!own.rows.contains(&vec![Value::Int(24)]));
+    let low = execute(&mut writer, "SELECT id FROM ranged WHERE n <= -8", &[]).unwrap();
+    assert!(low.rows.contains(&vec![Value::Int(7)]));
+    writer.rollback().unwrap();
     db.check_integrity().unwrap();
 }
