@@ -85,6 +85,7 @@ The generator's own locked installation warned that its build dependency `xml-rs
 
 ## Remaining release decisions
 
+- 21 November 2026: `rust-stemmers 1.2.0` and `unicode-normalization 0.1.26` were added for search analyzers, with their transitive packages. The resulting `Cargo.lock` is unaudited like the previous one; no advisory or license check was run for the additions.
 - As of 20 November 2026 the checked-out `Cargo.lock` (SHA-256 `95820d8b98ef0d93ee183532d8a3b27eeee95e4a9f7143345bacdf2a08ea8c76`) matches none of the audited hashes above. The current dependency set is unaudited; dedicated security checks remain paused at the user's request.
 - Re-run the script whenever `Cargo.lock`, enabled features, target platforms, or release artifacts change. Do not carry the recorded clean result forward to another lock hash.
 - Independently review core authorization, provenance, storage format, cryptographic nonce allocation, key lifecycle, and the supported Linux deployment profile. Passing dependency checks does not prove these implementations correct.

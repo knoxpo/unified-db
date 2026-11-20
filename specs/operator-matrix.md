@@ -107,10 +107,28 @@ claimed.
   rescanning all edges at every frontier vertex. One-hop traversal stores only
   the starting vertex's candidates. The initial authorized scan remains.
   Weighted shortest path and general graph algorithms are deferred.
-- Search supports terms, phrases, boolean combinations, field-scoped terms/phrases,
-  bounded prefixes and exact snapshot BM25 over authorized records. The initial
-  analyzer is `unicode_v1`. Advanced stemming, synonyms, fuzzy search,
-  highlighting and facets are deferred.
+- Search scores with exact snapshot BM25 over authorized records. The query
+  language has terms, `field:` scopes, `"phrases"`, `prefix*`, `wild?card*`,
+  `fuzzy~` or `fuzzy~N` (0 to 2 single-character edits; unspecified grows with
+  word length), `term^boost`, `AND`, `OR`, `NOT` and parentheses. `OR` binds
+  loosest, then `AND` (also implied between adjacent terms), then `NOT`;
+  `NOT a b` now means `(NOT a) AND b`. Nesting is bounded at 32.
+  Each index names one analyzer, fixed for its life: `unicode_v1` (word split
+  and lowercase, the default and the meaning of every older index), `folded_v1`
+  (also strips accents) or `<language>_v1` for the 18 Snowball languages (stems,
+  then folds). Prefix and wildcard terms are folded but not stemmed; fuzzy terms
+  are compared in analyzed form. Per-index synonyms widen an exact word at query
+  time and each alternative is scored as its own term. Wildcard and fuzzy terms
+  read the field's term dictionary; that work is charged, not capped by a count.
+  A structured request adds column filters (which narrow results without
+  changing scoring statistics), term and range facet counts over all authorized
+  matches, ordering by score or one column, paging by offset or continuation
+  key, the total, and highlights as scalar-offset ranges into the stored text
+  (words of a phrase are located individually). Counts are exact or the request
+  fails on a bound: 1,000 hits per page, 16 facets, 1,000 buckets returned and
+  10,000 distinct values per facet. Not provided: phrase slop, per-field
+  analyzers, index-time synonyms, nested or date-histogram aggregations,
+  relevance models other than BM25, and Elasticsearch request compatibility.
   A caller who sees every row of the table unmodified is answered from stored
   postings: candidates come from posting sets, are confirmed by the same matcher,
   and are scored with document frequencies from posting sizes and field lengths

@@ -695,3 +695,403 @@ fn structured_search_never_counts_or_reads_what_the_caller_cannot() {
         Error::Denied
     );
 }
+
+/// A one-column corpus under a chosen analyzer; ids are the row positions.
+fn corpus(analyzer: &str, texts: &[&str], adjust: impl FnOnce(&mut SearchIndex)) -> Database {
+    let db = Database::memory().unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    tx.create_table(Table::new(
+        "docs",
+        vec![
+            Column {
+                name: "id".into(),
+                data_type: DataType::Int,
+                nullable: false,
+            },
+            Column {
+                name: "title".into(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ],
+        vec!["id".into()],
+        StoragePolicy::MemoryOnly,
+    ))
+    .unwrap();
+    let mut index = SearchIndex::new("text", [("title".into(), 1.0)]);
+    index.analyzer = analyzer.into();
+    adjust(&mut index);
+    tx.create_search_index("docs", index).unwrap();
+    tx.commit("schema").unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    for (id, text) in texts.iter().enumerate() {
+        tx.insert(
+            "docs",
+            Row::from([
+                ("id".into(), Value::Int(id as i64)),
+                ("title".into(), text_value(text)),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit("rows").unwrap();
+    db
+}
+
+/// Matching ids in id order, required to be identical on the postings and reference paths.
+fn ids(db: &Database, query: &str) -> Vec<i64> {
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let (fast, _) = tx
+        .search_inner("docs", "text", query, usize::MAX, false)
+        .unwrap();
+    let (reference, _) = tx
+        .search_inner("docs", "text", query, usize::MAX, true)
+        .unwrap();
+    let shape = |results: &SearchResults| {
+        results
+            .hits
+            .iter()
+            .map(|h| (h.key.clone(), h.score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shape(&fast), shape(&reference), "{query}");
+    let mut ids: Vec<_> = fast
+        .hits
+        .iter()
+        .map(|hit| match hit.key[0] {
+            Value::Int(id) => id,
+            _ => unreachable!(),
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn analyzers_stem_and_fold_while_the_default_stays_exact() {
+    let texts = [
+        "Running shoes",
+        "He runs daily",
+        "A café crème",
+        "CAFE menu",
+        "runner",
+    ];
+    // unicode_v1 is word split plus lowercase and nothing else, as before analyzers existed.
+    let plain = corpus("unicode_v1", &texts, |_| {});
+    assert_eq!(ids(&plain, "running"), [0]);
+    assert_eq!(ids(&plain, "run"), Vec::<i64>::new());
+    assert_eq!(ids(&plain, "cafe"), [3]);
+    assert_eq!(ids(&plain, "café"), [2]);
+    let folded = corpus("folded_v1", &texts, |_| {});
+    assert_eq!(ids(&folded, "cafe"), [2, 3]);
+    assert_eq!(ids(&folded, "CAFÉ"), [2, 3]);
+    assert_eq!(ids(&folded, "creme"), [2]);
+    assert_eq!(ids(&folded, "run"), Vec::<i64>::new());
+    let english = corpus("english_v1", &texts, |index| {
+        index.stop_words.insert("A".into());
+    });
+    assert_eq!(ids(&english, "run"), [0, 1]);
+    assert_eq!(ids(&english, "running"), [0, 1]);
+    assert_eq!(ids(&english, "runs shoe"), [0]);
+    assert_eq!(ids(&english, "runs menu"), Vec::<i64>::new());
+    assert_eq!(ids(&english, "\"running shoes\""), [0]);
+    assert_eq!(ids(&english, "\"run shoe\""), [0]);
+    assert_eq!(ids(&english, "cafes"), [2, 3]);
+    // A prefix describes stored terms, so it is folded but not stemmed.
+    assert_eq!(ids(&english, "runn*"), [4]);
+    assert_eq!(ids(&english, "run*"), [0, 1, 4]);
+
+    // Published Snowball vectors, through the analyzer the index would use.
+    for (analyzer, word, stem) in [
+        ("english_v1", "consistently", "consist"),
+        ("english_v1", "generously", "generous"),
+        ("english_v1", "knightly", "knight"),
+        ("french_v1", "continuellement", "continuel"),
+        ("german_v1", "aufeinanderfolgenden", "aufeinanderfolg"),
+        ("spanish_v1", "chicharrones", "chicharron"),
+    ] {
+        assert_eq!(
+            search::analyze(analyzer, word).unwrap(),
+            [stem],
+            "{analyzer} {word}"
+        );
+    }
+    assert_eq!(
+        search::analyze("folded_v1", "Ångström ﬁancée").unwrap(),
+        ["angstrom", "fiancee"]
+    );
+    assert_eq!(
+        search::analyze("unicode_v1", "Ångström").unwrap(),
+        ["ångström"]
+    );
+    assert!(search::analyze("klingon_v1", "x").is_err());
+    assert_eq!(search_analyzers().len(), 20);
+
+    // An unknown analyzer is refused when the index is defined.
+    let db = Database::memory().unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    tx.create_table(Table::new(
+        "docs",
+        vec![
+            Column {
+                name: "id".into(),
+                data_type: DataType::Int,
+                nullable: false,
+            },
+            Column {
+                name: "title".into(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ],
+        vec!["id".into()],
+        StoragePolicy::Durable,
+    ))
+    .unwrap();
+    let mut index = SearchIndex::new("text", [("title".into(), 1.0)]);
+    index.analyzer = "klingon_v1".into();
+    assert!(matches!(
+        tx.create_search_index("docs", index),
+        Err(Error::Validation(_))
+    ));
+}
+
+#[test]
+fn index_definitions_written_before_analyzers_decode_as_unicode_v1() {
+    let stored = r#"{"name":"text","fields":{"title":1.0},"stop_words":["the"],"k1":1.2,"b":0.75}"#;
+    let index: SearchIndex = serde_json::from_str(stored).unwrap();
+    assert_eq!(index.analyzer, "unicode_v1");
+    assert!(index.synonyms.is_empty());
+    let mut expected = SearchIndex::new("text", [("title".into(), 1.0)]);
+    expected.stop_words.insert("the".into());
+    assert_eq!(index, expected);
+}
+
+#[test]
+fn query_language_has_precedence_grouping_fuzzy_wildcards_and_boosts() {
+    let db = corpus(
+        "unicode_v1",
+        &[
+            "cotton twill",       // 0
+            "cotton denim",       // 1
+            "linen twill",        // 2
+            "wool",               // 3
+            "cotten",             // 4
+            "colton",             // 5
+            "woolen cottons",     // 6
+            "linen denim cotton", // 7
+        ],
+        |index| {
+            index
+                .synonyms
+                .insert("flax".into(), ["linen".to_owned()].into_iter().collect());
+        },
+    );
+    // OR binds loosest, AND (also implied by adjacency) tighter, NOT tightest.
+    assert_eq!(ids(&db, "cotton twill OR wool"), [0, 3]);
+    assert_eq!(ids(&db, "cotton AND twill OR wool"), [0, 3]);
+    assert_eq!(ids(&db, "cotton (twill OR denim)"), [0, 1, 7]);
+    assert_eq!(ids(&db, "cotton AND (twill OR wool)"), [0]);
+    assert_eq!(ids(&db, "(cotton OR linen) AND NOT denim"), [0, 2]);
+    assert_eq!(ids(&db, "cotton NOT (twill OR denim)"), Vec::<i64>::new());
+    assert_eq!(ids(&db, "NOT cotton linen"), [2]);
+    assert_eq!(ids(&db, "((cotton))"), [0, 1, 7]);
+    assert_eq!(ids(&db, "(\"linen denim\" OR wool) NOT twill"), [3, 7]);
+    // Fuzzy: explicit distances, and a default that grows with the word.
+    assert_eq!(ids(&db, "cotton~0"), [0, 1, 7]);
+    assert_eq!(ids(&db, "cotton~1"), [0, 1, 4, 5, 6, 7]);
+    assert_eq!(ids(&db, "cotton~"), [0, 1, 4, 5, 6, 7]);
+    assert_eq!(ids(&db, "wool~"), [3]);
+    assert_eq!(ids(&db, "wool~2"), [3, 6]);
+    assert_eq!(ids(&db, "title:cotten~1 denim"), [1, 7]);
+    // Wildcards.
+    assert_eq!(ids(&db, "co*n"), [0, 1, 4, 5, 7]);
+    assert_eq!(ids(&db, "co?ton"), [0, 1, 5, 7]);
+    assert_eq!(ids(&db, "*en"), [2, 4, 6, 7]);
+    assert_eq!(ids(&db, "w??l*"), [3, 6]);
+    assert_eq!(ids(&db, "cot*"), [0, 1, 4, 6, 7]);
+    // Synonyms widen an exact word; the stored word still matches.
+    assert_eq!(ids(&db, "flax"), [2, 7]);
+    assert_eq!(ids(&db, "flax twill"), [2]);
+
+    // A boost scales that term's share of the score and nothing else.
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let score = |tx: &mut Transaction, query: &str, id: i64| {
+        tx.search("docs", "text", query, usize::MAX)
+            .unwrap()
+            .hits
+            .iter()
+            .find(|hit| hit.key == vec![Value::Int(id)])
+            .map(|hit| hit.score)
+            .unwrap()
+    };
+    let (cotton, twill) = (score(&mut tx, "cotton", 0), score(&mut tx, "twill", 0));
+    assert_eq!(score(&mut tx, "cotton twill", 0), cotton + twill);
+    assert_eq!(score(&mut tx, "cotton^3 twill", 0), 3.0 * cotton + twill);
+    assert_eq!(
+        score(&mut tx, "cotton^0.5 OR twill^2", 0),
+        0.5 * cotton + 2.0 * twill
+    );
+    let top = |tx: &mut Transaction, query: &str| {
+        tx.search("docs", "text", query, 1).unwrap().hits[0]
+            .key
+            .clone()
+    };
+    assert_eq!(top(&mut tx, "wool^100 OR cotton"), vec![Value::Int(3)]);
+    assert_ne!(top(&mut tx, "wool OR cotton^100"), vec![Value::Int(3)]);
+
+    for malformed in [
+        "(cotton",
+        "cotton)",
+        "()",
+        "cotton OR",
+        "AND cotton",
+        "cotton~3",
+        "cotton~x",
+        "cotton^0",
+        "cotton^-1",
+        "cotton^abc",
+        "co*n~1",
+        "***",
+        "\"open phrase",
+        "\"a\"b",
+        "NOT",
+        "",
+    ] {
+        assert!(
+            matches!(
+                tx.search("docs", "text", malformed, 5),
+                Err(Error::Validation(_) | Error::Unsupported(_))
+            ),
+            "{malformed:?}"
+        );
+    }
+    // Nesting is bounded; no query can exhaust the stack.
+    let deep = format!("{}cotton{}", "(".repeat(40), ")".repeat(40));
+    assert!(matches!(
+        tx.search("docs", "text", &deep, 5),
+        Err(Error::ResourceLimit(_))
+    ));
+    let negated = format!("{}cotton", "NOT ".repeat(40));
+    assert!(matches!(
+        tx.search("docs", "text", &negated, 5),
+        Err(Error::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn fuzzy_and_wildcard_matching_agree_with_definitions() {
+    // Edit distance against a plain full-table computation.
+    fn edits(a: &str, b: &str) -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for (i, row) in table.iter_mut().enumerate() {
+            row[0] = i;
+        }
+        for (j, cell) in table[0].iter_mut().enumerate() {
+            *cell = j;
+        }
+        for i in 1..=a.len() {
+            for j in 1..=b.len() {
+                table[i][j] = (table[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]))
+                    .min(table[i - 1][j] + 1)
+                    .min(table[i][j - 1] + 1);
+            }
+        }
+        table[a.len()][b.len()]
+    }
+    let words = [
+        "", "a", "ab", "abc", "cotton", "cotten", "colton", "kitten", "sitting", "été", "ete",
+    ];
+    for a in words {
+        for b in words {
+            for distance in 0..=2u8 {
+                assert_eq!(
+                    search::within_edits(a, b, distance),
+                    edits(a, b) <= usize::from(distance),
+                    "{a:?} {b:?} {distance}"
+                );
+            }
+        }
+    }
+    for (pattern, word, expected) in [
+        ("*", "", true),
+        ("*", "anything", true),
+        ("?", "", false),
+        ("?", "é", true),
+        ("a*", "a", true),
+        ("a*b", "ab", true),
+        ("a*b", "axxb", true),
+        ("a*b", "axxbc", false),
+        ("a?c", "abc", true),
+        ("a?c", "ac", false),
+        ("*a*b*", "xxaxxbxx", true),
+        ("*a*b*", "xxbxxaxx", false),
+        ("a**b", "ab", true),
+        ("abc", "abc", true),
+        ("abc", "abd", false),
+        ("", "", true),
+        ("", "a", false),
+    ] {
+        assert_eq!(
+            search::wildcard_matches(pattern, word),
+            expected,
+            "{pattern:?} {word:?}"
+        );
+    }
+}
+
+#[test]
+fn highlights_locate_matching_words_by_scalar_offsets() {
+    let texts = [
+        "Les Cafés sont ouverts: café crème, CAFE noir",
+        "running Runs runner",
+        "nothing here",
+    ];
+    let db = corpus("english_v1", &texts, |index| {
+        index.stop_words.insert("les".into());
+    });
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let highlighted = |tx: &mut Transaction, query: &str, id: i64| {
+        let mut wanted = request(query);
+        wanted.highlight = vec!["title".into()];
+        wanted.filters = vec![SearchFilter::Equals {
+            field: "id".into(),
+            value: Value::Int(id),
+        }];
+        let response = tx.search_request(&wanted).unwrap();
+        let hit = &response.hits[0];
+        let Value::Text(text) = hit.hit.row.values()["title"].clone() else {
+            unreachable!()
+        };
+        let scalars: Vec<char> = text.chars().collect();
+        hit.highlights[0]
+            .ranges
+            .iter()
+            .map(|(start, end)| scalars[*start..*end].iter().collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    // Accents and case fold; offsets count scalar values, so text after "é" stays aligned.
+    assert_eq!(highlighted(&mut tx, "cafe", 0), ["Cafés", "café", "CAFE"]);
+    assert_eq!(
+        highlighted(&mut tx, "cafe OR noir", 0),
+        ["Cafés", "café", "CAFE", "noir"]
+    );
+    assert_eq!(
+        highlighted(&mut tx, "\"cafe creme\"", 0),
+        ["Cafés", "café", "crème", "CAFE"]
+    );
+    // Stemmed, prefix, wildcard and fuzzy matches are all located; negated terms are not.
+    assert_eq!(highlighted(&mut tx, "run", 1), ["running", "Runs"]);
+    assert_eq!(highlighted(&mut tx, "runn*", 1), ["runner"]);
+    assert_eq!(highlighted(&mut tx, "r?n", 1), ["running", "Runs"]);
+    assert_eq!(highlighted(&mut tx, "rum~1", 1), ["running", "Runs"]);
+    assert_eq!(highlighted(&mut tx, "run NOT cafe", 1), ["running", "Runs"]);
+
+    let mut wanted = request("cafe");
+    wanted.highlight = vec!["id".into()];
+    assert!(matches!(
+        tx.search_request(&wanted),
+        Err(Error::Validation(_))
+    ));
+}

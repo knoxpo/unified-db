@@ -17,6 +17,8 @@ getrandom.workspace = true
 chacha20poly1305.workspace = true
 fs2.workspace = true
 unicode-segmentation.workspace = true
+unicode-normalization.workspace = true
+rust-stemmers.workspace = true
 imbl.workspace = true
 
 [dev-dependencies]

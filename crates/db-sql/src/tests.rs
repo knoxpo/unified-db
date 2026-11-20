@@ -3336,3 +3336,75 @@ fn on_delete_actions_from_sql_cascade_null_and_reject_unsupported_forms() {
         assert!(execute(&mut tx, unsupported, &[]).is_err(), "{unsupported}");
     }
 }
+
+#[test]
+fn fulltext_ddl_selects_a_stored_analyzer_and_sql_search_uses_the_query_language() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE articles (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO articles VALUES (1, 'Running shoes'), (2, 'He runs to the café'), (3, 'Cafes of Paris'), (4, 'walking')",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE FULLTEXT INDEX article_text ON articles (title) WITH (analyzer='english_v1')",
+        &[],
+    );
+    let tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert_eq!(
+        tx.table("articles").unwrap().search[0].analyzer,
+        "english_v1"
+    );
+    drop(tx);
+    let matching = |query: &str| {
+        ints(run(
+            &db,
+            "SELECT id FROM articles WHERE SEARCH_MATCH('articles', 'article_text', id, $1) ORDER BY id",
+            &[Value::Text(query.into())],
+        ))
+    };
+    assert_eq!(matching("run"), [[1], [2]]);
+    assert_eq!(matching("cafe"), [[2], [3]]);
+    assert_eq!(matching("(run OR walk) NOT cafe"), [[1], [4]]);
+    // Fuzzy terms are compared in analyzed form: stored "walking" is the stem "walk".
+    assert_eq!(matching("walc~1"), [[4]]);
+    assert_eq!(matching("walkin~1"), Vec::<Vec<i64>>::new());
+    assert_eq!(matching("ca*"), [[2], [3]]);
+    // Ranking by score through ordinary SQL equals the native ranking.
+    let mut native = db.begin(&db.admin_session("catalog")).unwrap();
+    let ranked: Vec<Vec<i64>> = native
+        .search("articles", "article_text", "run^5 OR cafe", 2)
+        .unwrap()
+        .hits
+        .iter()
+        .map(|hit| match hit.key[0] {
+            Value::Int(id) => vec![id],
+            _ => unreachable!(),
+        })
+        .collect();
+    native.rollback().unwrap();
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT id FROM articles WHERE SEARCH_MATCH('articles', 'article_text', id, 'run^5 OR cafe') \
+             ORDER BY SEARCH_SCORE('articles', 'article_text', id, 'run^5 OR cafe') DESC, id LIMIT 2",
+            &[]
+        )),
+        ranked
+    );
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(
+            &mut tx,
+            "CREATE FULLTEXT INDEX other ON articles (title) WITH (analyzer='klingon_v1')",
+            &[]
+        ),
+        Err(Error::Unsupported(_))
+    ));
+}

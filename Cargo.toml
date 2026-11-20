@@ -19,6 +19,8 @@ fs2 = "0.4"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 sqlparser = "0.63"
 unicode-segmentation = "1.13"
+unicode-normalization = "0.1.26"
+rust-stemmers = "1.2.0"
 tempfile = "3"
 imbl = { version = "=7.0.2", features = ["serde"] }
 

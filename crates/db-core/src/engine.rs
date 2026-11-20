@@ -20,20 +20,20 @@ mod object_storage;
 #[cfg(test)]
 mod object_storage_tests;
 mod roles;
+mod search;
 #[cfg(test)]
 mod search_tests;
-mod search;
 mod shared_state;
 mod system_catalog;
 #[cfg(test)]
 mod transaction_state_tests;
 use management::decode_scope;
-use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
-
 pub use search::{
     FacetBucket, FacetResult, SearchFacet, SearchFilter, SearchHighlight, SearchRequest,
-    SearchResponse, SearchResponseHit, SearchSort,
+    SearchResponse, SearchResponseHit, SearchSort, search_analyzers,
 };
+use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
+
 #[derive(Clone)]
 pub struct Session {
     pub(crate) principal: String,
@@ -1398,17 +1398,7 @@ impl Transaction {
                 return Err(Error::Denied);
             }
             tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
-            let mut stops = BTreeSet::new();
-            for word in &index.stop_words {
-                let words = tokens(word);
-                if words.len() != 1 {
-                    return Err(Error::Validation(
-                        "stop word must tokenize to one word".into(),
-                    ));
-                }
-                stops.insert(words[0].clone());
-            }
-            index.stop_words = stops;
+            search::normalize_index(&mut index)?;
             let mut t = tx.table(table)?;
             if !valid_name(&index.name)
                 || index_exists(&t, &index.name)
@@ -3277,22 +3267,9 @@ fn validate_initial_indexes(t: &mut Table) -> Result<()> {
         {
             return Err(Error::Validation("search index definition".into()));
         }
-        let mut stops = BTreeSet::new();
-        for word in &i.stop_words {
-            let ws = tokens(word);
-            if ws.len() != 1 {
-                return Err(Error::Validation(
-                    "stop word must tokenize to one word".into(),
-                ));
-            }
-            stops.insert(ws[0].clone());
-        }
-        i.stop_words = stops;
+        search::normalize_index(i)?;
     }
     Ok(())
-}
-fn tokens(s: &str) -> Vec<String> {
-    s.unicode_words().map(str::to_lowercase).collect()
 }
 fn derive(t: &Table, row: &Row) -> Result<Derived> {
     let mut d = Derived::default();
@@ -3330,7 +3307,7 @@ fn derive(t: &Table, row: &Row) -> Result<Derived> {
             if text == &Value::Null {
                 continue;
             }
-            let words = tokens(text.text()?);
+            let words = search::analyze(&i.analyzer, text.text()?)?;
             let scope = format!("{}:{f}", i.name);
             d.lengths.insert(scope.clone(), words.len());
             let mut posting = BTreeMap::<String, Vec<usize>>::new();
@@ -3583,7 +3560,8 @@ impl Transaction {
         limit: usize,
         force_reference: bool,
     ) -> Result<(SearchResults, bool)> {
-        let t = self.table(table)?;
+        // Read authority first: a caller without it learns nothing about index names.
+        let t = self.readable_table(table)?;
         let i = t
             .search
             .iter()
@@ -3594,7 +3572,7 @@ impl Transaction {
             self.check_field(table, f)?;
         }
         let policy = self.policy(table, false)?;
-        let parsed = SearchQuery::parse(query)?
+        let parsed = SearchQuery::parse(&i, query)?
             .analyze(&i)
             .ok_or_else(|| Error::Validation("query has no searchable terms".into()))?;
         // Postings and maintained statistics describe every stored row of the tenant. They
@@ -3631,11 +3609,13 @@ impl Transaction {
             access_prefix(t, &self.session.tenant, "text"),
             i.name
         );
-        let start = format!("{base}{}", term.word);
+        let start = format!("{base}{}", term.literal_prefix());
         self.charge(1)?;
-        if !term.prefix {
+        if term.kind == TermKind::Exact {
             return Ok(self.working.access.get(&start).cloned().unwrap_or_default());
         }
+        // Every other kind reads the field's term dictionary from the literal prefix on and
+        // keeps the words the term matches; the read is charged per dictionary entry.
         let mut found = imbl::OrdSet::new();
         let mut entries = 0u64;
         for (entry, references) in self.working.access.range(start.clone()..) {
@@ -3643,7 +3623,9 @@ impl Transaction {
                 break;
             }
             entries += 1;
-            found = found.union(references.clone());
+            if term.matches(&entry[base.len()..]) {
+                found = found.union(references.clone());
+            }
         }
         self.charge(entries)?;
         Ok(found)
@@ -3677,11 +3659,7 @@ impl Transaction {
                 // verified on the candidates.
                 let mut found = imbl::OrdSet::new();
                 if let Some(word) = words.iter().find(|w| !i.stop_words.contains(*w)) {
-                    let term = SearchTerm {
-                        field: field.clone(),
-                        word: word.clone(),
-                        prefix: false,
-                    };
+                    let term = SearchTerm::exact(field.clone(), word.clone());
                     for field in fields(field) {
                         found = found.union(self.search_postings_for(t, i, &field, &term)?);
                     }
@@ -3779,8 +3757,9 @@ impl Transaction {
                     if frequency == 0.0 {
                         continue;
                     }
-                    score += weight * idf * (frequency * (i.k1 + 1.0))
-                        / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0)));
+                    score += term.boost
+                        * (weight * idf * (frequency * (i.k1 + 1.0))
+                            / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0))));
                 }
             }
             scored.push((score, encode_key(&stored.key).unwrap_or_default(), stored));
@@ -3894,8 +3873,9 @@ impl Transaction {
                     if frequency == 0.0 {
                         continue;
                     }
-                    score += weight * idf * (frequency * (i.k1 + 1.0))
-                        / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0)));
+                    score += term.boost
+                        * (weight * idf * (frequency * (i.k1 + 1.0))
+                            / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0))));
                 }
             }
             hits.push(SearchHit {
@@ -4037,18 +4017,49 @@ impl Transaction {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TermKind {
+    Exact,
+    Prefix,
+    /// `*` matches any run of characters and `?` exactly one.
+    Wildcard,
+    /// Within this many single-character edits.
+    Fuzzy(u8),
+}
 #[derive(Clone)]
 struct SearchTerm {
     field: Option<String>,
     word: String,
-    prefix: bool,
+    kind: TermKind,
+    /// Multiplies this term's share of the score.
+    boost: f64,
 }
 impl SearchTerm {
+    fn exact(field: Option<String>, word: String) -> Self {
+        Self {
+            field,
+            word,
+            kind: TermKind::Exact,
+            boost: 1.0,
+        }
+    }
     fn matches(&self, word: &str) -> bool {
-        if self.prefix {
-            word.starts_with(&self.word)
-        } else {
-            word == self.word
+        match self.kind {
+            TermKind::Exact => word == self.word,
+            TermKind::Prefix => word.starts_with(&self.word),
+            TermKind::Wildcard => search::wildcard_matches(&self.word, word),
+            TermKind::Fuzzy(distance) => search::within_edits(&self.word, word, distance),
+        }
+    }
+    /// The literal start every matching word shares, to narrow the dictionary read.
+    fn literal_prefix(&self) -> &str {
+        match self.kind {
+            TermKind::Exact | TermKind::Prefix => &self.word,
+            TermKind::Wildcard => {
+                let end = self.word.find(['*', '?']).unwrap_or(self.word.len());
+                &self.word[..end]
+            }
+            TermKind::Fuzzy(_) => "",
         }
     }
 }
@@ -4062,82 +4073,7 @@ enum SearchQuery {
     Or(Box<Self>, Box<Self>),
     Not(Box<Self>),
 }
-fn split_search<'a>(s: &'a str, separator: &str) -> Option<(&'a str, &'a str)> {
-    let mut quoted = false;
-    for (i, c) in s.char_indices() {
-        if c == '"' {
-            quoted = !quoted;
-        }
-        if !quoted && s[i..].starts_with(separator) {
-            return Some((&s[..i], &s[i + separator.len()..]));
-        }
-    }
-    None
-}
 impl SearchQuery {
-    fn parse(s: &str) -> Result<Self> {
-        let s = s.trim();
-        if s.is_empty() || s.len() > 4096 || s.split_whitespace().count() > 128 {
-            return Err(Error::Validation("search query length".into()));
-        }
-        if let Some((a, b)) = split_search(s, " OR ") {
-            return Ok(Self::Or(
-                Box::new(Self::parse(a)?),
-                Box::new(Self::parse(b)?),
-            ));
-        }
-        if let Some((a, b)) = split_search(s, " AND ") {
-            return Ok(Self::And(
-                Box::new(Self::parse(a)?),
-                Box::new(Self::parse(b)?),
-            ));
-        }
-        if let Some(s) = s.strip_prefix("NOT ") {
-            return Ok(Self::Not(Box::new(Self::parse(s)?)));
-        }
-        let (field, body) = if let Some((f, b)) = s.split_once(':') {
-            if valid_name(f) {
-                (Some(f.to_owned()), b)
-            } else {
-                (None, s)
-            }
-        } else {
-            (None, s)
-        };
-        if body.starts_with('"') && body.ends_with('"') && body.len() > 1 {
-            let inner = &body[1..body.len() - 1];
-            if inner.contains('"') {
-                return Err(Error::Validation("nested search quote".into()));
-            }
-            return Ok(Self::Phrase {
-                field,
-                words: tokens(inner),
-            });
-        }
-        if s.contains(['(', ')', '"']) {
-            return Err(Error::Unsupported(
-                "search parentheses or unmatched quote".into(),
-            ));
-        }
-        if let Some((a, b)) = split_search(s, " ") {
-            return Ok(Self::And(
-                Box::new(Self::parse(a)?),
-                Box::new(Self::parse(b.trim())?),
-            ));
-        }
-        let prefix = body.ends_with('*');
-        let words = tokens(body.trim_end_matches('*'));
-        if words.len() != 1 {
-            return Err(Error::Validation(
-                "search term must tokenize to one word".into(),
-            ));
-        }
-        Ok(Self::Term(SearchTerm {
-            field,
-            word: words[0].clone(),
-            prefix,
-        }))
-    }
     fn analyze(self, index: &SearchIndex) -> Option<Self> {
         match self {
             Self::Term(t) => {
@@ -4172,11 +4108,7 @@ impl SearchQuery {
             Self::Term(t) => vec![t.clone()],
             Self::Phrase { field, words } => words
                 .iter()
-                .map(|w| SearchTerm {
-                    field: field.clone(),
-                    word: w.clone(),
-                    prefix: false,
-                })
+                .map(|w| SearchTerm::exact(field.clone(), w.clone()))
                 .collect(),
             Self::And(a, b) | Self::Or(a, b) => [a.terms(), b.terms()].concat(),
             Self::Not(_) => vec![],

@@ -282,6 +282,16 @@ pub struct SearchIndex {
     pub stop_words: BTreeSet<String>,
     pub k1: f64,
     pub b: f64,
+    /// Named, versioned text analysis. Fixed for the life of the index: postings are
+    /// stored, never re-derived on replay, so changing it means replacing the index.
+    #[serde(default = "default_search_analyzer")]
+    pub analyzer: String,
+    /// Words that also match their listed alternatives at query time.
+    #[serde(default)]
+    pub synonyms: BTreeMap<String, BTreeSet<String>>,
+}
+fn default_search_analyzer() -> String {
+    "unicode_v1".into()
 }
 impl SearchIndex {
     pub fn new(name: impl Into<String>, fields: impl IntoIterator<Item = (String, f64)>) -> Self {
@@ -291,6 +301,8 @@ impl SearchIndex {
             stop_words: BTreeSet::new(),
             k1: 1.2,
             b: 0.75,
+            analyzer: default_search_analyzer(),
+            synonyms: BTreeMap::new(),
         }
     }
 }

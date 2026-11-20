@@ -875,6 +875,7 @@ fn create_fulltext(tx: &mut Transaction, tokens: &mut Tokens) -> Result<()> {
             return Err(Error::Validation("duplicate search field".into()));
         }
     }
+    let mut analyzer = None;
     if tokens.eat("WITH") {
         let options = tokens.parentheses()?;
         let mut seen = BTreeSet::new();
@@ -890,9 +891,13 @@ fn create_fulltext(tx: &mut Transaction, tokens: &mut Tokens) -> Result<()> {
             option.token(Token::Eq)?;
             match name.as_str() {
                 "analyzer" => {
-                    if option.text()? != "unicode_v1" {
-                        return Err(unsupported("only unicode_v1 analyzer"));
+                    let named = option.text()?;
+                    if !db_core::search_analyzers().contains(&named.as_str()) {
+                        return Err(unsupported(
+                            "search analyzer; use unicode_v1, folded_v1 or <language>_v1",
+                        ));
                     }
+                    analyzer = Some(named);
                 }
                 "security_scope" => {
                     if option.name()? != "tenant_id"
@@ -911,7 +916,11 @@ fn create_fulltext(tx: &mut Transaction, tokens: &mut Tokens) -> Result<()> {
         }
     }
     tokens.finish()?;
-    tx.create_search_index(&table, SearchIndex::new(name, weights))
+    let mut index = SearchIndex::new(name, weights);
+    if let Some(analyzer) = analyzer {
+        index.analyzer = analyzer;
+    }
+    tx.create_search_index(&table, index)
 }
 
 fn create_edge(tx: &mut Transaction, tokens: &mut Tokens) -> Result<()> {
