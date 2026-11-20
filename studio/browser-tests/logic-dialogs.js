@@ -68,6 +68,12 @@ async function verifyLogicDialogs(page) {
     evidence.push(title);
   }
   for (const category of ["function", "procedure", "trigger"]) {
+    // Each kind has its own tab; open it before using its table.
+    await page
+      .getByRole("tab", {
+        name: new RegExp(`^${category[0].toUpperCase()}${category.slice(1)}s`),
+      })
+      .click();
     const search = page.getByRole("textbox", {
       name:
         category === "function"
@@ -256,6 +262,12 @@ async function verifyLogicDialogs(page) {
     .getByRole("button", { name: "Logic", exact: true })
     .click();
   for (const category of ["function", "procedure", "trigger"]) {
+    // Each kind has its own tab; open it before using its table.
+    await page
+      .getByRole("tab", {
+        name: new RegExp(`^${category[0].toUpperCase()}${category.slice(1)}s`),
+      })
+      .click();
     await page
       .getByRole("button", { name: `Add ${category}`, exact: true })
       .click();
@@ -270,6 +282,7 @@ async function verifyLogicDialogs(page) {
       .getByRole("button", { name: "Close editor", exact: true })
       .click();
   }
+  await page.getByRole("tab", { name: /^Functions/ }).click();
   for (const size of [
     { width: 900, height: 700 },
     { width: 390, height: 844 },

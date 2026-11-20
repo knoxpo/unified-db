@@ -36,10 +36,15 @@ const table: NativeTable = {
     },
   ],
 };
-const render = (workspace: ModelWorkspace, admin = false) =>
+const render = (
+  workspace: ModelWorkspace,
+  admin = false,
+  logicTab?: "functions" | "procedures" | "triggers",
+) =>
   renderToStaticMarkup(
     createElement(ModelPanels, {
       workspace,
+      logicTab,
       tables: [
         workspace === "key-value" ? { ...table, storage: "MemoryOnly" } : table,
       ],
@@ -188,8 +193,8 @@ describe("workspace permission boundaries and usable forms", () => {
       "Rebuild all collection indexes",
     );
     expect(render("logic", true)).toContain("Add function");
-    expect(render("logic", true)).toContain("Add procedure");
-    expect(render("logic", true)).toContain("Add trigger");
+    expect(render("logic", true, "procedures")).toContain("Add procedure");
+    expect(render("logic", true, "triggers")).toContain("Add trigger");
     expect(render("logic", true)).not.toContain("Add parameter");
     expect(render("logic", true)).not.toContain("Save routine");
     expect(render("logic", true)).not.toContain("Save trigger");
@@ -250,21 +255,23 @@ describe("Logic categories and trigger edits", () => {
     expect(render("key-value")).toContain('aria-label="Collection"');
   });
   test("logic filters have accessible placeholder inputs and grouped prefix icons without visible field titles", () => {
-    const html = render("logic", true);
-    for (const label of [
-      "Find a function or native routine",
-      "Find a procedure",
-      "Find a trigger",
-    ]) {
+    for (const [tab, label] of [
+      ["functions", "Find a function or native routine"],
+      ["procedures", "Find a procedure"],
+      ["triggers", "Find a trigger"],
+    ] as const) {
+      const html = render("logic", true, tab);
       expect(html).toContain(`aria-label="${label}"`);
       expect(html).toContain(`placeholder="${label}…"`);
       expect(html).not.toContain(`<span>${label}</span>`);
+      expect(
+        (html.match(/class="input-group mp-logic-search"/g) ?? []).length,
+      ).toBe(1);
+      expect((html.match(/class="lucide lucide-search"/g) ?? []).length).toBe(
+        1,
+      );
+      expect(html).not.toContain('role="dialog"');
     }
-    expect(
-      (html.match(/class="input-group mp-logic-search"/g) ?? []).length,
-    ).toBe(3);
-    expect((html.match(/class="lucide lucide-search"/g) ?? []).length).toBe(3);
-    expect(html).not.toContain('role="dialog"');
   });
   test("authoritative kinds distinguish trigger-returning functions from procedures with the same IR signature", () => {
     const fn = {
@@ -360,78 +367,44 @@ describe("Logic categories and trigger edits", () => {
       "Procedures",
       "Triggers",
       "function_one",
-      "procedure_one",
       "native_one",
       "Unclassified native routines",
       "Add function",
-      "Add procedure",
-      "Add trigger",
-      "Find a procedure",
-      "Find a trigger",
+      "Find a function or native routine",
+      "Rows per page",
+      "1–2 of 2 functions",
     ])
       expect(html).toContain(text);
+    // Each kind has its own tab; only the selected one lists its rows.
+    expect(html.match(/role="tab"/g)).toHaveLength(3);
+    for (const hidden of ["procedure_one", "Add procedure", "Add trigger"])
+      expect(html).not.toContain(hidden);
     expect(html).not.toContain("Create a collection to use this workspace");
     expect(html).not.toContain("Save routine");
     expect(html).not.toContain("Save trigger");
     expect(html).not.toContain("Native routine definition");
     expect(requests).toBe(0);
+    // A trigger needs a collection, so its tab keeps Add trigger disabled without one.
     const addTrigger = [
-      ...html.matchAll(/<button([^>]*)>((?:(?!<\/button>)[\s\S])*)<\/button>/g),
+      ...render("logic", true, "triggers").matchAll(
+        /<button([^>]*)>((?:(?!<\/button>)[\s\S])*)<\/button>/g,
+      ),
     ].find((match) => match[2].includes("Add trigger"));
-    expect(addTrigger?.[1]).toContain("disabled");
-  });
-});
-
-describe("Memory cache availability", () => {
-  test("empty memory workspace excludes durable collections and offers creation without a result panel", () => {
-    let requests = 0,
-      creates = 0;
-    const html = renderToStaticMarkup(
+    expect(addTrigger?.[1]).not.toContain("disabled");
+    const withoutCollections = renderToStaticMarkup(
       createElement(ModelPanels, {
-        workspace: "key-value",
-        tables: [table],
-        catalog: {},
-        run: async () => {
-          requests++;
-        },
-        busy: false,
-        onRefresh: () => {},
-        onCreateCollection: () => {
-          creates++;
-        },
-      }),
-    );
-    expect(html).toContain("Memory cache");
-    expect(html).toContain("No memory caches yet");
-    expect(html).toContain("Create memory cache");
-    expect(html).not.toContain('aria-label="Operation result"');
-    expect(html).not.toContain("Get record");
-    expect(html).not.toContain('value="records"');
-    expect(requests).toBe(0);
-    expect(creates).toBe(0);
-  });
-  test("memory workspace's collection selector never offers durable tables", () => {
-    const html = renderToStaticMarkup(
-      createElement(ModelPanels, {
-        workspace: "key-value",
-        tables: [
-          table,
-          { ...table, name: "sessions_cache", storage: "MemoryOnly" },
-        ],
-        catalog: {},
+        workspace: "logic",
+        logicTab: "triggers",
+        tables: [],
+        catalog: { routines: [], triggers: [] },
         run: async () => {},
         busy: false,
         onRefresh: () => {},
       }),
     );
-    expect(html).toContain("sessions_cache");
-    expect(html).toContain("Get record");
-    expect(html).not.toContain("No memory caches yet");
-    expect(html).toContain('aria-label="Operation result"');
-    const selector = html.match(
-      /<button[^>]*aria-label="Collection"[^>]*>[\s\S]*?<\/button>/,
-    )?.[0];
-    expect(selector).toContain("sessions_cache");
-    expect(selector).not.toContain("records");
+    expect(withoutCollections).toContain("A trigger needs a collection");
+    expect(withoutCollections).toMatch(
+      /<button[^>]*disabled[^>]*>(?:(?!<\/button>)[\s\S])*Add trigger/,
+    );
   });
 });

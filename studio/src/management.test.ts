@@ -270,25 +270,27 @@ test("collection-scoped Logic keeps authoritative categories and excludes unrela
   ]);
   expect(groups.native.map((value) => value.name)).toEqual(["item_hook"]);
   expect(groups.triggers.map((value) => value.name)).toEqual(["item_trigger"]);
-  const html = renderToStaticMarkup(
-    createElement(ModelPanels, {
-      workspace: "logic",
-      tables: [table],
-      selectedTable: table.name,
-      collectionScoped: true,
-      catalog,
-      run: async () => {},
-      busy: false,
-      onRefresh: () => {},
-    }),
-  );
-  for (const value of [
-    "item_function",
-    "item_procedure",
-    "item_hook",
-    "item_trigger",
-  ])
-    expect(html).toContain(value);
+  // Each kind lists under its own tab.
+  const tab = (logicTab: "functions" | "procedures" | "triggers") =>
+    renderToStaticMarkup(
+      createElement(ModelPanels, {
+        workspace: "logic",
+        logicTab,
+        tables: [table],
+        selectedTable: table.name,
+        collectionScoped: true,
+        catalog,
+        run: async () => {},
+        busy: false,
+        onRefresh: () => {},
+      }),
+    );
+  const html = tab("functions") + tab("procedures") + tab("triggers");
+  expect(tab("functions")).toContain("item_function");
+  expect(tab("functions")).toContain("item_hook");
+  expect(tab("functions")).not.toContain("<code>item_procedure</code>");
+  expect(tab("procedures")).toContain("<code>item_procedure</code>");
+  expect(tab("triggers")).toContain("<code>item_trigger</code>");
   expect(html).not.toContain("unrelated_native");
   expect(html).not.toContain("unrelated_trigger");
   expect(html).not.toContain("Save routine");

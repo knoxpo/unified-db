@@ -415,45 +415,37 @@
     gap: 12px;
   }
 }
+.mp-scroll--flush {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.mp-scroll--flush > .mp-error,
+.mp-scroll--flush > .mp-warning {
+  margin: 12px 16px;
+}
 .mp-logic {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  flex: 1;
   min-width: 0;
-}
-.mp-logic-category,
-.mp-logic-tools {
-  border: 1px solid var(--line);
-  border-radius: 5px;
+  min-height: 0;
   background: var(--surface);
-  overflow: hidden;
 }
-.mp-logic-category > summary {
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 12px 14px;
-  list-style: none;
-  color: var(--text-2);
-  background: var(--surface-2);
-  font-size: 13px;
-  border-bottom: 1px solid transparent;
+.mp-logic > .mp-note,
+.mp-logic > .mp-card {
+  margin: 12px 16px;
 }
-.mp-logic-category > summary::before {
-  content: "▸";
-  font-size: 11px;
-  color: var(--faint);
-  transition: transform 0.12s;
+.mp-logic .tab .mp-logic-count {
+  margin-left: 2px;
 }
-.mp-logic-category[open] > summary::before {
-  transform: rotate(90deg);
-}
-.mp-logic-category[open] > summary {
-  border-bottom-color: var(--line);
-}
-.mp-logic-category > summary strong {
-  font-weight: 500;
+.mp-logic-tools {
+  flex-shrink: 0;
+  max-height: 50%;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
 }
 .mp-logic-count {
   padding: 2px 6px;
@@ -466,19 +458,9 @@
   font: 10px var(--mono, monospace);
 }
 .mp-native-count {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--faint);
   margin-left: auto;
-}
-.mp-category-body {
-  padding: 12px 14px;
-}
-.mp-category-toolbar {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 12px;
 }
 .mp-category-toolbar > .mp-logic-search {
   flex: 1;
@@ -490,45 +472,40 @@
   min-height: 34px;
 }
 .mp-logic-table-scroll {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   max-width: 100%;
-  border: 1px solid var(--line);
-  border-radius: 3px;
 }
 .mp-logic-table {
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   width: 100%;
   min-width: 530px;
   text-align: left;
   table-layout: fixed;
-  font-size: 11px;
+  font-size: 12px;
 }
 .mp-logic-table th,
 .mp-logic-table td {
-  padding: 8px 10px;
-  border-right: 1px solid var(--line);
+  padding: 12px 16px;
   border-bottom: 1px solid var(--line);
   vertical-align: middle;
   overflow-wrap: anywhere;
   color: var(--muted);
 }
-.mp-logic-table th:last-child,
-.mp-logic-table td:last-child {
-  border-right: 0;
-}
-.mp-logic-table tr:last-child > th,
-.mp-logic-table tr:last-child > td {
-  border-bottom: 0;
-}
 .mp-logic-table thead th {
-  font-size: 10px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  font-size: 12px;
   background: var(--surface-2);
-  color: var(--faint);
-  font-weight: 400;
+  color: var(--muted);
+  font-weight: 500;
 }
 .mp-logic-table tbody th {
   font-weight: 400;
-  color: #658670;
+  color: var(--text-2);
 }
 .mp-logic-table th:first-child {
   width: 31%;
@@ -537,11 +514,11 @@
   width: 185px;
 }
 .mp-logic-table code {
-  font: 11px var(--mono, monospace);
+  font: 12px var(--mono, monospace);
   color: inherit;
 }
 .mp-logic-table td {
-  font: 10px/1.6 var(--mono, monospace);
+  font: 11px/1.6 var(--mono, monospace);
 }
 .mp-logic-table .mp-actions {
   margin: 0;
@@ -549,7 +526,7 @@
   justify-content: flex-end;
 }
 .mp-logic-table .button {
-  font-size: 10px;
+  font-size: 11px;
   min-height: 26px;
   padding: 4px 7px;
   white-space: nowrap;
@@ -570,7 +547,8 @@
   background: var(--surface-2);
 }
 .mp-logic-table .mp-list-empty {
-  padding: 18px 12px;
+  padding: 28px 16px;
+  text-align: center;
   color: var(--faint);
   font: 11px var(--sans, system-ui);
 }
@@ -618,22 +596,11 @@
 }
 @media (max-width: 650px) {
   .mp-category-toolbar {
-    gap: 9px;
-    align-items: center;
     flex-wrap: wrap;
   }
   .mp-category-toolbar > .mp-logic-search {
     max-width: none;
     flex-basis: 100%;
-  }
-  .mp-category-body {
-    padding: 10px;
-  }
-  .mp-native-count {
-    font-size: 9px;
-  }
-  .mp-logic-category > summary {
-    padding: 11px 10px;
   }
   .mp-memory-empty {
     min-height: 260px;

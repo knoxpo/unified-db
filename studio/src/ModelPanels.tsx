@@ -3,11 +3,16 @@ import { isLosslessNumber, parse, stringify } from "lossless-json";
 import {
   AlertCircle,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  ListOrdered,
   MemoryStick,
   Plus,
   Search,
+  SquareFunction,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import type { NativeTable } from "./CollectionForm";
 import { RecordForm } from "./RecordForm";
@@ -438,8 +443,11 @@ export function ModelPanels({
   onCreateCollection,
   collectionScoped = false,
   embedded = false,
+  logicTab = "functions",
 }: {
   workspace: ModelWorkspace;
+  /** Logic tab shown first. */
+  logicTab?: LogicTab;
   collectionScoped?: boolean;
   embedded?: boolean;
   selectedTable?: string;
@@ -634,7 +642,11 @@ export function ModelPanels({
           {locked && <span role="status">Working…</span>}
         </header>
       )}
-      <div className="mp-scroll">
+      <div
+        className={
+          workspace === "logic" ? "mp-scroll mp-scroll--flush" : "mp-scroll"
+        }
+      >
         {error && (
           <div className="mp-error" role="alert">
             <AlertCircle size={15} />
@@ -671,6 +683,7 @@ export function ModelPanels({
             table={table}
             tables={tables}
             collectionScoped={collectionScoped}
+            initialTab={logicTab}
             availableRoutines={catalog?.routines}
             catalog={
               collectionScoped
@@ -935,8 +948,8 @@ function KeyValuePanel({
           </div>
           {remaining && <p role="status">{remaining}</p>}
           <p className="mp-note">
-            Expiry is core-enforced for memory-only collections without
-            foreign keys, relationship endpoints, or attached triggers.
+            Expiry is core-enforced for memory-only collections without foreign
+            keys, relationship endpoints, or attached triggers.
           </p>
         </Card>
       )}
@@ -1615,6 +1628,7 @@ export function triggerSaveOperation(
       }
     : { RegisterTrigger: trigger };
 }
+type LogicTab = "functions" | "procedures" | "triggers";
 function LogicPanel({
   table,
   tables,
@@ -1623,7 +1637,9 @@ function LogicPanel({
   busy,
   collectionScoped = false,
   availableRoutines,
+  initialTab,
 }: {
+  initialTab: LogicTab;
   table?: NativeTable;
   tables: NativeTable[];
   collectionScoped?: boolean;
@@ -1635,6 +1651,9 @@ function LogicPanel({
   const [form, setForm] = useState<"function" | "procedure" | "trigger" | null>(
     null,
   );
+  const [tab, setTab] = useState<LogicTab>(initialTab);
+  const [page, setPage] = useState(0),
+    [pageSize, setPageSize] = useState(25);
   const [search, setSearch] = useState({
     functions: "",
     procedures: "",
@@ -1829,6 +1848,53 @@ function LogicPanel({
       ...(triggerTable ? [triggerTable] : []),
     ]),
   ];
+  // One list per tab, paged like the Data grid; unclassified native routines follow functions.
+  const entry =
+    (unclassified: boolean) => (value: (typeof routines)[number]) => ({
+      value: value as Record<string, unknown> & { name: string },
+      unclassified,
+    });
+  const kinds = [
+    {
+      id: "functions",
+      label: "Functions",
+      icon: SquareFunction,
+      count: groups.functions.length + groups.native.length,
+      find: "Find a function or native routine",
+      add: "Add function",
+      none: "No matching functions or native routines.",
+      empty: "No functions yet.",
+      rows: [...functions.map(entry(false)), ...unknown.map(entry(true))],
+    },
+    {
+      id: "procedures",
+      label: "Procedures",
+      icon: ListOrdered,
+      count: groups.procedures.length,
+      find: "Find a procedure",
+      add: "Add procedure",
+      none: "No matching procedures.",
+      empty: "No procedures yet.",
+      rows: procedures.map(entry(false)),
+    },
+    {
+      id: "triggers",
+      label: "Triggers",
+      icon: Zap,
+      count: groups.triggers.length,
+      find: "Find a trigger",
+      add: "Add trigger",
+      none: "No matching triggers.",
+      empty: "No triggers yet.",
+      rows: visibleTriggers.map(entry(false)),
+    },
+  ] as const;
+  const active = kinds.find((kind) => kind.id === tab)!;
+  const listed = active.rows;
+  const pages = Math.max(1, Math.ceil(listed.length / pageSize));
+  const current = Math.min(page, pages - 1);
+  const first = current * pageSize;
+  const shown = listed.slice(first, first + pageSize);
   return (
     <div className="mp-logic">
       {collectionScoped && table && (
@@ -1837,156 +1903,80 @@ function LogicPanel({
           collections. Recompiling SQL changes the shared definition.
         </p>
       )}
-      <details className="mp-logic-category" open>
-        <summary>
-          <strong>Functions</strong>
-          <span className="mp-logic-count">{groups.functions.length}</span>
-          {groups.native.length > 0 && (
-            <span className="mp-native-count">
-              {groups.native.length} unclassified native
-            </span>
-          )}
-        </summary>
-        <div className="mp-category-body">
-          <div className="mp-category-toolbar">
-            <label className="input-group mp-logic-search">
-              <Search size={15} aria-hidden="true" />
-              <input
-                aria-label="Find a function or native routine"
-                placeholder="Find a function or native routine…"
-                value={search.functions}
-                onChange={(event) =>
-                  setSearch({ ...search, functions: event.target.value })
-                }
-              />
-            </label>
-            <Button disabled={busy} onClick={() => addRoutine("Function")}>
-              <Plus size={13} />
-              Add function
-            </Button>
-          </div>
-          <div className="mp-logic-table-scroll">
-            <table className="mp-logic-table" aria-label="Functions">
-              <thead>
-                <tr>
-                  <th scope="col">Name</th>
-                  <th scope="col">Signature</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {functions.map((value) => routineRow(value))}
-                {unknown.length > 0 && (
-                  <tr className="mp-list-group">
-                    <th colSpan={3}>
-                      Unclassified native routines · no SQL kind is inferred
-                    </th>
-                  </tr>
-                )}
-                {unknown.map((value) => routineRow(value, true))}
-                {!functions.length && !unknown.length && (
-                  <tr>
-                    <td colSpan={3} className="mp-list-empty">
-                      {search.functions
-                        ? "No matching functions or native routines."
-                        : "No functions yet."}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </details>
-      <details className="mp-logic-category" open>
-        <summary>
-          <strong>Procedures</strong>
-          <span className="mp-logic-count">{groups.procedures.length}</span>
-        </summary>
-        <div className="mp-category-body">
-          <div className="mp-category-toolbar">
-            <label className="input-group mp-logic-search">
-              <Search size={15} aria-hidden="true" />
-              <input
-                aria-label="Find a procedure"
-                placeholder="Find a procedure…"
-                value={search.procedures}
-                onChange={(event) =>
-                  setSearch({ ...search, procedures: event.target.value })
-                }
-              />
-            </label>
-            <Button disabled={busy} onClick={() => addRoutine("Procedure")}>
-              <Plus size={13} />
-              Add procedure
-            </Button>
-          </div>
-          <div className="mp-logic-table-scroll">
-            <table className="mp-logic-table" aria-label="Procedures">
-              <thead>
-                <tr>
-                  <th scope="col">Name</th>
-                  <th scope="col">Signature</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {procedures.map((value) => routineRow(value))}
-                {!procedures.length && (
-                  <tr>
-                    <td colSpan={3} className="mp-list-empty">
-                      {search.procedures
-                        ? "No matching procedures."
-                        : "No procedures yet."}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </details>
-      <details className="mp-logic-category" open>
-        <summary>
-          <strong>Triggers</strong>
-          <span className="mp-logic-count">{groups.triggers.length}</span>
-        </summary>
-        <div className="mp-category-body">
-          <div className="mp-category-toolbar">
-            <label className="input-group mp-logic-search">
-              <Search size={15} aria-hidden="true" />
-              <input
-                aria-label="Find a trigger"
-                placeholder="Find a trigger…"
-                value={search.triggers}
-                onChange={(event) =>
-                  setSearch({ ...search, triggers: event.target.value })
-                }
-              />
-            </label>
-            <Button disabled={busy || !tables.length} onClick={addTrigger}>
-              <Plus size={13} />
-              Add trigger
-            </Button>
-          </div>
-          {!tables.length && (
-            <p className="mp-note">
-              A trigger needs a collection. Functions and procedures can be
-              managed without collections.
-            </p>
-          )}
-          <div className="mp-logic-table-scroll">
-            <table className="mp-logic-table" aria-label="Triggers">
-              <thead>
-                <tr>
-                  <th scope="col">Name</th>
+      <div className="tabs" role="tablist" aria-label="Logic kinds">
+        {kinds.map((kind) => (
+          <button
+            key={kind.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === kind.id}
+            className={tab === kind.id ? "tab active" : "tab"}
+            onClick={() => {
+              setTab(kind.id);
+              setPage(0);
+            }}
+          >
+            <kind.icon size={15} />
+            {kind.label}
+            <span className="mp-logic-count">{kind.count}</span>
+          </button>
+        ))}
+      </div>
+      <div className="table-toolbar mp-category-toolbar">
+        <label className="input-group mp-logic-search">
+          <Search size={15} aria-hidden="true" />
+          <input
+            aria-label={active.find}
+            placeholder={`${active.find}…`}
+            value={search[tab]}
+            onChange={(event) => {
+              setSearch({ ...search, [tab]: event.target.value });
+              setPage(0);
+            }}
+          />
+        </label>
+        {tab === "functions" && groups.native.length > 0 && (
+          <span className="mp-native-count">
+            {groups.native.length} unclassified native
+          </span>
+        )}
+        <Button
+          disabled={busy || (tab === "triggers" && !tables.length)}
+          onClick={() =>
+            tab === "triggers"
+              ? addTrigger()
+              : addRoutine(tab === "functions" ? "Function" : "Procedure")
+          }
+        >
+          <Plus size={13} />
+          {active.add}
+        </Button>
+      </div>
+      {tab === "triggers" && !tables.length && (
+        <p className="mp-note">
+          A trigger needs a collection. Functions and procedures can be managed
+          without collections.
+        </p>
+      )}
+      <div className="mp-logic-table-scroll">
+        <table className="mp-logic-table" aria-label={active.label}>
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              {tab === "triggers" ? (
+                <>
                   <th scope="col">Collection / event</th>
                   <th scope="col">Routine</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleTriggers.map((value) => (
+                </>
+              ) : (
+                <th scope="col">Signature</th>
+              )}
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tab === "triggers"
+              ? shown.map(({ value }) => (
                   <tr key={value.name}>
                     <th scope="row">
                       <code>{value.name}</code>
@@ -2023,21 +2013,78 @@ function LogicPanel({
                       </div>
                     </td>
                   </tr>
-                ))}
-                {!visibleTriggers.length && (
-                  <tr>
-                    <td colSpan={4} className="mp-list-empty">
-                      {search.triggers
-                        ? "No matching triggers."
-                        : "No triggers yet."}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                ))
+              : shown.flatMap(({ value, unclassified }, position) => [
+                  unclassified && !shown[position - 1]?.unclassified && (
+                    <tr className="mp-list-group" key="unclassified">
+                      <th colSpan={3}>
+                        Unclassified native routines · no SQL kind is inferred
+                      </th>
+                    </tr>
+                  ),
+                  routineRow(value, unclassified),
+                ])}
+            {!shown.length && (
+              <tr>
+                <td
+                  colSpan={tab === "triggers" ? 4 : 3}
+                  className="mp-list-empty"
+                >
+                  {search[tab] ? active.none : active.empty}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <div className="pagination">
+        <span>
+          {listed.length
+            ? `${first + 1}–${first + shown.length} of ${listed.length}`
+            : "0"}{" "}
+          {search[tab] ? "matching " : ""}
+          {active.label.toLowerCase()}
+        </span>
+        <div>
+          <div className="page-size">
+            <span>Rows per page</span>
+            <Select
+              label="Rows per page"
+              value={String(pageSize)}
+              onChange={(value) => {
+                setPageSize(Number(value));
+                setPage(0);
+              }}
+              options={[25, 50, 100].map((size) => ({
+                value: String(size),
+                label: String(size),
+              }))}
+              align="end"
+            />
           </div>
+          <button
+            type="button"
+            className="icon"
+            aria-label="Previous page"
+            disabled={!current}
+            onClick={() => setPage(current - 1)}
+          >
+            <ChevronLeft size={15} />
+          </button>
+          <span>
+            Page {current + 1} of {pages}
+          </span>
+          <button
+            type="button"
+            className="icon"
+            aria-label="Next page"
+            disabled={current >= pages - 1}
+            onClick={() => setPage(current + 1)}
+          >
+            <ChevronRight size={15} />
+          </button>
         </div>
-      </details>
+      </div>
       {(form === "function" || form === "procedure") && (
         <Dialog
           busy={busy}
