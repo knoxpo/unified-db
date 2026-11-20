@@ -1,0 +1,119 @@
+import { expect, test } from "bun:test";
+import {
+  excerpt,
+  highlightSegments,
+  searchRequest,
+  smallInteger,
+} from "./search-view";
+
+test("highlight ranges count scalar values, not UTF-16 units", () => {
+  // "é" is one scalar and "𝒳" is one scalar but two UTF-16 units.
+  const text = "café 𝒳 crème noir";
+  expect(
+    highlightSegments(text, [
+      [0, 4],
+      [7, 12],
+    ]),
+  ).toEqual([
+    { text: "café", marked: true },
+    { text: " 𝒳 ", marked: false },
+    { text: "crème", marked: true },
+    { text: " noir", marked: false },
+  ]);
+  expect(
+    highlightSegments(text, [])
+      .map((s) => s.text)
+      .join(""),
+  ).toBe(text);
+});
+
+test("untrusted ranges are clipped and never duplicate or drop text", () => {
+  const text = "abcdef";
+  for (const ranges of [
+    [
+      [4, 2],
+      [1, 3],
+      [2, 5],
+    ],
+    [[-3, 2]],
+    [[4, 99]],
+    [
+      [0, 6],
+      [0, 6],
+    ],
+  ] as [number, number][][]) {
+    const segments = highlightSegments(text, ranges);
+    expect(segments.map((s) => s.text).join("")).toBe(text);
+    expect(segments.every((s) => s.text.length > 0)).toBe(true);
+  }
+  expect(
+    highlightSegments(text, [
+      [1, 3],
+      [2, 5],
+    ]),
+  ).toEqual([
+    { text: "a", marked: false },
+    { text: "bc", marked: true },
+    { text: "de", marked: true },
+    { text: "f", marked: false },
+  ]);
+});
+
+test("excerpts keep the first match and mark where text was cut", () => {
+  const text = `${"x".repeat(300)} needle ${"y".repeat(300)}`;
+  const cut = excerpt(highlightSegments(text, [[301, 307]]), 100);
+  expect(cut[0]).toEqual({ text: "…", marked: false });
+  expect(cut.at(-1)).toEqual({ text: "…", marked: false });
+  expect(cut.some((s) => s.marked && s.text === "needle")).toBe(true);
+  const kept = cut.filter((s) => s.text !== "…");
+  expect(kept.reduce((n, s) => n + s.text.length, 0)).toBe(100);
+  const short = highlightSegments("short text", [[0, 5]]);
+  expect(excerpt(short)).toBe(short);
+});
+
+test("requests carry filters, facets, sort and page in the native shape", () => {
+  expect(
+    searchRequest({
+      table: "docs",
+      index: "text",
+      query: "cotton~ (twill OR denim)",
+      filters: [{ field: "kind", value: { Text: "k1" } }],
+      facetFields: ["kind"],
+      sort: { field: "id", descending: true },
+      offset: 40,
+      highlight: ["title"],
+    }),
+  ).toEqual({
+    SearchRequest: {
+      table: "docs",
+      index: "text",
+      query: "cotton~ (twill OR denim)",
+      filters: [{ Equals: { field: "kind", value: { Text: "k1" } } }],
+      facets: [{ Terms: { field: "kind", size: 10 } }],
+      sort: { Field: { field: "id", descending: true } },
+      offset: 40,
+      limit: 20,
+      after: null,
+      highlight: ["title"],
+    },
+  });
+  expect(
+    searchRequest({
+      table: "docs",
+      index: "text",
+      query: "x",
+      filters: [],
+      facetFields: [],
+      sort: "score",
+      offset: 0,
+      highlight: [],
+    }).SearchRequest.sort,
+  ).toBe("Score");
+});
+
+test("counts from the database must be small non-negative integers", () => {
+  expect(smallInteger("42")).toBe(42);
+  expect(smallInteger({ toString: () => "7" })).toBe(7);
+  for (const bad of ["-1", "1.5", "abc", "9007199254740993"])
+    expect(() => smallInteger(bad)).toThrow();
+});

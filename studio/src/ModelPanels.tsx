@@ -19,6 +19,8 @@ import { RecordForm } from "./RecordForm";
 import { Select } from "./Select";
 import "./model-panels.css";
 import { CopyPanel } from "./CopyPanel";
+import { SearchView } from "./SearchView";
+import { SEARCH_ANALYZERS } from "./search-view";
 import { NativeRequestError } from "./native";
 import { Dialog } from "./WorkspaceSwitcher";
 
@@ -391,7 +393,9 @@ export function collectionLogic(
         if (typeof call.name === "string") {
           calls.add(call.name);
           if (
-            ["SEARCH", "GRAPH_EXISTS"].includes(call.name.toUpperCase()) &&
+            ["SEARCH_MATCH", "SEARCH_SCORE", "GRAPH_EXISTS"].includes(
+              call.name.toUpperCase(),
+            ) &&
             typeof call.args?.[0]?.Literal?.Text === "string"
           )
             tables.add(call.args[0].Literal.Text);
@@ -1262,6 +1266,7 @@ type SearchDefinition = {
   stop_words: string[];
   k1: unknown;
   b: unknown;
+  analyzer?: string;
 };
 function SearchPanel({
   table,
@@ -1276,9 +1281,8 @@ function SearchPanel({
 }) {
   const indexes = (table.search ?? []) as SearchDefinition[];
   const [selected, setSelected] = useState(indexes[0]?.name ?? "");
-  const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState("50");
   const [name, setName] = useState("");
+  const [analyzer, setAnalyzer] = useState("unicode_v1");
   const [weights, setWeights] = useState<Record<string, string>>({});
   const [stopWords, setStopWords] = useState("");
   const [k1, setK1] = useState("1.2");
@@ -1305,6 +1309,7 @@ function SearchPanel({
     setStopWords(index.stop_words.join("\n"));
     setK1(String(index.k1));
     setB(String(index.b));
+    setAnalyzer(index.analyzer ?? "unicode_v1");
     setEditing(true);
     setConfirmed(false);
   }
@@ -1342,6 +1347,7 @@ function SearchPanel({
       ],
       k1: parseModelJSON(k1),
       b: parseModelJSON(b),
+      analyzer,
     };
   }
   return (
@@ -1365,27 +1371,6 @@ function SearchPanel({
             hint="Enter an index name authorized for this collection."
           />
         )}
-        <Input label="Search query" value={query} onChange={setQuery} />
-        <Input label="Result limit" value={limit} onChange={setLimit} />
-        <Button
-          disabled={busy || !selected}
-          onClick={() =>
-            action(() =>
-              attempt(() =>
-                execute({
-                  Search: {
-                    table: table.name,
-                    index: selected,
-                    query,
-                    limit: modelInteger(limit, 1000n),
-                  },
-                }),
-              ),
-            )
-          }
-        >
-          Run search
-        </Button>
         <div className="mp-object-list">
           {indexes.map((index) => (
             <button type="button" key={index.name} onClick={() => load(index)}>
@@ -1395,6 +1380,22 @@ function SearchPanel({
           ))}
         </div>
       </Card>
+      {selected && (
+        <section className="mp-card sv-card">
+          <h3>Search {selected}</h3>
+          <SearchView
+            key={`${table.name}:${selected}`}
+            table={table.name}
+            index={selected}
+            indexFields={Object.keys(
+              indexes.find((index) => index.name === selected)?.fields ?? {},
+            )}
+            columns={table.columns.map((column) => column.name)}
+            execute={execute}
+            cell={modelCell}
+          />
+        </section>
+      )}
       {canManage && (
         <Card title={editing ? "Edit search index" : "Create search index"}>
           <Input
@@ -1439,6 +1440,17 @@ function SearchPanel({
             onChange={setStopWords}
             rows={3}
           />
+          <Choice
+            label="Analyzer"
+            value={analyzer}
+            options={SEARCH_ANALYZERS}
+            onChange={setAnalyzer}
+          />
+          <p className="mp-note">
+            unicode_v1 splits words and lowercases; folded_v1 also strips
+            accents; language analyzers also stem. Fixed once created: changing
+            it rebuilds the index.
+          </p>
           <div className="mp-inline">
             <Input label="BM25 k1" value={k1} onChange={setK1} />
             <Input label="BM25 b" value={b} onChange={setB} />

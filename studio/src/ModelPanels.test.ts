@@ -178,7 +178,7 @@ describe("workspace permission boundaries and usable forms", () => {
     expect(render("json")).toContain("Save JSON path");
     expect(render("json")).not.toContain("Register version");
     expect(render("json")).not.toContain("Create path index");
-    expect(render("full-text")).toContain("Run search");
+    expect(render("full-text")).toContain('aria-label="Search query"');
     expect(render("full-text")).not.toContain("Create index");
     expect(render("full-text")).not.toContain("Drop selected index");
     expect(render("logic")).toContain("Call routine");

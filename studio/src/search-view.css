@@ -1,0 +1,220 @@
+.sv {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.sv-query {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sv-input {
+  flex: 1 1 280px;
+}
+.sv-input input {
+  flex: 1;
+  min-width: 0;
+}
+.sv-sort {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sv-sort select {
+  height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+.sv-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.sv-hint code {
+  font-family: var(--mono);
+  color: var(--text-2);
+}
+.sv-body {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.sv-facets {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 12px;
+}
+.sv-facets fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.sv-facets legend,
+.sv-facet h4 {
+  margin: 0;
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.sv-facets label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+}
+.sv-chips,
+.sv-facet ul,
+.sv-results ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sv-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sv-chips li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--green-soft);
+  color: var(--green-text);
+}
+.sv-chips button {
+  display: inline-flex;
+  padding: 2px;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+.sv-facet p {
+  margin: 4px 4px 0;
+  color: var(--faint);
+}
+.sv-facet button {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sv-facet button:hover:not(:disabled) {
+  background: var(--surface-3);
+}
+.sv-facet button:disabled {
+  color: var(--green-text);
+  font-weight: 600;
+  cursor: default;
+}
+.sv-facet button span:last-child {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.sv-results {
+  min-width: 0;
+}
+.sv-results header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.sv-pager {
+  display: flex;
+  gap: 4px;
+}
+.sv-empty {
+  margin: 24px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.sv-results li {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.sv-hit-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.sv-hit-head code {
+  font-family: var(--mono);
+  color: var(--text-2);
+}
+.sv-field {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.sv-field > span:first-child {
+  margin-right: 8px;
+  font-size: 11px;
+  color: var(--faint);
+}
+.sv-field mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: var(--warn-soft);
+  color: inherit;
+  box-shadow: 0 0 0 1px var(--warn-line);
+}
+.sv-results dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin: 6px 0 0;
+  font-size: 11px;
+}
+.sv-results dl div {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+}
+.sv-results dt {
+  color: var(--faint);
+}
+.sv-results dd {
+  margin: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .sv-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.sv-card {
+  grid-column: 1 / -1;
+}

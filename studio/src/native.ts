@@ -255,6 +255,7 @@ const readOperations = new Set([
   "GraphExplore",
   "Traverse",
   "Search",
+  "SearchRequest",
   "EffectiveAccess",
   "CheckPolicy",
   "PreviewMigration",

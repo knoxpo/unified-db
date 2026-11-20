@@ -1,0 +1,135 @@
+/** Pure helpers for the search screen: request building and highlight rendering data. */
+
+export type TaggedValue = unknown;
+export type SearchFilterChip = { field: string; value: TaggedValue };
+export type SearchSortChoice = "score" | { field: string; descending: boolean };
+
+export const SEARCH_PAGE = 20;
+export const SEARCH_ANALYZERS = [
+  "unicode_v1",
+  "folded_v1",
+  "arabic_v1",
+  "danish_v1",
+  "dutch_v1",
+  "english_v1",
+  "finnish_v1",
+  "french_v1",
+  "german_v1",
+  "greek_v1",
+  "hungarian_v1",
+  "italian_v1",
+  "norwegian_v1",
+  "portuguese_v1",
+  "romanian_v1",
+  "russian_v1",
+  "spanish_v1",
+  "swedish_v1",
+  "tamil_v1",
+  "turkish_v1",
+];
+
+/** Exact numbers arrive as lossless objects; counts and offsets are small integers. */
+export function smallInteger(value: unknown): number {
+  const number = Number(String(value));
+  if (!Number.isSafeInteger(number) || number < 0)
+    throw Error("Expected a small non-negative integer.");
+  return number;
+}
+
+export function searchRequest(options: {
+  table: string;
+  index: string;
+  query: string;
+  filters: SearchFilterChip[];
+  facetFields: string[];
+  sort: SearchSortChoice;
+  offset: number;
+  highlight: string[];
+}) {
+  return {
+    SearchRequest: {
+      table: options.table,
+      index: options.index,
+      query: options.query,
+      filters: options.filters.map(({ field, value }) => ({
+        Equals: { field, value },
+      })),
+      facets: options.facetFields.map((field) => ({
+        Terms: { field, size: 10 },
+      })),
+      sort:
+        options.sort === "score"
+          ? "Score"
+          : {
+              Field: {
+                field: options.sort.field,
+                descending: options.sort.descending,
+              },
+            },
+      offset: options.offset,
+      limit: SEARCH_PAGE,
+      after: null,
+      highlight: options.highlight,
+    },
+  };
+}
+
+export type Segment = { text: string; marked: boolean };
+
+/**
+ * Splits text into marked and unmarked runs. Ranges count Unicode scalar values, as the
+ * database reports them; out-of-order, overlapping or out-of-bounds ranges are clipped
+ * rather than trusted.
+ */
+export function highlightSegments(
+  text: string,
+  ranges: [number, number][],
+): Segment[] {
+  const scalars = Array.from(text);
+  const segments: Segment[] = [];
+  let position = 0;
+  const push = (end: number, marked: boolean) => {
+    if (end > position)
+      segments.push({ text: scalars.slice(position, end).join(""), marked });
+    position = Math.max(position, end);
+  };
+  for (const [start, end] of [...ranges].sort((a, b) => a[0] - b[0])) {
+    const from = Math.min(Math.max(start, position), scalars.length);
+    const to = Math.min(Math.max(end, from), scalars.length);
+    push(from, false);
+    push(to, true);
+  }
+  push(scalars.length, false);
+  return segments;
+}
+
+/**
+ * Keeps long text readable: the first `limit` scalars around the first match, with
+ * ellipses where text was cut. Marks are preserved.
+ */
+export function excerpt(segments: Segment[], limit = 240): Segment[] {
+  const total = segments.reduce((n, s) => n + Array.from(s.text).length, 0);
+  if (total <= limit) return segments;
+  const firstMark = segments.findIndex((segment) => segment.marked);
+  let before = 0;
+  for (let i = 0; i < Math.max(firstMark, 0); i++)
+    before += Array.from(segments[i].text).length;
+  const start = Math.max(0, Math.min(before - 40, total - limit));
+  const end = start + limit;
+  const out: Segment[] = [];
+  if (start > 0) out.push({ text: "…", marked: false });
+  let position = 0;
+  for (const segment of segments) {
+    const scalars = Array.from(segment.text);
+    const from = Math.max(start - position, 0);
+    const to = Math.min(end - position, scalars.length);
+    if (to > from)
+      out.push({
+        text: scalars.slice(from, to).join(""),
+        marked: segment.marked,
+      });
+    position += scalars.length;
+  }
+  if (end < total) out.push({ text: "…", marked: false });
+  return out;
+}
