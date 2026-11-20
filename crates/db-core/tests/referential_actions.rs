@@ -322,3 +322,37 @@ fn edge_endpoints_can_be_set_replaced_and_removed_on_an_existing_collection() {
     tx.commit("plain again").unwrap();
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn a_long_cascade_chain_is_bounded_by_work_not_by_call_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), [33; 32]).unwrap();
+    let admin = db.admin_session("t");
+    let mut tx = db.begin(&admin).unwrap();
+    let mut nodes = table("nodes", &[("id", false), ("next", true)]);
+    nodes.unique.push(vec!["id".into()]);
+    tx.create_table(nodes).unwrap();
+    let rules = tx.admin_catalog().unwrap().tables[0].clone();
+    migrate(
+        &mut tx,
+        SchemaChange::Constraints {
+            table: "nodes".into(),
+            primary_key: rules.primary_key,
+            unique: rules.unique,
+            foreign_keys: vec![reference("next", "nodes", ReferentialAction::Cascade)],
+            checks: rules.checks,
+        },
+    )
+    .unwrap();
+    // Each node references the one before it; far deeper than the routine frame limit.
+    let length = 300;
+    assert!(length > Limits::default().routine_frames as i64);
+    tx.insert("nodes", row(&[("id", Some(0)), ("next", None)]))
+        .unwrap();
+    for id in 1..length {
+        tx.insert("nodes", row(&[("id", Some(id)), ("next", Some(id - 1))]))
+            .unwrap();
+    }
+    assert!(tx.delete("nodes", &vec![Value::Int(0)]).unwrap());
+    assert_eq!(count(&mut tx, "nodes"), 0);
+}

@@ -1962,7 +1962,17 @@ impl Transaction {
             // Referential actions leave dangling references until every affected row is
             // handled, so the whole delete is validated once, after the last action.
             let outer = !std::mem::replace(&mut tx.deferred_constraints, true);
-            let deleted = tx.delete_row(table, key, p, false);
+            // Cascaded deletes are queued, not recursed into, so a long reference chain costs
+            // heap and work budget, never stack depth.
+            let mut pending = Vec::new();
+            let mut deleted = tx.delete_row(table, key, p, false, &mut pending);
+            while deleted.is_ok()
+                && let Some((child, key)) = pending.pop()
+            {
+                if let Err(error) = tx.delete_row(&child, &key, p, true, &mut pending) {
+                    deleted = Err(error);
+                }
+            }
             if outer {
                 tx.deferred_constraints = false;
             }
@@ -1979,6 +1989,7 @@ impl Transaction {
         key: &Key,
         p: Provenance,
         cascaded: bool,
+        pending: &mut Vec<(String, Key)>,
     ) -> Result<bool> {
         let t = self.table(table)?;
         self.policy(table, true)?;
@@ -2008,7 +2019,7 @@ impl Transaction {
         replace_record(&mut self.working, k.clone(), None);
         self.writes.insert(k);
         self.write_tables.insert(table.into());
-        self.referential_actions(&t.name, &r, p)?;
+        self.referential_actions(&t.name, &r, pending)?;
         self.fire_triggers(
             table,
             TriggerEvent::Delete,
@@ -2026,7 +2037,7 @@ impl Transaction {
         &mut self,
         parent: &str,
         deleted: &StoredRow,
-        p: Provenance,
+        pending: &mut Vec<(String, Key)>,
     ) -> Result<()> {
         let mut targets = Vec::new();
         for child in self.working.tables.values() {
@@ -2088,7 +2099,7 @@ impl Transaction {
                     continue;
                 };
                 if action == ReferentialAction::Cascade {
-                    self.delete_row(&child, &current.key, p, true)?;
+                    pending.push((child.clone(), current.key.clone()));
                 } else {
                     let mut next = current.row.clone();
                     for c in &columns {
