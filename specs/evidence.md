@@ -5,8 +5,8 @@ Results below describe executed checks, not release certification.
 ## Full-text search: postings, facets, analyzers, highlighting: 21 November 2026
 
 "Full-text search" now means the capability set below, not the earlier term match.
-The work is on branch `search` (four commits ending at `e061a78`) and is not
-merged. That commit was checked out alone into a clean worktree and passed
+The work was developed on branch `search` (four commits ending at `e061a78`) and
+fast-forwarded into `main` afterwards. That commit was checked out alone into a clean worktree and passed
 `cargo fmt --all -- --check`, strict all-target workspace Clippy,
 `cargo test --workspace --locked` (**393 passed, zero failed, three ignored**
 opt-in gates) and the `db-sql` catalog example. Studio passed `bun run check`
