@@ -148,8 +148,8 @@ execution improvements, algorithmic limits, and staged path to heavier workloads
 
 [Local development evidence](specs/evidence/local-development-2026-11-20/summary.json)
 records the additional mutation histories, full-core recovery cycles, JSON
-vectors, outbox/index lifecycle cases, and release benchmark. A first 30-minute fuzz pass per target ran clean; a sustained campaign and
-dedicated security checks remain open; the full 10 GiB run still needs its
+vectors, outbox/index lifecycle cases, and release benchmark. Thirty-minute fuzz passes found and fixed one SQL binder stack overflow; a
+sustained campaign and dedicated security checks remain open; the full 10 GiB run still needs its
 qualifying host.
 
 [Linux validation](specs/linux-validation.md) records actual ARM64 and emulated x86_64 Linux software

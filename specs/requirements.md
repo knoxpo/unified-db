@@ -65,7 +65,7 @@ release; do not replace pending results with estimates.
 | A07 | No unintended volatile persistence, safe quota/mixed-write failures | Pending |
 | A08 | Correct bounded routines, batches and deduplication | Partial: batch matrix/history/replay-ordering and ingestion cases pass; complete routine/trigger/transport fault coverage remains open |
 | A09 | Cross-interface authorization and no hidden-value leakage | Pending |
-| A10 | Fuzzing, overload, TLS, encryption, redaction and security triage | Partial: 12,288 deterministic smoke cases and a first 1,800-second coverage-guided pass per target (json, wire, sql) completed without artifacts; sustained campaign and security review pending |
+| A10 | Fuzzing, overload, TLS, encryption, redaction and security triage | Partial: 12,288 deterministic smoke cases and 1,800-second coverage-guided passes ran per target (json, wire, sql); a later sql pass found a binder stack overflow on deep infix chains, now fixed with a regression and a clean rerun; sustained campaign and security review pending |
 | A11 | Verified 10 GiB restore, rotation, upgrades and disk-full drills | Partial: small opaque-store backups passed; release exercise pending |
 | A12 | Safe index lifecycle and integrity checker | Partial: deterministic blocking lifecycle, failed build, pre-cancel, reopen integrity and crash-at-publication (absent or complete, never partial) cases pass; builds are blocking, so no online mid-scan interruption exists to test |
 | A13 | Reproducible workloads with three repeats and raw evidence | Partial: macOS release run completed 5 profiles × 3 repeats × 100 operations, all 1,500 successful; native Linux/SSD qualification remains open |

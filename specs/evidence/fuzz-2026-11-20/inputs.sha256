@@ -2,3 +2,5 @@
 93ebd7eac9a3a21a45f49d40b54c9c582004ae02a8098ff96741f62abf8d58b3  fuzz/fuzz_targets/json.rs
 7f46e29032922a87fe6c271663742c9351d96bb2c1b2ac56a01152605bfd0005  fuzz/fuzz_targets/sql.rs
 216f1e8b11aaaeaf6d6759918b1414860c6b45b3a04ab4adc0d788f2fd7f4418  fuzz/fuzz_targets/wire.rs
+5de64d62d6c75179985878dc64f3adae8570d1d6bd18c97d184925ed04ab70a1  fuzz/regressions/sql-deep-operator-chain.sql
+5fbdb31fb1972cbd7e440a07250992cfe60ba61c436542e4718c83d4617654bd  fuzz/fuzz_targets/sql.rs

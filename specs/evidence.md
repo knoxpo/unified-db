@@ -21,6 +21,54 @@ these UI checks did not create connections or delete real objects.
 The temporary preview was separate from the user's running Studio host. Studio
 bundles assets when its web host starts; restart that web host to load the new UI.
 
+## Fuzz finding, expression-depth fix and further SQL: 20 November 2026 (night)
+
+Executed and passed on the macOS development host after the changes below:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy,
+`cargo test --workspace --locked` (**372 passed, zero failed, three ignored**
+opt-in gates) and the `db-sql` catalog example.
+
+A second 1,800-second `sql` campaign, with the harness extended to pass `WITH`
+queries through, **found a defect**: AddressSanitizer reported a stack overflow
+in `Binder::bind` after 4,804,796 runs. A left-deep infix chain of about 1,300
+terms (`1 - 1 - 1 ...`) is built iteratively by the parser, outside its
+recursion limit, and the binder recursed through it. The defect predates this
+day's SQL additions and was reachable by any caller allowed to submit SQL. It
+aborted the process; no data-integrity effect was observed or tested.
+
+The fix refuses expressions nested deeper than 64 in the binder and bounds the
+token stream before parsing to 512 tokens per run between commas, parentheses
+and clause keywords, because cloning and dropping a deep tree recurse as well.
+The crashing input is kept as `fuzz/regressions/sql-deep-operator-chain.sql`
+and replays cleanly. An ordinary test runs chains of 100 to 200,000 terms
+through SELECT, UPDATE, DELETE and subquery shapes on a 2 MiB stack.
+
+A third 1,800-second `sql` campaign against the fixed source, which also
+included subquery expressions, completed 5,735,837 runs with exit status 0, no
+artifact and a 1,068 MB peak RSS. Compact logs for both campaigns are in
+[fuzz evidence](evidence/fuzz-2026-11-20/).
+
+Also added and covered by the run above:
+
+- Statement-wide accounting of materialized CTE, derived-table and set-operand
+  relations against `transaction_bytes`, with shared rather than copied CTE
+  results. An automated review of the first version flagged that several such
+  relations could be held at once without a shared limit.
+- Uncorrelated `IN`, `EXISTS` and scalar subquery expressions in SELECT, UPDATE
+  and DELETE. Tests cover three-valued `NOT IN`, empty results, denial of a
+  denied field or ungranted table inside a subquery, and volatile provenance
+  for populated and empty subqueries, including refused durable writes.
+- `DROP TABLE name [CASCADE]` through the schema-migration path, and table-level
+  `GRANT`/`REVOKE` that keep existing row conditions and field denials.
+
+Not executed: the `sql` target generates SELECT and WITH statements only, so
+DML, DDL and GRANT/REVOKE are not fuzzed; `json` and `wire` were not rerun;
+the procedural-routine parser was not examined for the same recursion; the
+depth bounds were chosen from debug-build behaviour on this host, not measured
+against other stack sizes. Four 30-minute campaigns remain a first pass, and
+one of them failing shows the earlier clean pass proved little. Linux, 10 GiB
+restore, security audit and physical-durability gates were not rerun.
+
 ## SQL surface and index access selection: 20 November 2026 (late)
 
 Executed and passed on the macOS development host after the changes below:
