@@ -1,0 +1,126 @@
+# Implemented operator surface and preview restrictions
+
+This matrix describes the current adapter surface. It does not replace the
+acceptance evidence or certify full PRD conformance. Unsupported syntax returns
+an explicit error. No PostgreSQL, Redis, Elasticsearch, or graph-language wire
+compatibility is claimed.
+
+## SQL and expressions
+
+| Surface | Current behavior | Restriction |
+| --- | --- | --- |
+| Statement submission | Exactly one statement per operation | Transaction control uses the native session protocol |
+| Parameters | Positional `$1` and `?` with typed values | No named SQL parameters |
+| SELECT | Expressions, aliases, qualified columns, wildcards, DISTINCT | Unique output names required; use aliases |
+| Joins | INNER, LEFT, RIGHT table joins and CROSS; ON predicates; correlated INNER/LEFT UNNEST | No FULL, RIGHT UNNEST, NATURAL, USING or general lateral subqueries |
+| Predicates | Comparisons, AND/OR/NOT, NULL tests, BETWEEN, IN lists | No correlated subqueries or general subquery expressions |
+| Arithmetic | Checked integer/decimal arithmetic; finite floats | Overflow and division by zero are errors |
+| Aggregates | COUNT, SUM, AVG, MIN, MAX; scalar GROUP BY keys and HAVING | Selected nonaggregate subtrees must match group keys; no windows/ROLLUP/CUBE |
+| Array expansion | UNNEST of one native/JSON-expanded array, alias, optional WITH ORDINALITY | No multi-array expansion or WITH OFFSET; row/byte/work budgets apply |
+| Ordering | ORDER BY, direction, null order, LIMIT/OFFSET | No dialect-specific order/limit modifiers |
+| INSERT | VALUES and supported query sources (SELECT, CTE, set operation); RETURNING `*` or column names; `ON CONFLICT (primary key) DO NOTHING` or `DO UPDATE SET` with `excluded` | No DEFAULT VALUES; no RETURNING expressions; no conflict target other than the primary key; no `DO UPDATE ... WHERE` |
+| UPDATE/DELETE | Single-table predicates through core mutation paths; RETURNING `*` or column names, read back through authorized reads | No joined DML; primary-key mutation is rejected; RETURNING a denied field or without read authority is denied |
+| DDL | Explicit-primary-key tables and blocking ordered indexes; `DROP INDEX name ON table`, `DROP FUNCTION/PROCEDURE name [CASCADE]`, `DROP TRIGGER name` | No ALTER, DROP TABLE, IF EXISTS, multi-object DROP or online builds |
+| JSON DDL | Named schema registration and bound JSON types | Published validation subset only |
+| Custom types | Named enums and pure VALUE-check domains, including arrays and routine signatures | No arbitrary user-defined binary types |
+| Model DDL | Typed edge and full-text definitions | Native endpoint/index contracts apply |
+| EXPLAIN | Supported SELECT description, including primary-key lookup and bounded join strategy rules | EXPLAIN ANALYZE and runtime cardinalities are not exposed as unrestricted diagnostics |
+| Procedural SQL | Typed routines, CALL, and row-trigger definitions | Narrow CORE_SQL grammar (legacy KERNEL_SQL spelling accepted); no dynamic SQL, arbitrary I/O, definer rights or autonomous transactions |
+
+Non-recursive CTEs, uncorrelated derived tables (`FROM (SELECT ...) AS alias`),
+and `UNION [ALL]`, `INTERSECT`, `EXCEPT` are materialized once under the ordinary
+row, byte and work budgets and compared by column position; NULLs are one value
+in set operations. ORDER BY or LIMIT directly on a set operation is rejected:
+wrap it in a derived table. Authorization, field denial and volatile provenance
+apply inside each operand and are carried by the materialized rows. EXPLAIN
+rejects these sources. `WITH RECURSIVE`, CTE column lists, `INTERSECT ALL`,
+`EXCEPT ALL`, LATERAL, subquery expressions (scalar, `IN`, `EXISTS`), windows,
+broad SQL casts, and PostgreSQL/COPY compatibility are not implemented. Supply UUID, timestamp,
+bytes, arrays and other supported native types through typed parameters where
+the SQL literal/cast surface does not provide them.
+
+Single-table SELECT chooses an exact lookup when its WHERE clause is a
+conjunction of column comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=` against a
+type-exact literal or durable parameter, `IS NULL`, `IS NOT NULL`) and the
+equalities cover every primary-key column or every column of a ready ordered
+index. A unique index is preferred, then the widest key. AND evaluates both
+operands, so a lookup is used only when no conjunct can raise an error on any
+row; any function call, OR, column-to-column comparison, mixed numeric scale or
+volatile parameter keeps the scan. The complete predicate is still evaluated on
+returned rows. Range predicates alone, JSON-path indexes and joined queries do
+not select an index. SQL equality joins between
+columns on opposite sides use a bounded hash lookup for compatible scalars,
+including exact integer/decimal equality and signed floating zero. NULL never
+matches NULL. Duplicate matches retain multiplicity. Expressions, JSON/arrays,
+incompatible comparison families and oversized hash estimates retain the
+nested-loop path. No general predicate pushdown or join reordering is claimed.
+
+## Core types and native methods
+
+| Surface | Current representation/behavior |
+| --- | --- |
+| Integers | Signed 64-bit values, checked operations |
+| Decimals | Exact signed coefficient and explicit scale, at most 38 digits |
+| Floats | Finite 64-bit values; indexed keys normalize negative zero |
+| Text | Deterministic binary UTF-8 collation |
+| Other scalars | Boolean, bytes, UUID, UTC timestamp |
+| Object-storage files | `OBJECT_STORAGE` SQL fields; inline bytes or immutable S3 references; commit-time uploads and authorized five-minute download URLs | 2 MiB per file; no file keys/indexes/ordering or nested file types; no cross-system atomic commit; [setup and retention](object-storage.md) |
+| Composite values | Arrays, enum values, domain base types, untyped/schema-bound JSON |
+| KV | Get/versioned get, put, insert, delete, range, CAS and labeled variants |
+| JSON patch | Path-specific set/remove, final schema and policy validation, native protocol adapter |
+| Transactions | Begin, commit, rollback, savepoint and rollback-to-savepoint |
+| Authorization | Trusted session tenant, default-deny grants, row and field/path checks, revocation |
+| Constraint probes | Filtered write grants require explicitly acknowledged `constraint_probe` permission |
+| Copy | Separate volatile-export permission, insert-only durable chunks, explicit partial progress |
+
+SQL NULL, JSON null and a missing JSON path are distinct. Scalar extraction
+maps missing/JSON-null to SQL NULL according to the documented operation;
+present incompatible typed extraction is an error. Validation does not coerce
+numeric strings. Object containment is recursive subset matching. Array
+containment is unordered and does not coerce a scalar into an array.
+
+JSON paths support `$`, dotted object names, and numeric array indexes.
+Wildcard and arbitrary path-language syntax are unsupported. JSON Schema
+supports the published type/required/properties/additionalProperties/enum,
+numeric bounds, array bounds/items, and bounded local-reference subset.
+Unsupported validation keywords and remote references are rejected. Format is
+annotation, not full format assertion. Full Draft 2020-12 conformance is not
+claimed.
+
+## Graph, search and routines
+
+- Graph records carry typed endpoints; traversal uses collection-qualified
+  identity, shared snapshot/policy checks, cycle suppression and work bounds.
+  A bounded temporary adjacency map over the authorized edge scan avoids
+  rescanning all edges at every frontier vertex. One-hop traversal stores only
+  the starting vertex's candidates. The initial authorized scan remains.
+  Weighted shortest path and general graph algorithms are deferred.
+- Search supports terms, phrases, boolean combinations, field-scoped terms/phrases,
+  bounded prefixes and exact snapshot BM25 over authorized records. The initial
+  analyzer is `unicode_v1`. Advanced stemming, synonyms, fuzzy search,
+  highlighting and facets are deferred.
+  BM25 field lengths and document frequencies are computed once per query over
+  its authorized snapshot corpus. Search still scans that corpus and sorts all
+  exact hits before truncation; posting-based candidate pruning is deferred.
+- Routines support typed parameters/results, local values, conditions, bounded
+  table iteration, calls, returns, safe errors and database mutations in their
+  supported subset. SQL functions are read-only. Row triggers run in explicit
+  deterministic order under invoker rights.
+- No routine opcode can open arbitrary files, call a network service, or commit
+  independently. The durable outbox is a normal pollable table; delivery is at
+  least once and external consumers must deduplicate.
+
+See `requirements.md` for incomplete gates and `evidence.md` for executed tests.
+
+Metadata identifiers use ASCII letters, digits and underscores, at most 128
+bytes. The traversal metadata field `__edge_id` is reserved. Ordered/JSON/text
+index names are unique within a table. Range and search methods require access
+to the key fields they expose. Hidden array paths use null placeholders in
+projections; path removal cannot shift a hidden value into an allowed position.
+Full replacements targeting restricted fields fail even if their guessed value
+equals the stored value. Use path-specific patches for permitted JSON siblings.
+
+`JSON_EXPAND(value,path)` returns an array for UNNEST; missing/JSON-null paths
+produce an empty array. Present non-arrays fail. Source membership and absence
+labels survive expansion. IN lowering is balanced and capped at 1,024 items.
+AVG uses six additional decimal places and truncates toward zero.

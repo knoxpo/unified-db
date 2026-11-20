@@ -1,0 +1,370 @@
+//! Versioned, length-bounded external protocol. Effective identities are never client fields.
+use crate::*;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+pub const VERSION: u16 = 2;
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// Transport envelopes have their own bound; typed JSON values still use 1 MiB.
+pub fn parse_protocol_json(text: &str) -> Result<serde_json::Value> {
+    crate::json::parse_json_bounded(text, MAX_FRAME)
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub version: u16,
+    pub request_id: String,
+    pub transaction: Option<u64>,
+    pub operation: Operation,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Operation {
+    PreviewStorageCleanup {
+        connection: String,
+    },
+    ApplyStorageCleanup {
+        preview: StorageCleanupPreview,
+        backups_released: bool,
+    },
+    StorageConnections,
+    SaveStorageConnection(StorageConnection),
+    ValidateStorageConnection(StorageConnection),
+    RemoveStorageConnection {
+        name: String,
+    },
+    BindStorageConnection {
+        table: String,
+        field: String,
+        connection: Option<String>,
+    },
+    FileAccess {
+        table: String,
+        key: Key,
+        field: String,
+    },
+    Begin,
+    Catalog,
+    Capabilities,
+    DatabaseList,
+    PreviewDatabaseChange {
+        name: String,
+        action: HierarchyAction,
+    },
+    ApplyDatabaseChange {
+        name: String,
+        action: HierarchyAction,
+        expected_token: String,
+    },
+    PreviewNamespaceChange {
+        name: String,
+        action: HierarchyAction,
+    },
+    ApplyNamespaceChange {
+        name: String,
+        action: HierarchyAction,
+        expected_token: String,
+    },
+    DatabaseOutcome {
+        id: String,
+    },
+    DatabaseCreate {
+        name: String,
+    },
+    DatabaseSelect {
+        name: String,
+    },
+    NamespaceList,
+    NamespaceCreate {
+        name: String,
+    },
+    NamespaceSelect {
+        name: String,
+    },
+    Expire {
+        table: String,
+        key: Key,
+        ttl_ms: Option<u64>,
+    },
+    Ttl {
+        table: String,
+        key: Key,
+    },
+    AdminCatalog,
+    CompileExpression {
+        source: String,
+        columns: Vec<String>,
+    },
+    RoleChange(RoleChange),
+    EffectiveAccess {
+        principal: String,
+        tenant: String,
+        resource: String,
+    },
+    CheckPolicy {
+        check: PolicyCheck,
+    },
+    PreviewMigration(SchemaMigration),
+    ApplyMigration(SchemaMigration),
+    Telemetry,
+    GraphCatalog,
+    GraphExplore {
+        table: String,
+        start: Key,
+        hops: usize,
+        inbound: bool,
+    },
+    Patch {
+        table: String,
+        key: Key,
+        changes: Row,
+    },
+    CreateJsonIndex {
+        table: String,
+        index: JsonPathIndex,
+    },
+    DropIndex {
+        table: String,
+        name: String,
+    },
+    RebuildIndexes {
+        table: String,
+    },
+    RegisterJsonSchema {
+        name: String,
+        version: u64,
+        schema: serde_json::Value,
+    },
+    MigrateJsonSchema {
+        table: String,
+        field: String,
+        name: String,
+        version: u64,
+    },
+    DropRoutine {
+        name: String,
+        cascade: bool,
+    },
+    DropTrigger {
+        name: String,
+    },
+    Sql {
+        query: String,
+        params: Vec<Value>,
+    },
+    Get {
+        table: String,
+        key: Key,
+    },
+    Scan {
+        table: String,
+    },
+    Insert {
+        table: String,
+        row: Row,
+    },
+    Put {
+        table: String,
+        row: Row,
+    },
+    Delete {
+        table: String,
+        key: Key,
+    },
+    AtomicBatch {
+        operations: Vec<Operation>,
+    },
+    PatchJson {
+        table: String,
+        key: Key,
+        field: String,
+        path: String,
+        replacement: Option<Value>,
+    },
+    Range {
+        table: String,
+        start: Option<Key>,
+        end: Option<Key>,
+        limit: usize,
+    },
+    Cas {
+        table: String,
+        key: Key,
+        expected: Option<VersionToken>,
+        row: Row,
+    },
+    Search {
+        table: String,
+        index: String,
+        query: String,
+        limit: usize,
+    },
+    Traverse {
+        table: String,
+        start: Key,
+        hops: usize,
+        inbound: bool,
+    },
+    CreateTable(Table),
+    CreateIndex {
+        table: String,
+        index: OrderedIndex,
+    },
+    CreateSearchIndex {
+        table: String,
+        index: SearchIndex,
+    },
+    ReplaceSearchIndex {
+        table: String,
+        index: SearchIndex,
+    },
+    Grant {
+        principal: String,
+        tenant: String,
+        table: String,
+        policy: AccessPolicy,
+    },
+    RegisterRoutine(Routine),
+    RegisterTrigger(Trigger),
+    Call {
+        routine: String,
+        args: Vec<Value>,
+    },
+    Savepoint,
+    RollbackTo {
+        savepoint: u64,
+    },
+    Commit,
+    Rollback,
+    Outcome {
+        id: String,
+    },
+    Status,
+    Metrics,
+    Checkpoint,
+    Backup {
+        destination: String,
+    },
+    RotateKey {
+        key_file: String,
+    },
+    CopyBegin {
+        source: String,
+        destination: String,
+        chunk_rows: usize,
+    },
+    CopyNext {
+        job: u64,
+    },
+    CopyCancel {
+        job: u64,
+    },
+    Cancel,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub version: u16,
+    pub request_id: String,
+    pub result: std::result::Result<Output, Error>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Output {
+    StorageCleanupPreview(StorageCleanupPreview),
+    StorageConnections(Vec<StorageConnection>),
+    FileAccess(FileAccess),
+    Ok,
+    Catalog(Vec<TableInfo>),
+    Capabilities(Capabilities),
+    Databases(Vec<DatabaseInfo>),
+    Namespaces(Vec<String>),
+    AdminCatalog(AdminCatalog),
+    Definition(serde_json::Value),
+    EffectiveAccess(EffectiveAccess),
+    PolicyDecision(PolicyDecision),
+    MigrationPreview(MigrationPreview),
+    HierarchyPreview(HierarchyPreview),
+    Telemetry(ResourceSample),
+    GraphView(GraphView),
+    GraphCatalog(Vec<GraphDefinition>),
+    Transaction(u64),
+    Savepoint(u64),
+    Value(Value),
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+        affected: u64,
+    },
+    Record {
+        row: Option<Row>,
+        version: Option<VersionToken>,
+    },
+    Records(Vec<Row>),
+    Search(Vec<WireSearchHit>),
+    Receipt(CommitReceipt),
+    Outcome(Option<CommitReceipt>),
+    Status(DatabaseStatus),
+    CopyStarted(u64),
+    CopyProgress(CopyProgress),
+}
+/// Public discovery contains only readable columns, never constraints or policy expressions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableInfo {
+    #[serde(default = "crate::public_namespace")]
+    pub namespace: String,
+    pub name: String,
+    pub columns: Vec<ColumnInfo>,
+    pub primary_key: Vec<String>,
+    pub storage: StoragePolicy,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireSearchHit {
+    pub key: Key,
+    pub row: Row,
+    pub score: f64,
+}
+pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> std::io::Result<T> {
+    let mut length = [0; 4];
+    reader.read_exact(&mut length)?;
+    let len = u32::from_be_bytes(length) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame length",
+        ));
+    }
+    let mut data = vec![0; len];
+    reader.read_exact(&mut data)?;
+    crate::json::check_unique_json(&data).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid protocol JSON")
+    })?;
+    serde_json::from_slice(&data)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid protocol frame"))
+}
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> std::io::Result<()> {
+    struct Bounded(Vec<u8>);
+    impl Write for Bounded {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.0.len().saturating_add(b.len()) > MAX_FRAME {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "frame limit",
+                ));
+            }
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Bounded(Vec::new());
+    serde_json::to_writer(&mut bytes, value).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "frame encoding or limit")
+    })?;
+    writer.write_all(&(bytes.0.len() as u32).to_be_bytes())?;
+    writer.write_all(&bytes.0)?;
+    writer.flush()
+}

@@ -1,0 +1,49 @@
+{
+  "status": "development_validation_passed",
+  "experimental": true,
+  "implementation": [
+    "Kernel primary-key relation lookup with absence labels and ordinary authorization/conflict tracking",
+    "Safe single-column primary-key equality access selection for SELECT",
+    "Bounded compatible scalar equality hash joins with nested-loop fallback",
+    "RIGHT table joins with duplicate preservation and NULL padding",
+    "Once-per-query authorized-corpus BM25 statistics with shared immutable postings",
+    "Bounded temporary graph adjacency after canonical authorized edge scan"
+  ],
+  "benchmark": {
+    "fixture": { "products": 256, "suppliers": 8, "edges": 256, "seed": 20261120, "warmups": 10, "iterations_per_repeat": 100, "repeats": 3 },
+    "before_successes": 1500,
+    "after_successes": 1500,
+    "errors": 0,
+    "latency_statistic": "middle of three per-repeat p50 values, milliseconds",
+    "profiles": {
+      "sql": { "before_ms": 1.670167, "after_ms": 0.747417 },
+      "search": { "before_ms": 1.136042, "after_ms": 0.491208 },
+      "graph": { "before_ms": 0.281917, "after_ms": 0.245208 },
+      "kv": { "before_ms": 0.066417, "after_ms": 0.058417 },
+      "mixed": { "before_ms": 7.813083, "after_ms": 6.914375 }
+    },
+    "limitations": [
+      "Warm sequential embedded release workloads on shared macOS ARM64 development host; device unverified",
+      "Concurrent system-catalog/read-only-host changes between builds; baseline source tree was not archived",
+      "No isolated per-change causal attribution or statistical significance claim",
+      "No PostgreSQL baseline, TLS/connections, large multi-hop graph, CPU/RSS, or point SELECT latency measurement",
+      "Unoptimized KV profile also shifted about 14%; small graph/mixed changes are not a reliable standalone speedup"
+    ]
+  },
+  "validation": {
+    "new_sql_tests": "passed: four join-key/differential/bounds/scaling tests and three SQL integration tests",
+    "new_kernel_tests": "passed: primary lookup authorization/snapshots/own writes/absent conflicts/reopen; independent authorized BM25; graph scan-oracle BFS and expansion bounds",
+    "workspace_runtime_tests_with_localhost": "final run: 323 passed, zero failed, one ignored; see tests-workspace-final.log",
+    "workspace_test_command": "passed: cargo test --workspace with localhost access, including all doctest targets",
+    "earlier_workspace_run": "319 runtime tests passed; concurrent missing db-admin/src/studio/hosted.rs then stopped db-admin doctest compilation; preserved in tests-with-localhost.log",
+    "workspace_format_and_clippy_initial": "passed before later concurrent Studio/admin edits",
+    "formatting_core_final": "passed: db-kernel, db-sql, db-sim",
+    "clippy_core_final": "passed: workspace excluding db-admin, all targets, warnings denied",
+    "doctests_core_final": "passed: db-kernel, db-sql, db-sim, db-client, db-server",
+    "full_workspace_final_gate": "passed: cargo fmt --all -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace",
+    "integration_followup": "preserved concurrent hosted Studio work; applied workspace formatting and one behavior-preserving collapsed revision guard to clear strict Clippy; no warning suppressions or weakened tests",
+    "source_identity": "source-final-test-start.sha256 and source-final-test-end.sha256 match for Cargo manifests/lock and every Rust source file; earlier workspace changes remain separately recorded",
+    "ignored_gate": "full-size Linux x86_64 10 GiB restore remains unexecuted",
+    "initial_sandbox_failure": "seven local lifecycle integration tests could not bind localhost; preserved in tests.log and rerun with localhost access"
+  }
+}

@@ -1,0 +1,100 @@
+.hm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: var(--overlay);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+.hm-dialog {
+  width: min(720px, 100%);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 20px 70px var(--shadow);
+  color: var(--ink);
+  font-size: 12px;
+}
+.hm-dialog header,
+.hm-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.hm-dialog h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.hm-dialog form,
+.hm-preview {
+  padding: 16px;
+}
+.hm-dialog fieldset {
+  border: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 12px;
+}
+.hm-dialog label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.hm-dialog .hm-field {
+  display: grid;
+  width: 100%;
+  gap: 7px;
+}
+.hm-dialog input:not([type="radio"]):not([type="checkbox"]) {
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  min-width: 0;
+}
+.hm-dialog p {
+  line-height: 1.6;
+  color: var(--muted);
+}
+.hm-dialog .error {
+  margin: 12px 16px;
+  color: var(--error);
+}
+.hm-dialog ul {
+  max-height: 30vh;
+  overflow: auto;
+  list-style: none;
+  padding: 0;
+  border: 1px solid var(--line);
+}
+.hm-dialog li {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.hm-dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.hm-dialog footer {
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+  justify-content: flex-end;
+  gap: 8px;
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
+}
+.select-options {
+  overflow: auto;
+  max-height: inherit;
+}
+.select-empty {
+  padding: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}

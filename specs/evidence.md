@@ -1,0 +1,456 @@
+# Verification evidence
+
+Results below describe executed checks, not release certification.
+
+## Storage settings UI repair: 20 November 2026
+
+Storage now has a separate administrator workspace with Connections, File fields,
+and Cleanup tabs. The connection editor uses Studio inputs and selects, bounded
+form widths, immutable location fields, explicit removal confirmation, and
+specific success/error feedback. Namespace/database changes reset the editor.
+
+Executed checks passed: Rust formatting, workspace Clippy with warnings denied,
+workspace tests, Studio typecheck/build, and all 128 Studio tests. An isolated
+Playwright browser verified the real Studio layout at 1440×1000 and 390×844.
+Mocked provider responses exercised creation, duplicate-name rejection, a single
+error banner, binding/unbinding, backup-confirmed cleanup, removal/cancellation,
+and keyboard tab navigation. The narrow layout had equal client/scroll widths;
+no horizontal overflow was observed. Provider mutations were intercepted, so
+these UI checks did not create connections or delete real objects.
+
+The temporary preview was separate from the user's running Studio host. Studio
+bundles assets when its web host starts; restart that web host to load the new UI.
+
+## SQL surface and index access selection: 20 November 2026 (late)
+
+Executed and passed on the macOS development host after the changes below:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy,
+`cargo test --workspace --locked` (**366 passed, zero failed, three ignored**
+opt-in gates) and the `db-sql` catalog example. Studio `bun run check` and
+`bun test` (128 passed) were rerun after its separate token/dark-theme change;
+neither theme was inspected in a browser.
+
+- Non-recursive CTEs, uncorrelated derived tables and `UNION [ALL]`,
+  `INTERSECT`, `EXCEPT` are materialized once under the existing budgets. Tests
+  compare hand-computed results, including NULL handling and chained operands,
+  and show that a denied field, an ungranted table and volatile provenance are
+  not weakened by wrapping a query in any of these constructs.
+- `INSERT ... ON CONFLICT (primary key) DO NOTHING | DO UPDATE SET` decides the
+  conflict through an authorized, tracked read and updates through the ordinary
+  patch path.
+- Single-table SELECT selects an exact ordered-index or composite primary-key
+  lookup for error-free conjunctions. A differential test runs 19 predicates
+  against an indexed table and an identical unindexed reference, asserts the
+  EXPLAIN operator for each, and covers NULL keys, missing keys, contradictory
+  equalities, fallible conjuncts that must keep the scan and its error, row
+  policies, field denial and own uncommitted writes.
+
+Not executed: these statements were not fuzzed (the `sql` campaign binary
+predates them), no latency was measured for index selection, and Linux,
+10 GiB restore, security audit and physical-durability gates were not rerun.
+
+## Gate follow-up and first fuzz campaigns: 20 November 2026 (evening)
+
+Executed and passed on the macOS development host, Rust 1.93 toolchain:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `cargo test --workspace --locked`: **362 passed, zero failed, three ignored**
+  (Linux 10 GiB restore, hosted HTTP and container-image gates stay opt-in)
+- `cargo run -p db-sql --example catalog --locked`
+
+New invariant tests in that run:
+
+- `db-server/tests/lost_response.rs`: 25 autocommit batches reach the server
+  over mutual TLS while the client never reads the reply. Each outcome is
+  reconciled by receipt lookup, a replay under the same request ID returns the
+  identical receipt and leaves one row, and all receipts survive a restart.
+- `db-sim` `automatic_checkpoint_fault_keeps_every_acknowledged_commit`: a
+  manifest fault before or after installation at the 64-commit automatic
+  checkpoint stops the writer; every acknowledged commit and receipt recovers.
+- `db-sim` `crash_while_publishing_index_build_recovers_absent_or_complete_never_partial`:
+  four append/sync faults while committing ordered, JSON and search index
+  builds recover to no index or complete index answers. Builds are blocking and
+  run inside one transaction, so there is no online mid-scan state to interrupt.
+- `db-sql`: `DROP INDEX name ON table`, `DROP FUNCTION|PROCEDURE`, `DROP TRIGGER`
+  and column-only `RETURNING`, including denial of a denied field and of
+  write-only principals.
+
+Coverage-guided fuzzing ran for the first time, with cargo-fuzz 0.13.2,
+`rustc 1.102.0-nightly (65ce8611f 2026-11-18)` (toolchain `nightly-2026-11-19`),
+AddressSanitizer, and the flags in `fuzz/README.md` (`-max_total_time=1800
+-max_len=16384 -timeout=5 -rss_limit_mb=2048 -seed=20261120`):
+
+| Target | Runs | Seconds | Exit | Artifacts | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| `json` | 7,704,066 | 1,801 | 0 | none | 946 MB |
+| `wire` | 20,805,176 | 1,801 | 0 | none | 195 MB |
+| `sql` | 4,927,081 | 1,801 | 0 | none | 677 MB |
+
+The first `sql` attempt aborted on its first input. That was a harness defect,
+not a product finding: the fixture committed a durable table on a storeless
+`Database::memory()` and received `StorageUnavailable`, so the prepared target
+could never have run. The fixture now opens a disk-backed temporary database;
+the table above is the rerun. The `sql` binary was built before the DROP and
+RETURNING changes landed and only generates SELECT statements, so those
+statements are not fuzzed. Final statistics, the harness failure, and input
+hashes are in [fuzz evidence](evidence/fuzz-2026-11-20/).
+
+Three 30-minute single-host campaigns are a first pass, not a sustained
+campaign, and prove no semantic completeness. Dedicated security checks remain
+paused: the checked-out `Cargo.lock` is unaudited (see `security-audit.md`).
+Linux validation, the 10 GiB restore and physical durability were not rerun.
+Studio checks were not rerun in this pass.
+
+## Transactional object-storage fields: 20 November 2026
+
+Executed and passed on this checkout:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace` (localhost socket permission enabled)
+- Studio `bun run check`, `bun test` (128 passed), and `bun run build`
+
+Fifteen core file invariants cover deferred publication, inline preservation,
+rollback/savepoints, partial upload failure, receipt replay, reopen, trigger
+writes, post-upload authorization/configuration changes, unknown outcomes,
+volatile export, field denial, forged/retargeted handles, and snapshot-safe
+cleanup. Two controlled HTTP endpoint tests verify the official S3 SDK's signed
+conditional PUTs, listing/deletion, expiring URLs, and lost-response behavior.
+SQL tests exercise the shared file model and reject file ordering even for empty
+tenants. Bridge tests exercise maximum 2 MiB file input/output without relaxing
+the separate 1 MiB JSON-document limit or duplicating file bytes in display cells.
+
+The normal workspace run still skips its explicit Docker-image, hosted HTTP,
+and Linux 10 GiB qualification gates. No live AWS, MinIO, or other provider was
+certified. Studio's whole-tree `bun run format:check` reports formatting warnings
+in untouched `AccessPanel.tsx` and `ModelPanels.tsx`; functional checks passed.
+Cross-system atomicity, automatic orphan deletion, bucket backup, streaming,
+native Azure/Firebase adapters, and a public plugin SDK are not claimed. See
+[object-storage operations and retention](object-storage.md).
+
+Historical entries and artifacts retain the `db-kernel` crate name and original
+test names used when those checks ran. The current crate is `db-core`; see the
+[database core architecture](architecture.md) for the naming change.
+
+## Protocol AtomicBatch continuation: 20 November 2026
+
+Real Rust SDK/server tests now cover mixed native/SQL/routine/JSON/CAS/delete
+batches, atomic old/current snapshot visibility, receipt replay and mismatch,
+server restart, late-failure rollback, explicit transaction/savepoint recovery,
+operation-count bounds, and unsupported nested/control operations. The original
+mTLS test bodies were preserved byte-for-byte when their fixture was extracted.
+The existing transport is used normally; no dedicated authentication checks or
+fuzzing campaign were added.
+
+Three protocol history tests check 100 seeded schedules each over two real
+clients with overlapping explicit server transactions. Native, SQL, and
+JSON-plus-routine paths each produce 100 commits and 100 conflicts. Recorded
+reads, own writes, outcomes, companion effects, and final state pass the strict
+independent serial oracle. This adds 300 histories, bringing the total to 1,700
+across 17 paths. A separate test passes 100 barrier-synchronized duplicate
+autocommit request pairs; it is not counted as an oracle history or proof of
+internal autocommit snapshot overlap.
+
+The SDK previously classified a successful no-write batch response as a protocol
+error. `Client::atomic_batch` now returns `Result<Option<CommitReceipt>>`: `Some`
+for committed mutations and `None` for no writes/no receipt. False CAS is a
+successful conditional no-op and does not abort other batch operations. Ingestion
+still requires a receipt for each nonempty insert chunk. This is a preview SDK
+source-API change; wire framing/version is unchanged. No-write requests have no
+replay receipt and may be evaluated again later.
+
+A deterministic dispatcher test reproduced a second issue: a peer could commit
+after the initial receipt lookup, then duplicate execution could return a
+constraint error or a no-write result instead of the committed receipt. Rechecking
+the receipt after non-receipt execution results fixes that ordering and preserves
+digest mismatch errors. The pre-fix ordering tests recorded two failures; all
+three final tests pass, including real duplicate insert/delete operations.
+
+Five ingestion cases check completed-chunk progress, failed-chunk atomicity,
+reconnect/replay/resume, cancellation between chunks, offset overflow, exact
+8 MiB row admission, oversized rejection, and buffer-driven splitting. Lost
+post-commit response injection and wider batch/routine variants remain open.
+
+Preserved inputs, pre/post-fix logs, final command results, and pinned source
+hashes are in [protocol evidence](evidence/protocol-atomic-batch-2026-11-20/summary.json).
+The final fixed-source run passed **204 tests**, zero failures, and one ignored
+full-size restore fixture. Rust 1.93.1 formatting, strict all-target workspace
+Clippy, and the release workspace build passed. Source hashes were unchanged
+through the completed run.
+Validation uses a fixed source copy because other CLI work is concurrent in this
+checkout. Its Studio bridge parsing correction and two equivalent Clippy fixes
+are included. Fuzzing and security-focused checks remain paused at user request.
+Native Linux/SSD and full 10 GiB qualification are still unexecuted release gates.
+
+## Local development continuation: 20 November 2026
+
+Exact decimal comparisons now reuse the kernel's digit/exponent comparator
+instead of multiplying coefficients to a common scale. Native coefficient
+extremes, mixed scales, zero, signs, equivalent representations, and ordinary
+checked-integer reference cases pass. The previous SQL numeric-sort reproduction
+now returns correctly ordered rows. Incompatible sort types still return a
+statement error without changing records.
+
+Seven new simulator tests add 700 checked histories: 100 each for JSON patch,
+routine calls, AFTER-row triggers, grouped statements, and graph edge insert,
+update, and delete. Each path forces overlapping snapshots, records actual
+reads/own writes/scans/outcomes, and checks the final state with the independent
+strict serial oracle. Together with the earlier native/SQL histories, the
+total is 1,400. Statement groups are not protocol AtomicBatch coverage; broader
+routine, trigger, endpoint-race, and graph traversal variants remain open.
+
+Four JSON Schema tests cover 53 value vectors (30 accepted, 23 rejected), eight
+invalid definitions, four explicitly unsupported definitions, version pinning,
+and native/SQL mutation rollback. Four outbox tests cover atomic publication,
+old/current snapshots, rollback, ordinary key-ordered pagination, normalized-write
+receipt replay/mismatch, expiry, and reopen. Replaying normalized writes is not
+proof that an INSERT command can be blindly resent; clients reconcile outcomes
+first. Application IDs are not commit-order cursors. See the polling runbook
+in [operations](operations.md).
+
+Three index lifecycle tests compare ordered/JSON/text answers with canonical
+scans and independent BM25 at retained snapshots, through create/drop/recreate,
+blocking rebuild, failed UNIQUE/JSON builds, cancellation before rebuild,
+checkpoint, and reopen. Mid-build cancellation and asynchronous phases are not
+exercised by these blocking APIs.
+
+The full-kernel recovery fixture adds seven deterministic boundary cases and
+1,000 seeded fault-selection/reopen cycles with per-seed payloads. These contain
+139 no-fault controls, 588 append-failure cases, and 273 explicit post-commit
+checkpoint-failure cases. Canonical rows, ordered/JSON/text indexes, adjacency,
+receipts, and a subsequent durable append are checked after recovery. These
+supplement the earlier opaque-store matrix. They do not inject a crash during
+the automatic checkpoint threshold or establish physical power-loss behavior.
+
+Final command logs, source hashes, and measured results are retained in
+[local development evidence](evidence/local-development-2026-11-20/summary.json).
+The complete workspace run passed 171 tests, zero failures, and one ignored
+full-size fixture. A staged-source admin follow-up passed 19 tests, including
+three tooling tests added during concurrent CLI work; 174 current tests are
+covered across those runs. The staged snapshot passed Rust 1.93.1 formatting and
+strict all-target workspace Clippy. Its core source hashes exactly match the
+full workspace run. Release build and all 1,500 benchmark operations passed.
+The refreshed host bundle is described in [Linux validation](linux-validation.md).
+Fuzzing and security-focused checks remain paused at the user's request. The
+current CLI dependency graph differs from the earlier audit's recorded lock;
+that historical result is not a new audit of this checkout. G1 remains open.
+
+## JSON and SQL correctness follow-up: 20 November 2026
+
+Local JSON Schema references now validate their actual target definitions.
+Scalar targets and unsupported keywords in referenced schemas are rejected.
+Shared 100,000-step definition/instance budgets bound repeated reference
+expansion. Native schema admission enforces the same 1 MiB byte bound as its
+recovery decoder, so oversized schemas cannot commit and become unreadable.
+
+JSON object decoding preserves literal `$serde_json::private::Number` keys
+without changing objects into numbers. The fix covers SQL literals, typed
+values, wire parameters/table schemas, registered schema versions, WAL replay,
+and isolated backup recovery. The existing serde_json `raw_value` feature was
+enabled; runtime dependency versions and Cargo.lock did not change.
+
+SQL ORDER BY now uses a stable fallible index merge. Comparison errors return
+through statement rollback instead of an infallible sorting callback panicking.
+The existing exact-decimal comparison overflow still returns Validation; this
+change does not extend numeric comparison range. Sort scratch memory and work
+are charged to the existing query budgets.
+
+Exact JSON reproductions are retained in
+[evidence/json-validation-2026-11-20](evidence/json-validation-2026-11-20/).
+The SQL reproduction, final command logs, source hashes, and result summary
+are retained in [correctness evidence](evidence/correctness-2026-11-20/summary.json).
+On macOS ARM64 with Rust/Cargo 1.93.1, final formatting, strict all-target
+workspace Clippy, and the release workspace build passed. The final complete
+workspace suite passed **135 tests**, zero failed, one ignored (the opt-in
+Linux 10 GiB fixture). This includes the 1,000-cycle storage matrix, 700 seeded
+histories, ordinary TLS integration tests, and the small restore companion.
+
+Ordinary regression cases cover reference targets/expansion, schema byte limits,
+reserved-key SQL/wire/typed round trips, WAL plus copied-backup recovery, and
+numeric sort failure without record changes.
+
+Three opt-in coverage-guided targets were prepared and built with an isolated
+nightly compiler. No sustained campaign executed. The user subsequently
+requested that fuzzing and security-focused checks be skipped so ordinary
+development could proceed. Those gates remain open; this run makes no new
+dependency-audit or independent-review claim. The earlier Linux results and
+handoff archive identify older source hashes and must not be carried forward
+to this updated runtime without fresh Linux checks.
+
+## Linux follow-up: 20 November 2026
+
+The unchanged source manifest passed `scripts/linux-validate.sh` on ARM64 Linux
+and emulated x86_64 Linux using Rust 1.93.1: formatting, strict all-target Clippy,
+126 tests, release workspace build, the executable catalog workflow, and source
+hash comparison. Each suite ignored only the opt-in full-size restore fixture.
+The tests include 700 seeded histories and 1,000 crash/reopen cycles.
+
+Each architecture also passed the strengthened release restore companion with
+256 MiB of independently hashed row-specific payloads. All 256 records and bytes
+matched, four volatile canaries were excluded, and the unopened archive stayed
+unchanged while an isolated copy was recovered. Both produced the same logical
+digest. These executions cover checkpoint allocation, directory persistence,
+and bounded verification-lease regressions added during this work.
+
+The full 10 GiB reference preflight rejected the local environment before
+loading payloads. A nominal 64 GiB Linux x86_64 host remains necessary; available
+Docker capacity was 3 GiB per container in an 8 GiB ARM64 VM. Emulation and host
+filesystem binds do not establish native SSD behavior. See
+[Linux validation](linux-validation.md) for archived logs, exact contexts,
+resource measurements, blockers, and the qualifying-host command. G1 remains
+open; neither small restores nor successful software checks pass the full-size
+or native-storage qualification gates.
+
+## Historical: earlier workspace verification
+
+Superseded by the dated sections above; test counts and the dependency lock
+here describe the tree at that time, not the current checkout.
+
+The full locked workspace suite passed with 111 tests, zero failures, and one
+intentionally ignored Linux 10 GiB fixture. This includes the 1,000-cycle opaque
+storage crash matrix and real mutual-TLS tests. After final statement-end
+authorization and native schema validation fixes, the workspace suite excluding
+that unchanged storage matrix passed with 112 tests and zero failures. Together
+these runs cover 113 current tests; the large Linux fixture remains unexecuted.
+
+Final `cargo fmt --all -- --check`, strict workspace/all-target Clippy, and
+`cargo build --workspace --release --locked --offline` passed on the macOS
+development host. The executable catalog example passed publication, unified
+SQL/JSON/search/graph querying, a populated volatile session, and isolated
+backup restoration. These local release binaries are development artifacts,
+not signed Linux release packages.
+
+The final benchmark rerun used 16 products, seed 19, ten measured operations per
+profile/repeat, two warmup operations, and three repeats of all five profiles.
+All 150 attempts succeeded. Raw CSV, summary, checksums, and source-file hashes
+are in `evidence/benchmark-development/`. The exact final dependency lock has
+zero known vulnerabilities and zero RustSec warnings; six generated SBOMs and
+their limitations are described in `security-audit.md`.
+
+Outstanding release gates remain Linux x86_64/SSD durability validation, the
+10 GiB restore, coverage-guided fuzzing, independent runtime/security review,
+license metadata review, signed packaging, and approval of the supported
+operational envelope. No G0/G1 certification or production SLO is asserted.
+
+## Development run 19 November 2026
+
+Environment: macOS development host, Rust/Cargo 1.93.1. Linux durability and
+physical device power-cut behavior were not tested in this run.
+
+The full workspace was still being integrated when the verification worker ran
+these tests. A temporary Cargo harness compiled the repository's actual
+`db-sim/src/lib.rs` and `db-kernel/src/storage.rs`; no substitute storage
+implementation was used.
+
+| Check | Result | Boundary |
+| --- | --- | --- |
+| Exact serial-order checker unit tests | Passed | Own writes, aborted effects, write skew, absent-key cycles, empty-scan phantoms, CAS winners, strict real-time order, bounded search |
+| Deterministic scheduler | Passed | Seeds 0–99 preserve actor order and reproduce schedules |
+| Seeded opaque storage crash matrix | Passed | Seeds 1–1,000; before-append, torn-frame, before-sync, after-sync, and successful append |
+| Interrupted checkpoints | Passed | 100 seeded before/after-manifest scenarios preserve logical batches |
+| Backup restoration | Passed | 10 small fixtures restore exact normalized batches |
+| Multi-chunk normalized payload | Passed | 2 MiB + 137 byte record round trip |
+| Strict Clippy on isolated harness | Passed | Actual storage and simulator source, all targets, warnings denied |
+
+The initial nine-test harness run completed in 77.18 seconds. This is test
+runtime, not database latency or a performance benchmark.
+
+For the crash matrix, every acknowledged batch must survive. A pre-append
+failure must not appear; an after-sync unknown outcome must appear; a
+before-sync unknown outcome may appear or be absent. No recovered batch may be
+partial or duplicated. Unknown outcomes poison the writer until reopen. Every
+cycle additionally appends a new transaction after recovery and checks a
+checkpoint/reopen path.
+
+These are injected process/storage failures. They do not establish host
+power-loss semantics, complete production transaction/index correctness, a
+10 GiB restore result, parser/decoder fuzz coverage, security review, or G0/G1
+release readiness.
+
+## Integrated kernel run
+
+`cargo test --offline -p db-sim kernel_tests -- --nocapture` passed nine tests
+in 10.22 seconds after the kernel compiled. This included 100 seeded histories
+each for native put, insert, delete, and compare-and-set: 400 actual kernel
+histories total. The seeded scheduler interleaved begin, reads, mutation,
+read-your-writes, and commit across two actors. The independent checker verified
+committed observations and final state with real-time order enabled. Overlap
+must exercise conflicts; disjoint execution is not counted as sufficient
+concurrency coverage.
+
+Other passing integrated cases covered empty-scan phantoms, older snapshots,
+savepoint rollback, volatile absence/empty-result labels, explicit control
+provenance surviving rollback, mixed write rejection, volatile restart loss,
+decrypted-WAL canary and volatile receipt exclusion, stable durable receipts
+after reopen, tenant separation, field denial, and authorization revocation.
+
+The subsequent integrated command
+`cargo test --offline -p db-sim --lib -- --skip storage_tests --nocapture`
+passed 30 tests in 17.40 seconds. It added 100 seeded histories each for SQL
+INSERT, UPDATE and DELETE, bringing actual checked native/SQL histories to 700.
+It also passed routine false-branch, empty-loop and nested-return provenance;
+AFTER-trigger control; explicit copy grants/cancellation/completion/restart;
+copy-trigger isolation; constraint-probe permissions; field-scoped search
+scores; and collection-qualified graph identity regressions.
+
+Deterministic fuzz smoke passed 4,096 generated SQL queries, 4,096 protocol
+frames, and 4,096 schema definitions/instances. These tests check panic safety,
+bounded framing, unsupported dangerous SQL, schema reference limits, and absence
+of mutations from generated read-only queries. They do not establish
+coverage-guided fuzz coverage or replace security review.
+
+The storage matrix was deliberately skipped in that subsequent command because
+it had already passed. Final workspace verification must run the complete
+suite. These results do not establish the required 100 histories for graph,
+JSON patch, trigger, routine, or batch-specific paths.
+
+The cross-model index/snapshot/restore test subsequently passed in 0.13
+seconds. It stages canonical product, ordered/JSON/text index, and graph changes
+together; verifies own writes and older snapshots; checks index results against
+canonical scans and a one-document BM25 formula; then verifies the updated
+state after source reopen and isolated backup restore.
+
+The benchmark binary ran all five profiles three times with 16 products, two
+warmup operations, and 10 measured operations per run. All 150 measured
+operations succeeded. Raw development artifacts and checksums are in
+`evidence/benchmark-development/`. This was a debug macOS smoke run with an
+unverified storage device, not production performance evidence. See
+`benchmarks.md` for methodology and the unexecuted opt-in 10 GiB fixture.
+
+## Focused regression completion
+
+The final focused simulator command, excluding the previously passed opaque
+storage matrix, passed 43 tests with zero failures in 17.10 seconds. One test
+was ignored: the explicitly opted-in Linux 10 GiB restore fixture. Two storage
+tests were filtered from this particular command.
+
+New passing regressions covered delimiter-safe cross-tenant receipt scopes;
+volatile index-rebuild receipt digests and decrypted-WAL payload exclusion;
+invalid native foreign-key/edge descriptors; denied JSON array paths without
+position shifts; final BEFORE-trigger path checks; routine grant revocation and
+credential callback rejection of stale work; stable copy-chunk replay; original
+UNIQUE preservation after dropping a redundant index; and explicit expired
+receipt behavior after reopen. Duplicate JSON keys are rejected at text, typed
+SQL literal/cast, and protocol boundaries. Arbitrary-precision number identity,
+integer-schema normalization, ordered array equality for enum/membership, and
+volatile error provenance across empty exception handlers also passed.
+
+The benchmark percentile self-check passed. Simulator-owned all-target strict
+Clippy was run with dependencies excluded; final workspace checks remain the
+integrator's release verification responsibility.
+
+## Reproduction after workspace integration
+
+Run the workspace checks required by `AGENTS.md`. The storage matrix can be
+selected with:
+
+```sh
+cargo test -p db-sim storage_crash_matrix_1000_seeded_cycles -- --nocapture
+cargo test -p db-sim large_normalized_batch_round_trips_across_storage_chunks
+cargo test -p db-sim
+```
+
+Preserve any failing seed as a regression. A reported `Inconclusive` history
+check is not a serializability pass. Resolve unknown commit outcomes before
+constructing a committed/aborted history for the checker.

@@ -1,0 +1,11 @@
+   Compiling db-sim v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sim)
+   Compiling db-server v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.94s
+     Running tests/atomic_batch_duplicate_requests.rs (target/debug/deps/atomic_batch_duplicate_requests-137abd2b4e2bd79e)
+
+running 1 test
+100 barrier-synchronized duplicate autocommit request pairs returned identical receipts and100 canonical rows
+test duplicate_autocommit_insert_batches_return_one_receipt_for_100_request_ids ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.96s
+

@@ -1,0 +1,16 @@
+   Compiling zeroize v1.9.2
+   Compiling errno v0.3.15
+   Compiling stacker v0.1.25
+   Compiling rustix v1.1.6
+   Compiling recursive v0.1.1
+   Compiling cipher v0.4.4
+   Compiling sqlparser v0.63.0
+   Compiling chacha20 v0.9.1
+   Compiling chacha20poly1305 v0.10.1
+   Compiling db-kernel v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-kernel)
+   Compiling tempfile v3.27.0
+   Compiling db-sql v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sql)
+   Compiling db-sim v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sim)
+    Finished `release` profile [optimized] target(s) in 38.48s
+     Running `target/release/benchmark --output target/local-development-benchmark-20261120 --iterations 100 --repeats 3 --rows 64 --warmup 10 --seed 20261120 --hardware-label 'macOS ARM64 development host; local filesystem; storage device unverified'`
+target/local-development-benchmark-20261120/summary.json

@@ -1,0 +1,2297 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use db_core::{AccessPolicy, Database, Datum, EdgeType, Error, Provenance, SearchIndex, Value};
+
+use crate::{execute, execute_labeled};
+
+static REQUEST: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn object_storage_sql_parameters_share_the_core_file_model() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE files (id INTEGER PRIMARY KEY, attachment OBJECT_STORAGE)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO files VALUES (1, $1)",
+        &[Value::Bytes(vec![0, 255])],
+    );
+    assert_eq!(
+        run(&db, "SELECT attachment FROM files WHERE id = 1", &[]).rows,
+        vec![vec![Value::File(db_core::FileValue::Inline(vec![0, 255]))]]
+    );
+    for tenant in ["catalog", "empty_tenant"] {
+        let mut tx = db.begin(&db.admin_session(tenant)).unwrap();
+        assert!(
+            execute(
+                &mut tx,
+                "SELECT attachment FROM files ORDER BY attachment",
+                &[]
+            )
+            .is_err()
+        );
+        tx.rollback().unwrap();
+    }
+    run(&db, "UPDATE files SET attachment = NULL WHERE id = 1", &[]);
+    assert_eq!(
+        run(&db, "SELECT attachment FROM files WHERE id = 1", &[]).rows,
+        vec![vec![Value::Null]]
+    );
+}
+
+#[test]
+fn right_join_matches_reversed_left_join_and_retains_nulls_and_duplicates() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE lhs (id INTEGER PRIMARY KEY, k INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE rhs (id INTEGER PRIMARY KEY, k INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO lhs VALUES (1, 10), (2, 10), (3, NULL)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO rhs VALUES (1, 10), (2, 20), (3, NULL)",
+        &[],
+    );
+    let query = "SELECT l.id AS l, r.id AS r FROM lhs l RIGHT JOIN rhs r ON l.k = r.k ORDER BY l NULLS FIRST, r";
+    let actual = run(&db, query, &[]);
+    assert_eq!(
+        actual.rows,
+        vec![
+            vec![Value::Null, Value::Int(2)],
+            vec![Value::Null, Value::Int(3)],
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(2), Value::Int(1)],
+        ]
+    );
+    let reversed = run(
+        &db,
+        "SELECT l.id AS l, r.id AS r FROM rhs r LEFT JOIN lhs l ON r.k = l.k ORDER BY l NULLS FIRST, r",
+        &[],
+    );
+    assert_eq!(actual.rows, reversed.rows);
+    let fallback = run(
+        &db,
+        "SELECT l.id AS l, r.id AS r FROM lhs l RIGHT JOIN rhs r ON l.k = r.k AND TRUE ORDER BY l NULLS FIRST, r",
+        &[],
+    );
+    assert_eq!(actual.rows, fallback.rows);
+    assert_eq!(
+        run(
+            &db,
+            "SELECT COUNT(*) AS n FROM lhs l RIGHT JOIN rhs r ON l.k = r.k WHERE l.id IS NULL",
+            &[]
+        )
+        .rows,
+        vec![vec![Value::Int(2)]]
+    );
+    run(&db, "DELETE FROM lhs", &[]);
+    assert_eq!(
+        run(&db, query, &[]).rows,
+        vec![
+            vec![Value::Null, Value::Int(1)],
+            vec![Value::Null, Value::Int(2)],
+            vec![Value::Null, Value::Int(3)],
+        ]
+    );
+    assert_eq!(run(&db, "SELECT l.id AS l, r.id AS r, s.id AS s FROM lhs l INNER JOIN rhs r ON l.k = r.k RIGHT JOIN rhs s ON r.k = s.k ORDER BY s", &[]).rows, vec![
+        vec![Value::Null, Value::Null, Value::Int(1)], vec![Value::Null, Value::Null, Value::Int(2)], vec![Value::Null, Value::Null, Value::Int(3)],
+    ]);
+}
+
+#[test]
+fn point_select_uses_core_lookup_and_numeric_fallback_preserves_equality() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE points (id INTEGER PRIMARY KEY, body TEXT)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO points VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+        &[],
+    );
+    let plan = run(
+        &db,
+        "EXPLAIN SELECT body FROM points WHERE id = $1",
+        &[Value::Int(2)],
+    );
+    assert!(matches!(&plan.rows[0][0], Value::Text(plan) if plan.contains("Primary-key lookup")));
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let expected = execute(
+        &mut tx,
+        "SELECT body FROM points WHERE id = $1 AND TRUE",
+        &[Value::Int(2)],
+    )
+    .unwrap();
+    let actual = execute(
+        &mut tx,
+        "SELECT body FROM points WHERE id = $1",
+        &[Value::Decimal {
+            coefficient: 20,
+            scale: 1,
+        }],
+    )
+    .unwrap();
+    assert_eq!(actual.rows, expected.rows);
+    let bounded = db.with_limits(db_core::Limits {
+        rows: 1,
+        ..db_core::Limits::default()
+    });
+    let mut tx = bounded.begin(&bounded.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT body FROM points p WHERE $1 = p.id",
+            &[Value::Int(2)]
+        )
+        .unwrap()
+        .rows,
+        expected.rows
+    );
+    assert!(
+        execute(&mut tx, "SELECT body FROM points WHERE id = 99", &[])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(matches!(
+        execute(
+            &mut tx,
+            "SELECT body FROM points WHERE id = 2 AND TRUE",
+            &[]
+        ),
+        Err(Error::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn optimized_membership_keeps_volatile_absence_and_enforces_field_authority() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE transient (id INTEGER PRIMARY KEY, k INTEGER) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(&db, "CREATE TABLE stable (id INTEGER PRIMARY KEY)", &[]);
+    run(&db, "INSERT INTO stable VALUES (1)", &[]);
+    let admin = db.admin_session("catalog");
+    let mut tx = db.begin(&admin).unwrap();
+    for sql in [
+        "SELECT COUNT(*) AS n FROM transient WHERE id = 5",
+        "SELECT COUNT(*) AS n FROM transient l RIGHT JOIN stable r ON l.id = r.id",
+        "SELECT COUNT(*) AS n FROM stable r LEFT JOIN transient l ON l.id = r.id",
+    ] {
+        let result = execute_labeled(&mut tx, sql, &[]).unwrap();
+        assert_eq!(result.relation.provenance, Provenance::Volatile);
+        assert_eq!(
+            result.relation.rows[0].fields["n"].provenance(),
+            Provenance::Volatile
+        );
+    }
+    tx.grant(
+        "reader",
+        "catalog",
+        "stable",
+        AccessPolicy {
+            read: true,
+            denied_fields: std::collections::BTreeSet::from(["id".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tx.commit("point-grant").unwrap();
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(&mut tx, "SELECT COUNT(*) FROM stable WHERE id = 99", &[]).unwrap_err(),
+        Error::Denied
+    );
+}
+
+fn database() -> (tempfile::TempDir, Database) {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(directory.path(), [17; 32]).unwrap();
+    (directory, database)
+}
+
+fn run(database: &Database, sql: &str, params: &[Value]) -> crate::QueryResult {
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let result = execute(&mut tx, sql, params)
+        .unwrap_or_else(|error| panic!("fixture SQL {sql}: {error:?}"));
+    tx.commit(format!("sql-{}", REQUEST.fetch_add(1, Ordering::Relaxed)))
+        .unwrap();
+    result
+}
+
+fn fixtures(database: &Database) {
+    run(
+        database,
+        "CREATE TABLE suppliers (id TEXT PRIMARY KEY, name TEXT NOT NULL, verified BOOLEAN NOT NULL)",
+        &[],
+    );
+    run(
+        database,
+        "CREATE TABLE products (id TEXT PRIMARY KEY, supplier_id TEXT NOT NULL, name TEXT NOT NULL, price INTEGER NOT NULL CHECK (price >= 0), attributes JSON, FOREIGN KEY (supplier_id) REFERENCES suppliers(id))",
+        &[],
+    );
+    run(
+        database,
+        "INSERT INTO suppliers VALUES ('s1', 'Alpha', true), ('s2', 'Beta', false)",
+        &[],
+    );
+    run(
+        database,
+        "INSERT INTO products VALUES ('p1', 's1', 'Cotton shirt', 10, JSON '{\"gsm\":180}'), ('p2', 's1', 'Cotton fabric', 20, JSON '{\"gsm\":220}'), ('p3', 's2', 'Polyester', 30, NULL)",
+        &[],
+    );
+}
+
+#[test]
+fn prepared_values_and_question_mark_lexical_order() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE values_table (id TEXT PRIMARY KEY, n INTEGER NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO values_table VALUES (?, ?)",
+        &[
+            Value::Text("'; DROP TABLE values_table; --".into()),
+            Value::Int(9),
+        ],
+    );
+    let result = run(
+        &database,
+        "SELECT ? AS projected FROM values_table WHERE n = ?",
+        &[Value::Int(7), Value::Int(9)],
+    );
+    assert_eq!(result.rows, vec![vec![Value::Int(7)]]);
+    let result = run(&database, "SELECT '?' AS literal", &[]);
+    assert_eq!(result.rows, vec![vec![Value::Text("?".into())]]);
+}
+
+#[test]
+fn join_group_having_order_and_limit_share_one_snapshot() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    let result = run(
+        &database,
+        "SELECT s.name AS supplier, COUNT(*) AS count, SUM(p.price) AS total FROM suppliers AS s JOIN products AS p ON s.id = p.supplier_id GROUP BY s.name HAVING COUNT(*) >= 1 ORDER BY total DESC, supplier ASC LIMIT 1",
+        &[],
+    );
+    assert_eq!(result.columns, ["supplier", "count", "total"]);
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            Value::Text("Alpha".into()),
+            Value::Int(2),
+            Value::Int(30)
+        ]]
+    );
+}
+
+#[test]
+fn left_join_keeps_null_extended_rows_and_nulls_are_not_equal_predicates() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    run(
+        &database,
+        "INSERT INTO suppliers VALUES ('s3', 'Gamma', true)",
+        &[],
+    );
+    let result = run(
+        &database,
+        "SELECT s.id AS supplier, p.id AS product FROM suppliers s LEFT JOIN products p ON s.id = p.supplier_id WHERE p.id IS NULL ORDER BY supplier",
+        &[],
+    );
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Text("s3".into()), Value::Null]]
+    );
+    assert!(
+        run(
+            &database,
+            "SELECT id FROM products WHERE attributes = NULL",
+            &[]
+        )
+        .rows
+        .is_empty()
+    );
+}
+
+#[test]
+fn mutations_use_the_core_and_read_own_writes() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    let session = database.admin_session("catalog");
+    let mut tx = database.begin(&session).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "UPDATE products SET price = price + $1 WHERE id = $2",
+            &[Value::Int(5), Value::Text("p1".into())]
+        )
+        .unwrap()
+        .affected,
+        1
+    );
+    assert_eq!(
+        execute(&mut tx, "SELECT price FROM products WHERE id = 'p1'", &[])
+            .unwrap()
+            .rows,
+        vec![vec![Value::Int(15)]]
+    );
+    assert_eq!(
+        execute(
+            &mut tx,
+            "DELETE FROM products WHERE price BETWEEN 20 AND 30",
+            &[]
+        )
+        .unwrap()
+        .affected,
+        2
+    );
+    tx.commit("mutations").unwrap();
+    assert_eq!(
+        run(&database, "SELECT id FROM products", &[]).rows,
+        vec![vec![Value::Text("p1".into())]]
+    );
+}
+
+#[test]
+fn statement_failure_rolls_back_partial_insert_and_requires_savepoint_recovery() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE numbers (id INTEGER PRIMARY KEY, value INTEGER NOT NULL CHECK (value > 0))",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let savepoint = tx.savepoint();
+    assert_eq!(
+        execute(&mut tx, "INSERT INTO numbers VALUES (1, 1), (2, -1)", &[]).unwrap_err(),
+        Error::Constraint
+    );
+    assert_eq!(
+        execute(&mut tx, "SELECT * FROM numbers", &[]).unwrap_err(),
+        Error::TransactionFailed
+    );
+    tx.rollback_to(savepoint).unwrap();
+    assert!(
+        execute(&mut tx, "SELECT * FROM numbers", &[])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn unique_and_foreign_keys_are_enforced_from_sql() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY, code TEXT UNIQUE)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE children (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parents(id))",
+        &[],
+    );
+    run(&database, "INSERT INTO parents VALUES (1, 'a')", &[]);
+    let session = database.admin_session("catalog");
+    let mut tx = database.begin(&session).unwrap();
+    assert_eq!(
+        execute(&mut tx, "INSERT INTO parents VALUES (2, 'a')", &[]).unwrap_err(),
+        Error::Constraint
+    );
+    let mut tx = database.begin(&session).unwrap();
+    assert_eq!(
+        execute(&mut tx, "INSERT INTO children VALUES (1, 9)", &[]).unwrap_err(),
+        Error::Constraint
+    );
+    run(&database, "INSERT INTO children VALUES (1, 1)", &[]);
+    let mut tx = database.begin(&session).unwrap();
+    assert_eq!(
+        execute(&mut tx, "DELETE FROM parents WHERE id = 1", &[]).unwrap_err(),
+        Error::Constraint
+    );
+}
+
+#[test]
+fn json_extract_contains_and_membership_compose_with_relational_filters() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    let result = run(
+        &database,
+        "SELECT id, JSON_VALUE(attributes, '$.gsm', 'INTEGER') AS gsm FROM products WHERE JSON_EXISTS(attributes, '$.gsm') AND JSON_VALUE(attributes, '$.gsm') >= 200 ORDER BY id",
+        &[],
+    );
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Text("p2".into()), Value::Int(220)]]
+    );
+    assert_eq!(run(&database, "SELECT JSON_CONTAINS(JSON '{\"a\":1,\"b\":2}', JSON '{\"a\":1}') AS contains, JSON_MEMBER(JSON '[1,2]', JSON '2') AS member", &[]).rows, vec![vec![Value::Bool(true), Value::Bool(true)]]);
+}
+
+#[test]
+fn aggregates_preserve_empty_volatile_absence_provenance() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, value INTEGER) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let result = execute_labeled(
+        &mut tx,
+        "SELECT COUNT(*) AS count, SUM(value) AS total FROM sessions WHERE value > 1",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(result.relation.provenance, Provenance::Volatile);
+    assert_eq!(
+        result.relation.rows[0].fields["count"].value(),
+        &Value::Int(0)
+    );
+    assert_eq!(
+        result.relation.rows[0].fields["count"].provenance(),
+        Provenance::Volatile
+    );
+    assert_eq!(
+        result.relation.rows[0].fields["total"].value(),
+        &Value::Null
+    );
+}
+
+#[test]
+fn volatile_values_cannot_flow_through_insert_select_or_retained_parameters() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, value INTEGER) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE archived (id TEXT PRIMARY KEY, value INTEGER)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO sessions VALUES ('session', 42)",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "INSERT INTO archived SELECT id, value FROM sessions",
+            &[]
+        )
+        .unwrap_err(),
+        Error::VolatilePersistence
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let result = execute_labeled(&mut tx, "SELECT value FROM sessions", &[]).unwrap();
+    let retained = result.relation.rows[0].fields["value"].clone();
+    assert_eq!(
+        execute_labeled(
+            &mut tx,
+            "INSERT INTO archived VALUES ('copied', $1)",
+            &[retained]
+        )
+        .unwrap_err(),
+        Error::VolatilePersistence
+    );
+}
+
+#[test]
+fn independent_volatile_read_does_not_taint_later_client_statement() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, value INTEGER) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE products (id TEXT PRIMARY KEY, value INTEGER)",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(
+        execute(&mut tx, "SELECT * FROM sessions", &[])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    execute(&mut tx, "INSERT INTO products VALUES ('new', 1)", &[]).unwrap();
+    tx.commit("independent").unwrap();
+}
+
+#[test]
+fn select_limit_and_order_provenance_survive_projection() {
+    let (_directory, database) = database();
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let parameter = Datum::derived(Value::Int(1), [Provenance::Volatile]);
+    let result = execute_labeled(
+        &mut tx,
+        "SELECT 9 AS constant ORDER BY $1 LIMIT $1",
+        &[parameter],
+    )
+    .unwrap();
+    assert_eq!(result.relation.rows[0].provenance, Provenance::Volatile);
+    assert_eq!(
+        result.relation.rows[0].fields["constant"].provenance(),
+        Provenance::Volatile
+    );
+}
+
+#[test]
+fn hidden_predicates_fail_even_when_table_is_empty() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE secrets (id TEXT PRIMARY KEY, public TEXT, secret TEXT)",
+        &[],
+    );
+    let mut admin = database.begin(&database.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "secrets",
+            AccessPolicy {
+                read: true,
+                write: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("grant").unwrap();
+    let mut tx = database
+        .begin(&database.session("reader", "catalog"))
+        .unwrap();
+    assert_eq!(
+        execute(&mut tx, "SELECT id FROM secrets WHERE secret IS NULL", &[]).unwrap_err(),
+        Error::Denied
+    );
+}
+
+#[test]
+fn updating_visible_fields_preserves_hidden_values() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE secrets (id TEXT PRIMARY KEY, public TEXT, secret TEXT)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO secrets VALUES ('a', 'old', 'private')",
+        &[],
+    );
+    let mut admin = database.begin(&database.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "editor",
+            "catalog",
+            "secrets",
+            AccessPolicy {
+                read: true,
+                write: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("grant").unwrap();
+    let mut tx = database
+        .begin(&database.session("editor", "catalog"))
+        .unwrap();
+    execute(
+        &mut tx,
+        "UPDATE secrets SET public = 'new' WHERE id = 'a'",
+        &[],
+    )
+    .unwrap();
+    tx.commit("update").unwrap();
+    assert_eq!(
+        run(&database, "SELECT public, secret FROM secrets", &[]).rows,
+        vec![vec![
+            Value::Text("new".into()),
+            Value::Text("private".into())
+        ]]
+    );
+}
+
+#[test]
+fn search_and_graph_functions_compose_with_join_and_json_predicates() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    run(
+        &database,
+        "CREATE TABLE supplies (id TEXT PRIMARY KEY, supplier TEXT NOT NULL, product TEXT NOT NULL)",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    tx.create_search_index(
+        "products",
+        SearchIndex::new("product_text", [("name".into(), 1.0)]),
+    )
+    .unwrap();
+    tx.commit("search-index").unwrap();
+    // The edge descriptor uses the same catalog and canonical table as ordinary rows.
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let mut edge = db_core::Table::new(
+        "relationships",
+        vec![
+            db_core::Column {
+                name: "id".into(),
+                data_type: db_core::DataType::Text,
+                nullable: false,
+            },
+            db_core::Column {
+                name: "supplier".into(),
+                data_type: db_core::DataType::Text,
+                nullable: false,
+            },
+            db_core::Column {
+                name: "product".into(),
+                data_type: db_core::DataType::Text,
+                nullable: false,
+            },
+        ],
+        vec!["id".into()],
+        db_core::StoragePolicy::Durable,
+    );
+    edge.edge = Some(EdgeType {
+        from_table: "suppliers".into(),
+        to_table: "products".into(),
+        from_columns: vec!["supplier".into()],
+        to_columns: vec!["product".into()],
+    });
+    tx.create_table(edge).unwrap();
+    tx.commit("edge-type").unwrap();
+    run(
+        &database,
+        "INSERT INTO relationships VALUES ('e1', 's1', 'p1'), ('e2', 's1', 'p2')",
+        &[],
+    );
+    let result = run(
+        &database,
+        "SELECT p.id AS id, SEARCH_SCORE('products', 'product_text', p.id, $1) AS score FROM products p JOIN suppliers s ON p.supplier_id = s.id WHERE s.verified = true AND SEARCH_MATCH('products', 'product_text', p.id, $1) AND JSON_VALUE(p.attributes, '$.gsm') >= 200 AND GRAPH_EXISTS('relationships', s.id, p.id, 1) ORDER BY score DESC, id",
+        &[Value::Text("cotton".into())],
+    );
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0], Value::Text("p2".into()));
+}
+
+#[test]
+fn distinct_average_and_empty_count_have_defined_results() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    assert_eq!(
+        run(
+            &database,
+            "SELECT COUNT(DISTINCT supplier_id) AS count, AVG(price) AS average FROM products",
+            &[]
+        )
+        .rows,
+        vec![vec![
+            Value::Int(2),
+            Value::Decimal {
+                coefficient: 20_000_000,
+                scale: 6
+            }
+        ]]
+    );
+    assert_eq!(
+        run(
+            &database,
+            "SELECT DISTINCT supplier_id FROM products ORDER BY supplier_id",
+            &[]
+        )
+        .rows
+        .len(),
+        2
+    );
+    assert_eq!(
+        run(
+            &database,
+            "SELECT COUNT(*) AS count FROM products WHERE price < 0",
+            &[]
+        )
+        .rows,
+        vec![vec![Value::Int(0)]]
+    );
+}
+
+#[test]
+fn unsupported_constructs_and_ambiguous_columns_never_succeed_silently() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    for sql in [
+        "SELECT id FROM products INTERSECT ALL SELECT id FROM products",
+        "SELECT id FROM products UNION SELECT id, name FROM products",
+        "SELECT id FROM products UNION SELECT id FROM products ORDER BY id",
+        "WITH RECURSIVE r AS (SELECT id FROM products) SELECT id FROM r",
+        "WITH r (x) AS (SELECT id FROM products) SELECT x FROM r",
+        "SELECT id FROM products WHERE id IN (SELECT id FROM products)",
+        "SELECT id FROM products, LATERAL (SELECT 1 AS one) AS l",
+        "EXPLAIN SELECT id FROM (SELECT id FROM products) AS d",
+        "INSERT INTO products (id) VALUES ('bad') ON CONFLICT DO NOTHING",
+        "INSERT INTO products (id) VALUES ('bad') ON CONFLICT (name) DO NOTHING",
+        "SELECT SUM(price) OVER () FROM products",
+        "SELECT name FROM products GROUP BY supplier_id",
+        "SELECT id FROM products p JOIN suppliers s ON p.supplier_id=s.id",
+        "INSERT INTO products (id) VALUES ('bad') RETURNING UPPER(id)",
+        "UPDATE products SET price=1 LIMIT 1",
+        "CREATE TABLE ignored (id INTEGER PRIMARY KEY, n INTEGER DEFAULT 3)",
+        "CREATE TABLE ignored (id INTEGER PRIMARY KEY) AS SELECT 1",
+        "SELECT 1; SELECT 2",
+        "SELECT ? + $1",
+    ] {
+        let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+        assert!(
+            execute(&mut tx, sql, &[Value::Int(1)]).is_err(),
+            "must reject {sql}"
+        );
+    }
+}
+
+#[test]
+fn explain_does_not_execute_or_disclose_record_values() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    let result = run(
+        &database,
+        "EXPLAIN SELECT name FROM products WHERE price > 10 ORDER BY name LIMIT 5",
+        &[],
+    );
+    let Value::Text(plan) = &result.rows[0][0] else {
+        panic!("text plan");
+    };
+    assert!(plan.contains("transaction snapshot"));
+    assert!(!plan.contains("Cotton"));
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, "EXPLAIN ANALYZE SELECT * FROM products", &[]).is_err());
+}
+
+#[test]
+fn expression_compiler_preserves_parameter_indices_and_rejects_unknown_names() {
+    let expression = crate::compile_expression("x + $1", &["x".into()], 1).unwrap();
+    assert!(matches!(expression, db_core::Expr::Binary { .. }));
+    assert!(crate::compile_expression("unknown + 1", &["x".into()], 0).is_err());
+    assert!(crate::compile_expression("x GROUP BY x", &["x".into()], 0).is_err());
+    assert!(crate::compile_expression("DISTINCT x", &["x".into()], 0).is_err());
+}
+
+#[test]
+fn named_json_schema_versions_are_pinned_in_typed_tables() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE JSON SCHEMA attributes VERSION 1 AS '{\"type\":\"object\",\"required\":[\"gsm\"],\"properties\":{\"gsm\":{\"type\":\"integer\",\"minimum\":50,\"maximum\":600}},\"additionalProperties\":false}'",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE textiles (id TEXT PRIMARY KEY, attributes JSON<attributes@1> NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE INDEX textile_gsm ON textiles (JSON_VALUE(attributes, '$.gsm' RETURNING INTEGER))",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO textiles VALUES ('valid', JSON '{\"gsm\":180}')",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(
+        execute(
+            &mut tx,
+            "INSERT INTO textiles VALUES ('invalid', JSON '{\"gsm\":\"180\"}')",
+            &[]
+        )
+        .is_err()
+    );
+    run(
+        &database,
+        "CREATE JSON SCHEMA attributes VERSION 2 AS '{\"type\":\"object\",\"required\":[\"gsm\"],\"properties\":{\"gsm\":{\"type\":\"integer\",\"minimum\":300}},\"additionalProperties\":false}'",
+        &[],
+    );
+    assert_eq!(
+        run(
+            &database,
+            "SELECT JSON_VALUE(attributes, '$.gsm') AS gsm FROM textiles",
+            &[]
+        )
+        .rows,
+        vec![vec![Value::Int(180)]]
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert_eq!(
+        tx.lookup_index("textiles", "textile_gsm", &vec![Value::Int(180)])
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn sql_fulltext_and_edge_definitions_use_native_indexes_and_integrity() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    run(
+        &database,
+        "CREATE FULLTEXT INDEX product_text ON products (name WEIGHT 2) WITH (ANALYZER = 'unicode_v1')",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE EDGE TYPE supplies (id TEXT PRIMARY KEY, supplier TEXT NOT NULL, product TEXT NOT NULL) FROM suppliers(supplier) TO products(product)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO supplies VALUES ('e1', 's1', 'p1')",
+        &[],
+    );
+    assert_eq!(run(&database, "SELECT p.id AS id FROM products p WHERE SEARCH_MATCH('products', 'product_text', p.id, 'cotton') AND GRAPH_EXISTS('supplies', 's1', p.id, 1)", &[]).rows, vec![vec![Value::Text("p1".into())]]);
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "INSERT INTO supplies VALUES ('bad', 'missing', 'p1')",
+            &[]
+        )
+        .unwrap_err(),
+        Error::Constraint
+    );
+}
+
+#[test]
+fn core_sql_and_legacy_language_preserve_routine_sources_and_execution_after_reopen() {
+    let (directory, database) = database();
+    let languages = ["CORE_SQL", "core_sql", "KERNEL_SQL", "kernel_sql"];
+    let sources: Vec<_> = languages
+        .iter()
+        .enumerate()
+        .map(|(index, language)| {
+            format!(
+                "CREATE FUNCTION answer_{index}(input INTEGER) RETURNS INTEGER LANGUAGE {language} AS 'BEGIN RETURN input + 1; END'"
+            )
+        })
+        .collect();
+    for source in &sources {
+        run(&database, source, &[]);
+    }
+    drop(database);
+    let database = Database::open(directory.path(), [17; 32]).unwrap();
+    for (index, source) in sources.iter().enumerate() {
+        let name = format!("answer_{index}");
+        let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+        assert_eq!(tx.admin_catalog().unwrap().routine_sources[&name], *source);
+        // The saved spelling remains valid when Studio edits and resubmits it.
+        execute(&mut tx, source, &[]).unwrap();
+        assert_eq!(
+            execute(&mut tx, &format!("SELECT {name}(41)"), &[])
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(42)]]
+        );
+        assert!(execute(&mut tx, &format!("SELECT {name}('wrong')"), &[]).is_err());
+    }
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx,
+        "CREATE FUNCTION unsupported() RETURNS INTEGER LANGUAGE OTHER_SQL AS 'BEGIN RETURN 1; END'",
+        &[],
+    ).is_err());
+    assert!(
+        tx.admin_catalog()
+            .unwrap()
+            .routines
+            .iter()
+            .all(|routine| routine.name != "unsupported")
+    );
+}
+
+#[test]
+fn typed_functions_compile_locals_conditions_and_return_values() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE FUNCTION price_with_fee(price INTEGER, fee INTEGER) RETURNS INTEGER LANGUAGE CORE_SQL AS $$ BEGIN LET result = price + fee; IF result > 100 THEN SET result = 100; ELSE SET result = result + 1; END IF; RETURN result; END $$",
+        &[],
+    );
+    assert_eq!(
+        run(&database, "SELECT price_with_fee(10, 2) AS price", &[]).rows,
+        vec![vec![Value::Int(13)]]
+    );
+    assert_eq!(
+        run(&database, "CALL price_with_fee(90, 20)", &[]).rows,
+        vec![vec![Value::Int(100)]]
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, "CALL price_with_fee('wrong', 1)", &[]).is_err());
+}
+
+#[test]
+fn publication_procedure_trigger_edge_and_outbox_commit_together() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE suppliers (id TEXT PRIMARY KEY)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE products (id TEXT PRIMARY KEY, attributes JSON NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE EDGE TYPE supplies (id TEXT PRIMARY KEY, supplier TEXT NOT NULL, product TEXT NOT NULL) FROM suppliers(supplier) TO products(product)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE outbox (id TEXT PRIMARY KEY, product TEXT NOT NULL)",
+        &[],
+    );
+    run(&database, "INSERT INTO suppliers VALUES ('s1')", &[]);
+    run(
+        &database,
+        "CREATE FUNCTION check_gsm() RETURNS TRIGGER LANGUAGE CORE_SQL AS $$ BEGIN IF JSON_VALUE(NEW.attributes, '$.gsm') < 80 THEN RAISE 'application_validation'; END IF; RETURN NEW; END $$",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TRIGGER check_product BEFORE INSERT OR UPDATE ON products FOR EACH ROW ORDER 10 EXECUTE FUNCTION check_gsm()",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE PROCEDURE publish_product(product_id TEXT, supplier_id TEXT, attributes JSON) LANGUAGE CORE_SQL AS $$ BEGIN INSERT INTO products VALUES (product_id, attributes); INSERT INTO supplies VALUES (product_id, supplier_id, product_id); INSERT INTO outbox VALUES (product_id, product_id); END $$",
+        &[],
+    );
+    run(
+        &database,
+        "CALL publish_product($1, $2, $3)",
+        &[
+            Value::Text("p1".into()),
+            Value::Text("s1".into()),
+            Value::Json(serde_json::json!({"gsm":180})),
+        ],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(
+        execute(
+            &mut tx,
+            "CALL publish_product($1, $2, $3)",
+            &[
+                Value::Text("bad".into()),
+                Value::Text("s1".into()),
+                Value::Json(serde_json::json!({"gsm":60}))
+            ]
+        )
+        .is_err()
+    );
+    tx.rollback().unwrap();
+    assert_eq!(
+        run(&database, "SELECT COUNT(*) AS n FROM products", &[]).rows,
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        run(&database, "SELECT COUNT(*) AS n FROM supplies", &[]).rows,
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        run(&database, "SELECT COUNT(*) AS n FROM outbox", &[]).rows,
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn procedural_empty_volatile_loop_blocks_later_durable_effects() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY)",
+        &[],
+    );
+    // A separate memory-only source keeps catalog DDL durable and payload writes volatile.
+    run(
+        &database,
+        "CREATE TABLE volatile_rows (id TEXT PRIMARY KEY) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE PROCEDURE unsafe_copy() LANGUAGE CORE_SQL AS $$ BEGIN FOR row IN volatile_rows LOOP LET observed = row.id; END LOOP; INSERT INTO sessions VALUES ('leak'); END $$",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(&mut tx, "CALL unsafe_copy()", &[]).unwrap_err(),
+        Error::VolatilePersistence
+    );
+}
+
+#[test]
+fn procedural_update_uses_snapshot_rows_and_target_constraints() {
+    let (_directory, database) = database();
+    fixtures(&database);
+    run(
+        &database,
+        "CREATE PROCEDURE raise_prices(amount INTEGER) LANGUAGE CORE_SQL AS $$ BEGIN UPDATE products SET price = price + amount WHERE supplier_id = 's1'; END $$",
+        &[],
+    );
+    run(&database, "CALL raise_prices(5)", &[]);
+    assert_eq!(
+        run(&database, "SELECT price FROM products ORDER BY id", &[]).rows,
+        vec![
+            vec![Value::Int(15)],
+            vec![Value::Int(25)],
+            vec![Value::Int(30)]
+        ]
+    );
+    run(
+        &database,
+        "CREATE PROCEDURE discard_expensive(cutoff INTEGER) LANGUAGE CORE_SQL AS $$ BEGIN DELETE FROM products WHERE price > cutoff; END $$",
+        &[],
+    );
+    run(&database, "CALL discard_expensive(20)", &[]);
+    assert_eq!(
+        run(&database, "SELECT id FROM products", &[]).rows,
+        vec![vec![Value::Text("p1".into())]]
+    );
+}
+
+#[test]
+fn scalar_boolean_predicates_and_aggregate_types_are_checked() {
+    let (_directory, database) = database();
+    assert_eq!(run(&database, "SELECT NULL IS TRUE AS a, NULL IS FALSE AS b, NULL IS NOT TRUE AS c, NULL IS NOT FALSE AS d", &[]).rows,
+        vec![vec![Value::Bool(false), Value::Bool(false), Value::Bool(true), Value::Bool(true)]]);
+    run(&database, "CREATE TABLE texts (id TEXT PRIMARY KEY)", &[]);
+    run(&database, "INSERT INTO texts VALUES ('value')", &[]);
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, "SELECT SUM(id) AS invalid FROM texts", &[]).is_err());
+}
+
+#[test]
+fn primary_key_updates_fail_without_creating_a_second_row() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE products (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO products VALUES ('original', 'name')",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(
+            &mut tx,
+            "UPDATE products SET id = 'replacement' WHERE id = 'original'",
+            &[]
+        ),
+        Err(Error::Unsupported(_))
+    ));
+    tx.rollback().unwrap();
+    assert_eq!(
+        run(&database, "SELECT id FROM products", &[]).rows,
+        vec![vec![Value::Text("original".into())]]
+    );
+}
+
+#[test]
+fn typed_json_literals_and_named_schema_definitions_reject_duplicate_keys() {
+    let (_directory, database) = database();
+    for sql in [
+        "SELECT JSON '{\"x\":1,\"x\":2}'",
+        "CREATE JSON SCHEMA duplicate VERSION 1 AS '{\"type\":\"object\",\"type\":\"array\"}'",
+    ] {
+        let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+        assert!(execute(&mut tx, sql, &[]).is_err());
+    }
+}
+
+#[test]
+fn named_enums_and_pure_domains_validate_columns_arrays_and_routine_parameters() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TYPE material AS ENUM ('Cotton', 'Polyester')",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE DOMAIN gsm AS INTEGER CHECK (VALUE >= 50 AND VALUE <= 600)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE textiles (id TEXT PRIMARY KEY, material material NOT NULL, weight gsm NOT NULL, options material[])",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO textiles VALUES ($1, $2, $3, $4)",
+        &[
+            Value::Text("valid".into()),
+            Value::Text("Cotton".into()),
+            Value::Int(180),
+            Value::Array(vec![
+                Value::Text("Cotton".into()),
+                Value::Text("Polyester".into()),
+            ]),
+        ],
+    );
+    for sql in [
+        "INSERT INTO textiles VALUES ('bad_weight', 'Cotton', 10, NULL)",
+        "INSERT INTO textiles VALUES ('bad_material', 'Wool', 180, NULL)",
+    ] {
+        let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+        assert!(execute(&mut tx, sql, &[]).is_err());
+    }
+    run(
+        &database,
+        "CREATE FUNCTION check_weight(weight gsm) RETURNS gsm LANGUAGE CORE_SQL AS $$ BEGIN RETURN weight; END $$",
+        &[],
+    );
+    assert_eq!(
+        run(&database, "CALL check_weight(200)", &[]).rows,
+        vec![vec![Value::Int(200)]]
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, "CALL check_weight(10)", &[]).is_err());
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(
+        execute(
+            &mut tx,
+            "CREATE DOMAIN unsafe_domain AS INTEGER CHECK (CURRENT_TENANT_ID() = 'catalog')",
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        run(&database, "SELECT weight FROM textiles", &[]).rows,
+        vec![vec![Value::Int(180)]]
+    );
+}
+
+#[test]
+fn guessing_an_unchanged_hidden_value_is_always_denied() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE secrets (id TEXT PRIMARY KEY, public TEXT, secret TEXT)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO secrets VALUES ('a', 'visible', 'private')",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    tx.grant(
+        "editor",
+        "catalog",
+        "secrets",
+        AccessPolicy {
+            read: true,
+            write: true,
+            denied_fields: ["secret".into()].into_iter().collect(),
+            ..AccessPolicy::default()
+        },
+    )
+    .unwrap();
+    tx.commit("hidden-write-grant").unwrap();
+    for guess in ["private", "wrong"] {
+        let mut tx = database
+            .begin(&database.session("editor", "catalog"))
+            .unwrap();
+        assert_eq!(
+            execute(
+                &mut tx,
+                "UPDATE secrets SET secret = $1 WHERE id = 'a'",
+                &[Value::Text(guess.into())]
+            )
+            .unwrap_err(),
+            Error::Denied
+        );
+    }
+}
+
+#[test]
+fn correlated_json_array_expansion_composes_with_joins_filters_and_aggregates() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE suppliers (id TEXT PRIMARY KEY, name TEXT NOT NULL, verified BOOLEAN NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO suppliers VALUES ('s1', 'Alpha', true), ('s2', 'Beta', false)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE products (id TEXT PRIMARY KEY, supplier_id TEXT NOT NULL, attributes JSON NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO products VALUES ('p1', 's1', JSON '{\"colors\":[\"red\",\"blue\"]}'), ('p2', 's1', JSON '{\"colors\":[\"blue\"]}'), ('p3', 's2', JSON '{\"colors\":[\"red\"]}')",
+        &[],
+    );
+    let result = run(
+        &database,
+        "SELECT s.name AS supplier, COUNT(*) AS count FROM products p JOIN suppliers s ON p.supplier_id = s.id CROSS JOIN UNNEST(JSON_EXPAND(p.attributes, '$.colors')) AS item(value) WHERE s.verified = true AND JSON_VALUE(item.value, '$') IN ('red', 'blue') GROUP BY s.name ORDER BY supplier",
+        &[],
+    );
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Text("Alpha".into()), Value::Int(3)]]
+    );
+    let colors = run(
+        &database,
+        "SELECT JSON_VALUE(item.value, '$') AS color, COUNT(*) AS count FROM products p JOIN suppliers s ON p.supplier_id = s.id CROSS JOIN UNNEST(JSON_EXPAND(p.attributes, '$.colors')) AS item(value) WHERE s.verified = true GROUP BY JSON_VALUE(item.value, '$') HAVING COUNT(*) >= 1 ORDER BY color",
+        &[],
+    );
+    assert_eq!(
+        colors.rows,
+        vec![
+            vec![Value::Text("blue".into()), Value::Int(2)],
+            vec![Value::Text("red".into()), Value::Int(1)]
+        ]
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, "SELECT item.value FROM products p CROSS JOIN UNNEST(JSON_EXPAND(p.attributes, '$.colors')) AS item(value) GROUP BY JSON_VALUE(item.value, '$')", &[]).is_err());
+}
+
+#[test]
+fn unnest_preserves_element_order_and_one_based_ordinality() {
+    let (_directory, database) = database();
+    let result = run(
+        &database,
+        "SELECT item.value AS value, item.position AS position FROM UNNEST($1) WITH ORDINALITY AS item(value, position)",
+        &[Value::Array(vec![
+            Value::Int(7),
+            Value::Int(3),
+            Value::Int(7),
+        ])],
+    );
+    assert_eq!(
+        result.rows,
+        vec![
+            vec![Value::Int(7), Value::Int(1)],
+            vec![Value::Int(3), Value::Int(2)],
+            vec![Value::Int(7), Value::Int(3)]
+        ]
+    );
+    let filtered = run(
+        &database,
+        "SELECT item.position AS position FROM UNNEST($1) WITH ORDINALITY AS item(value, position) WHERE item.value = 7 ORDER BY position DESC",
+        &[Value::Array(vec![
+            Value::Int(7),
+            Value::Int(3),
+            Value::Int(7),
+        ])],
+    );
+    assert_eq!(
+        filtered.rows,
+        vec![vec![Value::Int(3)], vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn left_array_expansion_keeps_empty_missing_and_null_arrays() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE documents (id TEXT PRIMARY KEY, attributes JSON)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO documents VALUES ('empty', JSON '{\"values\":[]}'), ('missing', JSON '{}'), ('null', JSON '{\"values\":null}'), ('sql_null', NULL), ('values', JSON '{\"values\":[1,2]}')",
+        &[],
+    );
+    let result = run(
+        &database,
+        "SELECT d.id AS id, COUNT(item.value) AS count FROM documents d LEFT JOIN UNNEST(JSON_EXPAND(d.attributes, '$.values')) AS item(value) ON true GROUP BY d.id ORDER BY id",
+        &[],
+    );
+    assert_eq!(
+        result.rows,
+        vec![
+            vec![Value::Text("empty".into()), Value::Int(0)],
+            vec![Value::Text("missing".into()), Value::Int(0)],
+            vec![Value::Text("null".into()), Value::Int(0)],
+            vec![Value::Text("sql_null".into()), Value::Int(0)],
+            vec![Value::Text("values".into()), Value::Int(2)]
+        ]
+    );
+}
+
+#[test]
+fn empty_volatile_array_membership_cannot_be_laundered_through_count() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE archived (id TEXT PRIMARY KEY, value INTEGER)",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let empty = Datum::derived(Value::Array(Vec::new()), [Provenance::Volatile]);
+    let result = execute_labeled(
+        &mut tx,
+        "SELECT COUNT(*) AS count FROM UNNEST($1) AS item(value)",
+        &[empty],
+    )
+    .unwrap();
+    assert_eq!(result.relation.provenance, Provenance::Volatile);
+    let count = result.relation.rows[0].fields["count"].clone();
+    assert_eq!(count.value(), &Value::Int(0));
+    assert_eq!(count.provenance(), Provenance::Volatile);
+    assert_eq!(
+        execute_labeled(
+            &mut tx,
+            "INSERT INTO archived VALUES ('leak', $1)",
+            &[count]
+        )
+        .unwrap_err(),
+        Error::VolatilePersistence
+    );
+}
+
+#[test]
+fn empty_memory_array_controls_the_whole_existing_call_scope() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, values JSON NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO sessions VALUES ('s', JSON '[]')",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE TABLE archived (id TEXT PRIMARY KEY)",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let result = tx.statement(|tx| {
+        crate::execute_in_scope(tx, "SELECT COUNT(*) AS count FROM sessions s CROSS JOIN UNNEST(JSON_EXPAND(s.values)) AS item(value)", &[])?;
+        crate::execute_in_scope(tx, "INSERT INTO archived VALUES ('leak')", &[])
+    });
+    assert_eq!(result.unwrap_err(), Error::VolatilePersistence);
+}
+
+#[test]
+fn array_expansion_binds_field_permissions_before_reading_empty_tables() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE documents (id TEXT PRIMARY KEY, secret JSON)",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    tx.grant(
+        "reader",
+        "catalog",
+        "documents",
+        AccessPolicy {
+            read: true,
+            denied_fields: ["secret".into()].into_iter().collect(),
+            ..AccessPolicy::default()
+        },
+    )
+    .unwrap();
+    tx.commit("array-field-grant").unwrap();
+    let mut tx = database
+        .begin(&database.session("reader", "catalog"))
+        .unwrap();
+    assert_eq!(execute(&mut tx, "SELECT COUNT(*) AS count FROM documents d CROSS JOIN UNNEST(JSON_EXPAND(d.secret)) AS item(value)", &[]).unwrap_err(), Error::Denied);
+}
+
+#[test]
+fn array_expansion_is_bounded_and_rejects_unsupported_forms() {
+    let (_directory, database) = database();
+    let limited = database.clone().with_limits(db_core::Limits {
+        rows: 2,
+        ..db_core::Limits::default()
+    });
+    let mut tx = limited.begin(&limited.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(
+            &mut tx,
+            "SELECT item.value AS value FROM UNNEST($1) AS item(value)",
+            &[Value::Array(vec![
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(3)
+            ])]
+        ),
+        Err(Error::ResourceLimit(_))
+    ));
+    for sql in [
+        "SELECT * FROM UNNEST($1, $2) AS item(value)",
+        "SELECT * FROM UNNEST($1)",
+        "SELECT * FROM UNNEST($1) WITH OFFSET AS position",
+        "SELECT * FROM UNNEST($1) AS item(value, extra)",
+    ] {
+        let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+        assert!(
+            execute(
+                &mut tx,
+                sql,
+                &[Value::Array(Vec::new()), Value::Array(Vec::new())]
+            )
+            .is_err()
+        );
+    }
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    tx.cancel();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT * FROM UNNEST($1) AS item(value)",
+            &[Value::Array(Vec::new())]
+        )
+        .unwrap_err(),
+        Error::Cancelled
+    );
+}
+
+#[test]
+fn in_list_lowering_is_balanced_and_bounded() {
+    let (_directory, database) = database();
+    let values = (0..1024)
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        run(
+            &database,
+            &format!("SELECT 1000 IN ({values}) AS found, 1000 NOT IN ({values}) AS missing"),
+            &[]
+        )
+        .rows,
+        vec![vec![Value::Bool(true), Value::Bool(false)]]
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let too_many = format!("SELECT 1000 IN ({values},1024) AS found");
+    assert!(matches!(
+        execute(&mut tx, &too_many, &[]),
+        Err(Error::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn false_volatile_join_conditions_keep_absence_provenance() {
+    let (_directory, database) = database();
+    run(&database, "CREATE TABLE a (id TEXT PRIMARY KEY)", &[]);
+    run(&database, "CREATE TABLE b (id TEXT PRIMARY KEY)", &[]);
+    run(
+        &database,
+        "CREATE TABLE transient (id TEXT PRIMARY KEY, text TEXT) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(
+        &database,
+        "CREATE FULLTEXT INDEX transient_text ON transient (text)",
+        &[],
+    );
+    run(&database, "INSERT INTO a VALUES ('a')", &[]);
+    run(&database, "INSERT INTO b VALUES ('b')", &[]);
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    let result = execute_labeled(&mut tx, "SELECT COUNT(*) AS count FROM a JOIN b ON SEARCH_MATCH('transient', 'transient_text', 'missing', 'needle')", &[]).unwrap();
+    assert_eq!(
+        result.relation.rows[0].fields["count"].value(),
+        &Value::Int(0)
+    );
+    assert_eq!(
+        result.relation.rows[0].fields["count"].provenance(),
+        Provenance::Volatile
+    );
+}
+
+#[test]
+fn exact_numeric_sort_preserves_order_without_coefficient_overflow() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE sort_values (id INTEGER PRIMARY KEY, value JSON NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        "INSERT INTO sort_values VALUES (1, JSON '{\"n\":0}'), (2, JSON '{\"n\":0.00000000000000000000000000000000000001}'), (3, JSON '{\"n\":9223372036854775807}')",
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT id FROM sort_values ORDER BY JSON_VALUE(value, '$.n') DESC",
+            &[]
+        )
+        .unwrap()
+        .rows,
+        vec![
+            vec![Value::Int(3)],
+            vec![Value::Int(2)],
+            vec![Value::Int(1)]
+        ]
+    );
+    tx.rollback().unwrap();
+    assert_eq!(
+        run(&database, "SELECT id FROM sort_values ORDER BY id", &[]).rows,
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn json_literal_preserves_reserved_object_keys() {
+    let (_directory, database) = database();
+    let result = run(
+        &database,
+        r#"SELECT JSON '{"$serde_json::private::Number":"1"}' AS object"#,
+        &[],
+    );
+    let Value::Json(value) = &result.rows[0][0] else {
+        panic!("JSON literal changed type");
+    };
+    let object = value.as_object().expect("JSON object became a number");
+    assert_eq!(object.len(), 1);
+    assert_eq!(object["$serde_json::private::Number"].as_str(), Some("1"));
+}
+
+#[test]
+fn incompatible_sort_values_return_an_error_without_changing_records() {
+    let (_directory, database) = database();
+    run(
+        &database,
+        "CREATE TABLE mixed_sort (id INTEGER PRIMARY KEY, value JSON NOT NULL)",
+        &[],
+    );
+    run(
+        &database,
+        r#"INSERT INTO mixed_sort VALUES (1, JSON '{"n":1}'), (2, JSON '{"n":"text"}')"#,
+        &[],
+    );
+    let mut tx = database.begin(&database.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(
+            &mut tx,
+            "SELECT id FROM mixed_sort ORDER BY JSON_VALUE(value, '$.n')",
+            &[]
+        ),
+        Err(Error::Validation(_))
+    ));
+    assert!(!tx.has_writes());
+    tx.rollback().unwrap();
+    assert_eq!(
+        run(&database, "SELECT COUNT(*) FROM mixed_sort", &[]).rows,
+        vec![vec![Value::Int(2)]]
+    );
+}
+
+#[test]
+fn drop_statements_use_core_drop_paths_and_reject_dependents() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    run(&db, "CREATE INDEX items_n ON items (n)", &[]);
+    run(
+        &db,
+        "CREATE FUNCTION keep_row() RETURNS TRIGGER LANGUAGE CORE_SQL AS $$ BEGIN RETURN NEW; END $$",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TRIGGER keep_items BEFORE INSERT ON items FOR EACH ROW ORDER 1 EXECUTE FUNCTION keep_row()",
+        &[],
+    );
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    // Unqualified, multi-object and IF EXISTS forms stay explicit rejections.
+    assert!(matches!(fails("DROP INDEX items_n"), Error::Unsupported(_)));
+    assert!(matches!(
+        fails("DROP INDEX IF EXISTS items_n ON items"),
+        Error::Unsupported(_)
+    ));
+    assert!(matches!(fails("DROP TABLE items"), Error::Unsupported(_)));
+    assert_eq!(fails("DROP INDEX missing ON items"), Error::NotFound);
+    // A routine still used by a trigger cannot be dropped without CASCADE.
+    assert_eq!(fails("DROP FUNCTION keep_row"), Error::Constraint);
+
+    run(&db, "DROP INDEX items_n ON items", &[]);
+    run(&db, "DROP TRIGGER keep_items", &[]);
+    run(&db, "DROP FUNCTION keep_row", &[]);
+    let tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(tx.table("items").unwrap().indexes.is_empty());
+    assert_eq!(fails("DROP TRIGGER keep_items"), Error::NotFound);
+    assert_eq!(fails("DROP FUNCTION keep_row"), Error::NotFound);
+    tx.rollback().unwrap();
+    run(&db, "INSERT INTO items VALUES (1, 1)", &[]);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn returning_reads_written_rows_through_authorized_reads() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, secret TEXT)",
+        &[],
+    );
+    let inserted = run(
+        &db,
+        "INSERT INTO notes VALUES ('a', 'one', 's1'), ('b', 'two', 's2') RETURNING id, body",
+        &[],
+    );
+    assert_eq!(inserted.columns, ["id", "body"]);
+    assert_eq!(inserted.affected, 2);
+    assert_eq!(
+        inserted.rows,
+        vec![
+            vec![Value::Text("a".into()), Value::Text("one".into())],
+            vec![Value::Text("b".into()), Value::Text("two".into())],
+        ]
+    );
+    let updated = run(
+        &db,
+        "UPDATE notes SET body = 'changed' WHERE id = 'a' RETURNING *",
+        &[],
+    );
+    assert_eq!(updated.columns, ["id", "body", "secret"]);
+    assert_eq!(
+        updated.rows,
+        vec![vec![
+            Value::Text("a".into()),
+            Value::Text("changed".into()),
+            Value::Text("s1".into()),
+        ]]
+    );
+    let deleted = run(&db, "DELETE FROM notes WHERE id = 'b' RETURNING body", &[]);
+    assert_eq!(deleted.rows, vec![vec![Value::Text("two".into())]]);
+    assert_eq!(
+        run(&db, "DELETE FROM notes WHERE id = 'b' RETURNING body", &[]).rows,
+        Vec::<Vec<Value>>::new()
+    );
+
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    for (principal, read) in [("editor", true), ("writer", false)] {
+        admin
+            .grant(
+                principal,
+                "catalog",
+                "notes",
+                AccessPolicy {
+                    read,
+                    write: true,
+                    constraint_probe: true,
+                    denied_fields: ["secret".into()].into_iter().collect(),
+                    ..AccessPolicy::default()
+                },
+            )
+            .unwrap();
+    }
+    admin.commit("returning-grants").unwrap();
+    let attempt = |principal: &str, sql: &str| {
+        let mut tx = db.begin(&db.session(principal, "catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result
+    };
+    // RETURNING cannot reveal a denied field, by name or through `*`.
+    for sql in [
+        "UPDATE notes SET body = 'x' WHERE id = 'a' RETURNING secret",
+        "UPDATE notes SET body = 'x' WHERE id = 'a' RETURNING *",
+        "INSERT INTO notes (id, body) VALUES ('c', 'three') RETURNING *",
+    ] {
+        assert_eq!(attempt("editor", sql).unwrap_err(), Error::Denied, "{sql}");
+    }
+    assert_eq!(
+        attempt(
+            "editor",
+            "UPDATE notes SET body = 'x' WHERE id = 'a' RETURNING id, body"
+        )
+        .unwrap()
+        .rows,
+        vec![vec![Value::Text("a".into()), Value::Text("x".into())]]
+    );
+    // Write-only authority cannot use RETURNING as a read.
+    assert_eq!(
+        attempt(
+            "writer",
+            "INSERT INTO notes (id, body) VALUES ('d', 'four') RETURNING id"
+        )
+        .unwrap_err(),
+        Error::Denied
+    );
+    assert!(matches!(
+        attempt(
+            "editor",
+            "UPDATE notes SET body = 'x' RETURNING UPPER(body)"
+        )
+        .unwrap_err(),
+        Error::Unsupported(_)
+    ));
+    // Failed statements above wrote nothing.
+    assert_eq!(
+        run(&db, "SELECT id, body FROM notes ORDER BY id", &[]).rows,
+        vec![vec![Value::Text("a".into()), Value::Text("changed".into())]]
+    );
+}
+
+fn ints(result: crate::QueryResult) -> Vec<Vec<i64>> {
+    result
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|value| match value {
+                    Value::Int(n) => n,
+                    other => panic!("expected integer, got {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn ctes_derived_tables_and_set_operations_match_hand_computed_results() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 20), (4, NULL)",
+        &[],
+    );
+    run(&db, "INSERT INTO b VALUES (1, 20), (2, 30), (3, NULL)", &[]);
+    let sorted = |sql: &str| {
+        ints(run(
+            &db,
+            &format!("SELECT n FROM ({sql}) AS s WHERE n IS NOT NULL ORDER BY n"),
+            &[],
+        ))
+    };
+    assert_eq!(
+        sorted("SELECT n FROM a UNION ALL SELECT n FROM b"),
+        [[10], [20], [20], [20], [30]]
+    );
+    assert_eq!(
+        sorted("SELECT n FROM a UNION SELECT n FROM b"),
+        [[10], [20], [30]]
+    );
+    assert_eq!(sorted("SELECT n FROM a INTERSECT SELECT n FROM b"), [[20]]);
+    assert_eq!(sorted("SELECT n FROM a EXCEPT SELECT n FROM b"), [[10]]);
+    // Set operations treat NULLs as one value: a UNION b holds exactly one NULL.
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT COUNT(*) AS c FROM (SELECT n FROM a UNION SELECT n FROM b) AS s WHERE n IS NULL",
+            &[]
+        )),
+        [[1]]
+    );
+    // Left-associative chaining and parenthesized operands.
+    assert_eq!(
+        sorted("SELECT n FROM a UNION SELECT n FROM b EXCEPT SELECT n FROM b"),
+        [[10]]
+    );
+    assert_eq!(
+        sorted("SELECT n FROM a UNION (SELECT n FROM b EXCEPT SELECT n FROM b)"),
+        [[10], [20]]
+    );
+    // A CTE is visible to later CTEs, nested queries and joins; it shadows no table here.
+    assert_eq!(
+        ints(run(
+            &db,
+            "WITH big AS (SELECT id, n FROM a WHERE n >= 20), \
+             both AS (SELECT big.id AS id, b.n AS bn FROM big JOIN b ON big.n = b.n) \
+             SELECT id, bn FROM both ORDER BY id",
+            &[]
+        )),
+        [[2, 20], [3, 20]]
+    );
+    assert_eq!(
+        ints(run(
+            &db,
+            "WITH t AS (SELECT n FROM a WHERE id = $1) \
+             SELECT a.id AS id FROM a JOIN (SELECT n FROM t) AS d ON a.n = d.n ORDER BY id",
+            &[Value::Int(2)]
+        )),
+        [[2], [3]]
+    );
+    // Grouping over a derived relation, and a derived relation as a LEFT JOIN side.
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT n, COUNT(*) AS c FROM (SELECT n FROM a UNION ALL SELECT n FROM b) AS s \
+             WHERE n IS NOT NULL GROUP BY n ORDER BY n",
+            &[]
+        )),
+        [[10, 1], [20, 3], [30, 1]]
+    );
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT a.id AS id FROM a LEFT JOIN (SELECT n FROM b) AS d ON a.n = d.n \
+             WHERE d.n IS NULL ORDER BY id",
+            &[]
+        )),
+        [[1], [4]]
+    );
+    // INSERT from a set operation and from a CTE.
+    run(
+        &db,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    assert_eq!(
+        run(
+            &db,
+            "INSERT INTO c SELECT id, n FROM a WHERE id = 1 UNION SELECT id + 10, n FROM b WHERE id = 2",
+            &[]
+        )
+        .affected,
+        2
+    );
+    assert_eq!(
+        ints(run(&db, "SELECT id, n FROM c ORDER BY id", &[])),
+        [[1, 10], [12, 30]]
+    );
+}
+
+#[test]
+fn derived_relations_keep_authorization_and_volatile_provenance() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE secrets (id TEXT PRIMARY KEY, public TEXT, secret TEXT)",
+        &[],
+    );
+    run(&db, "INSERT INTO secrets VALUES ('a', 'p', 's')", &[]);
+    run(&db, "CREATE TABLE open (id TEXT PRIMARY KEY)", &[]);
+    run(&db, "INSERT INTO open VALUES ('a')", &[]);
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "secrets",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("derived-grants").unwrap();
+    let attempt = |principal: &str, sql: &str| {
+        let mut tx = db.begin(&db.session(principal, "catalog")).unwrap();
+        let result = crate::execute_labeled(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result
+    };
+    // Wrapping a denied field or an ungranted table in a subquery, CTE or set operation
+    // reaches the same denial as the direct query.
+    for sql in [
+        "SELECT secret FROM (SELECT secret FROM secrets) AS d",
+        "SELECT * FROM (SELECT * FROM secrets) AS d",
+        "WITH w AS (SELECT secret FROM secrets) SELECT secret FROM w",
+        "SELECT id FROM secrets UNION SELECT secret FROM secrets",
+        "SELECT id FROM (SELECT id FROM open) AS d",
+        "SELECT id FROM secrets EXCEPT SELECT id FROM open",
+    ] {
+        assert_eq!(attempt("reader", sql).unwrap_err(), Error::Denied, "{sql}");
+    }
+    assert_eq!(
+        attempt(
+            "reader",
+            "SELECT public FROM (SELECT public FROM secrets) AS d"
+        )
+        .unwrap()
+        .relation
+        .rows
+        .len(),
+        1
+    );
+
+    // Volatile labels survive materialization through every new construct.
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    tx.create_table(db_core::Table::new(
+        "sessions",
+        vec![db_core::Column {
+            name: "id".into(),
+            data_type: db_core::DataType::Text,
+            nullable: false,
+        }],
+        vec!["id".into()],
+        db_core::StoragePolicy::MemoryOnly,
+    ))
+    .unwrap();
+    tx.commit("derived-volatile-schema").unwrap();
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    tx.insert(
+        "sessions",
+        db_core::Row::from([("id".into(), Value::Text("v".into()))]),
+    )
+    .unwrap();
+    for sql in [
+        "SELECT id FROM (SELECT id FROM sessions) AS d",
+        "WITH w AS (SELECT id FROM sessions) SELECT id FROM w",
+        "SELECT id FROM open UNION ALL SELECT id FROM sessions",
+        "SELECT id FROM open EXCEPT SELECT id FROM sessions",
+        "SELECT id FROM open INTERSECT SELECT id FROM sessions",
+    ] {
+        let result = crate::execute_labeled(&mut tx, sql, &[]).unwrap();
+        assert_eq!(result.relation.provenance, Provenance::Volatile, "{sql}");
+        for row in &result.relation.rows {
+            assert_eq!(row.provenance(), Provenance::Volatile, "{sql}");
+        }
+    }
+    // A volatile-derived value cannot be persisted through a derived source.
+    for sql in [
+        "INSERT INTO open SELECT id FROM (SELECT id FROM sessions) AS d",
+        "INSERT INTO open SELECT id FROM open EXCEPT SELECT id FROM sessions",
+    ] {
+        assert!(crate::execute_labeled(&mut tx, sql, &[]).is_err(), "{sql}");
+    }
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn on_conflict_uses_the_primary_key_and_updates_from_excluded() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER, note TEXT)",
+        &[],
+    );
+    run(&db, "INSERT INTO stock VALUES (1, 5, 'first')", &[]);
+    let nothing = run(
+        &db,
+        "INSERT INTO stock VALUES (1, 99, 'ignored'), (2, 7, 'second') ON CONFLICT (id) DO NOTHING RETURNING id",
+        &[],
+    );
+    assert_eq!(nothing.affected, 1);
+    assert_eq!(nothing.rows, vec![vec![Value::Int(2)]]);
+    let upsert = run(
+        &db,
+        "INSERT INTO stock VALUES (1, 3, 'again'), (3, 1, 'third') \
+         ON CONFLICT (id) DO UPDATE SET qty = stock.qty + excluded.qty RETURNING id, qty, note",
+        &[],
+    );
+    assert_eq!(upsert.affected, 2);
+    assert_eq!(
+        upsert.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(8), Value::Text("first".into())],
+            vec![Value::Int(3), Value::Int(1), Value::Text("third".into())],
+        ]
+    );
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    // Without ON CONFLICT a duplicate key is still an error, and the key cannot be reassigned.
+    assert!(!matches!(
+        fails("INSERT INTO stock VALUES (1, 1, 'dup')"),
+        Error::Unsupported(_)
+    ));
+    assert!(
+        execute(
+            &mut db.begin(&db.admin_session("catalog")).unwrap(),
+            "INSERT INTO stock VALUES (1, 1, 'x') ON CONFLICT (id) DO UPDATE SET id = 9",
+            &[]
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        fails(
+            "INSERT INTO stock VALUES (1, 1, 'x') ON CONFLICT (id) DO UPDATE SET qty = 1 WHERE stock.qty > 0"
+        ),
+        Error::Unsupported(_)
+    ));
+    assert_eq!(
+        ints(run(&db, "SELECT id, qty FROM stock ORDER BY id", &[])),
+        [[1, 8], [2, 7], [3, 1]]
+    );
+    db.check_integrity().unwrap();
+}
+
+fn plan(db: &Database, sql: &str, params: &[Value]) -> String {
+    match run(db, &format!("EXPLAIN {sql}"), params)
+        .rows
+        .remove(0)
+        .remove(0)
+    {
+        Value::Text(plan) => plan,
+        other => panic!("text plan, got {other:?}"),
+    }
+}
+
+fn sorted_rows(mut result: crate::QueryResult) -> Vec<String> {
+    let mut rows: Vec<_> = result
+        .rows
+        .drain(..)
+        .map(|row| format!("{row:?}"))
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn index_and_composite_key_lookups_match_reference_scans() {
+    let (_directory, db) = database();
+    // `plain` has no secondary index, so every query on it is the reference scan.
+    for table in ["indexed", "plain"] {
+        run(
+            &db,
+            &format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, cat TEXT NOT NULL, code TEXT NOT NULL)"
+            ),
+            &[],
+        );
+        let values: Vec<_> = (0..300)
+            .map(|i| {
+                let n = if i % 11 == 0 {
+                    "NULL".to_string()
+                } else {
+                    (i % 7).to_string()
+                };
+                format!("({i}, {n}, 'c{}', 'code-{i}')", i % 3)
+            })
+            .collect();
+        run(
+            &db,
+            &format!("INSERT INTO {table} VALUES {}", values.join(", ")),
+            &[],
+        );
+    }
+    run(&db, "CREATE INDEX indexed_n ON indexed (n)", &[]);
+    run(&db, "CREATE INDEX indexed_cat_n ON indexed (cat, n)", &[]);
+    run(
+        &db,
+        "CREATE UNIQUE INDEX indexed_code ON indexed (code)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE pairs (a INTEGER, b TEXT, v INTEGER, PRIMARY KEY (a, b))",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO pairs VALUES (1, 'x', 10), (1, 'y', 11), (2, 'x', 20)",
+        &[],
+    );
+
+    let p = [Value::Int(3), Value::Text("c1".into())];
+    for (predicate, operator) in [
+        ("n = 3", "Ordered-index lookup indexed_n"),
+        ("3 = n", "Ordered-index lookup indexed_n"),
+        ("n = $1", "Ordered-index lookup indexed_n"),
+        ("n = 3 AND cat = 'c1'", "Ordered-index lookup indexed_cat_n"),
+        (
+            "cat = $2 AND n = $1 AND id > 100",
+            "Ordered-index lookup indexed_cat_n",
+        ),
+        (
+            "n = 3 AND id <> 3 AND cat IS NOT NULL",
+            "Ordered-index lookup indexed_n",
+        ),
+        ("code = 'code-17'", "Ordered-index lookup indexed_code"),
+        (
+            "code = 'code-17' AND n = 3",
+            "Ordered-index lookup indexed_code",
+        ),
+        ("code = 'missing'", "Ordered-index lookup indexed_code"),
+        ("n = 99", "Ordered-index lookup indexed_n"),
+        ("id = 42 AND n = 0", "Primary-key lookup"),
+        ("n = 3 AND n = 4", "Ordered-index lookup indexed_n"),
+        // Not provably error-free or not a conjunction of comparisons: reference scan.
+        ("n = 3 OR cat = 'c1'", "Scan indexed"),
+        ("n = 3 AND LENGTH(cat) > 1", "Scan indexed"),
+        ("n = 3 AND cat = code", "Scan indexed"),
+        ("n IS NULL", "Scan indexed"),
+        ("n < 3", "Scan indexed"),
+        ("cat = 'c1'", "Scan indexed"),
+        ("NOT (n = 3)", "Scan indexed"),
+    ] {
+        let indexed = format!("SELECT id, n, cat, code FROM indexed WHERE {predicate}");
+        let reference = format!("SELECT id, n, cat, code FROM plain WHERE {predicate}");
+        let chosen = plan(&db, &indexed, &p);
+        assert!(chosen.starts_with(operator), "{predicate}: {chosen}");
+        assert!(
+            plan(&db, &reference, &p).starts_with("Scan plain") || predicate.starts_with("id = 42")
+        );
+        assert_eq!(
+            sorted_rows(run(&db, &indexed, &p)),
+            sorted_rows(run(&db, &reference, &p)),
+            "{predicate}"
+        );
+    }
+    // A conjunct that can raise must keep the scan and keep its error.
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.is_err()
+    };
+    for predicate in ["n = 99 AND cat < 5", "n = 99 AND id = 'text'"] {
+        assert!(
+            plan(
+                &db,
+                &format!("SELECT id FROM indexed WHERE {predicate}"),
+                &[]
+            )
+            .starts_with("Scan indexed"),
+            "{predicate}"
+        );
+        assert_eq!(
+            fails(&format!("SELECT id FROM indexed WHERE {predicate}")),
+            fails(&format!("SELECT id FROM plain WHERE {predicate}")),
+            "{predicate}"
+        );
+    }
+    // Composite primary keys need every key column.
+    assert!(
+        plan(&db, "SELECT v FROM pairs WHERE b = 'y' AND a = 1", &[])
+            .starts_with("Primary-key lookup pairs")
+    );
+    assert_eq!(
+        ints(run(&db, "SELECT v FROM pairs WHERE b = 'y' AND a = 1", &[])),
+        [[11]]
+    );
+    assert!(plan(&db, "SELECT v FROM pairs WHERE a = 1", &[]).starts_with("Scan pairs"));
+    assert_eq!(
+        ints(run(&db, "SELECT v FROM pairs WHERE a = 1 ORDER BY v", &[])),
+        [[10], [11]]
+    );
+
+    // Row policies and field denial hold on the lookup path, and own writes are visible.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    for (principal, denied) in [("filtered", None), ("blind", Some("n"))] {
+        admin
+            .grant(
+                principal,
+                "catalog",
+                "indexed",
+                AccessPolicy {
+                    read: true,
+                    using: Some(db_core::Expr::eq(
+                        db_core::Expr::column("cat"),
+                        db_core::Expr::Literal(Value::Text("c1".into())),
+                    )),
+                    denied_fields: denied.into_iter().map(String::from).collect(),
+                    ..AccessPolicy::default()
+                },
+            )
+            .unwrap();
+    }
+    admin.commit("index-grants").unwrap();
+    let mut filtered = db.begin(&db.session("filtered", "catalog")).unwrap();
+    let visible = execute(
+        &mut filtered,
+        "SELECT id, cat FROM indexed WHERE n = 3",
+        &[],
+    )
+    .unwrap();
+    assert!(!visible.rows.is_empty());
+    assert!(
+        visible
+            .rows
+            .iter()
+            .all(|row| row[1] == Value::Text("c1".into()))
+    );
+    assert_eq!(
+        visible.rows.len(),
+        run(&db, "SELECT id FROM plain WHERE n = 3 AND cat = 'c1'", &[])
+            .rows
+            .len()
+    );
+    filtered.rollback().unwrap();
+    let mut blind = db.begin(&db.session("blind", "catalog")).unwrap();
+    assert_eq!(
+        execute(&mut blind, "SELECT id FROM indexed WHERE n = 3", &[]).unwrap_err(),
+        Error::Denied
+    );
+    blind.rollback().unwrap();
+    let mut writer = db.begin(&db.admin_session("catalog")).unwrap();
+    execute(
+        &mut writer,
+        "INSERT INTO indexed VALUES (1000, 3, 'c9', 'code-1000')",
+        &[],
+    )
+    .unwrap();
+    execute(&mut writer, "DELETE FROM indexed WHERE id = 3", &[]).unwrap();
+    let own = execute(
+        &mut writer,
+        "SELECT id FROM indexed WHERE n = 3 AND id >= 0 ORDER BY id",
+        &[],
+    )
+    .unwrap();
+    assert!(own.rows.contains(&vec![Value::Int(1000)]));
+    assert!(!own.rows.contains(&vec![Value::Int(3)]));
+    writer.rollback().unwrap();
+}

@@ -1,0 +1,14 @@
+   Compiling db-server v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.97s
+     Running tests/atomic_batch_histories.rs (target/debug/deps/atomic_batch_histories-c5dd428d69601e7f)
+
+running 3 tests
+Native:100 protocol histories;100 commits;100 conflicts; strict oracle Serializable
+JsonRoutine:100 protocol histories;100 commits;100 conflicts; strict oracle Serializable
+Sql:100 protocol histories;100 commits;100 conflicts; strict oracle Serializable
+test native_protocol_atomic_batch_100_overlapping_histories ... ok
+test json_routine_protocol_atomic_batch_100_overlapping_histories ... ok
+test sql_protocol_atomic_batch_100_overlapping_histories ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.82s
+

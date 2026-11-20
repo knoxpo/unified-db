@@ -1,0 +1,9 @@
+   Compiling db-admin v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-admin)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.39s
+     Running tests/hosted_http.rs (target/debug/deps/hosted_http-5934563e0c2556bb)
+
+running 1 test
+test hosted_login_empty_connections_private_uploads_and_revocation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.40s
+

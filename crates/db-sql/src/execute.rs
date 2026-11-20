@@ -1,0 +1,2432 @@
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use db_core::{
+    BinaryOp, DataType, Datum, Error, Expr, IndexState, Key, LabeledRow, Provenance, Relation,
+    Result, Table, Transaction, Value,
+};
+use sqlparser::ast::{
+    self, AssignmentTarget, FromTable, GroupByExpr, JoinConstraint, JoinOperator, LimitClause,
+    OrderByKind, OrderBySort, SelectItem, SetExpr, Statement, TableFactor,
+};
+
+use crate::{
+    LabeledResult,
+    bind::{
+        Aggregate, Binder, Scope, assignment_name, columns, ident, object_name, qualifier_name,
+        table_name,
+    },
+    ddl, singleton, unsupported,
+};
+
+mod join;
+use join::{Join, JoinKind};
+
+pub(crate) fn run(
+    tx: &mut Transaction,
+    statement: &Statement,
+    params: &[Datum],
+) -> Result<LabeledResult> {
+    tx.charge(1)?;
+    match statement {
+        Statement::Query(query) => select(tx, query, params, false),
+        Statement::CreateTable(create) => {
+            ddl::create_table(tx, create)?;
+            Ok(LabeledResult::affected(0))
+        }
+        Statement::CreateIndex(create) => {
+            ddl::create_index(tx, create)?;
+            Ok(LabeledResult::affected(0))
+        }
+        Statement::CreateSchema {
+            schema_name: ast::SchemaName::Simple(name),
+            or_replace: false,
+            if_not_exists: false,
+            with: None,
+            options: None,
+            default_collate_spec: None,
+            clone: None,
+        } => {
+            tx.create_namespace(&object_name(name)?)?;
+            Ok(LabeledResult::affected(0))
+        }
+        Statement::Insert(insert) => insert_rows(tx, insert, params),
+        Statement::Update(update) => update_rows(tx, update, params),
+        Statement::Delete(delete) => delete_rows(tx, delete, params),
+        Statement::Call(function) => {
+            let scope = Scope::default();
+            let expression = Binder::new(&scope, Some(tx), params)
+                .bind(&ast::Expr::Function(function.clone()))?;
+            let Expr::Call { args, .. } = expression else {
+                return Err(unsupported("CALL expression"));
+            };
+            let args = args
+                .iter()
+                .map(|expr| tx.evaluate(expr, &LabeledRow::default(), params))
+                .collect::<Result<Vec<_>>>()?;
+            let result = tx.call(&object_name(&function.name)?, &args)?;
+            let provenance = result.provenance();
+            Ok(LabeledResult {
+                columns: vec!["result".into()],
+                relation: singleton([("result".into(), result)], provenance),
+                affected: 0,
+            })
+        }
+        Statement::Explain {
+            statement,
+            analyze: false,
+            verbose: false,
+            estimate: false,
+            format: None,
+            options: None,
+            ..
+        } => {
+            let Statement::Query(query) = statement.as_ref() else {
+                return Err(unsupported("EXPLAIN supports SELECT only"));
+            };
+            select(tx, query, params, true)
+        }
+        Statement::Drop {
+            object_type: ast::ObjectType::Index,
+            if_exists: false,
+            names,
+            cascade: false,
+            restrict: false,
+            purge: false,
+            temporary: false,
+            table: Some(table),
+        } => {
+            let [name] = names.as_slice() else {
+                return Err(unsupported("DROP INDEX of several indexes"));
+            };
+            tx.drop_index(&object_name(table)?, &object_name(name)?)?;
+            Ok(LabeledResult::affected(0))
+        }
+        Statement::DropFunction(ast::DropFunction {
+            if_exists: false,
+            func_desc: routines,
+            drop_behavior,
+        })
+        | Statement::DropProcedure {
+            if_exists: false,
+            proc_desc: routines,
+            drop_behavior,
+        } => {
+            let [ast::FunctionDesc { name, args: None }] = routines.as_slice() else {
+                return Err(unsupported(
+                    "DROP of several routines or a routine signature",
+                ));
+            };
+            let cascade = matches!(drop_behavior, Some(ast::DropBehavior::Cascade));
+            tx.drop_routine(&object_name(name)?, cascade)?;
+            Ok(LabeledResult::affected(0))
+        }
+        Statement::DropTrigger(ast::DropTrigger {
+            if_exists: false,
+            trigger_name,
+            table_name: None,
+            option: None,
+        }) => {
+            tx.drop_trigger(&object_name(trigger_name)?)?;
+            Ok(LabeledResult::affected(0))
+        }
+        _ => Err(unsupported(
+            "SQL statement; transaction control uses the native session protocol",
+        )),
+    }
+}
+
+struct Source {
+    kind: SourceKind,
+    alias: String,
+    scope: Scope,
+    join: Option<(JoinKind, Option<Expr>)>,
+}
+
+enum SourceKind {
+    Table(Box<Table>),
+    Unnest {
+        expression: Expr,
+        value_column: String,
+        ordinal_column: Option<String>,
+    },
+    /// A CTE or derived-table result, materialized once under the query budgets.
+    Derived(Relation),
+}
+
+/// Materialized CTE results visible to a query and its nested queries.
+type Ctes = BTreeMap<String, LabeledResult>;
+
+impl Source {
+    fn table(&self) -> Result<&Table> {
+        match &self.kind {
+            SourceKind::Table(table) => Ok(table),
+            SourceKind::Unnest { .. } | SourceKind::Derived(_) => {
+                Err(unsupported("mutations require a canonical table target"))
+            }
+        }
+    }
+}
+
+fn table_factor(tx: &Transaction, factor: &TableFactor) -> Result<Source> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        with_hints,
+        version: None,
+        with_ordinality: false,
+        partitions,
+        json_path: None,
+        sample: None,
+        index_hints,
+    } = factor
+    else {
+        return Err(unsupported("FROM supports ordinary tables only"));
+    };
+    if !with_hints.is_empty()
+        || !partitions.is_empty()
+        || !index_hints.is_empty()
+        || alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty() || alias.at.is_some())
+    {
+        return Err(unsupported("table hints, partitions, or column aliases"));
+    }
+    let name = table_name(tx, name)?;
+    let table = tx.readable_table(&name)?;
+    let local = table
+        .name
+        .rsplit_once('.')
+        .map_or(table.name.as_str(), |(_, local)| local);
+    let alias = alias
+        .as_ref()
+        .map_or_else(|| local.to_owned(), |alias| ident(&alias.name));
+    if alias.is_empty() || alias.len() > 128 {
+        return Err(Error::ResourceLimit("table alias bytes".into()));
+    }
+    let mut scope = Scope::table(&table, &alias);
+    if let TableFactor::Table { alias: None, .. } = factor {
+        scope.add_qualifier(&format!("{}.{local}", table.namespace), &alias);
+    }
+    Ok(Source {
+        kind: SourceKind::Table(Box::new(table)),
+        alias,
+        scope,
+        join: None,
+    })
+}
+
+fn derived_source(alias: String, result: LabeledResult) -> Result<Source> {
+    if alias.is_empty() || alias.len() > 128 {
+        return Err(Error::ResourceLimit("table alias bytes".into()));
+    }
+    Ok(Source {
+        scope: Scope::derived(&alias, result.columns),
+        kind: SourceKind::Derived(result.relation),
+        alias,
+        join: None,
+    })
+}
+
+/// An unqualified plain table reference that names a visible CTE.
+fn cte_reference<'a>(factor: &TableFactor, ctes: &'a Ctes) -> Option<(String, &'a LabeledResult)> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        with_hints,
+        version: None,
+        with_ordinality: false,
+        partitions,
+        json_path: None,
+        sample: None,
+        index_hints,
+    } = factor
+    else {
+        return None;
+    };
+    let [ast::ObjectNamePart::Identifier(name)] = name.0.as_slice() else {
+        return None;
+    };
+    if !with_hints.is_empty()
+        || !partitions.is_empty()
+        || !index_hints.is_empty()
+        || alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty() || alias.at.is_some())
+    {
+        return None;
+    }
+    let name = ident(name);
+    let result = ctes.get(&name)?;
+    Some((
+        alias.as_ref().map_or(name, |alias| ident(&alias.name)),
+        result,
+    ))
+}
+
+fn query_factor(
+    tx: &mut Transaction,
+    factor: &TableFactor,
+    preceding: &Scope,
+    params: &[Datum],
+    ctes: &Ctes,
+    explain: bool,
+) -> Result<Source> {
+    if let Some((alias, result)) = cte_reference(factor, ctes) {
+        return derived_source(alias, result.clone());
+    }
+    if let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias: Some(alias),
+        sample: None,
+    } = factor
+    {
+        if explain || !alias.columns.is_empty() || alias.at.is_some() {
+            return Err(unsupported(
+                "EXPLAIN of derived tables, or derived-table column aliases",
+            ));
+        }
+        let result = select_with(tx, subquery, params, false, ctes)?;
+        return derived_source(ident(&alias.name), result);
+    }
+    let TableFactor::UNNEST {
+        alias,
+        array_exprs,
+        with_offset,
+        with_offset_alias,
+        with_ordinality,
+    } = factor
+    else {
+        return table_factor(tx, factor);
+    };
+    if *with_offset || with_offset_alias.is_some() || array_exprs.len() != 1 {
+        return Err(unsupported(
+            "UNNEST supports one array and optional WITH ORDINALITY",
+        ));
+    }
+    let alias = alias
+        .as_ref()
+        .ok_or_else(|| unsupported("UNNEST requires an alias"))?;
+    if alias.at.is_some()
+        || alias
+            .columns
+            .iter()
+            .any(|column| column.data_type.is_some())
+        || alias.columns.len() > if *with_ordinality { 2 } else { 1 }
+    {
+        return Err(unsupported("UNNEST alias columns"));
+    }
+    let alias_name = ident(&alias.name);
+    let value_column = alias
+        .columns
+        .first()
+        .map_or_else(|| "value".into(), |column| ident(&column.name));
+    let ordinal_column = with_ordinality.then(|| {
+        alias
+            .columns
+            .get(1)
+            .map_or_else(|| "ordinality".into(), |column| ident(&column.name))
+    });
+    if alias_name.is_empty()
+        || alias_name.len() > 128
+        || value_column.is_empty()
+        || value_column.len() > 128
+        || ordinal_column
+            .as_ref()
+            .is_some_and(|column| column.is_empty() || column.len() > 128)
+    {
+        return Err(Error::ResourceLimit("UNNEST alias bytes".into()));
+    }
+    if ordinal_column.as_ref() == Some(&value_column) {
+        return Err(Error::Validation("duplicate UNNEST column alias".into()));
+    }
+    let scope = Scope::derived(
+        &alias_name,
+        std::iter::once(value_column.clone()).chain(ordinal_column.iter().cloned()),
+    );
+    let expression = Binder::new(preceding, Some(tx), params).bind(&array_exprs[0])?;
+    Ok(Source {
+        kind: SourceKind::Unnest {
+            expression,
+            value_column,
+            ordinal_column,
+        },
+        alias: alias_name,
+        scope,
+        join: None,
+    })
+}
+
+fn sources(
+    tx: &mut Transaction,
+    from: &[ast::TableWithJoins],
+    params: &[Datum],
+    ctes: &Ctes,
+    explain: bool,
+) -> Result<(Vec<Source>, Scope)> {
+    let mut sources: Vec<Source> = Vec::new();
+    let mut scope = Scope::default();
+    for from in from {
+        let mut source = query_factor(tx, &from.relation, &scope, params, ctes, explain)?;
+        if sources
+            .iter()
+            .any(|previous| previous.alias == source.alias)
+        {
+            return Err(Error::Validation("duplicate table alias".into()));
+        }
+        if !sources.is_empty() {
+            source.join = Some((JoinKind::Inner, None));
+        }
+        scope = scope.merge(&source.scope)?;
+        sources.push(source);
+        for join in &from.joins {
+            if join.global {
+                return Err(unsupported("GLOBAL JOIN"));
+            }
+            let mut source = query_factor(tx, &join.relation, &scope, params, ctes, explain)?;
+            if sources
+                .iter()
+                .any(|previous| previous.alias == source.alias)
+            {
+                return Err(Error::Validation("duplicate table alias".into()));
+            }
+            let next_scope = scope.merge(&source.scope)?;
+            let (kind, constraint) = match &join.join_operator {
+                JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
+                    (JoinKind::Inner, c)
+                }
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (JoinKind::Left, c),
+                JoinOperator::Right(c) | JoinOperator::RightOuter(c)
+                    if matches!(source.kind, SourceKind::Table(_)) =>
+                {
+                    (JoinKind::Right, c)
+                }
+                _ => {
+                    return Err(unsupported(
+                        "only INNER, LEFT, RIGHT table joins, and CROSS joins are supported",
+                    ));
+                }
+            };
+            let condition = match constraint {
+                JoinConstraint::None if kind == JoinKind::Inner => None,
+                JoinConstraint::On(expr) => {
+                    Some(Binder::new(&next_scope, Some(tx), params).bind(expr)?)
+                }
+                _ => {
+                    return Err(unsupported(
+                        "join requires ON; USING/NATURAL are unsupported",
+                    ));
+                }
+            };
+            source.join = Some((kind, condition));
+            scope = next_scope;
+            sources.push(source);
+        }
+    }
+    Ok((sources, scope))
+}
+
+/// Exact access chosen for a single-table SELECT instead of a full scan.
+enum Access {
+    Primary(Key),
+    Index { name: String, key: Key },
+}
+
+fn conjuncts<'a>(expression: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expression
+    {
+        conjuncts(left, out);
+        conjuncts(right, out);
+    } else {
+        out.push(expression);
+    }
+}
+
+/// A literal or durable parameter whose type matches the column exactly, so comparing it
+/// with any stored value of that column cannot raise an error.
+fn exact_constant<'a>(
+    table: &Table,
+    column: &str,
+    value: &'a Expr,
+    params: &'a [Datum],
+    ordering: bool,
+) -> Option<&'a Value> {
+    let value = match value {
+        Expr::Literal(value) => value,
+        Expr::Param(index) => {
+            let value = params.get(*index)?;
+            if value.provenance() != Provenance::Durable {
+                return None;
+            }
+            value.value()
+        }
+        _ => return None,
+    };
+    let data_type = &table.columns.iter().find(|c| c.name == column)?.data_type;
+    // Encoded key identity must agree with equality; mixed numeric scales use the scan.
+    let exact = match (data_type, value) {
+        (DataType::Int, Value::Int(_))
+        | (DataType::Text, Value::Text(_))
+        | (DataType::Timestamp, Value::Timestamp(_)) => true,
+        (DataType::Bool, Value::Bool(_))
+        | (DataType::Bytes, Value::Bytes(_))
+        | (DataType::Uuid, Value::Uuid(_)) => !ordering,
+        (DataType::Float, Value::Float(value)) => value.is_finite(),
+        (
+            DataType::Decimal { scale, .. },
+            Value::Decimal {
+                scale: value_scale, ..
+            },
+        ) => u32::from(*scale) == *value_scale,
+        _ => false,
+    };
+    exact.then_some(value)
+}
+
+/// Chooses a primary-key or ordered-index lookup for a conjunction of column comparisons.
+///
+/// AND evaluates both operands, so a scan evaluates every conjunct on every row. A lookup
+/// skips rows; it is used only when no conjunct can raise an error on any row, otherwise
+/// the lookup could hide an error the reference scan reports. The complete predicate is
+/// still rechecked on the rows the lookup returns.
+fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> Option<Access> {
+    let table = source.table().ok()?;
+    let mut parts = Vec::new();
+    conjuncts(predicate?, &mut parts);
+    let local = |expression: &Expr| match expression {
+        Expr::Column(name) => name
+            .strip_prefix(&source.alias)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .filter(|column| table.columns.iter().any(|c| c.name == *column))
+            .map(str::to_owned),
+        _ => None,
+    };
+    let mut equalities: BTreeMap<String, Value> = BTreeMap::new();
+    for part in parts {
+        match part {
+            Expr::Binary { left, op, right } => {
+                let ordering = match op {
+                    BinaryOp::Eq | BinaryOp::Ne => false,
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => true,
+                    _ => return None,
+                };
+                let (column, value) = match (local(left), local(right)) {
+                    (Some(column), None) => {
+                        let value = exact_constant(table, &column, right, params, ordering)?;
+                        (column, value)
+                    }
+                    (None, Some(column)) => {
+                        let value = exact_constant(table, &column, left, params, ordering)?;
+                        (column, value)
+                    }
+                    _ => return None,
+                };
+                if *op == BinaryOp::Eq {
+                    equalities.entry(column).or_insert_with(|| value.clone());
+                }
+            }
+            Expr::IsNull(inner) => {
+                local(inner)?;
+            }
+            Expr::Not(inner) => {
+                let Expr::IsNull(inner) = inner.as_ref() else {
+                    return None;
+                };
+                local(inner)?;
+            }
+            _ => return None,
+        }
+    }
+    let key = |columns: &[String]| -> Option<Key> {
+        columns
+            .iter()
+            .map(|column| equalities.get(column).cloned())
+            .collect()
+    };
+    if let Some(key) = key(&table.primary_key) {
+        return Some(Access::Primary(key));
+    }
+    // A unique index returns at most one row; prefer it, then the widest key.
+    table
+        .indexes
+        .iter()
+        .filter(|index| index.state == IndexState::Ready && !index.columns.is_empty())
+        .filter_map(|index| Some((index, key(&index.columns)?)))
+        .max_by_key(|(index, key)| (index.unique, key.len()))
+        .map(|(index, key)| Access::Index {
+            name: index.name.clone(),
+            key,
+        })
+}
+
+fn load_sources(
+    tx: &mut Transaction,
+    sources: &[Source],
+    params: &[Datum],
+    access: Option<&Access>,
+) -> Result<Relation> {
+    let mut result = singleton([], Provenance::Durable);
+    let mut left_fields = Vec::new();
+    for source in sources {
+        if let SourceKind::Unnest { .. } = &source.kind {
+            result = expand_array(tx, result, source, params)?;
+            left_fields.extend(source.scope.fields.iter().cloned());
+            continue;
+        }
+        let mut right = if let SourceKind::Derived(relation) = &source.kind {
+            relation.clone()
+        } else {
+            let table = &source.table()?.name;
+            match access {
+                Some(Access::Primary(key)) => tx.lookup_primary(table, key)?,
+                Some(Access::Index { name, key }) => tx.lookup_index(table, name, key)?,
+                None => tx.scan(table)?,
+            }
+        };
+        for row in &mut right.rows {
+            row.fields = std::mem::take(&mut row.fields)
+                .into_iter()
+                .map(|(name, value)| (format!("{}.{}", source.alias, name), value))
+                .collect();
+        }
+        let (kind, condition) = source
+            .join
+            .as_ref()
+            .map_or((JoinKind::Inner, None), |(kind, expr)| {
+                (*kind, expr.as_ref())
+            });
+        result = Join {
+            kind,
+            condition,
+            left_fields: &left_fields,
+            right_fields: &source.scope.fields,
+        }
+        .execute(tx, result, right, params)?;
+        left_fields.extend(source.scope.fields.iter().cloned());
+    }
+    Ok(result)
+}
+
+fn expand_array(
+    tx: &mut Transaction,
+    source: Relation,
+    expansion: &Source,
+    params: &[Datum],
+) -> Result<Relation> {
+    let SourceKind::Unnest {
+        expression,
+        value_column,
+        ordinal_column,
+    } = &expansion.kind
+    else {
+        return Err(unsupported("array expansion source"));
+    };
+    let (left_join, condition) = expansion
+        .join
+        .as_ref()
+        .map_or((false, None), |(left, condition)| {
+            (*left == JoinKind::Left, condition.as_ref())
+        });
+    let mut provenance = source.provenance;
+    let mut rows = Vec::new();
+    let mut bytes = 0usize;
+    for left in source.rows {
+        tx.charge(1)?;
+        let input = tx.evaluate(expression, &left, params)?;
+        let mut membership = source
+            .provenance
+            .union(left.provenance)
+            .union(input.provenance());
+        provenance = provenance.union(membership);
+        // Array length and even a zero-iteration loop are observable control inputs.
+        tx.observe_control(membership);
+        let length = match input.value() {
+            Value::Null => 0,
+            Value::Array(values) => values.len(),
+            Value::Json(serde_json::Value::Array(values)) => values.len(),
+            _ => {
+                return Err(Error::Validation(
+                    "UNNEST requires an array or SQL NULL".into(),
+                ));
+            }
+        };
+        if length > tx.limits().rows || value_bytes(input.value()) > tx.limits().transaction_bytes {
+            return Err(Error::ResourceLimit("UNNEST input rows/memory".into()));
+        }
+        let values = match input.value() {
+            Value::Null => Vec::new(),
+            Value::Array(values) => values.clone(),
+            Value::Json(serde_json::Value::Array(values)) => {
+                values.iter().cloned().map(Value::Json).collect()
+            }
+            _ => {
+                return Err(Error::Validation(
+                    "UNNEST requires an array or SQL NULL".into(),
+                ));
+            }
+        };
+        let mut matched = false;
+        for (index, value) in values.into_iter().enumerate() {
+            tx.charge(1)?;
+            let mut row = left.clone();
+            row.provenance = membership;
+            row.fields.insert(
+                format!("{}.{value_column}", expansion.alias),
+                Datum::derived(value, [membership]),
+            );
+            if let Some(column) = ordinal_column {
+                let ordinal = i64::try_from(index)
+                    .ok()
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or_else(|| Error::ResourceLimit("UNNEST ordinal overflow".into()))?;
+                row.fields.insert(
+                    format!("{}.{column}", expansion.alias),
+                    Datum::derived(Value::Int(ordinal), [membership]),
+                );
+            }
+            if let Some(condition) = condition {
+                let allowed = tx.evaluate(condition, &row, params)?;
+                provenance = provenance.union(allowed.provenance());
+                membership = membership.union(allowed.provenance());
+                tx.observe_control(allowed.provenance());
+                if !allowed.value().as_bool()? {
+                    continue;
+                }
+                row.provenance = row.provenance.union(allowed.provenance());
+            }
+            matched = true;
+            push_row(tx, &mut rows, row, &mut bytes)?;
+        }
+        if left_join && !matched {
+            let mut row = left;
+            row.provenance = membership;
+            for field in &expansion.scope.fields {
+                row.fields
+                    .insert(field.clone(), Datum::derived(Value::Null, [membership]));
+            }
+            push_row(tx, &mut rows, row, &mut bytes)?;
+        }
+    }
+    Ok(Relation { rows, provenance })
+}
+
+fn validate_modifiers(query: &ast::Query) -> Result<()> {
+    if query.fetch.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+        || !query.pipe_operators.is_empty()
+    {
+        return Err(unsupported("query modifiers or locking clauses"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_query(query: &ast::Query, select: &ast::Select) -> Result<()> {
+    validate_modifiers(query)?;
+    if !select.optimizer_hints.is_empty()
+        || select.select_modifiers.is_some()
+        || select.top.is_some()
+        || select.exclude.is_some()
+        || select.into.is_some()
+        || !select.lateral_views.is_empty()
+        || select.prewhere.is_some()
+        || !select.connect_by.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || !select.named_window.is_empty()
+        || select.qualify.is_some()
+        || select.value_table_mode.is_some()
+        || select.flavor != ast::SelectFlavor::Standard
+    {
+        return Err(unsupported(
+            "SELECT modifiers, windows, or nonstandard clauses",
+        ));
+    }
+    if select
+        .distinct
+        .as_ref()
+        .is_some_and(|distinct| !matches!(distinct, ast::Distinct::Distinct))
+    {
+        return Err(unsupported("DISTINCT ON"));
+    }
+    Ok(())
+}
+
+struct Projection {
+    name: String,
+    expression: Expr,
+}
+struct OrderingSpec {
+    expression: Expr,
+    descending: bool,
+    nulls_first: bool,
+}
+
+fn select(
+    tx: &mut Transaction,
+    query: &ast::Query,
+    params: &[Datum],
+    explain: bool,
+) -> Result<LabeledResult> {
+    select_with(tx, query, params, explain, &Ctes::new())
+}
+
+/// UNION [ALL], INTERSECT and EXCEPT over materialized operands, compared by position.
+fn set_body(
+    tx: &mut Transaction,
+    body: &SetExpr,
+    params: &[Datum],
+    ctes: &Ctes,
+) -> Result<LabeledResult> {
+    let (left, op, quantifier, right) = match body {
+        SetExpr::Query(query) => return select_with(tx, query, params, false, ctes),
+        SetExpr::Select(_) => {
+            let query = ast::Query {
+                with: None,
+                body: Box::new(body.clone()),
+                order_by: None,
+                limit_clause: None,
+                fetch: None,
+                locks: Vec::new(),
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+                pipe_operators: Vec::new(),
+            };
+            return select_with(tx, &query, params, false, ctes);
+        }
+        SetExpr::SetOperation {
+            left,
+            op,
+            set_quantifier,
+            right,
+        } => (left, op, set_quantifier, right),
+        _ => return Err(unsupported("set operation operand")),
+    };
+    let all = match (op, quantifier) {
+        (ast::SetOperator::Union, ast::SetQuantifier::All) => true,
+        (
+            ast::SetOperator::Union | ast::SetOperator::Intersect | ast::SetOperator::Except,
+            ast::SetQuantifier::None | ast::SetQuantifier::Distinct,
+        ) => false,
+        _ => {
+            return Err(unsupported(
+                "set operator; UNION [ALL], INTERSECT and EXCEPT are supported",
+            ));
+        }
+    };
+    let left = set_body(tx, left, params, ctes)?;
+    let right = set_body(tx, right, params, ctes)?;
+    if left.columns.len() != right.columns.len() {
+        return Err(Error::Validation("set operation arity".into()));
+    }
+    let columns = left.columns;
+    let mut provenance = left.relation.provenance.union(right.relation.provenance);
+    let mut right_rows = Vec::new();
+    for row in right.relation.rows {
+        provenance = provenance.union(row.provenance());
+        let fields = columns
+            .iter()
+            .zip(&right.columns)
+            .map(|(target, source)| {
+                let value = row
+                    .fields
+                    .get(source)
+                    .cloned()
+                    .ok_or_else(|| Error::Validation("missing projected field".into()))?;
+                Ok((target.clone(), value))
+            })
+            .collect::<Result<_>>()?;
+        right_rows.push(LabeledRow {
+            fields,
+            provenance: row.provenance,
+        });
+    }
+    for row in &left.relation.rows {
+        provenance = provenance.union(row.provenance());
+    }
+    // Membership in the result depends on every operand row.
+    tx.observe_control(provenance);
+    // ponytail: quadratic comparison, charged per probe like DISTINCT; hash on encoded
+    // keys if set operations over large operands matter.
+    fn contains(
+        tx: &mut Transaction,
+        rows: &[LabeledRow],
+        row: &LabeledRow,
+        columns: &[String],
+    ) -> Result<bool> {
+        for candidate in rows {
+            tx.charge(1)?;
+            if row_equal(candidate, row, columns)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    let mut rows: Vec<LabeledRow> = Vec::new();
+    match op {
+        ast::SetOperator::Union => {
+            for row in left.relation.rows.into_iter().chain(right_rows) {
+                if all || !contains(tx, &rows, &row, &columns)? {
+                    rows.push(row);
+                }
+            }
+        }
+        _ => {
+            let keep_matching = matches!(op, ast::SetOperator::Intersect);
+            for row in left.relation.rows {
+                if contains(tx, &right_rows, &row, &columns)? == keep_matching
+                    && !contains(tx, &rows, &row, &columns)?
+                {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    if rows.len() > tx.limits().rows {
+        return Err(Error::ResourceLimit("SQL result memory/rows".into()));
+    }
+    for row in &mut rows {
+        row.provenance = row.provenance.union(provenance);
+        for value in row.fields.values_mut() {
+            *value = value.clone().with_provenance(row.provenance);
+        }
+    }
+    Ok(LabeledResult {
+        columns,
+        relation: Relation { rows, provenance },
+        affected: 0,
+    })
+}
+
+fn select_with(
+    tx: &mut Transaction,
+    query: &ast::Query,
+    params: &[Datum],
+    explain: bool,
+    outer: &Ctes,
+) -> Result<LabeledResult> {
+    tx.charge(1)?;
+    let mut local;
+    let ctes = if let Some(with) = &query.with {
+        if explain || with.recursive {
+            return Err(unsupported("EXPLAIN of CTEs, or WITH RECURSIVE"));
+        }
+        local = outer.clone();
+        let mut declared = BTreeSet::new();
+        for cte in &with.cte_tables {
+            if cte.from.is_some()
+                || cte.materialized.is_some()
+                || !cte.alias.columns.is_empty()
+                || cte.alias.at.is_some()
+            {
+                return Err(unsupported("CTE column aliases or materialization hints"));
+            }
+            let name = ident(&cte.alias.name);
+            if !declared.insert(name.clone()) {
+                return Err(Error::Validation("duplicate CTE name".into()));
+            }
+            // A CTE sees outer and earlier CTEs, never itself.
+            let result = select_with(tx, &cte.query, params, false, &local)?;
+            local.insert(name, result);
+        }
+        &local
+    } else {
+        outer
+    };
+    let select = match query.body.as_ref() {
+        SetExpr::Select(select) => select,
+        SetExpr::SetOperation { .. } | SetExpr::Query(_) => {
+            validate_modifiers(query)?;
+            if explain || query.order_by.is_some() || query.limit_clause.is_some() {
+                return Err(unsupported(
+                    "EXPLAIN, ORDER BY or LIMIT directly on a set operation; wrap it in a derived table",
+                ));
+            }
+            return set_body(tx, query.body.as_ref(), params, ctes);
+        }
+        _ => return Err(unsupported("query body")),
+    };
+    validate_query(query, select)?;
+    let (sources, scope) = sources(tx, &select.from, params, ctes, explain)?;
+    let mut binder = Binder::new(&scope, Some(tx), params);
+    let predicate = select
+        .selection
+        .as_ref()
+        .map(|expr| binder.bind(expr))
+        .transpose()?;
+    let group = match &select.group_by {
+        GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => expressions
+            .iter()
+            .map(|expr| binder.bind(expr))
+            .collect::<Result<Vec<_>>>()?,
+        _ => return Err(unsupported("GROUP BY ALL, ROLLUP, CUBE, or grouping sets")),
+    };
+    binder.allow_aggregates = true;
+    let mut projections: Vec<Projection> = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) => {
+                let name = match expr {
+                    ast::Expr::Identifier(name) => ident(name),
+                    _ => expr.to_string(),
+                };
+                projections.push(Projection {
+                    name,
+                    expression: binder.bind(expr)?,
+                });
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                projections.push(Projection {
+                    name: ident(alias),
+                    expression: binder.bind(expr)?,
+                });
+            }
+            SelectItem::Wildcard(options)
+                if options == &ast::WildcardAdditionalOptions::default() =>
+            {
+                for field in &scope.fields {
+                    let field = scope.resolve(field, Some(tx))?;
+                    let name = if sources.len() == 1 {
+                        field
+                            .split_once('.')
+                            .map_or(field.as_str(), |(_, c)| c)
+                            .to_string()
+                    } else {
+                        field.clone()
+                    };
+                    projections.push(Projection {
+                        name,
+                        expression: Expr::Column(field),
+                    });
+                }
+            }
+            SelectItem::QualifiedWildcard(
+                ast::SelectItemQualifiedWildcardKind::ObjectName(prefix),
+                options,
+            ) if options == &ast::WildcardAdditionalOptions::default() => {
+                let prefix = format!("{}.", scope.qualifier(&qualifier_name(prefix)?)?);
+                let mut found = false;
+                for field in scope
+                    .fields
+                    .iter()
+                    .filter(|field| field.starts_with(&prefix))
+                {
+                    found = true;
+                    let field = scope.resolve(field, Some(tx))?;
+                    projections.push(Projection {
+                        name: field.clone(),
+                        expression: Expr::Column(field),
+                    });
+                }
+                if !found {
+                    return Err(Error::Validation("unknown wildcard qualifier".into()));
+                }
+            }
+            _ => return Err(unsupported("projection or wildcard options")),
+        }
+    }
+    if projections.is_empty() {
+        return Err(Error::Validation("empty projection".into()));
+    }
+    let output_names: BTreeSet<_> = projections
+        .iter()
+        .map(|projection| projection.name.clone())
+        .collect();
+    if output_names.len() != projections.len() {
+        return Err(unsupported("duplicate output names; use unique aliases"));
+    }
+    let mut having = select
+        .having
+        .as_ref()
+        .map(|expr| binder.bind(expr))
+        .transpose()?;
+    let mut order = Vec::new();
+    if let Some(order_by) = &query.order_by {
+        if order_by.interpolate.is_some() {
+            return Err(unsupported("ORDER BY INTERPOLATE"));
+        }
+        let OrderByKind::Expressions(expressions) = &order_by.kind else {
+            return Err(unsupported("ORDER BY ALL"));
+        };
+        for item in expressions {
+            if item.with_fill.is_some() {
+                return Err(unsupported("ORDER BY WITH FILL"));
+            }
+            let descending = match &item.options.sort {
+                None | Some(OrderBySort::Asc) => false,
+                Some(OrderBySort::Desc) => true,
+                _ => return Err(unsupported("ORDER BY USING")),
+            };
+            let expression = match &item.expr {
+                ast::Expr::Identifier(name)
+                    if projections
+                        .iter()
+                        .any(|projection| projection.name == ident(name)) =>
+                {
+                    projections
+                        .iter()
+                        .find(|projection| projection.name == ident(name))
+                        .expect("checked alias")
+                        .expression
+                        .clone()
+                }
+                ast::Expr::Value(value) if matches!(&value.value, ast::Value::Number(_, _)) => {
+                    let ast::Value::Number(number, _) = &value.value else {
+                        unreachable!()
+                    };
+                    let index = number
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|value| value.checked_sub(1))
+                        .and_then(|index| projections.get(index))
+                        .ok_or_else(|| {
+                            Error::Validation("ORDER BY ordinal out of bounds".into())
+                        })?;
+                    index.expression.clone()
+                }
+                _ => binder.bind(&item.expr)?,
+            };
+            scope.reject_file_ordering(&expression, tx)?;
+            order.push(OrderingSpec {
+                expression,
+                descending,
+                nulls_first: item.options.nulls_first.unwrap_or(descending),
+            });
+        }
+    }
+    binder.allow_aggregates = false;
+    let (limit, offset) = match &query.limit_clause {
+        None => (None, None),
+        Some(LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => (
+            limit.as_ref().map(|expr| binder.bind(expr)).transpose()?,
+            offset
+                .as_ref()
+                .map(|offset| binder.bind(&offset.value))
+                .transpose()?,
+        ),
+        _ => return Err(unsupported("LIMIT BY or comma LIMIT")),
+    };
+    for expression in limit.iter().chain(offset.iter()) {
+        let mut referenced = BTreeSet::new();
+        columns(expression, &mut referenced);
+        if !referenced.is_empty() {
+            return Err(Error::Validation(
+                "LIMIT/OFFSET cannot reference rows".into(),
+            ));
+        }
+    }
+    let aggregates = std::mem::take(&mut binder.aggregates);
+    drop(binder);
+    let grouped = !aggregates.is_empty() || !group.is_empty();
+    if grouped {
+        for expression in projections
+            .iter_mut()
+            .map(|projection| &mut projection.expression)
+            .chain(having.iter_mut())
+            .chain(order.iter_mut().map(|order| &mut order.expression))
+        {
+            replace_group_keys(expression, &group);
+        }
+        let mut allowed = (0..group.len())
+            .map(|index| format!("__group_{index}"))
+            .collect::<BTreeSet<_>>();
+        allowed.extend(aggregates.iter().map(|aggregate| aggregate.name.clone()));
+        for expression in projections
+            .iter()
+            .map(|p| &p.expression)
+            .chain(having.iter())
+            .chain(order.iter().map(|o| &o.expression))
+        {
+            let mut referenced = BTreeSet::new();
+            columns(expression, &mut referenced);
+            if !referenced.is_subset(&allowed) {
+                return Err(Error::Validation(
+                    "nonaggregate column must occur in GROUP BY".into(),
+                ));
+            }
+        }
+    } else if having.is_some() {
+        return Err(unsupported("HAVING requires GROUP BY or an aggregate"));
+    }
+    let point = if sources.len() == 1 {
+        access_path(&sources[0], predicate.as_ref(), params)
+    } else {
+        None
+    };
+    if explain {
+        for source in &sources {
+            if let SourceKind::Table(table) = &source.kind {
+                for column in &table.columns {
+                    tx.check_field(&table.name, &column.name)?;
+                }
+            }
+        }
+        let mut operators: Vec<String> = sources
+            .iter()
+            .map(|source| match &source.kind {
+                SourceKind::Table(table) => match &point {
+                    Some(Access::Index { name, .. }) => format!(
+                        "Ordered-index lookup {name} on {} (exact key; predicate rechecked; transaction snapshot)",
+                        table.name
+                    ),
+                    Some(Access::Primary(_)) => format!(
+                        "Primary-key lookup {} (canonical primary path; transaction snapshot)",
+                        table.name
+                    ),
+                    None => format!(
+                        "Scan {} (canonical primary path; transaction snapshot)",
+                        table.name
+                    ),
+                },
+                SourceKind::Unnest { .. } => format!(
+                    "Bounded correlated array expansion {} (1-based ordinality; no spill)",
+                    source.alias
+                ),
+                SourceKind::Derived(_) => format!("Materialized relation {}", source.alias),
+            })
+            .collect();
+        if sources.len() > 1 {
+            operators.push("Bounded join: scalar equality hash lookup with nested-loop fallback; outer NULL padding".into());
+        }
+        if predicate.is_some() {
+            operators.push("Policy-aware filter".into());
+        }
+        if grouped {
+            operators.push("Bounded aggregate".into());
+        }
+        operators.push("Authorized projection".into());
+        if !order.is_empty() {
+            operators.push("In-memory stable sort; no volatile spill".into());
+        }
+        if limit.is_some() {
+            operators.push("Limit after filters and authorization".into());
+        }
+        return Ok(LabeledResult {
+            columns: vec!["plan".into()],
+            relation: singleton(
+                [(
+                    "plan".into(),
+                    Datum::input(Value::Text(operators.join("; "))),
+                )],
+                Provenance::Durable,
+            ),
+            affected: 0,
+        });
+    }
+    let mut relation = load_sources(tx, &sources, params, point.as_ref())?;
+    if let Some(predicate) = predicate {
+        tx.observe_control(relation.provenance);
+        let mut retained = Vec::new();
+        for mut row in relation.rows {
+            tx.charge(1)?;
+            let result = tx.evaluate(&predicate, &row, params)?;
+            relation.provenance = relation.provenance.union(result.provenance());
+            tx.observe_control(result.provenance());
+            if result.value().as_bool()? {
+                row.provenance = row.provenance.union(result.provenance());
+                retained.push(row);
+            }
+        }
+        relation.rows = retained;
+    }
+    if grouped {
+        relation = aggregate(tx, relation, &group, &aggregates, params)?;
+    }
+    if let Some(having) = having {
+        tx.observe_control(relation.provenance);
+        let mut retained = Vec::new();
+        for mut row in relation.rows {
+            tx.charge(1)?;
+            let result = tx.evaluate(&having, &row, params)?;
+            relation.provenance = relation.provenance.union(result.provenance());
+            tx.observe_control(result.provenance());
+            if result.value().as_bool()? {
+                row.provenance = row.provenance.union(result.provenance());
+                retained.push(row);
+            }
+        }
+        relation.rows = retained;
+    }
+    let mut evaluated = Vec::new();
+    let mut output_bytes = 0usize;
+    for source in relation.rows {
+        tx.charge(1)?;
+        let mut output = LabeledRow {
+            fields: BTreeMap::new(),
+            provenance: source.provenance.union(relation.provenance),
+        };
+        for projection in &projections {
+            let value = tx.evaluate(&projection.expression, &source, params)?;
+            output.fields.insert(projection.name.clone(), value);
+        }
+        let mut keys = Vec::new();
+        for ordering in &order {
+            let value = tx.evaluate(&ordering.expression, &source, params)?;
+            if matches!(value.value(), Value::File(_)) {
+                return Err(unsupported("ordering object-storage files"));
+            }
+            relation.provenance = relation.provenance.union(value.provenance());
+            keys.push(value);
+        }
+        output_bytes = output_bytes
+            .saturating_add(row_bytes(&output))
+            .saturating_add(
+                keys.iter()
+                    .map(|key| value_bytes(key.value()))
+                    .sum::<usize>(),
+            );
+        if output_bytes > tx.limits().transaction_bytes || evaluated.len() >= tx.limits().rows {
+            return Err(Error::ResourceLimit("SQL result memory/rows".into()));
+        }
+        evaluated.push((output, keys));
+    }
+    if !order.is_empty() {
+        tx.observe_control(relation.provenance);
+        let scratch_bytes = evaluated
+            .len()
+            .saturating_mul(2 * std::mem::size_of::<usize>());
+        if output_bytes.saturating_add(scratch_bytes) > tx.limits().transaction_bytes {
+            return Err(Error::ResourceLimit("SQL sort memory".into()));
+        }
+        sort_results(tx, &mut evaluated, &order)?;
+    }
+    let names: Vec<_> = projections
+        .iter()
+        .map(|projection| projection.name.clone())
+        .collect();
+    let mut rows: Vec<LabeledRow> = Vec::new();
+    for (mut row, _) in evaluated {
+        row.provenance = row.provenance.union(relation.provenance);
+        if select.distinct.is_some() {
+            let mut duplicate = false;
+            for previous in &rows {
+                tx.charge(1)?;
+                if row_equal(previous, &row, &names)? {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
+                continue;
+            }
+        }
+        rows.push(row);
+    }
+    let empty = LabeledRow::default();
+    let offset = bound_count(tx, offset.as_ref(), &empty, params, 0)?;
+    let limit = bound_count(tx, limit.as_ref(), &empty, params, usize::MAX)?;
+    relation.provenance = relation.provenance.union(offset.1).union(limit.1);
+    if query.limit_clause.is_some() {
+        tx.observe_control(relation.provenance);
+    }
+    let rows = rows
+        .into_iter()
+        .skip(offset.0)
+        .take(limit.0)
+        .map(|mut row| {
+            row.provenance = row.provenance.union(relation.provenance);
+            for value in row.fields.values_mut() {
+                *value = value.clone().with_provenance(row.provenance);
+            }
+            row
+        })
+        .collect();
+    Ok(LabeledResult {
+        columns: names,
+        relation: Relation {
+            rows,
+            provenance: relation.provenance,
+        },
+        affected: 0,
+    })
+}
+
+fn replace_group_keys(expression: &mut Expr, group: &[Expr]) {
+    if let Some(index) = group.iter().position(|key| key == expression) {
+        *expression = Expr::Column(format!("__group_{index}"));
+        return;
+    }
+    match expression {
+        Expr::Binary { left, right, .. } => {
+            replace_group_keys(left, group);
+            replace_group_keys(right, group);
+        }
+        Expr::Not(expression) | Expr::IsNull(expression) => replace_group_keys(expression, group),
+        Expr::Call { args, .. } => {
+            for expression in args {
+                replace_group_keys(expression, group);
+            }
+        }
+        Expr::Literal(_) | Expr::Column(_) | Expr::Param(_) => {}
+    }
+}
+
+fn bound_count(
+    tx: &mut Transaction,
+    expression: Option<&Expr>,
+    row: &LabeledRow,
+    params: &[Datum],
+    default: usize,
+) -> Result<(usize, Provenance)> {
+    let Some(expression) = expression else {
+        return Ok((default, Provenance::Durable));
+    };
+    let value = tx.evaluate(expression, row, params)?;
+    let Value::Int(count) = value.value() else {
+        return Err(Error::Validation("LIMIT/OFFSET requires integer".into()));
+    };
+    Ok((
+        usize::try_from(*count).map_err(|_| Error::Validation("negative LIMIT/OFFSET".into()))?,
+        value.provenance(),
+    ))
+}
+
+fn compare_order(left: &Value, right: &Value, spec: &OrderingSpec) -> Result<Ordering> {
+    Ok(match (left == &Value::Null, right == &Value::Null) {
+        (true, true) => Ordering::Equal,
+        (true, false) => {
+            if spec.nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if spec.nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (false, false) => {
+            let compared = left.compare(right)?;
+            if spec.descending {
+                compared.reverse()
+            } else {
+                compared
+            }
+        }
+    })
+}
+
+fn sort_results(
+    tx: &mut Transaction,
+    rows: &mut [(LabeledRow, Vec<Datum>)],
+    order: &[OrderingSpec],
+) -> Result<()> {
+    let count = rows.len();
+    let mut indices = (0..count).collect::<Vec<_>>();
+    let mut scratch = vec![0usize; count];
+    let mut width = 1usize;
+    while width < count {
+        let block = width.saturating_mul(2);
+        for start in (0..count).step_by(block) {
+            let middle = start.saturating_add(width).min(count);
+            let end = start.saturating_add(block).min(count);
+            let (mut left, mut right) = (start, middle);
+            for destination in &mut scratch[start..end] {
+                tx.charge(1)?;
+                let take_left = if right == end {
+                    true
+                } else if left == middle {
+                    false
+                } else {
+                    let a = &rows[indices[left]].1;
+                    let b = &rows[indices[right]].1;
+                    let mut comparison = Ordering::Equal;
+                    for ((a, b), spec) in a.iter().zip(b).zip(order) {
+                        comparison = compare_order(a.value(), b.value(), spec)?;
+                        if comparison != Ordering::Equal {
+                            break;
+                        }
+                    }
+                    comparison != Ordering::Greater
+                };
+                if take_left {
+                    *destination = indices[left];
+                    left += 1;
+                } else {
+                    *destination = indices[right];
+                    right += 1;
+                }
+            }
+        }
+        std::mem::swap(&mut indices, &mut scratch);
+        width = block;
+    }
+    // Sort indices fallibly before moving rows; a failed comparison cannot panic or clone payloads.
+    for (destination, original) in indices.into_iter().enumerate() {
+        scratch[original] = destination;
+    }
+    for position in 0..count {
+        while scratch[position] != position {
+            tx.charge(1)?;
+            let destination = scratch[position];
+            rows.swap(position, destination);
+            scratch.swap(position, destination);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len().saturating_add(32),
+        Value::Bytes(bytes) => bytes.len().saturating_add(32),
+        Value::Array(values) => values.iter().fold(32usize, |size, value| {
+            size.saturating_add(value_bytes(value))
+        }),
+        Value::Json(value) => json_bytes(value),
+        _ => 32,
+    }
+}
+
+fn json_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(text) => text.len().saturating_add(32),
+        serde_json::Value::Array(values) => values.iter().fold(32usize, |size, value| {
+            size.saturating_add(json_bytes(value))
+        }),
+        serde_json::Value::Object(values) => values.iter().fold(32usize, |size, (name, value)| {
+            size.saturating_add(name.len())
+                .saturating_add(json_bytes(value))
+                .saturating_add(64)
+        }),
+        _ => 32,
+    }
+}
+
+fn row_bytes(row: &LabeledRow) -> usize {
+    row.fields.iter().fold(32usize, |bytes, (name, value)| {
+        bytes
+            .saturating_add(name.len())
+            .saturating_add(value_bytes(value.value()))
+            .saturating_add(64)
+    })
+}
+
+fn push_row(
+    tx: &mut Transaction,
+    rows: &mut Vec<LabeledRow>,
+    row: LabeledRow,
+    bytes: &mut usize,
+) -> Result<()> {
+    *bytes = bytes.saturating_add(row_bytes(&row));
+    if *bytes > tx.limits().transaction_bytes || rows.len() >= tx.limits().rows {
+        return Err(Error::ResourceLimit("SQL intermediate memory/rows".into()));
+    }
+    rows.push(row);
+    Ok(())
+}
+
+fn row_equal(a: &LabeledRow, b: &LabeledRow, columns: &[String]) -> Result<bool> {
+    for column in columns {
+        let a = a
+            .fields
+            .get(column)
+            .ok_or_else(|| Error::Validation("missing projected field".into()))?
+            .value();
+        let b = b
+            .fields
+            .get(column)
+            .ok_or_else(|| Error::Validation("missing projected field".into()))?
+            .value();
+        if a.compare(b)? != Ordering::Equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn aggregate(
+    tx: &mut Transaction,
+    source: Relation,
+    group: &[Expr],
+    aggregates: &[Aggregate],
+    params: &[Datum],
+) -> Result<Relation> {
+    let mut provenance = source.provenance;
+    let mut groups: Vec<(Vec<Datum>, Vec<LabeledRow>)> = Vec::new();
+    tx.observe_control(source.provenance);
+    for row in source.rows {
+        tx.charge(1)?;
+        let mut keys = Vec::new();
+        for expression in group {
+            let value = tx.evaluate(expression, &row, params)?;
+            provenance = provenance.union(value.provenance());
+            tx.observe_control(value.provenance());
+            keys.push(value);
+        }
+        let mut position = None;
+        for (index, (previous, _)) in groups.iter().enumerate() {
+            tx.charge(1)?;
+            let mut equal = previous.len() == keys.len();
+            for (a, b) in previous.iter().zip(&keys) {
+                if a.value().compare(b.value())? != Ordering::Equal {
+                    equal = false;
+                    break;
+                }
+            }
+            if equal {
+                position = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = position {
+            groups[index].1.push(row);
+        } else {
+            groups.push((keys, vec![row]));
+        }
+    }
+    if groups.is_empty() && group.is_empty() {
+        groups.push((Vec::new(), Vec::new()));
+    }
+    let mut result = Vec::new();
+    for (keys, rows) in groups {
+        tx.charge(1)?;
+        let mut output = rows.first().cloned().unwrap_or_default();
+        output.provenance = output.provenance.union(provenance);
+        for (index, value) in keys.into_iter().enumerate() {
+            output.fields.insert(
+                format!("__group_{index}"),
+                value.with_provenance(provenance),
+            );
+        }
+        for aggregate in aggregates {
+            let value = aggregate_value(tx, &rows, aggregate, params, provenance)?;
+            output.fields.insert(aggregate.name.clone(), value);
+        }
+        result.push(output);
+    }
+    Ok(Relation {
+        rows: result,
+        provenance,
+    })
+}
+
+fn aggregate_value(
+    tx: &mut Transaction,
+    rows: &[LabeledRow],
+    aggregate: &Aggregate,
+    params: &[Datum],
+    provenance: Provenance,
+) -> Result<Datum> {
+    let mut dependencies = provenance;
+    let mut values: Vec<Datum> = Vec::new();
+    for row in rows {
+        tx.charge(1)?;
+        dependencies = dependencies.union(row.provenance);
+        let value = if let Some(expr) = &aggregate.argument {
+            tx.evaluate(expr, row, params)?
+        } else {
+            Datum::input(Value::Int(1))
+        };
+        dependencies = dependencies.union(value.provenance());
+        if value.value() == &Value::Null {
+            continue;
+        }
+        if aggregate.distinct {
+            let mut duplicate = false;
+            for previous in &values {
+                tx.charge(1)?;
+                if previous.value().compare(value.value())? == Ordering::Equal {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
+                continue;
+            }
+        }
+        values.push(value);
+    }
+    if aggregate.kind == "COUNT" {
+        return Ok(Datum::derived(
+            Value::Int(
+                i64::try_from(values.len())
+                    .map_err(|_| Error::ResourceLimit("aggregate count".into()))?,
+            ),
+            [dependencies],
+        ));
+    }
+    let Some(first) = values.first() else {
+        return Ok(Datum::derived(Value::Null, [dependencies]));
+    };
+    let mut total = first.clone();
+    match aggregate.kind.as_str() {
+        "MIN" | "MAX" => {
+            for value in &values[1..] {
+                tx.charge(1)?;
+                let compared = value.value().compare(total.value())?;
+                if (aggregate.kind == "MIN" && compared == Ordering::Less)
+                    || (aggregate.kind == "MAX" && compared == Ordering::Greater)
+                {
+                    total = value.clone();
+                }
+            }
+        }
+        "SUM" | "AVG" => {
+            if !matches!(
+                total.value(),
+                Value::Int(_) | Value::Decimal { .. } | Value::Float(_)
+            ) {
+                return Err(Error::Validation("SUM/AVG requires numeric input".into()));
+            }
+            for value in &values[1..] {
+                tx.charge(1)?;
+                let context = LabeledRow {
+                    fields: [("a".into(), total), ("b".into(), value.clone())]
+                        .into_iter()
+                        .collect(),
+                    provenance: dependencies,
+                };
+                total = tx.evaluate(
+                    &Expr::Binary {
+                        left: Box::new(Expr::Column("a".into())),
+                        op: BinaryOp::Add,
+                        right: Box::new(Expr::Column("b".into())),
+                    },
+                    &context,
+                    &[],
+                )?;
+            }
+            if aggregate.kind == "AVG" {
+                let count = i128::try_from(values.len())
+                    .map_err(|_| Error::ResourceLimit("aggregate count".into()))?;
+                let value = match total.value() {
+                    Value::Int(value) => Value::Decimal {
+                        coefficient: i128::from(*value)
+                            .checked_mul(1_000_000)
+                            .ok_or_else(|| Error::Validation("AVG overflow".into()))?
+                            / count,
+                        scale: 6,
+                    },
+                    Value::Decimal { coefficient, scale } => Value::Decimal {
+                        coefficient: coefficient
+                            .checked_mul(1_000_000)
+                            .ok_or_else(|| Error::Validation("AVG overflow".into()))?
+                            / count,
+                        scale: scale
+                            .checked_add(6)
+                            .filter(|s| *s <= 38)
+                            .ok_or_else(|| Error::Validation("AVG scale overflow".into()))?,
+                    },
+                    Value::Float(value) => Value::Float(*value / values.len() as f64),
+                    _ => return Err(Error::Validation("AVG requires numeric input".into())),
+                };
+                total = Datum::derived(value, [dependencies]);
+            }
+        }
+        _ => return Err(unsupported("aggregate")),
+    }
+    Ok(total.with_provenance(dependencies))
+}
+
+/// RETURNING reads each written row back through the ordinary authorized read, so row
+/// policies and field denial apply exactly as they do to SELECT. Columns only.
+struct Returning {
+    table: String,
+    columns: Option<Vec<String>>,
+    rows: Vec<LabeledRow>,
+    provenance: Provenance,
+}
+
+impl Returning {
+    fn new(tx: &Transaction, table: &Table, items: Option<&[SelectItem]>) -> Result<Self> {
+        let columns = items
+            .map(|items| {
+                let mut columns = Vec::new();
+                for item in items {
+                    match item {
+                        SelectItem::Wildcard(options)
+                            if options == &ast::WildcardAdditionalOptions::default() =>
+                        {
+                            columns.extend(table.columns.iter().map(|c| c.name.clone()));
+                        }
+                        SelectItem::UnnamedExpr(ast::Expr::Identifier(name)) => {
+                            columns.push(ident(name));
+                        }
+                        _ => return Err(unsupported("RETURNING supports * and column names")),
+                    }
+                }
+                if columns.iter().collect::<BTreeSet<_>>().len() != columns.len() {
+                    return Err(Error::Validation("duplicate RETURNING column".into()));
+                }
+                for column in &columns {
+                    tx.check_field(&table.name, column)?;
+                }
+                tx.readable_table(&table.name)?;
+                Ok(columns)
+            })
+            .transpose()?;
+        Ok(Self {
+            table: table.name.clone(),
+            columns,
+            rows: Vec::new(),
+            provenance: table.storage.provenance(),
+        })
+    }
+
+    fn active(&self) -> bool {
+        self.columns.is_some()
+    }
+
+    fn read(&mut self, tx: &mut Transaction, key: &Vec<Value>) -> Result<()> {
+        if self.active() {
+            // A row the caller may write but not read back is a denial, not an empty result.
+            let row = tx.get(&self.table, key)?.ok_or(Error::Denied)?;
+            self.provenance = self.provenance.union(row.provenance());
+            self.rows.push(row);
+        }
+        Ok(())
+    }
+
+    fn finish(self, affected: u64) -> LabeledResult {
+        LabeledResult {
+            columns: self.columns.unwrap_or_default(),
+            relation: Relation {
+                rows: self.rows,
+                provenance: self.provenance,
+            },
+            affected,
+        }
+    }
+}
+
+fn insert_rows(
+    tx: &mut Transaction,
+    insert: &ast::Insert,
+    params: &[Datum],
+) -> Result<LabeledResult> {
+    if !insert.optimizer_hints.is_empty()
+        || insert.or.is_some()
+        || insert.ignore
+        || insert.table_alias.is_some()
+        || insert.overwrite
+        || !insert.assignments.is_empty()
+        || insert.partitioned.is_some()
+        || !insert.after_columns.is_empty()
+        || insert.output.is_some()
+        || insert.replace_into
+        || insert.priority.is_some()
+        || insert.insert_alias.is_some()
+        || insert.settings.is_some()
+        || insert.format_clause.is_some()
+        || insert.multi_table_insert_type.is_some()
+        || !insert.multi_table_into_clauses.is_empty()
+        || !insert.multi_table_when_clauses.is_empty()
+        || insert.multi_table_else_clause.is_some()
+    {
+        return Err(unsupported("INSERT options"));
+    }
+    let ast::TableObject::TableName(name) = &insert.table else {
+        return Err(unsupported("INSERT target"));
+    };
+    let name = table_name(tx, name)?;
+    let table = tx.table(&name)?;
+    let target_columns = if insert.columns.is_empty() {
+        table
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
+    } else {
+        insert
+            .columns
+            .iter()
+            .map(object_name)
+            .collect::<Result<Vec<_>>>()?
+    };
+    if target_columns.iter().collect::<BTreeSet<_>>().len() != target_columns.len()
+        || target_columns
+            .iter()
+            .any(|name| !table.columns.iter().any(|column| &column.name == name))
+    {
+        return Err(Error::Validation(
+            "unknown or duplicate INSERT column".into(),
+        ));
+    }
+    let source = insert
+        .source
+        .as_ref()
+        .ok_or_else(|| unsupported("INSERT DEFAULT VALUES"))?;
+    let mut relation = match source.body.as_ref() {
+        SetExpr::Values(values) => {
+            if source.with.is_some() || source.order_by.is_some() || source.limit_clause.is_some() {
+                return Err(unsupported("VALUES modifiers"));
+            }
+            let scope = Scope::default();
+            let mut binder = Binder::new(&scope, Some(tx), params);
+            let expressions = values
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|expr| binder.bind(expr))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            drop(binder);
+            let mut rows = Vec::new();
+            let mut bytes = 0;
+            for expressions in expressions {
+                tx.charge(1)?;
+                if expressions.len() != target_columns.len() {
+                    return Err(Error::Validation("INSERT arity".into()));
+                }
+                let mut row = LabeledRow::default();
+                for (column, expression) in target_columns.iter().zip(expressions) {
+                    row.fields.insert(
+                        column.clone(),
+                        tx.evaluate(&expression, &LabeledRow::default(), params)?,
+                    );
+                }
+                push_row(tx, &mut rows, row, &mut bytes)?;
+            }
+            Relation {
+                rows,
+                provenance: Provenance::Durable,
+            }
+        }
+        SetExpr::Select(_) | SetExpr::SetOperation { .. } | SetExpr::Query(_) => {
+            let result = select(tx, source, params, false)?;
+            if result.columns.len() != target_columns.len() {
+                return Err(Error::Validation("INSERT SELECT arity".into()));
+            }
+            let mut rows = Vec::new();
+            for row in result.relation.rows {
+                let fields = target_columns
+                    .iter()
+                    .zip(&result.columns)
+                    .map(|(target, source)| {
+                        let value = row
+                            .fields
+                            .get(source)
+                            .cloned()
+                            .ok_or_else(|| Error::Validation("missing source field".into()))?;
+                        Ok((target.clone(), value))
+                    })
+                    .collect::<Result<_>>()?;
+                rows.push(LabeledRow {
+                    fields,
+                    provenance: row.provenance.union(result.relation.provenance),
+                });
+            }
+            Relation {
+                rows,
+                provenance: result.relation.provenance,
+            }
+        }
+        _ => return Err(unsupported("INSERT source")),
+    };
+    tx.observe_control(relation.provenance);
+    let mut returning = Returning::new(tx, &table, insert.returning.as_deref())?;
+    let local = table
+        .name
+        .rsplit_once('.')
+        .map_or(table.name.as_str(), |(_, local)| local);
+    // ON CONFLICT is keyed on the primary key and decided by an authorized, tracked read.
+    // None: plain insert. Some(None): DO NOTHING. Some(Some(..)): DO UPDATE assignments.
+    let conflict = match &insert.on {
+        None => None,
+        Some(ast::OnInsert::OnConflict(ast::OnConflict {
+            conflict_target: Some(ast::ConflictTarget::Columns(target)),
+            action,
+        })) if target.iter().map(ident).collect::<Vec<_>>() == table.primary_key => {
+            Some(match action {
+                ast::OnConflictAction::DoNothing => None,
+                ast::OnConflictAction::DoUpdate(ast::DoUpdate {
+                    assignments,
+                    selection: None,
+                }) => {
+                    let scope = Scope::table(&table, local).merge(&Scope::derived(
+                        "excluded",
+                        table.columns.iter().map(|column| column.name.clone()),
+                    ))?;
+                    let mut binder = Binder::new(&scope, Some(tx), params);
+                    let mut bound: Vec<(String, Expr)> = Vec::new();
+                    for assignment in assignments {
+                        let AssignmentTarget::ColumnName(target) = &assignment.target else {
+                            return Err(unsupported("tuple UPDATE assignment"));
+                        };
+                        let column = assignment_name(target)?;
+                        if !table.columns.iter().any(|c| c.name == column)
+                            || bound.iter().any(|(name, _)| name == &column)
+                        {
+                            return Err(Error::Validation(
+                                "unknown or duplicate ON CONFLICT assignment".into(),
+                            ));
+                        }
+                        bound.push((column, binder.bind(&assignment.value)?));
+                    }
+                    Some(bound)
+                }
+                _ => return Err(unsupported("ON CONFLICT DO UPDATE ... WHERE")),
+            })
+        }
+        _ => {
+            return Err(unsupported(
+                "ON CONFLICT requires the primary-key columns as its target",
+            ));
+        }
+    };
+    let mut affected = 0;
+    for row in &mut relation.rows {
+        tx.charge(1)?;
+        row.provenance = row.provenance.union(relation.provenance);
+        for column in &table.columns {
+            row.fields
+                .entry(column.name.clone())
+                .or_insert_with(|| Datum::input(Value::Null));
+        }
+        let key: Key = table
+            .primary_key
+            .iter()
+            .map(|column| row.fields[column].value().clone())
+            .collect();
+        if let Some(update) = &conflict
+            && let Some(existing) = tx.get(&name, &key)?
+        {
+            let Some(assignments) = update else {
+                continue;
+            };
+            let mut context = LabeledRow {
+                fields: BTreeMap::new(),
+                provenance: existing.provenance.union(row.provenance),
+            };
+            for (column, value) in existing.fields {
+                context.fields.insert(format!("{local}.{column}"), value);
+            }
+            for (column, value) in &row.fields {
+                context
+                    .fields
+                    .insert(format!("excluded.{column}"), value.clone());
+            }
+            let mut updated = LabeledRow {
+                fields: BTreeMap::new(),
+                provenance: context.provenance,
+            };
+            for (column, expression) in assignments {
+                updated
+                    .fields
+                    .insert(column.clone(), tx.evaluate(expression, &context, params)?);
+            }
+            tx.patch_labeled(&name, &key, updated)?;
+            returning.read(tx, &key)?;
+            affected += 1;
+            continue;
+        }
+        tx.insert_labeled(&name, row.clone())?;
+        returning.read(tx, &key)?;
+        affected += 1;
+    }
+    Ok(returning.finish(affected))
+}
+
+fn update_rows(
+    tx: &mut Transaction,
+    update: &ast::Update,
+    params: &[Datum],
+) -> Result<LabeledResult> {
+    if !update.optimizer_hints.is_empty()
+        || !update.table.joins.is_empty()
+        || update.from.is_some()
+        || update.output.is_some()
+        || update.or.is_some()
+        || !update.order_by.is_empty()
+        || update.limit.is_some()
+    {
+        return Err(unsupported("UPDATE options or joins"));
+    }
+    let source = table_factor(tx, &update.table.relation)?;
+    let mut binder = Binder::new(&source.scope, Some(tx), params);
+    let predicate = update
+        .selection
+        .as_ref()
+        .map(|expr| binder.bind(expr))
+        .transpose()?;
+    let mut assignments = Vec::new();
+    for assignment in &update.assignments {
+        let AssignmentTarget::ColumnName(name) = &assignment.target else {
+            return Err(unsupported("tuple UPDATE assignment"));
+        };
+        let resolved = source.scope.resolve(&assignment_name(name)?, None)?;
+        let column = resolved
+            .strip_prefix(&format!("{}.", source.alias))
+            .ok_or_else(|| Error::Validation("unknown UPDATE column".into()))?
+            .to_string();
+        if !source.table()?.columns.iter().any(|c| c.name == column) {
+            return Err(Error::Validation("unknown UPDATE column".into()));
+        }
+        if assignments.iter().any(|(name, _)| name == &column) {
+            return Err(Error::Validation("duplicate UPDATE assignment".into()));
+        }
+        assignments.push((column, binder.bind(&assignment.value)?));
+    }
+    drop(binder);
+    let relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    tx.observe_control(relation.provenance);
+    let mut returning = Returning::new(tx, source.table()?, update.returning.as_deref())?;
+    let mut affected = 0;
+    for mut row in relation.rows {
+        tx.charge(1)?;
+        if let Some(predicate) = &predicate {
+            let result = tx.evaluate(predicate, &row, params)?;
+            tx.observe_control(result.provenance());
+            if !result.value().as_bool()? {
+                continue;
+            }
+            row.provenance = row.provenance.union(result.provenance());
+        }
+        let mut updated = LabeledRow {
+            fields: BTreeMap::new(),
+            provenance: row.provenance.union(relation.provenance),
+        };
+        for (column, expression) in &assignments {
+            updated
+                .fields
+                .insert(column.clone(), tx.evaluate(expression, &row, params)?);
+        }
+        let key = source
+            .table()?
+            .primary_key
+            .iter()
+            .map(|column| {
+                row.fields
+                    .get(&format!("{}.{}", source.alias, column))
+                    .map(|datum| datum.value().clone())
+                    .ok_or(Error::Denied)
+            })
+            .collect::<Result<_>>()?;
+        tx.patch_labeled(&source.table()?.name, &key, updated)?;
+        returning.read(tx, &key)?;
+        affected += 1;
+    }
+    Ok(returning.finish(affected))
+}
+
+fn delete_rows(
+    tx: &mut Transaction,
+    delete: &ast::Delete,
+    params: &[Datum],
+) -> Result<LabeledResult> {
+    if !delete.optimizer_hints.is_empty()
+        || !delete.tables.is_empty()
+        || delete.using.is_some()
+        || delete.output.is_some()
+        || !delete.order_by.is_empty()
+        || delete.limit.is_some()
+    {
+        return Err(unsupported("DELETE options or joins"));
+    }
+    let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
+    let [from] = from.as_slice() else {
+        return Err(unsupported("DELETE requires one table"));
+    };
+    if !from.joins.is_empty() {
+        return Err(unsupported("DELETE joins"));
+    }
+    let source = table_factor(tx, &from.relation)?;
+    let predicate = delete
+        .selection
+        .as_ref()
+        .map(|expr| Binder::new(&source.scope, Some(tx), params).bind(expr))
+        .transpose()?;
+    let relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    tx.observe_control(relation.provenance);
+    let mut returning = Returning::new(tx, source.table()?, delete.returning.as_deref())?;
+    let mut affected = 0;
+    for row in relation.rows {
+        tx.charge(1)?;
+        let mut provenance = row.provenance.union(relation.provenance);
+        if let Some(predicate) = &predicate {
+            let value = tx.evaluate(predicate, &row, params)?;
+            provenance = provenance.union(value.provenance());
+            tx.observe_control(value.provenance());
+            if !value.value().as_bool()? {
+                continue;
+            }
+        }
+        let key = source
+            .table()?
+            .primary_key
+            .iter()
+            .map(|column| {
+                row.fields
+                    .get(&format!("{}.{}", source.alias, column))
+                    .map(|datum| datum.value().clone())
+                    .ok_or(Error::Denied)
+            })
+            .collect::<Result<_>>()?;
+        // The deleted image is read before removal; it is kept only if the delete applies.
+        returning.read(tx, &key)?;
+        if tx.delete_labeled(&source.table()?.name, &key, provenance)? {
+            affected += 1;
+        } else {
+            returning.rows.pop();
+        }
+    }
+    Ok(returning.finish(affected))
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+    use db_core::{Column, Database, StoragePolicy};
+
+    fn fixture() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), [61; 32]).unwrap();
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        tx.create_namespace("analytics").unwrap();
+        tx.create_namespace("Analytics").unwrap();
+        for (table, value) in [
+            ("items", "public"),
+            ("analytics.items", "analytics"),
+            ("Analytics.Items", "Quoted"),
+            ("public_only", "no fallback"),
+        ] {
+            tx.create_table(Table::new(
+                table,
+                vec![
+                    Column {
+                        name: "id".into(),
+                        data_type: db_core::DataType::Int,
+                        nullable: false,
+                    },
+                    Column {
+                        name: "value".into(),
+                        data_type: db_core::DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                vec!["id".into()],
+                StoragePolicy::Durable,
+            ))
+            .unwrap();
+            tx.insert(
+                table,
+                BTreeMap::from([
+                    ("id".into(), Value::Int(1)),
+                    ("value".into(), Value::Text(value.into())),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit("fixture").unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn selected_namespace_routes_all_dml_once_without_public_fallback() {
+        let (_dir, db) = fixture();
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        tx.set_namespace("analytics").unwrap();
+        assert_eq!(
+            crate::execute(&mut tx, "SELECT value FROM items", &[])
+                .unwrap()
+                .rows,
+            vec![vec![Value::Text("analytics".into())]]
+        );
+        assert_eq!(
+            crate::execute(&mut tx, "SELECT value FROM public.items", &[])
+                .unwrap()
+                .rows,
+            vec![vec![Value::Text("public".into())]]
+        );
+        crate::execute(
+            &mut tx,
+            "INSERT INTO items VALUES ($1,$2)",
+            &[Value::Int(2), Value::Text("literal analytics.items".into())],
+        )
+        .unwrap();
+        crate::execute(
+            &mut tx,
+            "UPDATE analytics.items SET analytics.items.value = $1 WHERE items.id = $2",
+            &[Value::Text("changed".into()), Value::Int(2)],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::execute(
+                &mut tx,
+                "DELETE FROM items WHERE analytics.items.id = 1",
+                &[]
+            )
+            .unwrap()
+            .affected,
+            1
+        );
+        tx.commit("namespaced-dml").unwrap();
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        assert_eq!(
+            crate::execute(&mut tx, "SELECT value FROM items", &[])
+                .unwrap()
+                .rows,
+            vec![vec![Value::Text("public".into())]]
+        );
+        assert_eq!(
+            crate::execute(&mut tx, "SELECT id, value FROM analytics.items", &[])
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(2), Value::Text("changed".into())]]
+        );
+        tx.set_namespace("analytics").unwrap();
+        assert_eq!(
+            crate::execute(&mut tx, "SELECT * FROM public_only", &[]).unwrap_err(),
+            Error::NotFound
+        );
+    }
+
+    #[test]
+    fn qualified_columns_wildcards_and_explicit_aliases_keep_local_bindings() {
+        let (_dir, db) = fixture();
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        assert_eq!(
+            crate::execute(
+                &mut tx,
+                "SELECT analytics.items.id, items.value FROM analytics.items",
+                &[]
+            )
+            .unwrap()
+            .rows,
+            vec![vec![Value::Int(1), Value::Text("analytics".into())]]
+        );
+        assert_eq!(
+            crate::execute(
+                &mut tx,
+                "SELECT analytics.items.* FROM analytics.items",
+                &[]
+            )
+            .unwrap()
+            .rows,
+            vec![vec![Value::Int(1), Value::Text("analytics".into())]]
+        );
+        assert_eq!(
+            crate::execute(&mut tx, "SELECT public.items.* FROM public.items", &[])
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(1), Value::Text("public".into())]]
+        );
+        assert_eq!(
+            crate::execute(
+                &mut tx,
+                "SELECT a.*, p.value FROM analytics.items a JOIN public.items p ON a.id = p.id",
+                &[]
+            )
+            .unwrap()
+            .rows,
+            vec![vec![
+                Value::Int(1),
+                Value::Text("analytics".into()),
+                Value::Text("public".into())
+            ]]
+        );
+        assert!(
+            crate::execute(
+                &mut tx,
+                "SELECT analytics.items.id FROM analytics.items AS a",
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn quoted_case_literals_and_parameters_are_preserved_while_cross_database_names_reject() {
+        let (_dir, db) = fixture();
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        assert_eq!(crate::execute(&mut tx,"SELECT \"Analytics\".\"Items\".value, $1, 'analytics.items' FROM \"Analytics\".\"Items\"",&[Value::Text("Exact VALUE".into())]).unwrap().rows,vec![vec![Value::Text("Quoted".into()),Value::Text("Exact VALUE".into()),Value::Text("analytics.items".into())]]);
+        for query in [
+            "SELECT * FROM db.analytics.items",
+            "SELECT * FROM \"analytics.items\"",
+            "SELECT \"analytics.items.id\" FROM analytics.items",
+            "SELECT db.analytics.items.* FROM analytics.items",
+        ] {
+            assert!(matches!(
+                crate::execute(
+                    &mut db.begin(&db.admin_session("tenant")).unwrap(),
+                    query,
+                    &[]
+                ),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn create_schema_accepts_only_plain_names_without_modifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), [62; 32]).unwrap();
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        crate::execute(&mut tx, "CREATE SCHEMA reports", &[]).unwrap();
+        assert!(tx.namespace_names().unwrap().contains(&"reports".into()));
+        for query in [
+            "CREATE SCHEMA IF NOT EXISTS reports",
+            "CREATE SCHEMA reports AUTHORIZATION another",
+            "CREATE SCHEMA db.reports",
+        ] {
+            assert!(
+                crate::execute(
+                    &mut db.begin(&db.admin_session("tenant")).unwrap(),
+                    query,
+                    &[]
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_qualifiers_keep_canonical_resource_and_field_authorization() {
+        let (_dir, db) = fixture();
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        tx.grant(
+            "reader",
+            "tenant",
+            "analytics.items",
+            db_core::AccessPolicy {
+                read: true,
+                denied_fields: BTreeSet::from(["value".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tx.commit("scoped-grant").unwrap();
+        let reader = db.session("reader", "tenant");
+        let mut tx = db.begin(&reader).unwrap();
+        tx.set_namespace("analytics").unwrap();
+        assert_eq!(
+            crate::execute(&mut tx, "SELECT analytics.items.id FROM items", &[])
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(1)]]
+        );
+        for query in [
+            "SELECT analytics.items.value FROM analytics.items",
+            "SELECT public.items.id FROM public.items",
+            "SELECT analytics.items.* FROM analytics.items",
+        ] {
+            assert_eq!(
+                crate::execute(&mut db.begin(&reader).unwrap(), query, &[]).unwrap_err(),
+                Error::Denied
+            );
+        }
+    }
+}

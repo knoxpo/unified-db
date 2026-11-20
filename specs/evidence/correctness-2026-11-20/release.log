@@ -1,0 +1,8 @@
+   Compiling serde_json v1.0.154
+   Compiling db-kernel v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-kernel)
+   Compiling db-sql v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sql)
+   Compiling db-client v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-client)
+   Compiling db-sim v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sim)
+   Compiling db-server v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-server)
+   Compiling db-admin v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-admin)
+    Finished `release` profile [optimized] target(s) in 19.90s

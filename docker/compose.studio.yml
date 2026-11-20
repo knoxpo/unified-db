@@ -1,0 +1,36 @@
+services:
+  studio:
+    build:
+      context: ..
+      target: studio
+    image: unified-db-studio:local
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:5555:5555"
+    environment:
+      STUDIO_PUBLIC_URL: ${STUDIO_PUBLIC_URL:?Set the external HTTPS origin}
+      STUDIO_BOOTSTRAP_USERNAME: ${STUDIO_BOOTSTRAP_USERNAME:-admin}
+      STUDIO_BOOTSTRAP_PASSWORD_FILE: /run/secrets/studio-password
+      STUDIO_KEY_FILE: /run/secrets/studio-key
+    volumes:
+      - studio-state:/var/lib/unified-db-studio
+      - type: bind
+        source: ${STUDIO_SECRETS_DIR:?Set an absolute private directory}/password
+        target: /run/secrets/studio-password
+        read_only: true
+      - type: bind
+        source: ${STUDIO_SECRETS_DIR}/key
+        target: /run/secrets/studio-key
+        read_only: true
+    tmpfs:
+      - /run/unified-db-studio:uid=65532,gid=65532,mode=0700,size=256m
+      - /tmp:uid=65532,gid=65532,mode=0700,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+volumes:
+  studio-state:

@@ -1,0 +1,448 @@
+use crate::*;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinaryOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Expr {
+    Literal(Value),
+    Column(String),
+    Param(usize),
+    Binary {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+    },
+    Not(Box<Expr>),
+    IsNull(Box<Expr>),
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+}
+impl Expr {
+    pub fn column(name: impl Into<String>) -> Self {
+        Self::Column(name.into())
+    }
+    pub fn eq(left: Expr, right: Expr) -> Self {
+        Self::Binary {
+            left: Box::new(left),
+            op: BinaryOp::Eq,
+            right: Box::new(right),
+        }
+    }
+}
+
+impl Transaction {
+    pub fn evaluate(&mut self, expr: &Expr, row: &LabeledRow, params: &[Datum]) -> Result<Datum> {
+        if self.evaluation_depth >= 64 {
+            return Err(Error::ResourceLimit("expression/policy recursion".into()));
+        }
+        self.evaluation_depth += 1;
+        let result = self.evaluate_inner(expr, row, params);
+        self.evaluation_depth -= 1;
+        result
+    }
+    fn evaluate_inner(&mut self, expr: &Expr, row: &LabeledRow, params: &[Datum]) -> Result<Datum> {
+        self.charge(1)?;
+        match expr {
+            Expr::Literal(v) => Ok(Datum::input(v.clone())),
+            Expr::Column(n) => {
+                if let Some(v) = row.fields.get(n) {
+                    Ok(v.clone().with_provenance(row.provenance))
+                } else {
+                    self.observe_control(row.provenance);
+                    Err(Error::Validation("unknown or denied field".into()))
+                }
+            }
+            Expr::Param(i) => params
+                .get(*i)
+                .cloned()
+                .ok_or_else(|| Error::Validation("missing parameter".into())),
+            Expr::Binary { left, op, right } => {
+                let a = self.evaluate(left, row, params)?;
+                let b = self.evaluate(right, row, params)?;
+                let result = binary(*op, a.value(), b.value());
+                if result.is_err() {
+                    self.observe_control(a.provenance().union(b.provenance()));
+                }
+                Ok(Datum::derived(result?, [a.provenance(), b.provenance()]))
+            }
+            Expr::Not(e) => {
+                let a = self.evaluate(e, row, params)?;
+                let value = if a.value() == &Value::Null {
+                    Value::Null
+                } else {
+                    match a.value().as_bool() {
+                        Ok(v) => Value::Bool(!v),
+                        Err(e) => {
+                            self.observe_control(a.provenance());
+                            return Err(e);
+                        }
+                    }
+                };
+                Ok(Datum::derived(value, [a.provenance()]))
+            }
+            Expr::IsNull(e) => {
+                let a = self.evaluate(e, row, params)?;
+                Ok(Datum::derived(
+                    Value::Bool(a.value() == &Value::Null),
+                    [a.provenance()],
+                ))
+            }
+            Expr::Call { name, args } => {
+                let values = args
+                    .iter()
+                    .map(|a| self.evaluate(a, row, params))
+                    .collect::<Result<Vec<_>>>()?;
+                let p = values
+                    .iter()
+                    .fold(row.provenance, |p, v| p.union(v.provenance()));
+                let result = self.call_scalar(name, &values, row);
+                if result.is_err() {
+                    self.observe_control(p);
+                }
+                result
+            }
+        }
+    }
+    fn call_scalar(&mut self, name: &str, args: &[Datum], row: &LabeledRow) -> Result<Datum> {
+        let n = name.to_ascii_uppercase();
+        let p = args
+            .iter()
+            .fold(row.provenance, |p, a| p.union(a.provenance()));
+        if n.starts_with("JSON_") && args.first().is_some_and(|v| v.value() == &Value::Null) {
+            return Ok(Datum::derived(Value::Null, [p]));
+        }
+        let value = match (n.as_str(), args) {
+            ("CURRENT_TENANT_ID", []) => Value::Text(self.tenant().to_owned()),
+            ("LOWER", [s]) => Value::Text(s.value().text()?.to_lowercase()),
+            ("UPPER", [s]) => Value::Text(s.value().text()?.to_uppercase()),
+            ("LENGTH", [s]) => Value::Int(
+                i64::try_from(s.value().text()?.chars().count())
+                    .map_err(|_| Error::ResourceLimit("text length".into()))?,
+            ),
+            ("COALESCE", _) => args
+                .iter()
+                .find(|a| a.value() != &Value::Null)
+                .map_or(Value::Null, |a| a.value().clone()),
+            ("JSON_PARSE", [v]) => Value::Json(crate::parse_json(v.value().text()?)?),
+            ("JSON_EXISTS", [v, path]) => Value::Bool(
+                crate::json_path(json_value(v.value())?, path.value().text()?)?.is_some(),
+            ),
+            ("JSON_VALUE", [v, path]) | ("JSON_VALUE", [v, path, _]) => {
+                let value = crate::json_path(json_value(v.value())?, path.value().text()?)?;
+                let result = value.map_or(Ok(Value::Null), json_scalar)?;
+                if let Some(t) = args.get(2)
+                    && result != Value::Null
+                {
+                    match t.value().text()?.to_ascii_uppercase().as_str() {
+                        "INTEGER" | "INT" | "BIGINT" if matches!(result, Value::Int(_)) => {}
+                        "TEXT" | "VARCHAR" if matches!(result, Value::Text(_)) => {}
+                        "BOOLEAN" | "BOOL" if matches!(result, Value::Bool(_)) => {}
+                        _ => return Err(Error::Validation("typed JSON extraction".into())),
+                    }
+                }
+                result
+            }
+            ("JSON_CONTAINS", [v, c]) => Value::Bool(crate::json_contains(
+                json_value(v.value())?,
+                json_value(c.value())?,
+            )),
+            ("JSON_MEMBER", [v, c]) => {
+                let candidate = json_value(c.value())?;
+                let array = json_value(v.value())?
+                    .as_array()
+                    .ok_or_else(|| Error::Validation("JSON array required".into()))?;
+                Value::Bool(array.iter().any(|x| crate::json::json_equal(x, candidate)))
+            }
+            ("JSON_EXPAND", [v, path]) => {
+                let value = crate::json_path(json_value(v.value())?, path.value().text()?)?;
+                match value {
+                    None | Some(serde_json::Value::Null) => Value::Array(vec![]),
+                    Some(v) => Value::Array(
+                        v.as_array()
+                            .ok_or_else(|| Error::Validation("JSON array required".into()))?
+                            .iter()
+                            .cloned()
+                            .map(Value::Json)
+                            .collect(),
+                    ),
+                }
+            }
+            ("JSON_EXPAND", [v]) => Value::Array(
+                json_value(v.value())?
+                    .as_array()
+                    .ok_or_else(|| Error::Validation("JSON array required".into()))?
+                    .iter()
+                    .cloned()
+                    .map(Value::Json)
+                    .collect(),
+            ),
+            ("SEARCH_MATCH", [table, index, key, q]) | ("SEARCH_SCORE", [table, index, key, q]) => {
+                let key = match key.value() {
+                    Value::Array(k) => k.clone(),
+                    v => vec![v.clone()],
+                };
+                let hits = self.search(
+                    table.value().text()?,
+                    index.value().text()?,
+                    q.value().text()?,
+                    usize::MAX,
+                )?;
+                let hit = hits.hits.iter().find(|h| h.key == key);
+                let v = if n == "SEARCH_MATCH" {
+                    Value::Bool(hit.is_some())
+                } else {
+                    hit.map_or(Value::Null, |h| Value::Float(h.score))
+                };
+                return Ok(Datum::derived(v, [p, hits.provenance]));
+            }
+            ("GRAPH_EXISTS", [edge, from, to, hops]) => {
+                let from = match from.value() {
+                    Value::Array(k) => k.clone(),
+                    v => vec![v.clone()],
+                };
+                let to = match to.value() {
+                    Value::Array(k) => k.clone(),
+                    v => vec![v.clone()],
+                };
+                let hops = if let Value::Int(n) = hops.value() {
+                    usize::try_from(*n).map_err(|_| Error::Validation("hop count".into()))?
+                } else {
+                    return Err(Error::Validation("hop count".into()));
+                };
+                let r = self.traverse(edge.value().text()?, &from, hops, false)?;
+                let table = self.table(edge.value().text()?)?;
+                let e = table
+                    .edge
+                    .ok_or_else(|| Error::Validation("not an edge table".into()))?;
+                let target = self.table(&e.to_table)?;
+                let yes = r
+                    .rows
+                    .iter()
+                    .any(|r| target.key(&r.values()).is_ok_and(|k| k == to));
+                return Ok(Datum::derived(Value::Bool(yes), [p, r.provenance]));
+            }
+            _ => {
+                let routine = self
+                    .routine(name)
+                    .or_else(|_| self.routine(&name.to_ascii_lowercase()))
+                    .map_err(|_| {
+                        Error::Unsupported(format!("function {n} or argument signature"))
+                    })?;
+                if !routine.read_only {
+                    return Err(Error::Denied);
+                }
+                return self.call(&routine.name, args).map(|v| v.with_provenance(p));
+            }
+        };
+        Ok(Datum::derived(value, [p]))
+    }
+}
+fn json_value(v: &Value) -> Result<&serde_json::Value> {
+    if let Value::Json(v) = v {
+        Ok(v)
+    } else {
+        Err(Error::Validation("expected JSON".into()))
+    }
+}
+pub(crate) fn json_scalar(v: &serde_json::Value) -> Result<Value> {
+    match v {
+        serde_json::Value::Null => Ok(Value::Null),
+        serde_json::Value::Bool(v) => Ok(Value::Bool(*v)),
+        serde_json::Value::String(v) => Ok(Value::Text(v.clone())),
+        serde_json::Value::Number(n) => {
+            if let Some(n) = n.as_i64() {
+                Ok(Value::Int(n))
+            } else {
+                let number = parse_number(&n.to_string())?;
+                if let Value::Decimal { coefficient, scale } = &number
+                    && let Some(divisor) = 10i128.checked_pow(*scale)
+                    && coefficient % divisor == 0
+                    && let Ok(n) = i64::try_from(coefficient / divisor)
+                {
+                    return Ok(Value::Int(n));
+                }
+                Ok(number)
+            }
+        }
+        _ => Err(Error::Validation("JSON scalar required".into())),
+    }
+}
+pub fn parse_number(s: &str) -> Result<Value> {
+    if !s.contains(['.', 'e', 'E']) {
+        return s
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|_| Error::Validation("integer overflow".into()));
+    }
+    let (base, exp) = s.split_once(['e', 'E']).map_or(Ok((s, 0i32)), |(s, e)| {
+        e.parse::<i32>()
+            .map(|e| (s, e))
+            .map_err(|_| Error::Validation("numeric exponent".into()))
+    })?;
+    let (a, b) = base.split_once('.').unwrap_or((base, ""));
+    let mut c = format!("{a}{b}")
+        .parse::<i128>()
+        .map_err(|_| Error::Validation("decimal overflow".into()))?;
+    let scale = i32::try_from(b.len())
+        .unwrap_or(i32::MAX)
+        .checked_sub(exp)
+        .ok_or_else(|| Error::Validation("decimal scale".into()))?;
+    let scale = if scale < 0 {
+        c = c
+            .checked_mul(
+                10i128
+                    .checked_pow(scale.unsigned_abs())
+                    .ok_or_else(|| Error::Validation("decimal overflow".into()))?,
+            )
+            .ok_or_else(|| Error::Validation("decimal overflow".into()))?;
+        0
+    } else {
+        scale as u32
+    };
+    if scale > 38 {
+        return Err(Error::Validation("decimal scale".into()));
+    }
+    Ok(Value::Decimal {
+        coefficient: c,
+        scale,
+    })
+}
+pub fn binary(op: BinaryOp, a: &Value, b: &Value) -> Result<Value> {
+    use BinaryOp::*;
+    if matches!(op, And | Or) {
+        let aa = if a == &Value::Null {
+            None
+        } else {
+            Some(a.as_bool()?)
+        };
+        let bb = if b == &Value::Null {
+            None
+        } else {
+            Some(b.as_bool()?)
+        };
+        return Ok(match (op, aa, bb) {
+            (And, Some(false), _) | (And, _, Some(false)) => Value::Bool(false),
+            (Or, Some(true), _) | (Or, _, Some(true)) => Value::Bool(true),
+            (_, Some(a), Some(b)) => Value::Bool(if op == And { a && b } else { a || b }),
+            _ => Value::Null,
+        });
+    }
+    if a == &Value::Null || b == &Value::Null {
+        return Ok(Value::Null);
+    }
+    if matches!(op, Eq | Ne)
+        && let (Value::Json(a), Value::Json(b)) = (a, b)
+    {
+        let equal = crate::json::json_equal(a, b);
+        return Ok(Value::Bool(if op == Eq { equal } else { !equal }));
+    }
+    if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
+        let c = a.compare(b)?;
+        return Ok(Value::Bool(match op {
+            Eq => c == Ordering::Equal,
+            Ne => c != Ordering::Equal,
+            Lt => c.is_lt(),
+            Le => !c.is_gt(),
+            Gt => c.is_gt(),
+            Ge => !c.is_lt(),
+            _ => unreachable!(),
+        }));
+    }
+    let fail = || Error::Validation("numeric overflow or division by zero".into());
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => Ok(Value::Int(
+            match op {
+                Add => a.checked_add(*b),
+                Sub => a.checked_sub(*b),
+                Mul => a.checked_mul(*b),
+                Div => a.checked_div(*b),
+                _ => None,
+            }
+            .ok_or_else(fail)?,
+        )),
+        (Value::Float(a), Value::Float(b)) => {
+            let v = match op {
+                Add => a + b,
+                Sub => a - b,
+                Mul => a * b,
+                Div if *b != 0.0 => a / b,
+                _ => return Err(fail()),
+            };
+            if !v.is_finite() {
+                return Err(fail());
+            }
+            Ok(Value::Float(v))
+        }
+        (
+            Value::Decimal {
+                coefficient: a,
+                scale: sa,
+            },
+            Value::Decimal {
+                coefficient: b,
+                scale: sb,
+            },
+        ) => {
+            let s = sa.max(sb);
+            let aa = a
+                .checked_mul(10i128.checked_pow(s - sa).ok_or_else(fail)?)
+                .ok_or_else(fail)?;
+            let bb = b
+                .checked_mul(10i128.checked_pow(s - sb).ok_or_else(fail)?)
+                .ok_or_else(fail)?;
+            let (c, scale) = match op {
+                Add => (aa.checked_add(bb).ok_or_else(fail)?, *s),
+                Sub => (aa.checked_sub(bb).ok_or_else(fail)?, *s),
+                Mul => (
+                    a.checked_mul(*b).ok_or_else(fail)?,
+                    sa.checked_add(*sb).filter(|s| *s <= 38).ok_or_else(fail)?,
+                ),
+                Div => {
+                    if bb == 0 || aa.checked_rem(bb).ok_or_else(fail)? != 0 {
+                        return Err(fail());
+                    }
+                    (aa.checked_div(bb).ok_or_else(fail)?, 0)
+                }
+                _ => return Err(fail()),
+            };
+            Ok(Value::Decimal {
+                coefficient: c,
+                scale,
+            })
+        }
+        (Value::Int(a), Value::Decimal { .. }) => binary(
+            op,
+            &Value::Decimal {
+                coefficient: i128::from(*a),
+                scale: 0,
+            },
+            b,
+        ),
+        (Value::Decimal { .. }, Value::Int(b)) => binary(
+            op,
+            a,
+            &Value::Decimal {
+                coefficient: i128::from(*b),
+                scale: 0,
+            },
+        ),
+        _ => Err(Error::Validation("numeric operands required".into())),
+    }
+}

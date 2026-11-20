@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/db-core", "crates/db-sim", "crates/db-sql", "crates/db-client", "crates/db-server", "crates/db-admin"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "UNLICENSED"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision", "raw_value"] }
+thiserror = "2.0"
+sha2 = "0.10"
+getrandom = "0.2"
+chacha20poly1305 = "0.10"
+fs2 = "0.4"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+sqlparser = "0.63"
+unicode-segmentation = "1.13"
+tempfile = "3"
+imbl = { version = "=7.0.2", features = ["serde"] }
+
+[profile.release]
+overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

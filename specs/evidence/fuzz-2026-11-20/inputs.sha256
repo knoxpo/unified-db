@@ -1,0 +1,4 @@
+9f07a0a5c334cbefcf328a5b6288b9310af01c8f3e482dc05c8ad98d6f02af97  fuzz/Cargo.lock
+93ebd7eac9a3a21a45f49d40b54c9c582004ae02a8098ff96741f62abf8d58b3  fuzz/fuzz_targets/json.rs
+7f46e29032922a87fe6c271663742c9351d96bb2c1b2ac56a01152605bfd0005  fuzz/fuzz_targets/sql.rs
+216f1e8b11aaaeaf6d6759918b1414860c6b45b3a04ab4adc0d788f2fd7f4418  fuzz/fuzz_targets/wire.rs

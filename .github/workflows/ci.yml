@@ -1,0 +1,35 @@
+name: Rust correctness checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUST_BACKTRACE: "1"
+      CARGO_TERM_COLOR: never
+      UDB_VALIDATION_OUTPUT_DIR: ${{ runner.temp }}/unified-db-linux-${{ github.run_id }}-${{ github.run_attempt }}
+      UDB_EXECUTION_CONTEXT_LABEL: GitHub hosted ubuntu-24.04 runner; underlying SSD/flush profile unverified
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
+          components: rustfmt, clippy
+      - name: Run reproducible Linux validation
+        run: bash scripts/linux-validate.sh
+      - name: Preserve Linux validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.UDB_VALIDATION_OUTPUT_DIR }}
+          if-no-files-found: error
+          retention-days: 30

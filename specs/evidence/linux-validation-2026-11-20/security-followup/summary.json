@@ -1,0 +1,53 @@
+{
+  "checked_at_utc": "2026-11-19T19:25:35.248782+00:00",
+  "cargo_lock_sha256": "7fa0fd04854511317a0e35e804c142d04be59fbca9c557f05733b361834fe16a",
+  "audit_tool": "cargo-audit 0.23.0",
+  "sbom_tool": "cargo-cyclonedx-cyclonedx 0.5.10",
+  "advisory_database_commit": "074ea9a7ed619f511b5b7374c7a97e98d1e98be4",
+  "advisory_count": 1550,
+  "audited_dependency_count": 92,
+  "vulnerability_count": 0,
+  "warning_count": 0,
+  "audit_exit": 0,
+  "sbom_license_warnings": [
+    "ctrlc",
+    "fs2",
+    "version_check",
+    "winapi",
+    "winapi-i686-pc-windows-gnu",
+    "winapi-x86_64-pc-windows-gnu"
+  ],
+  "sbom_scope": "workspace crates; all Cargo targets and all features; generator excludes development dependency edges",
+  "sboms": [
+    {
+      "file": "db-admin.cdx.json",
+      "component": "db-admin",
+      "sha256": "a83a93e80ac25d80fc4e6f0d7187ebee152b4f72fe5591ce608da5b1024252c4"
+    },
+    {
+      "file": "db-client.cdx.json",
+      "component": "db-client",
+      "sha256": "76084acce7df3ecc32a8c381750a4f81076dfe5af06477e82ff485912f129cdd"
+    },
+    {
+      "file": "db-kernel.cdx.json",
+      "component": "db-kernel",
+      "sha256": "8798545230f76fc85f7d24a4bd3c9f8c983b167b1f5dc30f274c20f290d21504"
+    },
+    {
+      "file": "db-server.cdx.json",
+      "component": "db-server",
+      "sha256": "777c9cf532a40e477ee525c173b532a7fcea37b8b3e37ebdac2091a8a4c033c4"
+    },
+    {
+      "file": "db-sim.cdx.json",
+      "component": "db-sim",
+      "sha256": "655c2de8fb2a93352113066c06d5848f66bef655312203da75b47103a1245134"
+    },
+    {
+      "file": "db-sql.cdx.json",
+      "component": "db-sql",
+      "sha256": "8d3743481b2b408f02873d427f95112c4f7958353e6f55ae7c48a5cf98ea5572"
+    }
+  ]
+}

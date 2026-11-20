@@ -1,0 +1,13 @@
+stage	exit_code	started_utc	elapsed_seconds	log
+platform	0	2026-11-19T19:37:01Z	1	platform.log
+environment	0	2026-11-19T19:37:02Z	0	environment.log
+source_manifest	0	2026-11-19T19:37:02Z	0	source_manifest.log
+formatting	0	2026-11-19T19:37:02Z	1	formatting.log
+clippy	0	2026-11-19T19:37:03Z	96	clippy.log
+tests	0	2026-11-19T19:38:39Z	131	tests.log
+release	0	2026-11-19T19:40:50Z	261	release.log
+restore_fixture	0	2026-11-19T19:45:11Z	187	restore_fixture.log
+restore_fixture_result	0	2026-11-19T19:48:18Z	0	restore_fixture_result.log
+catalog	0	2026-11-19T19:48:18Z	127	catalog.log
+source_unchanged	0	2026-11-19T19:50:25Z	1	source_unchanged.log
+source_comparison	0	2026-11-19T19:50:26Z	0	source_comparison.log

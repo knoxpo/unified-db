@@ -1,0 +1,257 @@
+Started UTC: 2026-11-19T19:37:01Z
+Execution classification: container_detected (detection is not attestation)
+Operator execution label: x86_64 userland emulated on ARM64 Docker Desktop Linux VM; 3 GiB cgroup; 2 CPU quota; one Cargo build job; not native x86_64 SSD certification
+Operator storage label: unverified
+FULL10GIB: 0
+Fixture work filesystem: not requested
+Evidence directory: /evidence/validated-run
+Cargo target directory: /build-target
+Cargo build target: native toolchain default
+Rust flags: unset
+Encoded Rust flags: unset
+Rust compiler wrapper: unset
+Workspace compiler wrapper: unset
+Core size limit: 0
+Linux d428fb0d57c8 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 16 11:55:50 UTC 2026 x86_64 GNU/Linux
+rustc 1.93.1 (01f6ddf75 2026-02-11)
+binary: rustc
+commit-hash: 01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf
+commit-date: 2026-02-11
+host: x86_64-unknown-linux-gnu
+release: 1.93.1
+LLVM version: 21.1.8
+cargo 1.93.1 (083ac5135 2025-12-15)
+
+No Git checkout metadata; source manifest identifies the inputs.
+
+/etc/os-release
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+VERSION_CODENAME=bookworm
+ID=debian
+HOME_URL="https://www.debian.org/"
+SUPPORT_URL="https://www.debian.org/support"
+BUG_REPORT_URL="https://bugs.debian.org/"
+
+/proc/meminfo
+MemTotal:        8125292 kB
+MemFree:         2025984 kB
+MemAvailable:    6001440 kB
+Buffers:          523216 kB
+Cached:          2707492 kB
+SwapCached:        38136 kB
+Active:           765580 kB
+Inactive:        3781600 kB
+Active(anon):     593444 kB
+Inactive(anon):  1052188 kB
+Active(file):     172136 kB
+Inactive(file):  2729412 kB
+Unevictable:           0 kB
+Mlocked:               0 kB
+SwapTotal:       1048572 kB
+SwapFree:         609756 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:               144 kB
+Writeback:             0 kB
+AnonPages:       1246720 kB
+Mapped:           460028 kB
+Shmem:            329180 kB
+KReclaimable:    1277280 kB
+Slab:            1455232 kB
+SReclaimable:    1277280 kB
+SUnreclaim:       177952 kB
+KernelStack:        7168 kB
+PageTables:        16164 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:     5111216 kB
+Committed_AS:    6491164 kB
+VmallocTotal:   135288315904 kB
+VmallocUsed:       15096 kB
+VmallocChunk:          0 kB
+Percpu:             2608 kB
+AnonHugePages:   1005568 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:     79872 kB
+FilePmdMapped:         0 kB
+Balloon:               0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+
+/proc/cpuinfo
+processor	: 0
+vendor_id	: VirtualApple
+cpu family	: 6
+model		: 142
+model name	: VirtualApple @ 2.50GHz
+stepping	: 10
+cpu MHz		: 2502.057
+cache size	: 6144 KB
+physical id	: 0
+siblings	: 4
+core id		: 0
+cpu cores	: 4
+apicid		: 0
+initial apicid	: 0
+fpu		: yes
+fpu_exception	: no
+cpuid level	: 22
+wp		: yes
+flags		: fpu tsc de cx8 apic sep cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm rep_good nopl pni cpuid pclmulqdq ssse3 cx16 sse4_1 popcnt sse4_2 aes lahf_lm movbe fma avx f16c rdrand bmi1 avx2 bmi2
+bugs		:
+bogomips	: 5184.11
+clflush size	: 64
+cache_alignment	: 64
+address sizes	: 39 bits physical, 48 bits virtual
+power management:
+
+processor	: 1
+vendor_id	: VirtualApple
+cpu family	: 6
+model		: 142
+model name	: VirtualApple @ 2.50GHz
+stepping	: 10
+cpu MHz		: 2502.057
+cache size	: 6144 KB
+physical id	: 0
+siblings	: 4
+core id		: 1
+cpu cores	: 4
+apicid		: 1
+initial apicid	: 1
+fpu		: yes
+fpu_exception	: no
+cpuid level	: 22
+wp		: yes
+flags		: fpu tsc de cx8 apic sep cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm rep_good nopl pni cpuid pclmulqdq ssse3 cx16 sse4_1 popcnt sse4_2 aes lahf_lm movbe fma avx f16c rdrand bmi1 avx2 bmi2
+bugs		:
+bogomips	: 5184.11
+clflush size	: 64
+cache_alignment	: 64
+address sizes	: 39 bits physical, 48 bits virtual
+power management:
+
+processor	: 2
+vendor_id	: VirtualApple
+cpu family	: 6
+model		: 142
+model name	: VirtualApple @ 2.50GHz
+stepping	: 10
+cpu MHz		: 2502.057
+cache size	: 6144 KB
+physical id	: 0
+siblings	: 4
+core id		: 2
+cpu cores	: 4
+apicid		: 2
+initial apicid	: 2
+fpu		: yes
+fpu_exception	: no
+cpuid level	: 22
+wp		: yes
+flags		: fpu tsc de cx8 apic sep cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm rep_good nopl pni cpuid pclmulqdq ssse3 cx16 sse4_1 popcnt sse4_2 aes lahf_lm movbe fma avx f16c rdrand bmi1 avx2 bmi2
+bugs		:
+bogomips	: 5184.11
+clflush size	: 64
+cache_alignment	: 64
+address sizes	: 39 bits physical, 48 bits virtual
+power management:
+
+processor	: 3
+vendor_id	: VirtualApple
+cpu family	: 6
+model		: 142
+model name	: VirtualApple @ 2.50GHz
+stepping	: 10
+cpu MHz		: 2502.057
+cache size	: 6144 KB
+physical id	: 0
+siblings	: 4
+core id		: 3
+cpu cores	: 4
+apicid		: 3
+initial apicid	: 3
+fpu		: yes
+fpu_exception	: no
+cpuid level	: 22
+wp		: yes
+flags		: fpu tsc de cx8 apic sep cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm rep_good nopl pni cpuid pclmulqdq ssse3 cx16 sse4_1 popcnt sse4_2 aes lahf_lm movbe fma avx f16c rdrand bmi1 avx2 bmi2
+bugs		:
+bogomips	: 5184.11
+clflush size	: 64
+cache_alignment	: 64
+address sizes	: 39 bits physical, 48 bits virtual
+power management:
+
+
+/proc/self/cgroup
+0::/
+
+/sys/fs/cgroup/memory.max
+3221225472
+
+/sys/fs/cgroup/memory.current
+56270848
+
+/sys/fs/cgroup/memory.swap.max
+0
+
+/sys/fs/cgroup/memory/memory.limit_in_bytes
+unavailable
+
+/sys/fs/cgroup/memory/memory.usage_in_bytes
+unavailable
+
+/sys/hypervisor/type
+unavailable
+
+/sys/class/dmi/id/product_name
+unavailable
+
+Filesystem usage (KiB):
+Filesystem           1024-blocks       Used Available Capacity Mounted on
+/run/host_mark/Users  1948404040 1420404040 528000000      73% /workspace
+/run/host_mark/Users  1948404040 1420404040 528000000      73% /evidence
+
+Repository mount:
+TARGET     SOURCE                                                                             FSTYPE    OPTIONS
+/workspace /run/host_mark/Users[/nayanhathiwala/Developer/Web/unified-db-projects/unified-db] fakeowner ro,nosuid,nodev,relatime,fakeowner
+
+Visible block devices (not proof of the underlying host or flush guarantees):
+NAME   TYPE   SIZE ROTA FSTYPE MOUNTPOINTS      MODEL
+nbd0   disk     0B    0                         
+nbd1   disk     0B    0                         
+nbd2   disk     0B    0                         
+nbd3   disk     0B    0                         
+nbd4   disk     0B    0                         
+nbd5   disk     0B    0                         
+nbd6   disk     0B    0                         
+nbd7   disk     0B    0                         
+vda    disk   120G    1                         
+`-vda1 part   120G    1        /etc/resolv.conf 
+                               /etc/hosts       
+                               /etc/hostname    
+vdb    disk 650.7M    1                         
+nbd8   disk     0B    0                         
+nbd9   disk     0B    0                         
+nbd10  disk     0B    0                         
+nbd11  disk     0B    0                         
+nbd12  disk     0B    0                         
+nbd13  disk     0B    0                         
+nbd14  disk     0B    0                         
+nbd15  disk     0B    0                         
+
+Read-only memory/writeback settings:
+vm.swappiness = 60
+vm.dirty_ratio = 20
+vm.dirty_background_ratio = 10

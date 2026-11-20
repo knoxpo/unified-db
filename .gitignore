@@ -1,0 +1,10 @@
+/target/
+/data/
+*.key
+*.pem
+*.profraw
+/studio/node_modules/
+/studio/dist/
+/.playwright-mcp/
+/output/playwright/
+/.playwright-cli/

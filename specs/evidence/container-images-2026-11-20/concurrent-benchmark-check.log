@@ -1,0 +1,11 @@
+   Compiling db-kernel v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-kernel)
+   Compiling db-sql v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sql)
+   Compiling db-sim v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sim)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.55s
+     Running unittests src/bin/transaction-benchmark.rs (target/debug/deps/transaction_benchmark-7663bc48f1116ef9)
+
+running 1 test
+test tests::generated_results_and_nearest_rank_are_checked_independently ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

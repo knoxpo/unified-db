@@ -1,0 +1,458 @@
+import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { parse, stringify } from "lossless-json";
+import {
+  buildRecordOperation,
+  decodeRecordField,
+  encodeRecordField,
+  type RecordColumn,
+} from "./RecordForm";
+import {
+  buildCollectionDraft,
+  collectionDraft,
+  type NativeTable,
+} from "./CollectionForm";
+import {
+  collectionBytes,
+  ResourcePanel,
+  exactCounter,
+  formatBytes,
+  formatCount,
+  formatMicros,
+  usageRatio,
+  type CollectionUsage,
+} from "./ResourcePanel";
+import {
+  graphIdentity,
+  GraphExplorer,
+  graphLayout,
+  type GraphEdge,
+  type GraphNode,
+} from "./GraphExplorer";
+import { conditionValue, policyDraft, policyValue } from "./AccessPanel";
+
+const column = (
+  name: string,
+  data_type: unknown,
+  nullable = false,
+): RecordColumn => ({ name, data_type, nullable });
+const draft = (text: string) => ({
+  present: true,
+  sqlNull: false,
+  text,
+  boolean: false,
+});
+const id = column("id", "Int"),
+  title = column("title", "Text"),
+  document = column("document", { Json: { schema: null } }, true);
+const table: NativeTable = {
+  name: "records",
+  storage: "Durable",
+  columns: [id, title, document],
+  primary_key: ["id"],
+  unique: [],
+  foreign_keys: [],
+  checks: [],
+};
+
+describe("record form value preservation", () => {
+  test("integer and JSON numeric literals survive decode, edit, encode without Number", () => {
+    expect(stringify(encodeRecordField(id, draft("9007199254740993")))).toBe(
+      '{"Int":9007199254740993}',
+    );
+    expect(decodeRecordField(id, parse('{"Int":9007199254740993}')).text).toBe(
+      "9007199254740993",
+    );
+    expect(
+      stringify(
+        encodeRecordField(
+          document,
+          draft('{"id":9007199254740993,"null":null}'),
+        ),
+      ),
+    ).toBe('{"Json":{"id":9007199254740993,"null":null}}');
+    expect(() => encodeRecordField(id, draft("9223372036854775808"))).toThrow(
+      "range",
+    );
+    expect(() => encodeRecordField(id, draft("1e2"))).toThrow("integer");
+  });
+  test("missing projected fields, SQL NULL, JSON null, empty text and false remain distinct", () => {
+    expect(decodeRecordField(document).present).toBe(false);
+    expect(() =>
+      encodeRecordField(document, decodeRecordField(document)),
+    ).toThrow("missing");
+    expect(
+      encodeRecordField(document, { ...draft("null"), sqlNull: true }),
+    ).toBe("Null");
+    expect(stringify(encodeRecordField(document, draft("null")))).toBe(
+      '{"Json":null}',
+    );
+    expect(encodeRecordField(title, draft(""))).toEqual({ Text: "" });
+    expect(encodeRecordField(column("active", "Bool"), draft(""))).toEqual({
+      Bool: false,
+    });
+    expect(() =>
+      encodeRecordField(title, { ...draft(""), sqlNull: true }),
+    ).toThrow("does not allow");
+  });
+  test("patch sends only changed visible fields and never trusts an edited primary-key draft", () => {
+    const row = parse(
+      '{"id":{"Int":9007199254740993},"title":{"Text":"old"}}',
+    ) as Record<string, unknown>;
+    const fields = {
+      id: draft("2"),
+      title: draft("new"),
+      document: decodeRecordField(document),
+    };
+    expect(stringify(buildRecordOperation(table, fields, "patch", row))).toBe(
+      '{"Patch":{"table":"records","key":[{"Int":9007199254740993}],"changes":{"title":{"Text":"new"}}}}',
+    );
+    expect(() =>
+      buildRecordOperation(
+        table,
+        { ...fields, title: draft("old") },
+        "patch",
+        row,
+      ),
+    ).toThrow("No changed");
+    expect(() =>
+      buildRecordOperation(table, fields, "patch", { title: { Text: "old" } }),
+    ).toThrow("primary key");
+  });
+  test("CAS requires complete record and version while retaining exact original key and version", () => {
+    const row = parse(
+      '{"id":{"Int":9007199254740993},"title":{"Text":"old"}}',
+    ) as Record<string, unknown>;
+    const fields = {
+      id: draft("2"),
+      title: draft("new"),
+      document: decodeRecordField(document),
+    };
+    expect(() =>
+      buildRecordOperation(
+        table,
+        fields,
+        "cas",
+        row,
+        parse("9007199254740995"),
+      ),
+    ).toThrow("missing");
+    const complete = { ...row, document: { Json: null } };
+    const filled = { ...fields, document: draft("null") };
+    expect(() => buildRecordOperation(table, filled, "cas", complete)).toThrow(
+      "versioned",
+    );
+    expect(
+      stringify(
+        buildRecordOperation(
+          table,
+          filled,
+          "cas",
+          complete,
+          parse("9007199254740995"),
+        ),
+      ),
+    ).toBe(
+      '{"Cas":{"table":"records","key":[{"Int":9007199254740993}],"expected":9007199254740995,"row":{"id":{"Int":9007199254740993},"title":{"Text":"new"},"document":{"Json":null}}}}',
+    );
+  });
+  test("advanced exact Decimal and malformed nested tagged values are checked", () => {
+    expect(
+      stringify(
+        encodeRecordField(
+          column("d", { Decimal: { precision: 38, scale: 2 } }),
+          draft('{"Decimal":{"coefficient":9007199254740993,"scale":2}}'),
+        ),
+      ),
+    ).toBe('{"Decimal":{"coefficient":9007199254740993,"scale":2}}');
+    for (const value of [
+      '{"Array":[{"Int":"1"}]}',
+      '{"Array":[{"Float":[]}]}',
+      '{"Array":[{"Bytes":[true]}]}',
+    ])
+      expect(() =>
+        encodeRecordField(column("a", { Array: "Int" }), draft(value)),
+      ).toThrow();
+    for (const value of ["1e999", "[]", "{}", "true", "null", '"1"'])
+      expect(() =>
+        encodeRecordField(column("f", "Float"), draft(value)),
+      ).toThrow("finite");
+    expect(() => encodeRecordField(document, draft('{"a":1,"a":2}'))).toThrow(
+      "Duplicate",
+    );
+  });
+});
+
+describe("collection migration drafts", () => {
+  test("composite primary key keeps its declared order when column display order differs", () => {
+    const composite: NativeTable = {
+      ...table,
+      columns: [column("a", "Int"), column("b", "Int")],
+      primary_key: ["b", "a"],
+    };
+    const draft = collectionDraft(composite);
+    const created = buildCollectionDraft(draft) as NativeTable;
+    expect(created.primary_key).toEqual(["b", "a"]);
+    draft.name = "renamed";
+    expect(buildCollectionDraft(draft, composite)).toEqual([
+      { RenameTable: { table: "records", new_name: "renamed" } },
+    ]);
+  });
+  test("added column default retains unsafe integer literal and nullable omission stays explicit", () => {
+    const changed = collectionDraft(table);
+    changed.columns.push({
+      ...changed.columns[0],
+      key: "new-column",
+      original: undefined,
+      name: "counter",
+      primary: false,
+      type: "Int",
+      nullable: false,
+      defaultValue: '{"Int":9007199254740993}',
+    });
+    expect(stringify(buildCollectionDraft(changed, table))).toBe(
+      '[{"AddColumn":{"table":"records","column":{"name":"counter","data_type":"Int","nullable":false},"default":{"Int":9007199254740993}}}]',
+    );
+    changed.columns.at(-1)!.defaultValue = "";
+    expect(() => buildCollectionDraft(changed, table)).toThrow("typed default");
+    changed.columns.at(-1)!.nullable = true;
+    expect(stringify(buildCollectionDraft(changed, table))).toContain(
+      '"default":null',
+    );
+  });
+  test("incompatible type edits require explicit compiled conversions", () => {
+    const changed = collectionDraft(table);
+    const target = changed.columns.find((c) => c.name === "title")!;
+    target.type = "Int";
+    expect(() => buildCollectionDraft(changed, table)).toThrow(
+      "explicit compiled conversion",
+    );
+    target.conversion = "CAST(title AS INTEGER)";
+    expect(() => buildCollectionDraft(changed, table)).toThrow(
+      "explicit compiled conversion",
+    );
+    const conversion = { Column: "title" };
+    expect(
+      stringify(
+        buildCollectionDraft(changed, table, { [target.key]: conversion }),
+      ),
+    ).toContain('"conversion":{"Column":"title"}');
+  });
+  test("renames structurally update check references and preserve identifier-like literal data", () => {
+    const literal = {
+      Literal: { Json: { Column: "title", message: "records.title" } },
+    };
+    const expression = {
+      Binary: { left: { Column: "title" }, op: "Eq", right: literal },
+    };
+    const original = { ...table, checks: [expression] };
+    const changed = collectionDraft(original);
+    changed.columns.find((c) => c.name === "title")!.name = "heading";
+    expect(buildCollectionDraft(changed, original)).toEqual([
+      {
+        RenameColumn: {
+          table: "records",
+          column: "title",
+          new_name: "heading",
+        },
+      },
+    ]);
+    changed.checks = stringify([
+      expression,
+      {
+        Binary: {
+          left: { Column: "title" },
+          op: "Ne",
+          right: { Literal: { Text: "title" } },
+        },
+      },
+    ])!;
+    const serialized = stringify(buildCollectionDraft(changed, original))!;
+    expect(serialized).toContain('"left":{"Column":"heading"}');
+    expect(serialized).toContain(
+      '"Json":{"Column":"title","message":"records.title"}',
+    );
+    expect(serialized).toContain('"Literal":{"Text":"title"}');
+  });
+});
+
+const usage: CollectionUsage = {
+  table: "records",
+  storage: "MemoryOnly",
+  records: 2,
+  base_bytes: 10,
+  json_bytes: 20,
+  ordered_index_bytes: 30,
+  json_index_bytes: 40,
+  search_index_bytes: 50,
+  adjacency_bytes: 60,
+};
+describe("resource quantities", () => {
+  test("unavailable telemetry is labeled and never rendered as fabricated measurements", () => {
+    const html = renderToStaticMarkup(
+      createElement(ResourcePanel, {
+        sample: null,
+        history: [],
+        compact: true,
+      }),
+    );
+    expect(html).toContain("Telemetry unavailable");
+    expect(html).not.toContain("0 B");
+  });
+  test("unavailable and unsafe counters never substitute a measured zero", () => {
+    for (const value of [
+      null,
+      undefined,
+      -1,
+      NaN,
+      Infinity,
+      9007199254740992,
+      "bad",
+      "",
+      " ",
+      "0x10",
+    ]) {
+      expect(exactCounter(value)).toBe(null);
+      expect(formatCount(value)).toBe("Unavailable");
+      expect(formatBytes(value)).toBe("Unavailable");
+    }
+    expect(formatCount(0)).toBe("0");
+    expect(formatBytes(0)).toBe("0 B");
+  });
+  test("large counts and units remain exact", () => {
+    expect(exactCounter("9007199254740993")).toBe(9007199254740993n);
+    expect(formatCount("9007199254740993")).toBe("9,007,199,254,740,993");
+    expect(formatBytes(1024)).toBe("1 KiB");
+    expect(formatMicros(1000)).toBe("1 ms");
+    expect(formatMicros(1000000)).toBe("1 s");
+    expect(usageRatio("9007199254740993", "18014398509481986")).toBe(0.5);
+    expect(usageRatio(1, 0)).toBe(null);
+    expect(usageRatio(2, 1)).toBe(1);
+  });
+  test("disjoint estimates sum each payload/index component exactly once and propagate unavailable", () => {
+    expect(collectionBytes(usage)).toBe(210n);
+    expect(
+      collectionBytes({ ...usage, records: 999999, storage: "Durable" }),
+    ).toBe(210n);
+    expect(collectionBytes({ ...usage, json_index_bytes: "bad" })).toBe(null);
+  });
+});
+
+const node = (table: string, n: number): GraphNode => ({
+  table,
+  key: [{ Int: n }],
+  row: { title: { Text: `Node ${n}` } },
+});
+const edge = (from: GraphNode, to: GraphNode, n = 0): GraphEdge => ({
+  table: "links",
+  key: [{ Int: n }],
+  from_table: from.table,
+  from: from.key,
+  to_table: to.table,
+  to: to.key,
+  row: {},
+});
+describe("bounded graph identity and layout", () => {
+  test("graph renders bounded warning, automatic adjacency and safe record labels", () => {
+    const a = node("a", 1),
+      b = node("a", 2);
+    a.row.title = { Text: "<script>alert(1)</script>" };
+    const html = renderToStaticMarkup(
+      createElement(GraphExplorer, {
+        tables: [
+          {
+            name: "links",
+            edge: {
+              from_table: "a",
+              to_table: "a",
+              from_columns: ["from"],
+              to_columns: ["to"],
+            },
+          },
+        ],
+        data: { nodes: [a, b], edges: [edge(a, b)], partial: true },
+        loading: false,
+        onExplore: () => {},
+        onInspect: () => {},
+      }),
+    );
+    expect(html).toContain("Partial graph view");
+    expect(html).toContain("Automatic adjacency structures");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
+  });
+  test("node identity includes collection and exact typed key", () => {
+    const key = parse('[{"Int":9007199254740993}]') as unknown[];
+    expect(graphIdentity("a", key)).toBe('["a",[{"Int":9007199254740993}]]');
+    expect(graphIdentity("a", key)).not.toBe(graphIdentity("b", key));
+  });
+  test("cycles, self loops and disconnected nodes remain finite and unique", () => {
+    const a = node("a", 1),
+      b = node("a", 2),
+      c = node("a", 3),
+      other = node("b", 1);
+    const data = graphLayout({
+      nodes: [a, b, c, other, a],
+      edges: [edge(a, b), edge(b, c), edge(c, a), edge(a, a)],
+      partial: false,
+    });
+    expect(data.nodes).toHaveLength(4);
+    expect(data.edges).toHaveLength(4);
+    expect(data.partial).toBe(false);
+    expect(
+      data.nodes.every((n) => Number.isFinite(n.x) && Number.isFinite(n.y)),
+    ).toBe(true);
+    expect(new Set(data.nodes.map((n) => `${n.x},${n.y}`)).size).toBe(4);
+  });
+  test("client enforces 200 nodes / 500 edges and excludes missing endpoints", () => {
+    const nodes = Array.from({ length: 201 }, (_, n) => node("n", n));
+    const data = graphLayout({
+      nodes,
+      edges: Array.from({ length: 501 }, (_, n) => edge(nodes[0], nodes[1], n)),
+      partial: false,
+    });
+    expect(data.nodes).toHaveLength(200);
+    expect(data.edges).toHaveLength(500);
+    expect(data.partial).toBe(true);
+    const missing = graphLayout({
+      nodes: [nodes[0]],
+      edges: [edge(nodes[0], nodes[1])],
+      partial: false,
+    });
+    expect(missing.edges).toHaveLength(0);
+    expect(missing.omittedEdges).toBe(1);
+  });
+});
+
+describe("access condition and grant exactness", () => {
+  test("condition builder keeps exact integer literals and field denial policies", () => {
+    const condition = conditionValue("owner", "Eq", "Int", "9007199254740993");
+    expect(stringify(condition)).toBe(
+      '{"Binary":{"left":{"Column":"owner"},"op":"Eq","right":{"Literal":{"Int":9007199254740993}}}}',
+    );
+    const original = {
+      read: true,
+      write: true,
+      denied_fields: ["secret"],
+      denied_paths: { document: ["$.secret"] },
+      using: condition,
+      check: condition,
+    };
+    const result = policyValue(policyDraft(original));
+    expect(stringify(result.using)).toBe(stringify(condition));
+    expect(stringify(result.check)).toBe(stringify(condition));
+    expect(result.denied_fields).toEqual(["secret"]);
+    expect(result.denied_paths).toEqual({ document: ["$.secret"] });
+  });
+  test("literal JSON null and SQL NULL are distinct in policy conditions", () => {
+    expect(stringify(conditionValue("x", "Eq", "Json", "null"))).toContain(
+      '"Literal":{"Json":null}',
+    );
+    expect(stringify(conditionValue("x", "Eq", "Null", ""))).toContain(
+      '"Literal":"Null"',
+    );
+    expect(() => conditionValue("", "Eq", "Text", "x")).toThrow();
+    expect(() => conditionValue("x", "Eq", "Bool", "yes")).toThrow();
+  });
+});

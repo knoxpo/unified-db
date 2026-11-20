@@ -1,0 +1,50 @@
+name: Manual Linux 10 GiB validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_root:
+        description: Existing local SSD work directory with at least 60 GiB free; fixture checks all resources
+        required: true
+        type: string
+      storage_label:
+        description: Operator hardware/filesystem description; this is recorded, not verified as an SSD certification
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unified-db-manual-full-validation
+  cancel-in-progress: false
+
+jobs:
+  linux-full:
+    # Provision and label this runner separately. Dispatch never provisions hardware.
+    runs-on: [self-hosted, linux, x64, unified-db-64g-ssd]
+    timeout-minutes: 360
+    env:
+      RUST_BACKTRACE: "1"
+      CARGO_TERM_COLOR: never
+      FULL10GIB: "1"
+      UDB_10GIB_ROOT: ${{ inputs.data_root }}
+      UDB_10GIB_STORAGE_LABEL: ${{ inputs.storage_label }}
+      UDB_EXECUTION_CONTEXT_LABEL: Owner-managed self-hosted runner; script and fixture record actual context
+      UDB_VALIDATION_OUTPUT_DIR: ${{ runner.temp }}/unified-db-full-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
+          components: rustfmt, clippy
+      - name: Validate software and request full fixture
+        run: bash scripts/linux-validate.sh
+      - name: Preserve complete validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-full-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.UDB_VALIDATION_OUTPUT_DIR }}
+          if-no-files-found: error
+          retention-days: 30

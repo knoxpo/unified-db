@@ -1,0 +1,182 @@
+//! SQL is an adapter over the core transaction, never a separate engine.
+//!
+//! Supported: CREATE TABLE/INDEX, parameterized INSERT/UPDATE/DELETE, SELECT,
+//! inner/left/right/cross joins, predicates, grouping, COUNT/SUM/AVG/MIN/MAX,
+//! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
+//! column-only RETURNING, primary-key ON CONFLICT, non-recursive CTEs,
+//! uncorrelated derived tables, UNION [ALL]/INTERSECT/EXCEPT, and
+//! DROP INDEX/FUNCTION/PROCEDURE/TRIGGER.
+//! Unsupported syntax is rejected explicitly, including windows, recursive
+//! CTEs, subquery expressions, and dialect-specific DML options.
+//! AVG uses six additional decimal places and truncates toward zero.
+
+mod bind;
+mod ddl;
+mod execute;
+mod procedural;
+
+use db_core::{Datum, Error, LabeledRow, Provenance, Relation, Result, Transaction, Value};
+use serde::{Deserialize, Serialize};
+use sqlparser::{
+    ast::Statement,
+    dialect::GenericDialect,
+    parser::Parser,
+    tokenizer::{Token, Tokenizer},
+};
+
+pub use bind::compile_expression;
+
+/// Classify retained compiler source at token boundaries, including RETURNS TRIGGER functions.
+pub fn routine_kind(source: &str) -> Option<&'static str> {
+    let tokens = Tokenizer::new(&GenericDialect {}, source).tokenize().ok()?;
+    let words: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .take(4)
+        .collect();
+    let word = |n: usize, expected: &str| matches!(words.get(n), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected));
+    if !word(0, "CREATE") {
+        return None;
+    }
+    let n = if word(1, "OR") && word(2, "REPLACE") {
+        3
+    } else {
+        1
+    };
+    if word(n, "FUNCTION") {
+        Some("Function")
+    } else if word(n, "PROCEDURE") {
+        Some("Procedure")
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub affected: u64,
+}
+
+/// Internal results keep data, membership, and absence provenance.
+#[derive(Debug, Clone, Default)]
+pub struct LabeledResult {
+    pub columns: Vec<String>,
+    pub relation: Relation,
+    pub affected: u64,
+}
+
+impl LabeledResult {
+    fn affected(affected: u64) -> Self {
+        Self {
+            affected,
+            ..Self::default()
+        }
+    }
+
+    fn external(self) -> QueryResult {
+        QueryResult {
+            rows: self
+                .relation
+                .rows
+                .into_iter()
+                .map(|row| {
+                    self.columns
+                        .iter()
+                        .map(|column| {
+                            row.fields
+                                .get(column)
+                                .map_or(Value::Null, |datum| datum.value().clone())
+                        })
+                        .collect()
+                })
+                .collect(),
+            columns: self.columns,
+            affected: self.affected,
+        }
+    }
+}
+
+fn parse(sql: &str) -> Result<Statement> {
+    if sql.len() > 16 * 1024 * 1024 {
+        return Err(Error::ResourceLimit("SQL request bytes".into()));
+    }
+    let mut tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .map_err(|_| Error::Validation("invalid SQL syntax".into()))?;
+    let numbered = tokens
+        .iter()
+        .any(|token| matches!(token, Token::Placeholder(value) if value != "?"));
+    let mut positional = 0;
+    for token in &mut tokens {
+        if let Token::Placeholder(value) = token
+            && value == "?"
+        {
+            if numbered {
+                return Err(Error::Validation(
+                    "cannot mix numbered and question-mark parameters".into(),
+                ));
+            }
+            positional += 1;
+            *value = format!("${positional}");
+        }
+    }
+    let mut parser = Parser::new(&GenericDialect {})
+        .with_recursion_limit(64)
+        .with_tokens(tokens);
+    let mut statements = parser
+        .parse_statements()
+        .map_err(|_| Error::Validation("invalid SQL syntax".into()))?;
+    if statements.len() != 1 {
+        return Err(Error::Unsupported(
+            "submit exactly one statement per operation".into(),
+        ));
+    }
+    Ok(statements.remove(0))
+}
+
+/// Execute one statement with a rollback boundary. Parameter indices are one-based `$1`,
+/// `$2`, or positional `?`. Values remain labeled until the external result boundary.
+pub fn execute(tx: &mut Transaction, sql: &str, params: &[Value]) -> Result<QueryResult> {
+    let params: Vec<_> = params.iter().cloned().map(Datum::input).collect();
+    execute_labeled(tx, sql, &params).map(LabeledResult::external)
+}
+
+/// For trusted adapters retaining values inside the server. Labels must not be discarded.
+pub fn execute_labeled(tx: &mut Transaction, sql: &str, params: &[Datum]) -> Result<LabeledResult> {
+    tx.statement(|tx| execute_in_scope(tx, sql, params))
+}
+
+/// Continue an existing statement/call without resetting its sticky control provenance.
+pub fn execute_in_scope(
+    tx: &mut Transaction,
+    sql: &str,
+    params: &[Datum],
+) -> Result<LabeledResult> {
+    if let Some(result) = procedural::try_execute(tx, sql)? {
+        return Ok(result);
+    }
+    let statement = parse(sql)?;
+    execute::run(tx, &statement, params)
+}
+
+fn singleton(
+    fields: impl IntoIterator<Item = (String, Datum)>,
+    provenance: Provenance,
+) -> Relation {
+    Relation {
+        rows: vec![LabeledRow {
+            fields: fields.into_iter().collect(),
+            provenance,
+        }],
+        provenance,
+    }
+}
+
+fn unsupported(detail: &str) -> Error {
+    Error::Unsupported(detail.into())
+}
+
+#[cfg(test)]
+mod tests;

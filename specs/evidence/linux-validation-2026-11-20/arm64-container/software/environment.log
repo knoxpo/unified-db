@@ -1,0 +1,189 @@
+Started UTC: 2026-11-19T19:28:04Z
+Execution classification: container_detected (detection is not attestation)
+Operator execution label: Docker Desktop ARM64 Linux VM; 3 GiB cgroup and 2 CPU quota; not the x86_64 SSD reference profile
+Operator storage label: unverified
+FULL10GIB: 0
+Fixture work filesystem: not requested
+Evidence directory: /evidence/validated-run
+Cargo target directory: /build-target
+Cargo build target: native toolchain default
+Rust flags: unset
+Encoded Rust flags: unset
+Rust compiler wrapper: unset
+Workspace compiler wrapper: unset
+Core size limit: 0
+Linux 9d119f2a0893 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 16 11:55:50 UTC 2026 aarch64 GNU/Linux
+rustc 1.93.1 (01f6ddf75 2026-02-11)
+binary: rustc
+commit-hash: 01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf
+commit-date: 2026-02-11
+host: aarch64-unknown-linux-gnu
+release: 1.93.1
+LLVM version: 21.1.8
+cargo 1.93.1 (083ac5135 2025-12-15)
+
+No Git checkout metadata; source manifest identifies the inputs.
+
+/etc/os-release
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+VERSION_CODENAME=bookworm
+ID=debian
+HOME_URL="https://www.debian.org/"
+SUPPORT_URL="https://www.debian.org/support"
+BUG_REPORT_URL="https://bugs.debian.org/"
+
+/proc/meminfo
+MemTotal:        8125292 kB
+MemFree:         2603000 kB
+MemAvailable:    5964004 kB
+Buffers:          410372 kB
+Cached:          2210804 kB
+SwapCached:        37048 kB
+Active:           742340 kB
+Inactive:        3193068 kB
+Active(anon):     564244 kB
+Inactive(anon):  1079140 kB
+Active(file):     178096 kB
+Inactive(file):  2113928 kB
+Unevictable:           0 kB
+Mlocked:               0 kB
+SwapTotal:       1048572 kB
+SwapFree:         609756 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:                16 kB
+Writeback:             0 kB
+AnonPages:       1251004 kB
+Mapped:           462080 kB
+Shmem:            329176 kB
+KReclaimable:    1272352 kB
+Slab:            1450128 kB
+SReclaimable:    1272352 kB
+SUnreclaim:       177776 kB
+KernelStack:        7104 kB
+PageTables:        16000 kB
+SecPageTables:         0 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:     5111216 kB
+Committed_AS:    4768728 kB
+VmallocTotal:   135288315904 kB
+VmallocUsed:       15032 kB
+VmallocChunk:          0 kB
+Percpu:             2608 kB
+AnonHugePages:   1036288 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:     79872 kB
+FilePmdMapped:         0 kB
+Balloon:               0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+
+/proc/cpuinfo
+processor	: 0
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp flagm2 frint i8mm bf16 bti afp rpres ebf16
+CPU implementer	: 0x61
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0x000
+CPU revision	: 0
+
+processor	: 1
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp flagm2 frint i8mm bf16 bti afp rpres ebf16
+CPU implementer	: 0x61
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0x000
+CPU revision	: 0
+
+processor	: 2
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp flagm2 frint i8mm bf16 bti afp rpres ebf16
+CPU implementer	: 0x61
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0x000
+CPU revision	: 0
+
+processor	: 3
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp flagm2 frint i8mm bf16 bti afp rpres ebf16
+CPU implementer	: 0x61
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0x000
+CPU revision	: 0
+
+
+/proc/self/cgroup
+0::/
+
+/sys/fs/cgroup/memory.max
+3221225472
+
+/sys/fs/cgroup/memory.current
+44732416
+
+/sys/fs/cgroup/memory.swap.max
+0
+
+/sys/fs/cgroup/memory/memory.limit_in_bytes
+unavailable
+
+/sys/fs/cgroup/memory/memory.usage_in_bytes
+unavailable
+
+/sys/hypervisor/type
+unavailable
+
+/sys/class/dmi/id/product_name
+unavailable
+
+Filesystem usage (KiB):
+Filesystem           1024-blocks       Used Available Capacity Mounted on
+/run/host_mark/Users  1948404040 1416404040 532000000      73% /workspace
+/run/host_mark/Users  1948404040 1416404040 532000000      73% /evidence
+
+Repository mount:
+TARGET     SOURCE                                                                             FSTYPE    OPTIONS
+/workspace /run/host_mark/Users[/nayanhathiwala/Developer/Web/unified-db-projects/unified-db] fakeowner ro,nosuid,nodev,relatime,fakeowner
+
+Visible block devices (not proof of the underlying host or flush guarantees):
+NAME   TYPE   SIZE ROTA FSTYPE MOUNTPOINTS      MODEL
+nbd0   disk     0B    0                         
+nbd1   disk     0B    0                         
+nbd2   disk     0B    0                         
+nbd3   disk     0B    0                         
+nbd4   disk     0B    0                         
+nbd5   disk     0B    0                         
+nbd6   disk     0B    0                         
+nbd7   disk     0B    0                         
+vda    disk   120G    1                         
+`-vda1 part   120G    1        /etc/resolv.conf 
+                               /etc/hosts       
+                               /etc/hostname    
+vdb    disk 650.7M    1                         
+nbd8   disk     0B    0                         
+nbd9   disk     0B    0                         
+nbd10  disk     0B    0                         
+nbd11  disk     0B    0                         
+nbd12  disk     0B    0                         
+nbd13  disk     0B    0                         
+nbd14  disk     0B    0                         
+nbd15  disk     0B    0                         
+
+Read-only memory/writeback settings:
+vm.swappiness = 60
+vm.dirty_ratio = 20
+vm.dirty_background_ratio = 10

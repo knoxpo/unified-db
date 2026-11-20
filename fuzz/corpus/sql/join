@@ -1,0 +1,1 @@
+SELECT a.id FROM records a LEFT JOIN records b ON a.id = b.n ORDER BY a.id

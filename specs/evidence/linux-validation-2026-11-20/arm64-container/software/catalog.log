@@ -1,0 +1,49 @@
+   Compiling libc v0.2.191
+   Compiling psm v0.1.32
+   Compiling serde_core v1.0.229
+   Compiling getrandom v0.2.17
+   Compiling rand_core v0.6.4
+   Compiling crypto-common v0.1.7
+   Compiling universal-hash v0.5.1
+   Compiling cipher v0.4.4
+   Compiling poly1305 v0.8.0
+   Compiling digest v0.10.7
+   Compiling chacha20 v0.9.1
+   Compiling aead v0.5.2
+   Compiling stacker v0.1.25
+   Compiling cpufeatures v0.2.17
+   Compiling serde_json v1.0.154
+   Compiling serde v1.0.229
+   Compiling recursive v0.1.1
+   Compiling sha2 v0.10.9
+   Compiling chacha20poly1305 v0.10.1
+   Compiling fs2 v0.4.3
+   Compiling sqlparser v0.63.0
+   Compiling db-kernel v0.1.0 (/workspace/crates/db-kernel)
+   Compiling getrandom v0.4.3
+   Compiling tempfile v3.27.0
+   Compiling db-sql v0.1.0 (/workspace/crates/db-sql)
+    Finished `release` profile [optimized] target(s) in 37.71s
+     Running `/build-target/release/examples/catalog`
+{
+  "columns": [
+    "p.id",
+    "p.name",
+    "supplier"
+  ],
+  "rows": [
+    [
+      {
+        "Text": "product-1"
+      },
+      {
+        "Text": "Cotton denim"
+      },
+      {
+        "Text": "Cotton Supply"
+      }
+    ]
+  ],
+  "affected": 0
+}
+Publication, unified query, and isolated restore verified.

@@ -1,0 +1,25 @@
+   Compiling db-kernel v0.1.0 (/workspace/crates/db-kernel)
+   Compiling db-sql v0.1.0 (/workspace/crates/db-sql)
+   Compiling db-sim v0.1.0 (/workspace/crates/db-sim)
+    Finished `release` profile [optimized] target(s) in 59.57s
+     Running unittests src/lib.rs (/build-target/release/deps/db_sim-757d6e9d678bca11)
+
+running 1 test
+test large_fixture::linux_reference_10gib_snapshot_restore ... fixture phase=preflight loaded=0/10240 verified=0/10240 elapsed=0.000s
+fixture phase=preflight_measured loaded=0/10240 verified=0/10240 elapsed=0.026s
+fixture phase=finished loaded=0/10240 verified=0/10240 elapsed=0.036s
+fixture result: status=failed path=/evidence/full-preflight.json work=/validation-cache/fixture-data/unified-db-restore-lf2T2y
+
+thread 'large_fixture::linux_reference_10gib_snapshot_restore' (6853) panicked at crates/db-sim/src/large_fixture.rs:9:30:
+called `Result::unwrap()` on an `Err` value: "effective RAM capacity Some(3221225472) below required 64424509440; effective available RAM Some(2937585664) below required 47244640256; fixture evidence: /evidence/full-preflight.json"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    large_fixture::linux_reference_10gib_snapshot_restore
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out; finished in 0.06s
+
+error: test failed, to rerun pass `-p db-sim --lib`

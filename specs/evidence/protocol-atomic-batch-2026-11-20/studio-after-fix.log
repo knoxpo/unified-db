@@ -1,0 +1,13 @@
+   Compiling db-kernel v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/target/protocol-final-source/crates/db-kernel)
+   Compiling db-sql v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/target/protocol-final-source/crates/db-sql)
+   Compiling db-client v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/target/protocol-final-source/crates/db-client)
+   Compiling db-server v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/target/protocol-final-source/crates/db-server)
+   Compiling db-admin v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/target/protocol-final-source/crates/db-admin)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.45s
+     Running tests/local_lifecycle.rs (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/target/protocol-validation-build/debug/deps/local_lifecycle-4f0dcc3180ec352e)
+
+running 1 test
+test studio_bridge_uses_mtls_exact_values_receipts_and_bounded_pages ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.62s
+

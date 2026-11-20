@@ -1,0 +1,40 @@
+{
+  "checked_at_utc": "2026-11-20T05:03:20.697704+00:00",
+  "host": "macOS ARM64 development host",
+  "toolchain": "Rust/Cargo 1.93.1",
+  "formatting": {
+    "command": "cargo fmt --all -- --check",
+    "exit": 0
+  },
+  "clippy": {
+    "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "exit": 0
+  },
+  "tests": {
+    "command": "cargo test --workspace --locked --offline",
+    "exit": 0,
+    "passed": 135,
+    "failed": 0,
+    "ignored": 1
+  },
+  "release": {
+    "command": "cargo build --workspace --release --locked --offline",
+    "exit": 0
+  },
+  "runtime_dependency_versions_changed": false,
+  "cargo_lock_sha256": "7fa0fd04854511317a0e35e804c142d04be59fbca9c557f05733b361834fe16a",
+  "runtime_feature_change": "serde_json/raw_value enabled for lossless JSON decoding",
+  "reproductions": [
+    "../json-validation-2026-11-20/ref-scalar.json",
+    "../json-validation-2026-11-20/ref-unsupported.json",
+    "../json-validation-2026-11-20/reference-expansion-pair.json",
+    "../json-validation-2026-11-20/reserved-number-object.json",
+    "sql-sort-repro.sql"
+  ],
+  "sustained_fuzzing": "deferred by explicit user request; targets built but no campaign executed",
+  "other_security_checks": "not rerun after user requested skipping this work",
+  "linux_for_updated_source": "not rerun; earlier source results remain historical",
+  "full_10gib": "not executed; qualifying host unavailable",
+  "g1_release": "open",
+  "remaining_numeric_limit": "exact comparison overflow returns Validation; sorting now propagates that error without panic"
+}

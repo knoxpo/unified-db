@@ -1,0 +1,41 @@
+{
+  "status": "development_validation_passed",
+  "experimental": true,
+  "change": "Shared immutable working-state roots for read transactions/statements/savepoints; copy-on-write mutation; per-record derived-entry updates for ordinary writes and publication",
+  "preserved_contracts": ["one kernel/record/snapshot/commit boundary", "authorization and provenance", "existing conservative conflict fences", "constraints and triggers", "stable-storage acknowledgement and unknown-I/O handling", "memory-only persistence exclusion", "existing WAL and snapshot encodings"],
+  "benchmark": {
+    "harness": "crates/db-sim/src/bin/transaction-benchmark.rs",
+    "comparison_tool": "crates/db-sim/examples/compare_transactions.rs",
+    "execution_order": ["baseline-a1", "optimized-b1", "optimized-b2", "baseline-a2"],
+    "rows": [64, 256, 1024],
+    "canonical_records_per_fixture": "documents + the same number of edges + eight suppliers",
+    "repeats_per_run": 3,
+    "runs_each_build": 2,
+    "warmups_per_profile_repeat": 10,
+    "measured_operations_per_profile_repeat": 100,
+    "profiles": 10,
+    "measured_attempts": 36000,
+    "successes": 36000,
+    "errors": 0,
+    "samples_each_build_per_size_profile": 600,
+    "statistics": "pooled nearest-rank percentiles of raw attempts, not averages of repeat medians",
+    "comparison": "comparison.json",
+    "verification": "generated row and graph expectations; independent symmetric/asymmetric-corpus BM25; durable receipts; final fixture integrity checks; duplicate/incomplete/failed comparison inputs rejected",
+    "source_control": "baseline/optimized source archives and manifests retained; unchanged benchmark source/manifests/lock across timed builds; baseline executable replayed after optimized runs; executable hashes rechecked",
+    "environment": "release macOS ARM64 shared development host; encrypted local durable storage with unverified device; embedded non-admin tenant-scoped API, serializable transactions",
+    "limitations": ["small warm sequential workloads, no concurrency or network/TLS", "CPU time/allocation/RSS not measured", "no PostgreSQL baseline or production capacity/statistical-significance claim", "begin microbenchmark approaches clock/driver floor", "durable latency includes device synchronization and varies with host/storage"]
+  },
+  "implementation_limits": ["writers still clone whole State maps at detachment and commit", "nested write statements can trigger further copies", "commit admission accounting, receipts/audit housekeeping and synchronization mutex remain", "schema, recovery and expiration retain full rebuild paths", "data remains resident in memory"],
+  "validation": {
+    "new_kernel_invariants": "four passed: root sharing, detach/rollback identity, incremental canonical/index consistency, disjoint publication with old snapshots",
+    "benchmark_and_comparison_checks": "two passed: independent expected results/percentiles and rejection of incomplete/duplicate samples",
+    "focused_regressions": "SQL library 56 passed; kernel query_execution 3 passed",
+    "formatting": "passed: cargo fmt --all -- --check",
+    "clippy": "passed: cargo clippy --workspace --all-targets -- -D warnings",
+    "workspace_tests": "passed with localhost access: 331 passed, zero failed, three ignored; all doctest targets passed; see tests-workspace.log",
+    "recovery": "both the opaque-store and full-kernel 1000 seeded crash/reopen cycle tests passed",
+    "source_identity": "source-validation-start.sha256 and source-validation-end.sha256 match for every Rust source, Cargo manifest and lockfile",
+    "ignored_tests": ["database_images_preserve_auth_durability_volatile_semantics_and_shutdown: requires built Docker images/platform", "hosted_login_empty_connections_private_uploads_and_revocation: opt-in Bun/localhost HTTP fixture", "linux_reference_10gib_snapshot_restore: opt-in qualifying Linux x86_64 host"],
+    "unexecuted": ["opt-in Docker image and hosted HTTP fixtures", "opt-in Linux x86_64 full 10 GiB restore", "native SSD qualification", "CPU/allocation/RSS and concurrent scaling", "PostgreSQL head-to-head"]
+  }
+}

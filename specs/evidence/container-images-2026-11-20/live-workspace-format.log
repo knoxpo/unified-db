@@ -1,0 +1,24 @@
+Diff in /Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-kernel/src/engine.rs:3092:
+             continue;
+         };
+         visit_access_keys(t, r, |key| {
+-            access
+-                .entry(key)
+-                .or_default()
+-                .insert(k.clone());
++            access.entry(key).or_default().insert(k.clone());
+         });
+     }
+     access
+Diff in /Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-kernel/src/engine.rs:3110:
+     }
+     for (field, terms) in &r.derived.terms {
+         for term in terms.keys() {
+-            visit(format!("{}{field}:{term}", access_prefix(t, &r.tenant, "text")));
++            visit(format!(
++                "{}{field}:{term}",
++                access_prefix(t, &r.tenant, "text")
++            ));
+         }
+     }
+ }

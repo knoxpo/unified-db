@@ -1,0 +1,3781 @@
+use crate::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use unicode_segmentation::UnicodeSegmentation;
+mod cache;
+mod dependencies;
+mod management;
+mod migrations;
+mod namespaces;
+mod object_storage;
+#[cfg(test)]
+mod object_storage_tests;
+mod roles;
+mod shared_state;
+mod system_catalog;
+#[cfg(test)]
+mod transaction_state_tests;
+use management::decode_scope;
+use shared_state::{Access, Records, Shared, retain_audit, retain_map};
+
+#[derive(Clone)]
+pub struct Session {
+    pub(crate) principal: String,
+    pub(crate) tenant: String,
+    pub(crate) admin: bool,
+    database: [u8; 16],
+    revalidate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("principal", &self.principal)
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+impl Session {
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+    /// Trusted, bounded authentication callback; it must never perform I/O or call database APIs.
+    pub fn with_revalidator(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.revalidate = Some(Arc::new(check));
+        self
+    }
+    fn valid(&self) -> bool {
+        self.revalidate.as_ref().is_none_or(|check| check())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionToken {
+    incarnation: [u8; 16],
+    sequence: u64,
+    revision: [u8; 16],
+}
+#[derive(Debug, Clone)]
+pub struct VersionedRow {
+    pub row: LabeledRow,
+    pub version: VersionToken,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitReceipt {
+    pub incarnation: [u8; 16],
+    pub sequence: u64,
+    pub request_id: String,
+    pub digest: [u8; 32],
+    pub durable: bool,
+    pub expires_unix: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub principal: String,
+    pub tenant: String,
+    pub operation: String,
+    pub sequence: u64,
+    pub success: bool,
+    pub timestamp_unix: u64,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Derived {
+    ordered: Vec<String>,
+    terms: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
+    lengths: BTreeMap<String, usize>,
+    adjacency: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRow {
+    table: String,
+    tenant: String,
+    key: Key,
+    row: Row,
+    version: u64,
+    revision: [u8; 16],
+    derived: Derived,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_unix_ms: Option<u64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct State {
+    sequence: u64,
+    catalog_epoch: u64,
+    security_epoch: u64,
+    next_id: u64,
+    #[serde(default = "shared_state::default_namespaces")]
+    namespaces: Shared<BTreeSet<String>>,
+    tables: Shared<BTreeMap<String, Table>>,
+    records: Records,
+    table_versions: imbl::OrdMap<String, u64>,
+    grants: Shared<BTreeMap<String, BTreeMap<String, AccessPolicy>>>,
+    #[serde(default)]
+    roles: Shared<BTreeMap<String, Role>>,
+    #[serde(default)]
+    memberships: Shared<BTreeMap<String, BTreeSet<String>>>,
+    #[serde(default)]
+    routine_sources: Shared<BTreeMap<String, String>>,
+    #[serde(default)]
+    routine_source_stale: Shared<BTreeSet<String>>,
+    routines: Shared<BTreeMap<String, Routine>>,
+    triggers: Shared<Vec<Trigger>>,
+    #[serde(deserialize_with = "shared_state::deserialize_schemas")]
+    schemas: Shared<BTreeMap<String, BTreeMap<u64, serde_json::Value>>>,
+    named_types: Shared<BTreeMap<String, DataType>>,
+    #[serde(default)]
+    storage_connections: Shared<BTreeMap<String, StorageConnection>>,
+    #[serde(default)]
+    object_namespace: Option<[u8; 16]>,
+    receipts: imbl::OrdMap<String, CommitReceipt>,
+    audit: Shared<imbl::Vector<AuditEvent>>,
+    expired_receipts: Shared<Vec<u8>>,
+    #[serde(skip)]
+    access: Access,
+}
+
+/// Read statements and savepoints pin one immutable root; mutation owns a detached state.
+#[derive(Clone)]
+struct WorkingState(Arc<State>);
+impl std::ops::Deref for WorkingState {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for WorkingState {
+    fn deref_mut(&mut self) -> &mut State {
+        // State detachment shares collection roots; updates copy only affected tree paths.
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            catalog_epoch: 0,
+            security_epoch: 0,
+            next_id: 0,
+            namespaces: default_namespaces().into(),
+            tables: Default::default(),
+            records: Default::default(),
+            table_versions: Default::default(),
+            grants: Default::default(),
+            roles: Default::default(),
+            memberships: Default::default(),
+            routine_sources: Default::default(),
+            routine_source_stale: Default::default(),
+            routines: Default::default(),
+            triggers: Default::default(),
+            schemas: Default::default(),
+            named_types: Default::default(),
+            storage_connections: Default::default(),
+            object_namespace: None,
+            receipts: Default::default(),
+            audit: Default::default(),
+            expired_receipts: Default::default(),
+            access: Default::default(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistentBatch {
+    version: u16,
+    sequence: u64,
+    tables: Option<BTreeMap<String, Table>>,
+    #[serde(default)]
+    namespaces: Option<BTreeSet<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_schema_registry"
+    )]
+    schemas: Option<BTreeMap<String, BTreeMap<u64, serde_json::Value>>>,
+    named_types: Option<BTreeMap<String, DataType>>,
+    #[serde(default)]
+    storage_connections: Option<BTreeMap<String, StorageConnection>>,
+    #[serde(default)]
+    object_namespace: Option<[u8; 16]>,
+    grants: Option<BTreeMap<String, BTreeMap<String, AccessPolicy>>>,
+    #[serde(default)]
+    roles: Option<BTreeMap<String, Role>>,
+    #[serde(default)]
+    memberships: Option<BTreeMap<String, BTreeSet<String>>>,
+    #[serde(default)]
+    routine_sources: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    routine_source_stale: Option<BTreeSet<String>>,
+    routines: Option<BTreeMap<String, Routine>>,
+    triggers: Option<Vec<Trigger>>,
+    catalog_epoch: u64,
+    security_epoch: u64,
+    next_id: u64,
+    writes: Vec<(String, Option<Arc<StoredRow>>)>,
+    receipt_scope: String,
+    receipt: CommitReceipt,
+    audit: Vec<AuditEvent>,
+    expired_receipts: Vec<u8>,
+}
+struct Inner {
+    snapshots: Vec<std::sync::Weak<State>>,
+    state: Arc<State>,
+    store: Option<storage::Store>,
+    stopped: bool,
+    durable_since_checkpoint: usize,
+    next_expiry: Option<u64>,
+}
+#[derive(Clone)]
+pub struct Database {
+    inner: Arc<Mutex<Inner>>,
+    incarnation: [u8; 16],
+    limits: Limits,
+    read_only: bool,
+    object_storage: Option<Arc<dyn ObjectStorage>>,
+    file_gate: Arc<Mutex<()>>,
+}
+
+fn random_id() -> Result<[u8; 16]> {
+    let mut b = [0; 16];
+    getrandom::getrandom(&mut b).map_err(|_| Error::StorageUnavailable)?;
+    Ok(b)
+}
+fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|_| Error::Validation("encoding".into()))
+}
+
+// Count first so a large checkpoint never doubles a nearly full plaintext Vec.
+fn encode_snapshot<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    encode_snapshot_bounded(value, storage::MAX_SNAPSHOT_BYTES)
+}
+
+fn encode_snapshot_bounded<T: Serialize>(value: &T, limit: u64) -> Result<Vec<u8>> {
+    use std::io::{self, Write};
+    struct Counter {
+        length: u64,
+        limit: u64,
+        exceeded: bool,
+    }
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let Some(length) = self
+                .length
+                .checked_add(bytes.len() as u64)
+                .filter(|n| *n <= self.limit)
+            else {
+                self.exceeded = true;
+                return Err(io::Error::other("snapshot size limit"));
+            };
+            self.length = length;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter {
+        length: 0,
+        limit,
+        exceeded: false,
+    };
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return Err(if counter.exceeded {
+            Error::ResourceLimit("snapshot bytes".into())
+        } else {
+            Error::Validation("snapshot encoding".into())
+        });
+    }
+    let length = usize::try_from(counter.length)
+        .map_err(|_| Error::ResourceLimit("snapshot address space".into()))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| Error::ResourceLimit("snapshot allocation".into()))?;
+    struct ExactBuffer {
+        bytes: Vec<u8>,
+        length: usize,
+    }
+    impl Write for ExactBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self
+                .bytes
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|n| n > self.length)
+            {
+                return Err(io::Error::other("snapshot changed during encoding"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = ExactBuffer { bytes, length };
+    serde_json::to_writer(&mut buffer, value)
+        .map_err(|_| Error::Validation("snapshot encoding changed".into()))?;
+    if buffer.bytes.len() != length {
+        return Err(Error::Validation("snapshot encoding changed".into()));
+    }
+    Ok(buffer.bytes)
+}
+fn encode_state_snapshot(state: &State) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Snapshot<'a> {
+        version: u16,
+        state: &'a State,
+    }
+    encode_snapshot(&Snapshot {
+        version: object_storage::format_version(state),
+        state,
+    })
+}
+fn scope(principal: &str, tenant: &str) -> String {
+    format!("{}:{principal}{tenant}", principal.len())
+}
+fn receipt_key(s: &Session, id: &str) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}",
+        s.principal.len(),
+        s.principal,
+        s.tenant.len(),
+        s.tenant,
+        id.len(),
+        id
+    )
+}
+fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<String> {
+    let mut k = vec![Value::Text(tenant.into())];
+    k.extend(key.iter().cloned());
+    let bytes = encode_key(&k)?;
+    Ok(format!("{:016x}:{}", table.id, hex(&bytes)))
+}
+fn hex(bytes: &[u8]) -> String {
+    const D: &[u8] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(D[(b >> 4) as usize] as char);
+        s.push(D[(b & 15) as usize] as char);
+    }
+    s
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+const EXPIRY_FILTER_BYTES: usize = 128 * 1024;
+fn expiry_positions(key: &str) -> [usize; 4] {
+    let h = Sha256::digest(key.as_bytes());
+    std::array::from_fn(|i| {
+        u32::from_be_bytes(h[i * 4..i * 4 + 4].try_into().expect("digest slice")) as usize
+            % (EXPIRY_FILTER_BYTES * 8)
+    })
+}
+fn expired_maybe(filter: &[u8], key: &str) -> bool {
+    filter.len() == EXPIRY_FILTER_BYTES
+        && expiry_positions(key)
+            .iter()
+            .all(|p| filter[p / 8] & (1 << (p % 8)) != 0)
+}
+fn mark_expired(filter: &mut Vec<u8>, key: &str) {
+    if filter.is_empty() {
+        filter.resize(EXPIRY_FILTER_BYTES, 0);
+    }
+    for p in expiry_positions(key) {
+        filter[p / 8] |= 1 << (p % 8);
+    }
+}
+
+impl Database {
+    pub fn inherit_object_storage(mut self, source: &Database) -> Self {
+        self.object_storage = source.object_storage.clone();
+        self
+    }
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+    pub fn memory() -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Inner {
+                snapshots: Vec::new(),
+                state: Arc::new(State::default()),
+                store: None,
+                stopped: false,
+                durable_since_checkpoint: 0,
+                next_expiry: None,
+            })),
+            incarnation: random_id()?,
+            limits: Limits::default(),
+            read_only: false,
+            object_storage: None,
+            file_gate: Arc::new(Mutex::new(())),
+        })
+    }
+    pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+        let path = path.as_ref();
+        let (mut store, recovery) = storage::Store::open(path, key)?;
+        // Preserve the exact old format before this binary can publish upgraded metadata.
+        // Verify the encrypted backup by opening and comparing its authenticated recovery image.
+        let legacy_checkpoint = recovery.checkpoint.as_ref().is_some_and(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .is_some_and(|v| v.get("version").and_then(|v| v.as_u64()).unwrap_or(1) < 3)
+        });
+        let upgraded = recovery.batches.iter().any(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .is_some_and(|v| matches!(v.get("version").and_then(|v| v.as_u64()), Some(3 | 4)))
+        });
+        if !upgraded && (legacy_checkpoint || !recovery.batches.is_empty()) {
+            let id = hex(&random_id()?);
+            let destination = path.with_file_name(format!(
+                "{}.pre-studio-v3-{id}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("database")
+            ));
+            store.backup(&destination)?;
+            let (verification, recovered) = storage::Store::open(&destination, key)?;
+            if recovered.checkpoint != recovery.checkpoint || recovered.batches != recovery.batches
+            {
+                return Err(Error::Corruption);
+            }
+            drop(verification);
+        }
+        let mut state: State = if let Some(bytes) = recovery.checkpoint {
+            let header: BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?;
+            if let Some(version) = header.get("version") {
+                if !["2", "3", "4"].contains(&version.get()) {
+                    return Err(Error::Corruption);
+                }
+                serde_json::from_str(header.get("state").ok_or(Error::Corruption)?.get())
+                    .map_err(|_| Error::Corruption)?
+            } else {
+                serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?
+            }
+        } else {
+            State::default()
+        };
+        for bytes in recovery.batches {
+            let batch: PersistentBatch =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?;
+            if ![1, 2, 3, 4].contains(&batch.version) {
+                return Err(Error::Corruption);
+            }
+            if batch.sequence > state.sequence {
+                apply_batch(&mut state, batch)?;
+            }
+        }
+        if state.records.values().any(|r| {
+            state
+                .tables
+                .get(&r.table)
+                .is_none_or(|t| t.storage != StoragePolicy::Durable)
+        }) {
+            return Err(Error::Corruption);
+        }
+        state.access = build_access(&state);
+        let db = Self {
+            inner: Arc::new(Mutex::new(Inner {
+                snapshots: Vec::new(),
+                state: Arc::new(state),
+                store: Some(store),
+                stopped: false,
+                durable_since_checkpoint: 0,
+                next_expiry: None,
+            })),
+            incarnation: random_id()?,
+            limits: Limits::default(),
+            read_only: false,
+            object_storage: None,
+            file_gate: Arc::new(Mutex::new(())),
+        };
+        db.check_integrity()?;
+        Ok(db)
+    }
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+    /// Trusted embedding bootstrap, never constructed from an unauthenticated request.
+    pub fn admin_session(&self, tenant: impl Into<String>) -> Session {
+        Session {
+            principal: "bootstrap".into(),
+            tenant: tenant.into(),
+            admin: true,
+            database: self.incarnation,
+            revalidate: None,
+        }
+    }
+    pub fn administrative_session(
+        &self,
+        principal: impl Into<String>,
+        tenant: impl Into<String>,
+    ) -> Session {
+        Session {
+            principal: principal.into(),
+            tenant: tenant.into(),
+            admin: true,
+            database: self.incarnation,
+            revalidate: None,
+        }
+    }
+    /// Identity must already have been authenticated by the trusted host adapter.
+    pub fn session(&self, principal: impl Into<String>, tenant: impl Into<String>) -> Session {
+        Session {
+            principal: principal.into(),
+            tenant: tenant.into(),
+            admin: false,
+            database: self.incarnation,
+            revalidate: None,
+        }
+    }
+    pub fn begin(&self, session: &Session) -> Result<Transaction> {
+        if session.database != self.incarnation || !session.valid() {
+            return Err(Error::Denied);
+        }
+        let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        if inner.stopped {
+            return Err(Error::StorageUnavailable);
+        }
+        cache::purge_expired(&mut inner, cache::now_ms()?)?;
+        inner.snapshots.retain(|s| s.strong_count() != 0);
+        let snapshot = Arc::downgrade(&inner.state);
+        if !inner
+            .snapshots
+            .iter()
+            .any(|existing| existing.ptr_eq(&snapshot))
+        {
+            inner.snapshots.push(snapshot);
+        }
+        Ok(Transaction {
+            database: self.clone(),
+            namespace: public_namespace(),
+            session: session.clone(),
+            snapshot: inner.state.clone(),
+            working: WorkingState(inner.state.clone()),
+            read_tables: BTreeSet::new(),
+            writes: BTreeSet::new(),
+            write_tables: BTreeSet::new(),
+            mode: None,
+            metadata: false,
+            security: false,
+            routine_metadata: false,
+            failed: false,
+            savepoints: vec![],
+            control: Provenance::Durable,
+            depth: 0,
+            started: Instant::now(),
+            statement_started: Instant::now(),
+            work: 0,
+            bytes: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            active_triggers: vec![],
+            call_depth: 0,
+            evaluation_depth: 0,
+            routine_steps: 0,
+            request_digest: None,
+            audit_operation: None,
+            audit_success: true,
+            pending_files: BTreeMap::new(),
+        })
+    }
+    pub fn lookup_receipt(&self, session: &Session, id: &str) -> Result<Option<CommitReceipt>> {
+        if session.database != self.incarnation || !session.valid() {
+            return Err(Error::Denied);
+        }
+        let inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        let key = receipt_key(session, id);
+        if expired_maybe(&inner.state.expired_receipts, &key)
+            || inner
+                .state
+                .receipts
+                .get(&key)
+                .is_some_and(|r| r.expires_unix <= now())
+        {
+            return Err(Error::ReceiptExpired);
+        }
+        Ok(inner.state.receipts.get(&key).cloned())
+    }
+    pub fn checkpoint(&self, session: &Session) -> Result<()> {
+        self.require_writable()?;
+        self.admin(session)?;
+        let result = (|| {
+            let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+            let bytes = encode_state_snapshot(&durable_state(&inner.state))?;
+            if let Some(store) = inner.store.as_mut() {
+                store.checkpoint(&bytes)?;
+            }
+            Ok(())
+        })();
+        let audit = self.record_event(session, "checkpoint", result.is_ok());
+        if result.is_ok() {
+            audit.map_err(|_| Error::CommitUnknown)?;
+        }
+        result
+    }
+    pub fn backup(&self, session: &Session, destination: &Path) -> Result<()> {
+        self.require_writable()?;
+        self.admin(session)?;
+        let result = (|| {
+            let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+            let bytes = encode_state_snapshot(&durable_state(&inner.state))?;
+            let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+            store.checkpoint(&bytes)?;
+            store.backup(destination)?;
+            Ok(())
+        })();
+        let audit = self.record_event(session, "backup", result.is_ok());
+        if result.is_ok() {
+            audit.map_err(|_| Error::CommitUnknown)?;
+        }
+        result
+    }
+    pub fn rotate_key(&self, session: &Session, key: [u8; 32]) -> Result<()> {
+        self.require_writable()?;
+        self.admin(session)?;
+        let result = (|| {
+            let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+            let bytes = encode_state_snapshot(&durable_state(&inner.state))?;
+            let result = inner
+                .store
+                .as_mut()
+                .ok_or(Error::StorageUnavailable)?
+                .rotate_key(key, &bytes);
+            if result.is_err() {
+                inner.stopped = true;
+            }
+            result.map_err(Into::into)
+        })();
+        let audit = self.record_event(session, "key_rotation", result.is_ok());
+        if result.is_ok() {
+            audit.map_err(|_| Error::CommitUnknown)?;
+        }
+        result
+    }
+    #[cfg(any(test, feature = "simulation"))]
+    pub fn inject_storage_fault(&self, point: Option<storage::FaultPoint>) -> Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        inner
+            .store
+            .as_mut()
+            .ok_or(Error::StorageUnavailable)?
+            .set_fault(point);
+        Ok(())
+    }
+    fn admin(&self, s: &Session) -> Result<()> {
+        if s.database == self.incarnation && s.admin && s.valid() {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+    pub fn audit(&self, s: &Session) -> Result<Vec<AuditEvent>> {
+        self.admin(s)?;
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?
+            .state
+            .audit
+            .iter()
+            .cloned()
+            .collect())
+    }
+    /// Trusted adapter audit entry; operation names are fixed metadata, never client payloads.
+    pub fn record_event(&self, s: &Session, operation: &str, success: bool) -> Result<()> {
+        self.require_writable()?;
+        if !matches!(
+            operation,
+            "authentication"
+                | "authorization"
+                | "backup"
+                | "restore"
+                | "checkpoint"
+                | "key_rotation"
+                | "startup"
+        ) {
+            return Err(Error::Validation("audit operation".into()));
+        }
+        let mut tx = self.begin(s)?;
+        tx.mode = Some(StoragePolicy::Durable);
+        tx.audit_operation = Some(operation.into());
+        tx.audit_success = success;
+        tx.commit(format!("audit-{}", hex(&random_id()?)))?;
+        Ok(())
+    }
+    pub fn status(&self, s: &Session) -> Result<DatabaseStatus> {
+        self.admin(s)?;
+        let i = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        Ok(DatabaseStatus {
+            sequence: i.state.sequence,
+            tables: i.state.tables.len(),
+            records: i.state.records.len(),
+            ready: !i.stopped,
+            experimental_format: object_storage::format_version(&i.state),
+        })
+    }
+    pub fn check_integrity(&self) -> Result<()> {
+        let i = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        for (identity, r) in &i.state.records {
+            let t = i.state.tables.get(&r.table).ok_or(Error::Corruption)?;
+            t.validate(&r.row).map_err(|_| Error::Corruption)?;
+            if t.key(&r.row)? != r.key || record_key(t, &r.tenant, &r.key)? != *identity {
+                return Err(Error::Corruption);
+            }
+            if (t.storage == StoragePolicy::Durable && r.expires_unix_ms.is_some())
+                || derive(t, &r.row)? != r.derived
+            {
+                return Err(Error::Corruption);
+            }
+        }
+        if !i.state.namespaces.contains("public")
+            || i.state.namespaces.iter().any(|n| !valid_name(n))
+        {
+            return Err(Error::Corruption);
+        }
+        for t in i.state.tables.values() {
+            if !i.state.namespaces.contains(&t.namespace)
+                || namespaces::canonical(
+                    &t.namespace,
+                    t.name.rsplit('.').next().unwrap_or_default(),
+                )
+                .map_err(|_| Error::Corruption)?
+                    != t.name
+            {
+                return Err(Error::Corruption);
+            }
+            let rows = i
+                .state
+                .records
+                .values()
+                .filter(|r| r.table == t.name)
+                .collect::<Vec<_>>();
+            for columns in &t.unique {
+                let mut seen = BTreeSet::new();
+                for r in &rows {
+                    let key = columns
+                        .iter()
+                        .map(|c| r.row.get(c).cloned().ok_or(Error::Corruption))
+                        .collect::<Result<Vec<_>>>()?;
+                    if !key.contains(&Value::Null)
+                        && !seen.insert((r.tenant.clone(), encode_key(&key)?))
+                    {
+                        return Err(Error::Corruption);
+                    }
+                }
+            }
+            for fk in &t.foreign_keys {
+                let mut parents = BTreeSet::new();
+                for r in i
+                    .state
+                    .records
+                    .values()
+                    .filter(|r| r.table == fk.parent_table)
+                {
+                    let key = fk
+                        .parent_columns
+                        .iter()
+                        .map(|c| r.row.get(c).cloned().ok_or(Error::Corruption))
+                        .collect::<Result<Vec<_>>>()?;
+                    if !key.contains(&Value::Null) {
+                        parents.insert((r.tenant.clone(), encode_key(&key)?));
+                    }
+                }
+                for r in &rows {
+                    let key = fk
+                        .columns
+                        .iter()
+                        .map(|c| r.row.get(c).cloned().ok_or(Error::Corruption))
+                        .collect::<Result<Vec<_>>>()?;
+                    if !key.contains(&Value::Null)
+                        && !parents.contains(&(r.tenant.clone(), encode_key(&key)?))
+                    {
+                        return Err(Error::Corruption);
+                    }
+                }
+            }
+            if let Some(edge) = &t.edge {
+                for (parent, columns) in [
+                    (&edge.from_table, &edge.from_columns),
+                    (&edge.to_table, &edge.to_columns),
+                ] {
+                    let parent = i.state.tables.get(parent).ok_or(Error::Corruption)?;
+                    for r in &rows {
+                        let key = columns
+                            .iter()
+                            .map(|c| r.row.get(c).cloned().ok_or(Error::Corruption))
+                            .collect::<Result<Vec<_>>>()?;
+                        if !i
+                            .state
+                            .records
+                            .contains_key(&record_key(parent, &r.tenant, &key)?)
+                        {
+                            return Err(Error::Corruption);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseStatus {
+    pub sequence: u64,
+    pub tables: usize,
+    pub records: usize,
+    pub ready: bool,
+    pub experimental_format: u16,
+}
+impl PartialEq for Derived {
+    fn eq(&self, o: &Self) -> bool {
+        self.ordered == o.ordered
+            && self.terms == o.terms
+            && self.lengths == o.lengths
+            && self.adjacency == o.adjacency
+    }
+}
+
+fn durable_state(s: &State) -> State {
+    let mut s = s.clone();
+    retain_map(&mut s.records, |_, r| {
+        s.tables
+            .get(&r.table)
+            .is_some_and(|t| t.storage == StoragePolicy::Durable)
+    });
+    retain_map(&mut s.receipts, |_, r| r.durable);
+    s
+}
+fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
+    if let Some(namespaces) = b.namespaces {
+        s.namespaces = namespaces.into();
+    }
+    if b.sequence <= s.sequence {
+        return Ok(());
+    }
+    s.sequence = b.sequence;
+    s.catalog_epoch = b.catalog_epoch;
+    s.security_epoch = b.security_epoch;
+    s.next_id = b.next_id;
+    if let Some(t) = b.tables {
+        s.tables = t.into();
+    }
+    if let Some(t) = b.schemas {
+        s.schemas = t.into();
+    }
+    if let Some(t) = b.named_types {
+        s.named_types = t.into();
+    }
+    if let Some(t) = b.storage_connections {
+        s.storage_connections = t.into();
+    }
+    if let Some(namespace) = b.object_namespace {
+        s.object_namespace = Some(namespace);
+    }
+    if let Some(g) = b.grants {
+        s.grants = g.into();
+    }
+    if let Some(r) = b.roles {
+        s.roles = r.into();
+    }
+    if let Some(r) = b.memberships {
+        s.memberships = r.into();
+    }
+    if let Some(r) = b.routine_source_stale {
+        s.routine_source_stale = r.into();
+    }
+    if let Some(r) = b.routine_sources {
+        s.routine_sources = r.into();
+    }
+    if let Some(r) = b.routines {
+        s.routines = r.into();
+    }
+    if let Some(t) = b.triggers {
+        s.triggers = t.into();
+    }
+    for (k, r) in b.writes {
+        if let Some(r) = r {
+            s.table_versions.insert(r.table.clone(), b.sequence);
+            s.records.insert(k, r);
+        } else if let Some(r) = s.records.remove(&k) {
+            s.table_versions.insert(r.table.clone(), b.sequence);
+        }
+    }
+    s.receipts.insert(b.receipt_scope, b.receipt);
+    s.expired_receipts = b.expired_receipts.into();
+    s.audit.extend(b.audit);
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Savepoint {
+    id: u64,
+    working: WorkingState,
+    writes: BTreeSet<String>,
+    write_tables: BTreeSet<String>,
+    mode: Option<StoragePolicy>,
+    metadata: bool,
+    security: bool,
+    routine_metadata: bool,
+    bytes: usize,
+    pending_files: BTreeMap<String, object_storage::PendingFile>,
+}
+pub struct Transaction {
+    database: Database,
+    namespace: String,
+    pub(crate) session: Session,
+    snapshot: Arc<State>,
+    working: WorkingState,
+    read_tables: BTreeSet<String>,
+    writes: BTreeSet<String>,
+    write_tables: BTreeSet<String>,
+    mode: Option<StoragePolicy>,
+    metadata: bool,
+    security: bool,
+    routine_metadata: bool,
+    failed: bool,
+    savepoints: Vec<Savepoint>,
+    pub(crate) control: Provenance,
+    depth: usize,
+    started: Instant,
+    statement_started: Instant,
+    work: u64,
+    bytes: usize,
+    cancelled: Arc<AtomicBool>,
+    active_triggers: Vec<String>,
+    pub(crate) call_depth: usize,
+    pub(crate) evaluation_depth: usize,
+    pub(crate) routine_steps: u64,
+    request_digest: Option<[u8; 32]>,
+    audit_operation: Option<String>,
+    audit_success: bool,
+    pending_files: BTreeMap<String, object_storage::PendingFile>,
+}
+impl Transaction {
+    pub fn bind_request_digest(&mut self, digest: [u8; 32]) {
+        self.request_digest = Some(digest);
+    }
+    pub fn has_writes(&self) -> bool {
+        !self.writes.is_empty() || self.metadata || self.security || self.routine_metadata
+    }
+    pub fn tenant(&self) -> &str {
+        &self.session.tenant
+    }
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+    pub fn limits(&self) -> &Limits {
+        &self.database.limits
+    }
+    pub fn charge(&mut self, work: u64) -> Result<()> {
+        if self.failed {
+            return Err(Error::TransactionFailed);
+        }
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if self.started.elapsed() > Duration::from_millis(self.database.limits.transaction_ms) {
+            return Err(Error::SnapshotExpired);
+        }
+        if self.depth > 0
+            && self.statement_started.elapsed()
+                > Duration::from_millis(self.database.limits.statement_ms)
+        {
+            return Err(Error::ResourceLimit("statement deadline".into()));
+        }
+        self.work = self
+            .work
+            .checked_add(work)
+            .ok_or_else(|| Error::ResourceLimit("work".into()))?;
+        if self.work > 10_000_000 {
+            return Err(Error::ResourceLimit("execution work".into()));
+        }
+        Ok(())
+    }
+    pub fn observe_control(&mut self, p: Provenance) {
+        self.control = self.control.union(p);
+    }
+    fn check_epoch(&self) -> Result<()> {
+        if !self.session.valid() {
+            return Err(Error::Denied);
+        }
+        let i = self
+            .database
+            .inner
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?;
+        if i.stopped {
+            return Err(Error::StorageUnavailable);
+        }
+        if i.state.security_epoch != self.snapshot.security_epoch {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    fn policy(&self, table: &str, write: bool) -> Result<AccessPolicy> {
+        self.check_epoch()?;
+        if write {
+            self.database.require_writable()?;
+        }
+        if self.session.admin {
+            return Ok(AccessPolicy {
+                read: true,
+                write: true,
+                ..AccessPolicy::default()
+            });
+        }
+        self.effective_policy(table, write)
+    }
+    pub fn check_field(&self, table: &str, field: &str) -> Result<()> {
+        let t = self.table(table)?;
+        let p = self.policy(table, false)?;
+        if t.hidden_fields.contains(field)
+            || p.denied_fields.contains(field)
+            || p.denied_paths.contains_key(field)
+        {
+            Err(Error::Denied)
+        } else if t.columns.iter().any(|c| c.name == field) {
+            Ok(())
+        } else {
+            Err(Error::Validation("unknown field".into()))
+        }
+    }
+    pub fn table(&self, name: &str) -> Result<Table> {
+        self.working
+            .tables
+            .get(name)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+    pub fn readable_table(&self, name: &str) -> Result<Table> {
+        self.policy(name, false)?;
+        self.table(name)
+    }
+    pub fn tables(&self) -> Vec<Table> {
+        self.working
+            .tables
+            .values()
+            .filter(|t| self.policy(&t.name, false).is_ok())
+            .cloned()
+            .collect()
+    }
+    pub fn catalog(&self) -> Result<Vec<crate::wire::TableInfo>> {
+        self.check_epoch()?;
+        Ok(self
+            .tables()
+            .into_iter()
+            .map(|table| {
+                let columns: Vec<_> = table
+                    .columns
+                    .iter()
+                    .filter(|column| self.check_field(&table.name, &column.name).is_ok())
+                    .map(|column| crate::wire::ColumnInfo {
+                        name: column.name.clone(),
+                        data_type: match &column.data_type {
+                            DataType::Bool => "Bool".into(),
+                            DataType::Int => "Int".into(),
+                            DataType::Decimal { precision, scale } => {
+                                format!("Decimal({precision},{scale})")
+                            }
+                            DataType::Float => "Float".into(),
+                            DataType::Text => "Text".into(),
+                            DataType::Bytes => "Bytes".into(),
+                            DataType::ObjectStorage { .. } => "ObjectStorage".into(),
+                            DataType::Uuid => "Uuid".into(),
+                            DataType::Timestamp => "Timestamp".into(),
+                            DataType::Array(_) => "Array".into(),
+                            DataType::Enum(_) => "Enum".into(),
+                            DataType::Json { .. } => "Json".into(),
+                            DataType::Domain { .. } => "Domain".into(),
+                        },
+                        nullable: column.nullable,
+                    })
+                    .collect();
+                // A partial composite key must never be mistaken for a unique record key.
+                let primary_key = if table
+                    .primary_key
+                    .iter()
+                    .all(|key| columns.iter().any(|column| &column.name == key))
+                {
+                    table.primary_key
+                } else {
+                    Vec::new()
+                };
+                crate::wire::TableInfo {
+                    namespace: table.namespace,
+                    name: table.name,
+                    columns,
+                    primary_key,
+                    storage: table.storage,
+                }
+            })
+            .collect())
+    }
+    pub fn statement<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.check_epoch()?;
+        self.charge(0)?;
+        let outer = self.depth == 0;
+        if outer {
+            self.control = Provenance::Durable;
+            self.statement_started = Instant::now();
+        }
+        let point = self.capture(0);
+        self.depth += 1;
+        let mut result = f(self);
+        if result.is_ok() && self.database.read_only && self.has_writes() {
+            result = Err(Error::Unsupported("system catalog is read-only".into()));
+        }
+        if result.is_ok()
+            && let Err(error) = self.check_epoch()
+        {
+            result = Err(error);
+        }
+        self.depth -= 1;
+        if result.is_err() {
+            self.restore(point);
+            self.failed = true;
+        }
+        if outer {
+            self.control = Provenance::Durable;
+        }
+        result
+    }
+    fn capture(&self, id: u64) -> Savepoint {
+        Savepoint {
+            id,
+            working: self.working.clone(),
+            writes: self.writes.clone(),
+            write_tables: self.write_tables.clone(),
+            mode: self.mode,
+            metadata: self.metadata,
+            security: self.security,
+            routine_metadata: self.routine_metadata,
+            bytes: self.bytes,
+            pending_files: self.pending_files.clone(),
+        }
+    }
+    fn restore(&mut self, s: Savepoint) {
+        self.working = s.working;
+        self.writes = s.writes;
+        self.write_tables = s.write_tables;
+        self.mode = s.mode;
+        self.metadata = s.metadata;
+        self.security = s.security;
+        self.routine_metadata = s.routine_metadata;
+        self.bytes = s.bytes;
+        self.pending_files = s.pending_files;
+    }
+    pub fn savepoint(&mut self) -> u64 {
+        let id = self.savepoints.last().map_or(1, |s| s.id + 1);
+        self.savepoints.push(self.capture(id));
+        id
+    }
+    pub fn rollback_to(&mut self, id: u64) -> Result<()> {
+        let i = self
+            .savepoints
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(Error::NotFound)?;
+        let s = self.savepoints[i].clone();
+        self.restore(s);
+        self.savepoints.truncate(i + 1);
+        self.failed = false;
+        Ok(())
+    }
+    pub fn rollback(self) -> Result<()> {
+        Ok(())
+    }
+    fn durable_effect(&mut self, p: Provenance, policy: StoragePolicy) -> Result<()> {
+        self.database.require_writable()?;
+        if self.control.union(p) == Provenance::Volatile && policy == StoragePolicy::Durable {
+            return Err(Error::VolatilePersistence);
+        }
+        if self.mode.is_some_and(|m| m != policy) {
+            return Err(Error::MixedDurability);
+        }
+        self.mode = Some(policy);
+        Ok(())
+    }
+    pub fn create_table(&mut self, mut table: Table) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            tx.normalize_collection(&mut table)?;
+            if !namespaces::valid_collection_name(&table.name)
+                || table.primary_key.is_empty()
+                || tx.working.tables.contains_key(&table.name)
+            {
+                return Err(Error::Constraint);
+            }
+            let mut fields = BTreeSet::new();
+            for c in &table.columns {
+                if c.name == "__edge_id" || !valid_name(&c.name) {
+                    return Err(Error::Unsupported(
+                        "column identifiers must be ASCII letters, digits, underscore".into(),
+                    ));
+                }
+                validate_type_definition(&c.data_type, 0)?;
+                if !fields.insert(c.name.clone()) {
+                    return Err(Error::Constraint);
+                }
+                if let DataType::Json { schema: Some(s) } = &c.data_type {
+                    crate::json::validate_schema_definition(s)?;
+                }
+            }
+            if table.primary_key.iter().any(|c| !fields.contains(c))
+                || table.unique.iter().flatten().any(|c| !fields.contains(c))
+            {
+                return Err(Error::Validation("constraint column".into()));
+            }
+            for f in &table.foreign_keys {
+                let parent = tx.table(&f.parent_table)?;
+                if parent.storage != table.storage
+                    || f.columns.is_empty()
+                    || f.columns.len() != f.parent_columns.len()
+                {
+                    return Err(Error::Validation("foreign-key storage or arity".into()));
+                }
+                if f.parent_columns != parent.primary_key
+                    && !parent.unique.contains(&f.parent_columns)
+                {
+                    return Err(Error::Validation(
+                        "foreign-key target must be unique".into(),
+                    ));
+                }
+                for (local, remote) in f.columns.iter().zip(&f.parent_columns) {
+                    let a = table
+                        .columns
+                        .iter()
+                        .find(|c| &c.name == local)
+                        .ok_or_else(|| Error::Validation("foreign-key local column".into()))?;
+                    let b = parent
+                        .columns
+                        .iter()
+                        .find(|c| &c.name == remote)
+                        .ok_or_else(|| Error::Validation("foreign-key parent column".into()))?;
+                    if a.data_type != b.data_type {
+                        return Err(Error::Validation("foreign-key type mismatch".into()));
+                    }
+                }
+            }
+            if let Some(edge) = &table.edge {
+                for (parent, columns) in [
+                    (&edge.from_table, &edge.from_columns),
+                    (&edge.to_table, &edge.to_columns),
+                ] {
+                    let p = tx.table(parent)?;
+                    if p.storage != table.storage || columns.len() != p.primary_key.len() {
+                        return Err(Error::Validation("edge endpoint arity or storage".into()));
+                    }
+                    for (local, remote) in columns.iter().zip(&p.primary_key) {
+                        let a = table
+                            .columns
+                            .iter()
+                            .find(|c| &c.name == local)
+                            .ok_or_else(|| Error::Validation("edge endpoint column".into()))?;
+                        let b = p
+                            .columns
+                            .iter()
+                            .find(|c| &c.name == remote)
+                            .ok_or(Error::Constraint)?;
+                        if a.data_type != b.data_type || a.nullable {
+                            return Err(Error::Validation(
+                                "edge endpoint type or nullability".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            validate_initial_indexes(&mut table)?;
+            tx.working.next_id += 1;
+            table.id = tx.working.next_id;
+            tx.working.tables.insert(table.name.clone(), table);
+            tx.metadata = true;
+            Ok(())
+        })
+    }
+    pub fn grant(
+        &mut self,
+        principal: &str,
+        tenant: &str,
+        table: &str,
+        policy: AccessPolicy,
+    ) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            if let Some(name) = table.strip_prefix("@routine:") {
+                tx.routine(name)?;
+            } else {
+                tx.table(table)?;
+                if policy.write
+                    && (policy.using.is_some() || !policy.read)
+                    && !policy.constraint_probe
+                {
+                    return Err(Error::Validation(
+                        "filtered write grants require explicit constraint_probe permission".into(),
+                    ));
+                }
+            }
+            tx.working
+                .grants
+                .entry(scope(principal, tenant))
+                .or_default()
+                .insert(table.into(), policy);
+            tx.security = true;
+            Ok(())
+        })
+    }
+    pub fn create_index(&mut self, table: &str, mut index: OrderedIndex) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            let mut t = tx.table(table)?;
+            if !valid_name(&index.name)
+                || index_exists(&t, &index.name)
+                || index.columns.is_empty()
+                || index
+                    .columns
+                    .iter()
+                    .any(|c| !t.columns.iter().any(|f| &f.name == c))
+            {
+                return Err(Error::Constraint);
+            }
+            index.state = IndexState::Ready;
+            if index.unique {
+                t.unique.push(index.columns.clone());
+            }
+            t.indexes.push(index);
+            t.version += 1;
+            tx.rebuild_table(t)
+        })
+    }
+    pub fn create_search_index(&mut self, table: &str, mut index: SearchIndex) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            let mut stops = BTreeSet::new();
+            for word in &index.stop_words {
+                let words = tokens(word);
+                if words.len() != 1 {
+                    return Err(Error::Validation(
+                        "stop word must tokenize to one word".into(),
+                    ));
+                }
+                stops.insert(words[0].clone());
+            }
+            index.stop_words = stops;
+            let mut t = tx.table(table)?;
+            if !valid_name(&index.name)
+                || index_exists(&t, &index.name)
+                || index.fields.is_empty()
+                || index.fields.values().any(|w| !w.is_finite() || *w <= 0.0)
+                || !index.k1.is_finite()
+                || index.k1 <= 0.0
+                || !index.b.is_finite()
+                || !(0.0..=1.0).contains(&index.b)
+                || t.search.iter().any(|i| i.name == index.name)
+            {
+                return Err(Error::Validation("search index definition".into()));
+            }
+            for f in index.fields.keys() {
+                if !t
+                    .columns
+                    .iter()
+                    .any(|c| &c.name == f && c.data_type == DataType::Text)
+                {
+                    return Err(Error::Validation("search text field".into()));
+                }
+            }
+            t.search.push(index);
+            t.version += 1;
+            tx.rebuild_table(t)
+        })
+    }
+    pub fn create_json_index(&mut self, table: &str, mut index: JsonPathIndex) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            let mut t = tx.table(table)?;
+            if !valid_name(&index.name)
+                || index_exists(&t, &index.name)
+                || !t
+                    .columns
+                    .iter()
+                    .any(|c| c.name == index.field && matches!(c.data_type, DataType::Json { .. }))
+            {
+                return Err(Error::Validation("JSON index definition".into()));
+            }
+            crate::json_path(&serde_json::Value::Null, &index.path)?;
+            index.state = IndexState::Ready;
+            t.json_indexes.push(index);
+            t.version += 1;
+            tx.rebuild_table(t)
+        })
+    }
+    pub fn drop_index(&mut self, table: &str, name: &str) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            let mut t = tx.table(table)?;
+            let before = t.indexes.len() + t.json_indexes.len() + t.search.len();
+            if let Some(i) = t.indexes.iter().find(|i| i.name == name && i.unique) {
+                let cols = i.columns.clone();
+                if tx.working.tables.values().any(|child| {
+                    child
+                        .foreign_keys
+                        .iter()
+                        .any(|f| f.parent_table == table && f.parent_columns == cols)
+                }) {
+                    return Err(Error::Constraint);
+                }
+                if let Some(position) = t.unique.iter().rposition(|u| *u == cols) {
+                    t.unique.remove(position);
+                }
+            }
+            t.indexes.retain(|i| i.name != name);
+            t.json_indexes.retain(|i| i.name != name);
+            t.search.retain(|i| i.name != name);
+            if before == t.indexes.len() + t.json_indexes.len() + t.search.len() {
+                return Err(Error::NotFound);
+            }
+            t.version += 1;
+            tx.rebuild_table(t)
+        })
+    }
+    pub fn rebuild_index(&mut self, table: &str) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            let mut t = tx.table(table)?;
+            t.version += 1;
+            tx.rebuild_table(t)
+        })
+    }
+    pub fn migrate_json_schema(
+        &mut self,
+        table: &str,
+        field: &str,
+        name: &str,
+        version: u64,
+    ) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            let s = tx.json_schema(name, version)?;
+            let mut t = tx.table(table)?;
+            let c = t
+                .columns
+                .iter_mut()
+                .find(|c| c.name == field)
+                .ok_or(Error::NotFound)?;
+            if !matches!(c.data_type, DataType::Json { .. }) {
+                return Err(Error::Validation("not a JSON column".into()));
+            }
+            c.data_type = DataType::Json { schema: Some(s) };
+            for r in tx.working.records.values().filter(|r| r.table == table) {
+                t.validate(&r.row)?;
+            }
+            t.version += 1;
+            tx.rebuild_table(t)
+        })
+    }
+    fn rebuild_table(&mut self, t: Table) -> Result<()> {
+        self.read_tables.insert(t.name.clone());
+        self.working.tables.insert(t.name.clone(), t.clone());
+        let keys = self
+            .working
+            .records
+            .iter()
+            .filter(|(_, r)| r.table == t.name)
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>();
+        for k in keys {
+            let mut r = (*self.working.records[&k]).clone();
+            r.derived = derive(&t, &r.row)?;
+            self.working.records.insert(k.clone(), Arc::new(r));
+            self.writes.insert(k);
+        }
+        self.working.access = build_access(&self.working);
+        self.metadata = true;
+        self.validate_all_constraints()?;
+        Ok(())
+    }
+    fn authorized(&mut self, t: &Table, r: &StoredRow, write: bool) -> Result<Option<LabeledRow>> {
+        if r.tenant != self.session.tenant {
+            return Ok(None);
+        }
+        let p = self.policy(&t.name, write)?;
+        let provenance = t.storage.provenance();
+        let mut row = LabeledRow {
+            fields: r
+                .row
+                .iter()
+                .map(|(k, v)| (k.clone(), Datum::derived(v.clone(), [provenance])))
+                .collect(),
+            provenance,
+        };
+        if let Some(expr) = &p.using {
+            let allowed = self.evaluate(expr, &row, &[])?;
+            row.provenance = row.provenance.union(allowed.provenance());
+            self.observe_control(allowed.provenance());
+            if !allowed.value().as_bool()? {
+                return Ok(None);
+            }
+        }
+        for f in t.hidden_fields.iter().chain(&p.denied_fields) {
+            row.fields.remove(f);
+        }
+        for (f, paths) in &p.denied_paths {
+            if let Some(d) = row.fields.get_mut(f) {
+                if let Value::Json(v) = d.value() {
+                    let mut v = v.clone();
+                    for path in paths {
+                        remove_json_path(&mut v, path)?;
+                    }
+                    *d = Datum::derived(Value::Json(v), [provenance]);
+                } else {
+                    return Err(Error::Denied);
+                }
+            }
+        }
+        Ok(Some(row))
+    }
+    pub fn scan(&mut self, table: &str) -> Result<Relation> {
+        let p = self.table(table)?.storage.provenance();
+        let r = self.scan_inner(table);
+        if r.is_err() {
+            self.observe_control(p);
+        }
+        r
+    }
+    fn scan_inner(&mut self, table: &str) -> Result<Relation> {
+        self.charge(1)?;
+        let t = self.table(table)?;
+        self.policy(table, false)?;
+        self.read_tables.insert(table.into());
+        let records = self
+            .working
+            .records
+            .values()
+            .filter(|r| r.table == table && r.tenant == self.session.tenant)
+            .cloned()
+            .collect::<Vec<_>>();
+        if records.len() > self.database.limits.rows {
+            return Err(Error::ResourceLimit("scan rows".into()));
+        }
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let mut provenance = t.storage.provenance();
+        for r in records {
+            self.charge(1)?;
+            bytes = bytes.saturating_add(crate::model::estimate_row(&r.row));
+            if bytes > self.database.limits.transaction_bytes {
+                return Err(Error::ResourceLimit("scan memory".into()));
+            }
+            if let Some(row) = self.authorized(&t, &r, false)? {
+                provenance = provenance.union(row.provenance);
+                rows.push(row);
+            }
+        }
+        Ok(Relation {
+            rows,
+            provenance: provenance.union(self.control),
+        })
+    }
+    pub fn get(&mut self, table: &str, key: &Key) -> Result<Option<LabeledRow>> {
+        Ok(self.get_versioned(table, key)?.map(|v| v.row))
+    }
+    /// Point relation with absence labels, field authority and ordinary conflict tracking.
+    pub fn lookup_primary(&mut self, table: &str, key: &Key) -> Result<Relation> {
+        let t = self.table(table)?;
+        let provenance = t.storage.provenance().union(self.control);
+        let result = (|| {
+            for column in &t.primary_key {
+                self.check_field(table, column)?;
+            }
+            if key.len() != t.primary_key.len() {
+                return Err(Error::Validation("primary key arity".into()));
+            }
+            let rows: Vec<_> = self.get(table, key)?.into_iter().collect();
+            if rows.iter().any(|row| {
+                crate::model::estimate_row(&row.values()) > self.database.limits.transaction_bytes
+            }) || rows.len() > self.database.limits.rows
+            {
+                return Err(Error::ResourceLimit("primary lookup memory/rows".into()));
+            }
+            Ok(Relation {
+                provenance: rows.iter().fold(provenance.union(self.control), |p, row| {
+                    p.union(row.provenance)
+                }),
+                rows,
+            })
+        })();
+        if result.is_err() {
+            self.observe_control(provenance);
+        }
+        result
+    }
+    pub fn get_versioned(&mut self, table: &str, key: &Key) -> Result<Option<VersionedRow>> {
+        self.charge(1)?;
+        let t = self.table(table)?;
+        self.policy(table, false)?;
+        self.read_tables.insert(table.into());
+        let k = record_key(&t, &self.session.tenant, key)?;
+        if let Some(r) = self.working.records.get(&k).cloned() {
+            Ok(self.authorized(&t, &r, false)?.map(|row| VersionedRow {
+                row,
+                version: VersionToken {
+                    incarnation: self.database.incarnation,
+                    sequence: r.version,
+                    revision: r.revision,
+                },
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+    pub fn exists(&mut self, table: &str, key: &Key) -> Result<Datum> {
+        let p = self.table(table)?.storage.provenance();
+        Ok(Datum::derived(
+            Value::Bool(self.get(table, key)?.is_some()),
+            [p.union(self.control)],
+        ))
+    }
+    pub fn range(
+        &mut self,
+        table: &str,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        limit: usize,
+    ) -> Result<Relation> {
+        let t = self.table(table)?;
+        for field in &t.primary_key {
+            self.check_field(table, field)?;
+        }
+        let mut r = self.scan(table)?;
+        let a = start.map(encode_key).transpose()?;
+        let b = end.map(encode_key).transpose()?;
+        r.rows.retain(|r| {
+            t.key(&r.values())
+                .and_then(|k| encode_key(&k))
+                .is_ok_and(|k| {
+                    a.as_ref().is_none_or(|a| &k >= a) && b.as_ref().is_none_or(|b| &k < b)
+                })
+        });
+        r.rows.sort_by_cached_key(|r| {
+            t.key(&r.values())
+                .and_then(|k| encode_key(&k))
+                .unwrap_or_default()
+        });
+        r.rows.truncate(limit);
+        Ok(r)
+    }
+    pub fn put(&mut self, table: &str, row: Row) -> Result<()> {
+        self.put_labeled(table, LabeledRow::input(row))
+    }
+    pub fn insert(&mut self, table: &str, row: Row) -> Result<()> {
+        self.insert_labeled(table, LabeledRow::input(row))
+    }
+    pub fn put_labeled(&mut self, table: &str, row: LabeledRow) -> Result<()> {
+        self.statement(|tx| {
+            tx.check_write_targets(table, row.fields.keys())?;
+            tx.mutate_inner(table, row, false)
+        })
+    }
+    pub fn insert_labeled(&mut self, table: &str, row: LabeledRow) -> Result<()> {
+        self.statement(|tx| {
+            tx.check_write_targets(table, row.fields.keys())?;
+            tx.mutate_inner(table, row, true)
+        })
+    }
+    pub fn patch_labeled(&mut self, table: &str, key: &Key, changes: LabeledRow) -> Result<()> {
+        self.statement(|tx| {
+            let t = tx.table(table)?;
+            tx.policy(table, true)?;
+            tx.check_write_targets(table, changes.fields.keys())?;
+            tx.read_tables.insert(table.into());
+            let k = record_key(&t, &tx.session.tenant, key)?;
+            let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
+            if tx.authorized(&t, &old, true)?.is_none() {
+                return Err(Error::NotFound);
+            }
+            let mut merged = LabeledRow::input(old.row.clone());
+            merged.provenance = changes.provenance;
+            for (k, v) in changes.fields {
+                merged.fields.insert(k, v);
+            }
+            if t.key(&merged.values())? != *key {
+                return Err(Error::Unsupported(
+                    "primary-key updates; delete and insert explicitly".into(),
+                ));
+            }
+            tx.mutate_inner(table, merged, false)
+        })
+    }
+    fn check_write_targets<'a>(
+        &self,
+        table: &str,
+        fields: impl IntoIterator<Item = &'a String>,
+    ) -> Result<()> {
+        let t = self.table(table)?;
+        let p = self.policy(table, true)?;
+        for f in fields {
+            if t.hidden_fields.contains(f)
+                || p.denied_fields.contains(f)
+                || p.denied_paths.contains_key(f)
+            {
+                return Err(Error::Denied);
+            }
+        }
+        Ok(())
+    }
+    pub fn patch_json(
+        &mut self,
+        table: &str,
+        key: &Key,
+        field: &str,
+        path: &str,
+        replacement: Option<Datum>,
+    ) -> Result<()> {
+        self.statement(|tx| {
+            let t = tx.table(table)?;
+            let policy = tx.policy(table, true)?;
+            if t.hidden_fields.contains(field) || policy.denied_fields.contains(field) {
+                return Err(Error::Denied);
+            }
+            let parts = crate::json::compile_path(path)?;
+            for denied in policy.denied_paths.get(field).into_iter().flatten() {
+                let denied = crate::json::compile_path(denied)?;
+                if parts.starts_with(&denied) || denied.starts_with(&parts) {
+                    return Err(Error::Denied);
+                }
+                if replacement.is_none()
+                    && let Some(crate::json::PathPart::Index(index)) = parts.last()
+                {
+                    let parent = &parts[..parts.len() - 1];
+                    if denied.starts_with(parent)
+                        && let Some(crate::json::PathPart::Index(protected)) =
+                            denied.get(parent.len())
+                        && index <= protected
+                    {
+                        return Err(Error::Denied);
+                    }
+                }
+            }
+            tx.read_tables.insert(table.into());
+            let k = record_key(&t, &tx.session.tenant, key)?;
+            let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
+            if tx.authorized(&t, &old, true)?.is_none() {
+                return Err(Error::NotFound);
+            }
+            let Some(Value::Json(value)) = old.row.get(field) else {
+                return Err(Error::Validation("JSON column required".into()));
+            };
+            let mut value = value.clone();
+            let provenance = replacement
+                .as_ref()
+                .map_or(Provenance::Durable, Datum::provenance)
+                .union(t.storage.provenance());
+            let replacement = replacement
+                .map(|d| {
+                    if let Value::Json(v) = d.value() {
+                        Ok(v.clone())
+                    } else {
+                        Err(Error::Validation("JSON patch value required".into()))
+                    }
+                })
+                .transpose()?;
+            set_json_path(&mut value, &parts, replacement)?;
+            let mut row = LabeledRow::input(old.row.clone());
+            row.fields.insert(
+                field.into(),
+                Datum::derived(Value::Json(value), [provenance]),
+            );
+            tx.mutate_inner(table, row, false)
+        })
+    }
+    fn mutate_inner(&mut self, table: &str, mut row: LabeledRow, insert_only: bool) -> Result<()> {
+        self.charge(1)?;
+        let t = self.table(table)?;
+        let policy = self.policy(table, true)?;
+        self.durable_effect(row.provenance(), t.storage)?;
+        let mut values = row.values();
+        if let Some(v) = values.get("tenant_id")
+            && v != &Value::Text(self.session.tenant.clone())
+        {
+            return Err(Error::Denied);
+        }
+        let key = t.key(&values)?;
+        let k = record_key(&t, &self.session.tenant, &key)?;
+        self.read_tables.insert(table.into());
+        let old = self.working.records.get(&k).cloned();
+        if insert_only && old.is_some() {
+            return Err(Error::Constraint);
+        }
+        if let Some(old) = &old
+            && self.authorized(&t, old, true)?.is_none()
+        {
+            return Err(Error::Denied);
+        }
+        if policy
+            .denied_fields
+            .iter()
+            .chain(&t.hidden_fields)
+            .any(|f| old.as_ref().and_then(|r| r.row.get(f)) != values.get(f))
+        {
+            return Err(Error::Denied);
+        }
+        for (f, paths) in &policy.denied_paths {
+            for path in paths {
+                let a = old.as_ref().and_then(|r| r.row.get(f));
+                let b = values.get(f);
+                let at = |v: Option<&Value>| -> Result<Option<serde_json::Value>> {
+                    if let Some(Value::Json(v)) = v {
+                        Ok(crate::json_path(v, path)?.cloned())
+                    } else {
+                        Ok(None)
+                    }
+                };
+                if at(a)? != at(b)? {
+                    return Err(Error::Denied);
+                }
+            }
+        }
+        let event = if old.is_some() {
+            TriggerEvent::Update
+        } else {
+            TriggerEvent::Insert
+        };
+        self.prepare_files(&t, &mut row, old.as_deref())?;
+        self.fire_triggers(
+            table,
+            event,
+            TriggerTiming::Before,
+            old.as_ref().map(|r| r.row.clone()),
+            &mut row,
+        )?;
+        self.durable_effect(row.provenance(), t.storage)?;
+        self.prepare_files(&t, &mut row, old.as_deref())?;
+        values = row.values();
+        if t.key(&values)? != key {
+            return Err(Error::Unsupported(
+                "primary-key updates; delete and insert explicitly".into(),
+            ));
+        }
+        t.validate(&values)?;
+        if let Some(tenant) = values.get("tenant_id")
+            && tenant != &Value::Text(self.session.tenant.clone())
+        {
+            return Err(Error::Denied);
+        }
+        if policy
+            .denied_fields
+            .iter()
+            .chain(&t.hidden_fields)
+            .any(|f| old.as_ref().and_then(|r| r.row.get(f)) != values.get(f))
+        {
+            return Err(Error::Denied);
+        }
+        check_hidden_paths(&policy, old.as_ref().map(|r| &r.row), &values)?;
+        self.mutation_policy(&t, old.as_deref(), Some(&row))?;
+        for check in &t.checks {
+            let v = self.evaluate(check, &row, &[])?;
+            self.observe_control(v.provenance());
+            if v.value() != &Value::Null && !v.value().as_bool()? {
+                return Err(Error::Constraint);
+            }
+        }
+        self.durable_effect(row.provenance(), t.storage)?;
+        let derived = derive(&t, &values)?;
+        let r = StoredRow {
+            table: table.into(),
+            tenant: self.session.tenant.clone(),
+            key,
+            row: values,
+            version: self.snapshot.sequence + 1,
+            revision: random_id()?,
+            derived,
+            expires_unix_ms: old.as_ref().and_then(|r| r.expires_unix_ms),
+        };
+        self.bytes = self
+            .bytes
+            .checked_add(encode(&r)?.len())
+            .ok_or_else(|| Error::ResourceLimit("transaction bytes".into()))?;
+        if self.bytes > self.database.limits.transaction_bytes {
+            return Err(Error::ResourceLimit("transaction bytes".into()));
+        }
+        replace_record(&mut self.working, k.clone(), Some(Arc::new(r)));
+        self.writes.insert(k);
+        self.write_tables.insert(table.into());
+        self.validate_constraints_for(table)?;
+        self.fire_triggers(
+            table,
+            event,
+            TriggerTiming::After,
+            old.map(|r| r.row.clone()),
+            &mut row,
+        )?;
+        self.durable_effect(row.provenance(), t.storage)?;
+        Ok(())
+    }
+    pub fn delete(&mut self, table: &str, key: &Key) -> Result<bool> {
+        self.delete_labeled(table, key, Provenance::Durable)
+    }
+    pub fn delete_labeled(&mut self, table: &str, key: &Key, p: Provenance) -> Result<bool> {
+        self.statement(|tx| {
+            let t = tx.table(table)?;
+            tx.policy(table, true)?;
+            tx.durable_effect(p, t.storage)?;
+            tx.read_tables.insert(table.into());
+            let k = record_key(&t, &tx.session.tenant, key)?;
+            let Some(r) = tx.working.records.get(&k).cloned() else {
+                return Ok(false);
+            };
+            if tx.authorized(&t, &r, true)?.is_none() {
+                return Ok(false);
+            }
+            tx.mutation_policy(&t, Some(&r), None)?;
+            let mut row = LabeledRow::input(r.row.clone());
+            tx.fire_triggers(
+                table,
+                TriggerEvent::Delete,
+                TriggerTiming::Before,
+                Some(r.row.clone()),
+                &mut row,
+            )?;
+            replace_record(&mut tx.working, k.clone(), None);
+            tx.writes.insert(k);
+            tx.write_tables.insert(table.into());
+            tx.validate_all_constraints()?;
+            tx.fire_triggers(
+                table,
+                TriggerEvent::Delete,
+                TriggerTiming::After,
+                Some(r.row.clone()),
+                &mut row,
+            )?;
+            tx.durable_effect(p, t.storage)?;
+            Ok(true)
+        })
+    }
+    pub fn compare_and_set(
+        &mut self,
+        table: &str,
+        key: &Key,
+        expected: Option<&VersionToken>,
+        row: Row,
+    ) -> Result<bool> {
+        self.statement(|tx| {
+            tx.check_write_targets(table, row.keys())?;
+            let current = tx.get_versioned(table, key)?;
+            if current.as_ref().map(|r| &r.version) != expected {
+                return Ok(false);
+            }
+            let t = tx.table(table)?;
+            if t.key(&row)? != *key {
+                return Err(Error::Validation("CAS key differs from row".into()));
+            }
+            tx.mutate_inner(table, LabeledRow::input(row), false)?;
+            Ok(true)
+        })
+    }
+    fn validate_constraints_for(&mut self, table: &str) -> Result<()> {
+        let t = self.table(table)?;
+        let rows = self
+            .working
+            .records
+            .values()
+            .filter(|r| r.table == table)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.read_tables.insert(table.into());
+        for cols in &t.unique {
+            let mut seen = BTreeSet::new();
+            for r in &rows {
+                self.charge(1)?;
+                let key = cols
+                    .iter()
+                    .map(|c| r.row.get(c).cloned().unwrap_or(Value::Null))
+                    .collect::<Vec<_>>();
+                if key.contains(&Value::Null) {
+                    continue;
+                }
+                let enc = encode_key(&key)?;
+                if !seen.insert((r.tenant.clone(), enc)) {
+                    return Err(Error::Constraint);
+                }
+            }
+        }
+        for fk in &t.foreign_keys {
+            self.read_tables.insert(fk.parent_table.clone());
+            let mut parents = BTreeSet::new();
+            for r in self
+                .working
+                .records
+                .values()
+                .filter(|r| r.table == fk.parent_table)
+            {
+                let key = fk
+                    .parent_columns
+                    .iter()
+                    .map(|c| r.row.get(c).cloned().ok_or(Error::Constraint))
+                    .collect::<Result<Vec<_>>>()?;
+                if !key.contains(&Value::Null) {
+                    parents.insert((r.tenant.clone(), encode_key(&key)?));
+                }
+            }
+            for r in &rows {
+                self.charge(1)?;
+                let key = fk
+                    .columns
+                    .iter()
+                    .map(|c| r.row.get(c).cloned().unwrap_or(Value::Null))
+                    .collect::<Vec<_>>();
+                if key.contains(&Value::Null) {
+                    continue;
+                }
+                if !parents.contains(&(r.tenant.clone(), encode_key(&key)?)) {
+                    return Err(Error::Constraint);
+                }
+            }
+        }
+        if let Some(e) = &t.edge {
+            for (parent, columns) in [
+                (&e.from_table, &e.from_columns),
+                (&e.to_table, &e.to_columns),
+            ] {
+                let pt = self.table(parent)?;
+                if pt.storage != t.storage {
+                    return Err(Error::Constraint);
+                }
+                self.read_tables.insert(parent.clone());
+                for r in &rows {
+                    self.charge(1)?;
+                    let key = columns
+                        .iter()
+                        .map(|c| r.row.get(c).cloned().ok_or(Error::Constraint))
+                        .collect::<Result<Vec<_>>>()?;
+                    let k = record_key(&pt, &r.tenant, &key)?;
+                    if !self.working.records.contains_key(&k) {
+                        return Err(Error::Constraint);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn require_probe(
+        &self,
+        authority: &AccessPolicy,
+        table: &str,
+        fields: &[String],
+    ) -> Result<()> {
+        if self.session.admin || authority.constraint_probe {
+            return Ok(());
+        }
+        let p = self.policy(table, false)?;
+        let t = self.table(table)?;
+        if p.using.is_some()
+            || fields.iter().any(|f| {
+                p.denied_fields.contains(f)
+                    || p.denied_paths.contains_key(f)
+                    || t.hidden_fields.contains(f)
+            })
+        {
+            Err(Error::Denied)
+        } else {
+            Ok(())
+        }
+    }
+    fn validate_all_constraints(&mut self) -> Result<()> {
+        cache::expiry_compatible(&self.working)?;
+        let names = self.working.tables.keys().cloned().collect::<Vec<_>>();
+        for name in names {
+            self.validate_constraints_for(&name)?;
+        }
+        Ok(())
+    }
+    pub fn commit(mut self, id: impl Into<String>) -> Result<CommitReceipt> {
+        let file_gate = self.database.file_gate.clone();
+        let _file_guard = if self.pending_files.is_empty() {
+            None
+        } else {
+            Some(file_gate.lock().map_err(|_| Error::StorageUnavailable)?)
+        };
+        self.database.require_writable()?;
+        self.charge(0)?;
+        self.check_epoch()?;
+        let id = id.into();
+        if id.is_empty() || id.len() > 256 {
+            return Err(Error::Validation("request ID length".into()));
+        }
+        let digest = self.request_digest.unwrap_or_else(|| {
+            let mut h = Sha256::new();
+            for k in &self.writes {
+                if self.mode == Some(StoragePolicy::Durable)
+                    && self
+                        .working
+                        .records
+                        .get(k)
+                        .or_else(|| self.snapshot.records.get(k))
+                        .is_some_and(|r| {
+                            self.working
+                                .tables
+                                .get(&r.table)
+                                .or_else(|| self.snapshot.tables.get(&r.table))
+                                .is_some_and(|t| t.storage == StoragePolicy::MemoryOnly)
+                        })
+                {
+                    continue;
+                }
+                h.update(k);
+                if let Some(r) = self.working.records.get(k) {
+                    h.update(encode(&self.file_digest_row(&r.row)).unwrap_or_default());
+                    if self.mode == Some(StoragePolicy::MemoryOnly) {
+                        h.update(encode(&r.expires_unix_ms).unwrap_or_default());
+                    }
+                }
+            }
+            if self.metadata {
+                h.update(encode(&self.working.tables).unwrap_or_default());
+                h.update(encode(&self.working.schemas).unwrap_or_default());
+                h.update(encode(&self.working.named_types).unwrap_or_default());
+                h.update(encode(&self.working.storage_connections).unwrap_or_default());
+                h.update(encode(&self.working.namespaces).unwrap_or_default());
+            }
+            if self.security {
+                h.update(encode(&self.working.grants).unwrap_or_default());
+                h.update(encode(&self.working.roles).unwrap_or_default());
+                h.update(encode(&self.working.memberships).unwrap_or_default());
+            }
+            if self.routine_metadata {
+                h.update(encode(&self.working.routines).unwrap_or_default());
+                h.update(encode(&self.working.routine_sources).unwrap_or_default());
+                h.update(encode(&self.working.routine_source_stale).unwrap_or_default());
+                h.update(encode(&self.working.triggers).unwrap_or_default());
+            }
+            h.finalize().into()
+        });
+        let scope_id = receipt_key(&self.session, &id);
+        self.validate_final_files()?;
+        self.upload_files(&scope_id, digest)?;
+        let mut inner = self
+            .database
+            .inner
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?;
+        if !self.session.valid() {
+            return Err(Error::Denied);
+        }
+        if inner.stopped {
+            return Err(Error::StorageUnavailable);
+        }
+        cache::purge_expired(&mut inner, cache::now_ms()?)?;
+        if inner.state.security_epoch != self.snapshot.security_epoch {
+            return Err(Error::Denied);
+        }
+        if expired_maybe(&inner.state.expired_receipts, &scope_id)
+            || inner
+                .state
+                .receipts
+                .get(&scope_id)
+                .is_some_and(|r| r.expires_unix <= now())
+        {
+            return Err(Error::ReceiptExpired);
+        }
+        if let Some(r) = inner
+            .state
+            .receipts
+            .get(&scope_id)
+            .filter(|r| r.expires_unix > now())
+        {
+            return if r.digest == digest {
+                Ok(r.clone())
+            } else {
+                Err(Error::RequestMismatch)
+            };
+        }
+        if (self.metadata || !self.writes.is_empty() || self.security || self.routine_metadata)
+            && inner.state.catalog_epoch != self.snapshot.catalog_epoch
+        {
+            return Err(Error::Conflict);
+        }
+        for table in &self.read_tables {
+            if inner.state.table_versions.get(table).copied().unwrap_or(0) > self.snapshot.sequence
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if self.security && inner.state.security_epoch != self.snapshot.security_epoch {
+            return Err(Error::Conflict);
+        }
+        let seq = inner
+            .state
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::StorageUnavailable)?;
+        let durable = self.mode == Some(StoragePolicy::Durable) && inner.store.is_some();
+        if self.mode == Some(StoragePolicy::Durable)
+            && inner.store.is_none()
+            && !self.writes.is_empty()
+        {
+            return Err(Error::StorageUnavailable);
+        }
+        let receipt = CommitReceipt {
+            incarnation: self.database.incarnation,
+            sequence: seq,
+            request_id: id,
+            digest,
+            durable,
+            expires_unix: now().saturating_add(self.database.limits.receipt_retention_seconds),
+        };
+        let mut next = (*inner.state).clone();
+        next.sequence = seq;
+        if self.metadata {
+            next.tables = self.working.tables.clone();
+            next.schemas = self.working.schemas.clone();
+            next.named_types = self.working.named_types.clone();
+            next.storage_connections = self.working.storage_connections.clone();
+            next.object_namespace = self.working.object_namespace;
+            next.namespaces = self.working.namespaces.clone();
+            next.next_id = self.working.next_id;
+            next.catalog_epoch += 1;
+        }
+        if self.security {
+            next.grants = self.working.grants.clone();
+            next.roles = self.working.roles.clone();
+            next.memberships = self.working.memberships.clone();
+            next.security_epoch += 1;
+        }
+        if self.routine_metadata {
+            next.routines = self.working.routines.clone();
+            next.routine_sources = self.working.routine_sources.clone();
+            next.routine_source_stale = self.working.routine_source_stale.clone();
+            next.triggers = self.working.triggers.clone();
+            next.catalog_epoch += 1;
+        }
+        let mut writes = Vec::new();
+        for k in &self.writes {
+            let r = self.working.records.get(k).map(|r| {
+                let mut r = (**r).clone();
+                r.version = seq;
+                Arc::new(r)
+            });
+            replace_record(&mut next, k.clone(), r.clone());
+            writes.push((k.clone(), r));
+        }
+        for t in &self.write_tables {
+            next.table_versions.insert(t.clone(), seq);
+        }
+        let audit = vec![AuditEvent {
+            principal: self.session.principal.clone(),
+            tenant: self.session.tenant.clone(),
+            operation: if let Some(operation) = &self.audit_operation {
+                operation.as_str()
+            } else if self.security {
+                "policy"
+            } else if self.metadata {
+                "catalog"
+            } else if self.routine_metadata {
+                "routine"
+            } else {
+                "commit"
+            }
+            .into(),
+            sequence: seq,
+            success: self.audit_success,
+            timestamp_unix: now(),
+        }];
+        next.receipts.insert(scope_id.clone(), receipt.clone());
+        next.audit.extend(audit.clone());
+        let expired = next
+            .receipts
+            .iter()
+            .filter(|(_, r)| r.durable && r.expires_unix <= now())
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>();
+        for key in expired {
+            mark_expired(&mut next.expired_receipts, &key);
+        }
+        retain_map(&mut next.receipts, |_, r| r.expires_unix > now());
+        retain_audit(&mut next.audit, |e| {
+            e.timestamp_unix
+                .saturating_add(self.database.limits.audit_retention_seconds)
+                > now()
+        });
+        if next.audit.len() > self.database.limits.audit_events {
+            return Err(Error::ResourceLimit("audit retention capacity".into()));
+        }
+        let memory = next.records.values().fold(0usize, |n, r| {
+            n.saturating_add(crate::model::estimate_row(&r.row))
+                .saturating_add(1024)
+        });
+        if memory > self.database.limits.instance_bytes {
+            return Err(Error::ResourceLimit("instance memory".into()));
+        }
+        if self.metadata {
+            // Schema changes can replace table identities and every row's derived entries.
+            next.access = build_access(&next);
+        }
+        let next = Arc::new(next);
+        cache::expiry_compatible(&next)?;
+        if durable {
+            writes.retain(|(k, r)| {
+                r.as_ref()
+                    .or_else(|| self.snapshot.records.get(k))
+                    .is_some_and(|r| {
+                        next.tables
+                            .get(&r.table)
+                            .or_else(|| self.snapshot.tables.get(&r.table))
+                            .is_some_and(|t| t.storage == StoragePolicy::Durable)
+                    })
+            });
+            let batch = PersistentBatch {
+                version: object_storage::format_version(&next),
+                sequence: seq,
+                tables: self.metadata.then(|| next.tables.as_ref().clone()),
+                namespaces: self.metadata.then(|| next.namespaces.as_ref().clone()),
+                schemas: self.metadata.then(|| next.schemas.as_ref().clone()),
+                named_types: self.metadata.then(|| next.named_types.as_ref().clone()),
+                storage_connections: self
+                    .metadata
+                    .then(|| next.storage_connections.as_ref().clone()),
+                object_namespace: next.object_namespace,
+                grants: self.security.then(|| next.grants.as_ref().clone()),
+                roles: self.security.then(|| next.roles.as_ref().clone()),
+                memberships: self.security.then(|| next.memberships.as_ref().clone()),
+                routine_sources: self
+                    .routine_metadata
+                    .then(|| next.routine_sources.as_ref().clone()),
+                routine_source_stale: self
+                    .routine_metadata
+                    .then(|| next.routine_source_stale.as_ref().clone()),
+                routines: self
+                    .routine_metadata
+                    .then(|| next.routines.as_ref().clone()),
+                triggers: self
+                    .routine_metadata
+                    .then(|| next.triggers.as_ref().clone()),
+                catalog_epoch: next.catalog_epoch,
+                security_epoch: next.security_epoch,
+                next_id: next.next_id,
+                writes,
+                receipt_scope: scope_id,
+                receipt: receipt.clone(),
+                audit,
+                expired_receipts: next.expired_receipts.as_ref().clone(),
+            };
+            let bytes = encode(&batch)?;
+            let result = inner
+                .store
+                .as_mut()
+                .ok_or(Error::StorageUnavailable)?
+                .append(&bytes);
+            if let Err(e) = result {
+                inner.stopped = true;
+                return Err(e.into());
+            }
+        }
+        inner.next_expiry = cache::next_expiry(&next);
+        inner.state = next;
+        if durable {
+            inner.durable_since_checkpoint += 1;
+            if inner.durable_since_checkpoint >= 64 {
+                let result =
+                    encode_state_snapshot(&durable_state(&inner.state)).and_then(|snapshot| {
+                        inner
+                            .store
+                            .as_mut()
+                            .ok_or(Error::StorageUnavailable)?
+                            .checkpoint(&snapshot)
+                            .map_err(Into::into)
+                    });
+                if result.is_err() {
+                    inner.stopped = true;
+                } else {
+                    inner.durable_since_checkpoint = 0;
+                }
+            }
+        }
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_allocation_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_metadata_is_backed_up_and_verified_before_upgraded_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("database");
+        let key = [45; 32];
+        let (mut store, _) = storage::Store::open(&path, key).unwrap();
+        let legacy = encode_snapshot(&State::default()).unwrap();
+        store.checkpoint(&legacy).unwrap();
+        drop(store);
+        let database = Database::open(&path, key).unwrap();
+        let backups: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("pre-studio-v3")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let (backup, recovered) = storage::Store::open(&backups[0], key).unwrap();
+        assert_eq!(recovered.checkpoint.as_deref(), Some(legacy.as_slice()));
+        assert!(recovered.batches.is_empty());
+        drop(backup);
+        database
+            .checkpoint(&database.admin_session("tenant"))
+            .unwrap();
+        drop(database);
+        let (_, upgraded) = storage::Store::open(&path, key).unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&upgraded.checkpoint.unwrap()).unwrap();
+        assert_eq!(snapshot["version"], 3);
+        assert!(
+            serde_json::from_value::<State>(snapshot).is_err(),
+            "legacy binaries must reject the new envelope"
+        );
+    }
+
+    #[test]
+    fn non_power_of_two_snapshot_preserves_format_without_buffer_doubling() {
+        let payload =
+            serde_json::json!({"payload":"x".repeat(5*1024*1024+137),"escaped":"\"\n\u{0000}"});
+        let expected = encode(&payload).unwrap();
+        let encoded = encode_snapshot(&payload).unwrap();
+        assert_eq!(encoded, expected);
+        assert_eq!(encoded.capacity(), encoded.len());
+    }
+
+    #[test]
+    fn snapshot_size_and_serialization_fail_before_persistence() {
+        assert!(matches!(
+            encode_snapshot_bounded(&"too large", 4),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(matches!(
+            encode_snapshot(&Value::Float(f64::NAN)),
+            Err(Error::Validation(_))
+        ));
+    }
+}
+
+impl Transaction {
+    pub fn register_type(&mut self, name: &str, data_type: DataType) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            validate_type_definition(&data_type, 0)?;
+            if !valid_name(name) || tx.working.named_types.contains_key(name) {
+                return Err(Error::Constraint);
+            }
+            tx.working.named_types.insert(name.into(), data_type);
+            tx.metadata = true;
+            Ok(())
+        })
+    }
+    pub fn named_type(&self, name: &str) -> Result<DataType> {
+        self.working
+            .named_types
+            .get(name)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+    pub fn register_json_schema(
+        &mut self,
+        name: &str,
+        version: u64,
+        schema: serde_json::Value,
+    ) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            crate::json::validate_schema_definition(&schema)?;
+            if name.is_empty()
+                || version == 0
+                || tx
+                    .working
+                    .schemas
+                    .get(name)
+                    .is_some_and(|v| v.contains_key(&version))
+            {
+                return Err(Error::Constraint);
+            }
+            tx.working
+                .schemas
+                .entry(name.into())
+                .or_default()
+                .insert(version, schema);
+            tx.metadata = true;
+            Ok(())
+        })
+    }
+    pub fn json_schema(&self, name: &str, version: u64) -> Result<serde_json::Value> {
+        self.working
+            .schemas
+            .get(name)
+            .and_then(|v| v.get(&version))
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+    pub fn register_routine(&mut self, routine: Routine) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            if routine.name.is_empty() || routine.params.len() > 256 || routine.body.len() > 10_000
+            {
+                return Err(Error::Validation("routine definition limits".into()));
+            }
+            if tx.working.routine_sources.contains_key(&routine.name)
+                && tx.working.routines.get(&routine.name) != Some(&routine)
+            {
+                tx.working.routine_source_stale.insert(routine.name.clone());
+            }
+            tx.working.routines.insert(routine.name.clone(), routine);
+            tx.routine_metadata = true;
+            Ok(())
+        })
+    }
+    pub fn register_trigger(&mut self, trigger: Trigger) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            tx.table(&trigger.table)?;
+            tx.routine(&trigger.routine)?;
+            if tx.working.triggers.iter().any(|t| {
+                t.name == trigger.name
+                    || (t.table == trigger.table
+                        && t.event == trigger.event
+                        && t.timing == trigger.timing
+                        && t.order == trigger.order)
+            }) {
+                return Err(Error::Validation(
+                    "trigger name or ordering collision".into(),
+                ));
+            }
+            tx.working.triggers.push(trigger);
+            tx.routine_metadata = true;
+            Ok(())
+        })
+    }
+    pub(crate) fn routine(&self, name: &str) -> Result<Routine> {
+        self.working
+            .routines
+            .get(name)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+    pub(crate) fn authorize_routine(&self, name: &str) -> Result<()> {
+        self.check_epoch()?;
+        if self.session.admin {
+            return Ok(());
+        }
+        if self
+            .access_for(
+                &self.session.principal,
+                &self.session.tenant,
+                &format!("@routine:{name}"),
+            )?
+            .candidates
+            .iter()
+            .any(|p| p.read)
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+    fn fire_triggers(
+        &mut self,
+        table: &str,
+        event: TriggerEvent,
+        timing: TriggerTiming,
+        old: Option<Row>,
+        new: &mut LabeledRow,
+    ) -> Result<()> {
+        let mut triggers = self
+            .working
+            .triggers
+            .iter()
+            .filter(|t| t.table == table && t.event == event && t.timing == timing)
+            .cloned()
+            .collect::<Vec<_>>();
+        triggers.sort_by_key(|t| t.order);
+        for trigger in triggers {
+            if self.active_triggers.contains(&trigger.name) {
+                return Err(Error::Validation("recursive trigger chain".into()));
+            }
+            let routine = self.routine(&trigger.routine)?;
+            self.check_trigger_reads(table, &routine.body, 0)?;
+            if !routine.params.is_empty() {
+                return Err(Error::Validation(
+                    "trigger routine must have no parameters".into(),
+                ));
+            }
+            self.active_triggers.push(trigger.name.clone());
+            let mut env = LabeledRow::default();
+            if let Some(old) = &old {
+                let p = self.table(table)?.storage.provenance();
+                for (k, v) in old {
+                    env.fields
+                        .insert(format!("OLD.{k}"), Datum::derived(v.clone(), [p]));
+                }
+            }
+            let before = new.clone();
+            let result = self.run_routine(&routine, &mut env, new);
+            self.active_triggers.pop();
+            result?;
+            if timing == TriggerTiming::After && *new != before {
+                return Err(Error::Validation("AFTER trigger cannot modify NEW".into()));
+            }
+        }
+        Ok(())
+    }
+    fn check_trigger_reads(&self, table: &str, ops: &[Instruction], depth: usize) -> Result<()> {
+        if depth > self.database.limits.routine_frames {
+            return Err(Error::ResourceLimit("routine dependencies".into()));
+        }
+        fn expr(tx: &Transaction, t: &str, e: &Expr) -> Result<()> {
+            match e {
+                Expr::Column(n) => {
+                    if let Some(f) = n.strip_prefix("NEW.").or_else(|| n.strip_prefix("OLD.")) {
+                        tx.check_field(t, f)?;
+                    }
+                }
+                Expr::Binary { left, right, .. } => {
+                    expr(tx, t, left)?;
+                    expr(tx, t, right)?;
+                }
+                Expr::Not(e) | Expr::IsNull(e) => expr(tx, t, e)?,
+                Expr::Call { args, .. } => {
+                    for e in args {
+                        expr(tx, t, e)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        for op in ops {
+            match op {
+                Instruction::Let { value, .. } | Instruction::Return(value) => {
+                    expr(self, table, value)?
+                }
+                Instruction::SetNew { field, value } => {
+                    self.check_write_targets(table, std::iter::once(field))?;
+                    expr(self, table, value)?;
+                }
+                Instruction::If {
+                    condition,
+                    then_body,
+                    else_body,
+                } => {
+                    expr(self, table, condition)?;
+                    self.check_trigger_reads(table, then_body, depth + 1)?;
+                    self.check_trigger_reads(table, else_body, depth + 1)?;
+                }
+                Instruction::TryCatch { body, handler } => {
+                    self.check_trigger_reads(table, body, depth + 1)?;
+                    self.check_trigger_reads(table, handler, depth + 1)?;
+                }
+                Instruction::ForEach { body, .. } => {
+                    self.check_trigger_reads(table, body, depth + 1)?
+                }
+                Instruction::Insert { fields, .. } | Instruction::Put { fields, .. } => {
+                    for e in fields.values() {
+                        expr(self, table, e)?;
+                    }
+                }
+                Instruction::Delete { key, .. } => {
+                    for e in key {
+                        expr(self, table, e)?;
+                    }
+                }
+                Instruction::Call { routine, args } => {
+                    for e in args {
+                        expr(self, table, e)?;
+                    }
+                    self.check_trigger_reads(table, &self.routine(routine)?.body, depth + 1)?;
+                }
+                Instruction::Raise => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopyProgress {
+    pub copied: usize,
+    pub complete: bool,
+    pub cancelled: bool,
+    pub receipts: Vec<CommitReceipt>,
+}
+pub struct CopyJob {
+    database: Database,
+    session: Session,
+    source: Transaction,
+    source_name: String,
+    destination: String,
+    rows: Vec<LabeledRow>,
+    offset: usize,
+    chunk_rows: usize,
+    cancelled: bool,
+    receipts: Vec<CommitReceipt>,
+    completed: BTreeMap<String, (usize, usize)>,
+}
+impl Database {
+    pub fn start_copy(
+        &self,
+        s: &Session,
+        source: &str,
+        destination: &str,
+        chunk_rows: usize,
+    ) -> Result<CopyJob> {
+        self.require_writable()?;
+        if chunk_rows == 0 || chunk_rows > 1000 {
+            return Err(Error::ResourceLimit("copy chunk rows 1..1000".into()));
+        }
+        let mut tx = self.begin(s)?;
+        let a = tx.table(source)?;
+        let b = tx.table(destination)?;
+        if a.storage != StoragePolicy::MemoryOnly
+            || b.storage != StoragePolicy::Durable
+            || a.columns.len() != b.columns.len()
+            || !a.columns.iter().zip(&b.columns).all(|(a, b)| {
+                a.name == b.name
+                    && a.nullable == b.nullable
+                    && (a.data_type == b.data_type
+                        || matches!(
+                            (&a.data_type, &b.data_type),
+                            (
+                                DataType::ObjectStorage { .. },
+                                DataType::ObjectStorage { .. }
+                            )
+                        ))
+            })
+            || a.primary_key != b.primary_key
+        {
+            return Err(Error::Validation(
+                "copy requires compatible volatile source and durable destination".into(),
+            ));
+        }
+        tx.policy(source, false)?;
+        tx.policy(destination, true)?;
+        let allowed = tx.export_authorized(source)?;
+        if !allowed {
+            return Err(Error::Denied);
+        }
+        for c in &a.columns {
+            tx.check_field(source, &c.name)?;
+        }
+        let rows = tx.export_rows(source)?;
+        if rows.len().div_ceil(chunk_rows) > 1000 {
+            return Err(Error::ResourceLimit(
+                "copy requires at most 1000 chunks; increase chunk_rows".into(),
+            ));
+        }
+        Ok(CopyJob {
+            database: self.clone(),
+            session: s.clone(),
+            source: tx,
+            source_name: source.into(),
+            destination: destination.into(),
+            rows,
+            offset: 0,
+            chunk_rows,
+            cancelled: false,
+            receipts: vec![],
+            completed: BTreeMap::new(),
+        })
+    }
+}
+impl CopyJob {
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+    pub fn progress(&self) -> CopyProgress {
+        CopyProgress {
+            copied: self.offset,
+            complete: self.offset == self.rows.len(),
+            cancelled: self.cancelled,
+            receipts: self.receipts.clone(),
+        }
+    }
+    pub fn next_chunk(&mut self, request_id: &str) -> Result<CopyProgress> {
+        if self.cancelled {
+            return Err(Error::Cancelled);
+        }
+        self.source.charge(1)?;
+        self.source.check_epoch()?;
+        if !self.source.export_authorized(&self.source_name)? {
+            return Err(Error::Denied);
+        }
+        if let Some((offset, count)) = self.completed.get(request_id) {
+            return Ok(CopyProgress {
+                copied: *offset,
+                complete: *offset == self.rows.len(),
+                cancelled: false,
+                receipts: self.receipts[..*count].to_vec(),
+            });
+        }
+        if self.offset == self.rows.len() {
+            return Ok(self.progress());
+        }
+        let end = (self.offset + self.chunk_rows).min(self.rows.len());
+        let mut tx = self.database.begin(&self.session)?;
+        tx.audit_operation = Some("volatile_export".into());
+        let mut bytes = 0usize;
+        for row in &self.rows[self.offset..end] {
+            bytes += encode(&row.values())?.len();
+            if bytes > self.database.limits.request_bytes {
+                return Err(Error::ResourceLimit("copy chunk bytes".into()));
+            }
+            // This is the sole authorized declassification boundary. Trigger reads keep their own labels.
+            tx.insert(&self.destination, row.values())?;
+        }
+        let receipt = tx.commit(request_id)?;
+        self.receipts.push(receipt);
+        self.offset = end;
+        self.completed
+            .insert(request_id.to_owned(), (self.offset, self.receipts.len()));
+        Ok(self.progress())
+    }
+}
+
+fn remove_json_path(v: &mut serde_json::Value, path: &str) -> Result<()> {
+    use crate::json::PathPart;
+    let parts = crate::json::compile_path(path)?;
+    if parts.is_empty() {
+        *v = serde_json::Value::Null;
+        return Ok(());
+    }
+    let mut current = v;
+    for part in &parts[..parts.len() - 1] {
+        let next = match part {
+            PathPart::Key(k) => current.as_object_mut().and_then(|v| v.get_mut(k)),
+            PathPart::Index(i) => current.as_array_mut().and_then(|v| v.get_mut(*i)),
+        };
+        let Some(next) = next else { return Ok(()) };
+        current = next;
+    }
+    match parts.last().expect("nonempty path") {
+        PathPart::Key(k) => {
+            if let Some(v) = current.as_object_mut() {
+                v.remove(k);
+            }
+        }
+        PathPart::Index(i) => {
+            if let Some(v) = current.as_array_mut().and_then(|v| v.get_mut(*i)) {
+                *v = serde_json::Value::Null;
+            }
+        }
+    }
+    Ok(())
+}
+fn set_json_path(
+    value: &mut serde_json::Value,
+    parts: &[crate::json::PathPart],
+    replacement: Option<serde_json::Value>,
+) -> Result<()> {
+    use crate::json::PathPart;
+    if parts.is_empty() {
+        *value = replacement.ok_or_else(|| Error::Validation("cannot remove JSON root".into()))?;
+        return Ok(());
+    }
+    let mut current = value;
+    for part in &parts[..parts.len() - 1] {
+        current = match part {
+            PathPart::Key(k) => current.as_object_mut().and_then(|v| v.get_mut(k)),
+            PathPart::Index(i) => current.as_array_mut().and_then(|v| v.get_mut(*i)),
+        }
+        .ok_or_else(|| Error::Validation("JSON patch parent missing".into()))?;
+    }
+    match parts.last().expect("nonempty path") {
+        PathPart::Key(k) => {
+            let o = current
+                .as_object_mut()
+                .ok_or_else(|| Error::Validation("JSON patch object parent".into()))?;
+            if let Some(v) = replacement {
+                o.insert(k.clone(), v);
+            } else if o.remove(k).is_none() {
+                return Err(Error::Validation("JSON patch path missing".into()));
+            }
+        }
+        PathPart::Index(i) => {
+            let a = current
+                .as_array_mut()
+                .ok_or_else(|| Error::Validation("JSON patch array parent".into()))?;
+            if *i >= a.len() {
+                return Err(Error::Validation("JSON patch array bound".into()));
+            }
+            if let Some(v) = replacement {
+                a[*i] = v;
+            } else {
+                a.remove(*i);
+            }
+        }
+    }
+    Ok(())
+}
+fn check_hidden_paths(policy: &AccessPolicy, old: Option<&Row>, new: &Row) -> Result<()> {
+    for (field, paths) in &policy.denied_paths {
+        for path in paths {
+            let at = |v: Option<&Value>| -> Result<Option<serde_json::Value>> {
+                match v {
+                    Some(Value::Json(v)) => Ok(crate::json_path(v, path)?.cloned()),
+                    _ => Ok(None),
+                }
+            };
+            if at(old.and_then(|r| r.get(field)))? != at(new.get(field))? {
+                return Err(Error::Denied);
+            }
+        }
+    }
+    Ok(())
+}
+fn validate_type_definition(t: &DataType, depth: usize) -> Result<()> {
+    if depth > 32 {
+        return Err(Error::ResourceLimit("type nesting".into()));
+    }
+    match t {
+        DataType::ObjectStorage { connection } => {
+            if depth != 0 {
+                return Err(Error::Unsupported("nested object-storage types".into()));
+            }
+            if connection.as_ref().is_some_and(|name| {
+                name.is_empty()
+                    || name.len() > 128
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            }) {
+                return Err(Error::Validation("storage connection name".into()));
+            }
+        }
+        DataType::Decimal { precision, scale }
+            if *precision == 0 || *precision > 38 || scale > precision =>
+        {
+            return Err(Error::Validation("decimal precision or scale".into()));
+        }
+        DataType::Array(t) => validate_type_definition(t, depth + 1)?,
+        DataType::Domain { name, base, check } => {
+            if !valid_name(name) {
+                return Err(Error::Validation("domain name".into()));
+            }
+            validate_type_definition(base, depth + 1)?;
+            if let Some(e) = check {
+                let _ = crate::model::domain_expression(e, &Value::Null, 0)?;
+            }
+        }
+        DataType::Enum(labels)
+            if labels.is_empty()
+                || labels.iter().collect::<BTreeSet<_>>().len() != labels.len() =>
+        {
+            return Err(Error::Validation("enum labels".into()));
+        }
+        DataType::Json { schema: Some(s) } => crate::json::validate_schema_definition(s)?,
+        _ => {}
+    }
+    Ok(())
+}
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+fn index_exists(t: &Table, name: &str) -> bool {
+    t.indexes.iter().any(|i| i.name == name)
+        || t.search.iter().any(|i| i.name == name)
+        || t.json_indexes.iter().any(|i| i.name == name)
+}
+fn orderable(t: &DataType) -> bool {
+    match t {
+        DataType::Array(_) | DataType::Json { .. } | DataType::ObjectStorage { .. } => false,
+        DataType::Domain { base, .. } => orderable(base),
+        _ => true,
+    }
+}
+fn validate_initial_indexes(t: &mut Table) -> Result<()> {
+    let columns = &t.columns;
+    let checked = |names: &[String]| -> Result<()> {
+        if names.is_empty()
+            || names.iter().any(|n| {
+                columns
+                    .iter()
+                    .find(|c| &c.name == n)
+                    .is_none_or(|c| !orderable(&c.data_type))
+            })
+        {
+            Err(Error::Validation("index key columns or types".into()))
+        } else {
+            Ok(())
+        }
+    };
+    checked(&t.primary_key)?;
+    for u in &t.unique {
+        checked(u)?;
+    }
+    let mut names = BTreeSet::new();
+    for i in &mut t.indexes {
+        if !valid_name(&i.name) || !names.insert(i.name.clone()) {
+            return Err(Error::Validation("index name collision".into()));
+        }
+        checked(&i.columns)?;
+        i.state = IndexState::Ready;
+        if i.unique {
+            t.unique.push(i.columns.clone());
+        }
+    }
+    for i in &mut t.json_indexes {
+        if !valid_name(&i.name)
+            || !names.insert(i.name.clone())
+            || !columns
+                .iter()
+                .any(|c| c.name == i.field && matches!(c.data_type, DataType::Json { .. }))
+        {
+            return Err(Error::Validation("JSON index definition".into()));
+        }
+        crate::json::compile_path(&i.path)?;
+        validate_type_definition(&i.data_type, 0)?;
+        i.state = IndexState::Ready;
+    }
+    for i in &mut t.search {
+        if !valid_name(&i.name)
+            || !names.insert(i.name.clone())
+            || i.fields.is_empty()
+            || i.fields.iter().any(|(f, w)| {
+                !w.is_finite()
+                    || *w <= 0.0
+                    || !columns
+                        .iter()
+                        .any(|c| &c.name == f && c.data_type == DataType::Text)
+            })
+            || !i.k1.is_finite()
+            || i.k1 <= 0.0
+            || !i.b.is_finite()
+            || !(0.0..=1.0).contains(&i.b)
+        {
+            return Err(Error::Validation("search index definition".into()));
+        }
+        let mut stops = BTreeSet::new();
+        for word in &i.stop_words {
+            let ws = tokens(word);
+            if ws.len() != 1 {
+                return Err(Error::Validation(
+                    "stop word must tokenize to one word".into(),
+                ));
+            }
+            stops.insert(ws[0].clone());
+        }
+        i.stop_words = stops;
+    }
+    Ok(())
+}
+fn tokens(s: &str) -> Vec<String> {
+    s.unicode_words().map(str::to_lowercase).collect()
+}
+fn derive(t: &Table, row: &Row) -> Result<Derived> {
+    let mut d = Derived::default();
+    for i in &t.indexes {
+        let key = i
+            .columns
+            .iter()
+            .map(|c| row.get(c).cloned().unwrap_or(Value::Null))
+            .collect::<Vec<_>>();
+        if key.contains(&Value::Null) {
+            continue;
+        }
+        d.ordered
+            .push(format!("{}:{}", i.name, hex(&encode_key(&key)?)));
+    }
+    for i in &t.json_indexes {
+        let Some(Value::Json(v)) = row.get(&i.field) else {
+            continue;
+        };
+        if let Some(v) = crate::json_path(v, &i.path)? {
+            let v = crate::expression::json_scalar(v)?;
+            if v == Value::Null {
+                continue;
+            }
+            validate_value(&i.data_type, &v)?;
+            d.ordered
+                .push(format!("{}:{}", i.name, hex(&encode_key(&vec![v])?)));
+        }
+    }
+    for i in &t.search {
+        for f in i.fields.keys() {
+            let text = row
+                .get(f)
+                .ok_or_else(|| Error::Validation("search field".into()))?;
+            if text == &Value::Null {
+                continue;
+            }
+            let words = tokens(text.text()?);
+            let scope = format!("{}:{f}", i.name);
+            d.lengths.insert(scope.clone(), words.len());
+            let mut posting = BTreeMap::<String, Vec<usize>>::new();
+            for (pos, word) in words.into_iter().enumerate() {
+                if !i.stop_words.contains(&word) {
+                    posting.entry(word).or_default().push(pos);
+                }
+            }
+            d.terms.insert(scope, posting);
+        }
+    }
+    if let Some(e) = &t.edge {
+        for (dir, columns) in [("out", &e.from_columns), ("in", &e.to_columns)] {
+            let key = columns
+                .iter()
+                .map(|c| row.get(c).cloned().ok_or(Error::Constraint))
+                .collect::<Result<Vec<_>>>()?;
+            d.adjacency
+                .push(format!("{dir}:{}", hex(&encode_key(&key)?)));
+        }
+    }
+    Ok(d)
+}
+
+fn access_prefix(t: &Table, tenant: &str, family: &str) -> String {
+    format!("{}:{}:{family}:", t.id, hex(tenant.as_bytes()))
+}
+fn build_access(s: &State) -> Access {
+    let mut access = Access::new();
+    for (k, r) in &s.records {
+        let Some(t) = s.tables.get(&r.table) else {
+            continue;
+        };
+        visit_access_keys(t, r, |key| {
+            access.entry(key).or_default().insert(k.clone());
+        });
+    }
+    access
+}
+
+fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
+    for key in &r.derived.ordered {
+        visit(format!("{}{key}", access_prefix(t, &r.tenant, "ordered")));
+    }
+    for key in &r.derived.adjacency {
+        visit(format!("{}{key}", access_prefix(t, &r.tenant, "adjacency")));
+    }
+    for (field, terms) in &r.derived.terms {
+        for term in terms.keys() {
+            visit(format!(
+                "{}{field}:{term}",
+                access_prefix(t, &r.tenant, "text")
+            ));
+        }
+    }
+}
+
+/// Canonical row and its mandatory derived references always change together.
+fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
+    let old = if let Some(row) = &row {
+        state.records.insert(key.clone(), row.clone())
+    } else {
+        state.records.remove(&key)
+    };
+    if let Some(old) = old
+        && let Some(table) = state.tables.get(&old.table)
+    {
+        visit_access_keys(table, &old, |entry| {
+            let empty = state.access.get_mut(&entry).is_some_and(|references| {
+                references.remove(&key);
+                references.is_empty()
+            });
+            if empty {
+                state.access.remove(&entry);
+            }
+        });
+    }
+    if let Some(row) = row
+        && let Some(table) = state.tables.get(&row.table)
+    {
+        visit_access_keys(table, &row, |entry| {
+            state.access.entry(entry).or_default().insert(key.clone());
+        });
+    }
+}
+
+impl Transaction {
+    /// Ordered native lookup with policy and snapshot rechecks; NULLs use a scan fallback.
+    fn lookup_index_inner(&mut self, table: &str, index: &str, key: &Key) -> Result<Relation> {
+        let t = self.table(table)?;
+        let columns = t
+            .indexes
+            .iter()
+            .find(|i| i.name == index && i.state == IndexState::Ready)
+            .map(|i| i.columns.clone());
+        let json = t
+            .json_indexes
+            .iter()
+            .find(|i| i.name == index && i.state == IndexState::Ready)
+            .cloned();
+        if let Some(cols) = &columns {
+            for c in cols {
+                self.check_field(table, c)?;
+            }
+        } else if let Some(i) = &json {
+            self.check_field(table, &i.field)?;
+        } else {
+            return Err(Error::NotFound);
+        }
+        self.policy(table, false)?;
+        self.read_tables.insert(table.into());
+        let mut result = Relation {
+            rows: vec![],
+            provenance: t.storage.provenance(),
+        };
+        if key.contains(&Value::Null) {
+            return Err(Error::Unsupported("NULL index key; use a scan".into()));
+        }
+        let lookup = format!(
+            "{}{index}:{}",
+            access_prefix(&t, &self.session.tenant, "ordered"),
+            hex(&encode_key(key)?)
+        );
+        let refs = self
+            .working
+            .access
+            .get(&lookup)
+            .cloned()
+            .unwrap_or_default();
+        for k in &refs {
+            self.charge(1)?;
+            if let Some(r) = self.working.records.get(k).cloned()
+                && let Some(row) = self.authorized(&t, &r, false)?
+            {
+                result.provenance = result.provenance.union(row.provenance);
+                result.rows.push(row);
+            }
+        }
+        result.provenance = result.provenance.union(self.control);
+        Ok(result)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub key: Key,
+    pub row: LabeledRow,
+    pub score: f64,
+}
+#[derive(Debug, Clone)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    pub provenance: Provenance,
+}
+impl Transaction {
+    fn search_inner(
+        &mut self,
+        table: &str,
+        index: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<SearchResults> {
+        let t = self.table(table)?;
+        let i = t
+            .search
+            .iter()
+            .find(|i| i.name == index)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        for f in i.fields.keys() {
+            self.check_field(table, f)?;
+        }
+        let relation = self.scan(table)?;
+        let mut docs = Vec::new();
+        for row in relation.rows {
+            let key = t.key(&row.values())?;
+            let k = record_key(&t, &self.session.tenant, &key)?;
+            let stored = self.working.records.get(&k).ok_or(Error::Corruption)?;
+            docs.push((key, row, stored.clone()));
+        }
+        let parsed = SearchQuery::parse(query)?
+            .analyze(&i)
+            .ok_or_else(|| Error::Validation("query has no searchable terms".into()))?;
+        let terms = parsed.terms();
+        let mut hits = Vec::new();
+        let n = docs.len() as f64;
+        let mut matching = Vec::new();
+        for (position, (_, _, stored)) in docs.iter().enumerate() {
+            self.charge(1)?;
+            if parsed.matches(&i, &stored.derived) {
+                matching.push(position);
+            }
+        }
+        // Statistics belong to this authorized snapshot corpus, never to the whole tenant.
+        let mut statistics = Vec::new();
+        if !matching.is_empty() {
+            for (field, weight) in &i.fields {
+                let scope = format!("{}:{field}", i.name);
+                let mut total_length = 0.0;
+                let field_terms: Vec<_> = terms
+                    .iter()
+                    .filter(|term| term.field.as_ref().is_none_or(|f| f == field))
+                    .collect();
+                let mut frequencies = vec![0usize; field_terms.len()];
+                for (_, _, stored) in &docs {
+                    self.charge(1)?;
+                    total_length += stored.derived.lengths.get(&scope).copied().unwrap_or(0) as f64;
+                    if let Some(posting) = stored.derived.terms.get(&scope) {
+                        for (term, frequency) in field_terms.iter().zip(&mut frequencies) {
+                            self.charge(posting.len() as u64)?;
+                            if posting.keys().any(|word| term.matches(word)) {
+                                *frequency += 1;
+                            }
+                        }
+                    }
+                }
+                let idfs: Vec<_> = field_terms
+                    .into_iter()
+                    .zip(frequencies)
+                    .map(|(term, df)| {
+                        let df = df as f64;
+                        (term, (1.0 + (n - df + 0.5) / (df + 0.5)).ln())
+                    })
+                    .collect();
+                statistics.push((scope, *weight, total_length / n.max(1.0), idfs));
+            }
+        }
+        for position in matching {
+            self.charge(1)?;
+            let (key, row, stored) = &docs[position];
+            let derived = &stored.derived;
+            let mut score = 0.0;
+            for (scope, weight, avg, terms) in &statistics {
+                let length = *derived.lengths.get(scope).unwrap_or(&0) as f64;
+                for (term, idf) in terms {
+                    let frequency = derived.terms.get(scope).map_or(0, |p| {
+                        p.iter()
+                            .filter(|(w, _)| term.matches(w))
+                            .map(|(_, v)| v.len())
+                            .sum::<usize>()
+                    }) as f64;
+                    if frequency == 0.0 {
+                        continue;
+                    }
+                    score += weight * idf * (frequency * (i.k1 + 1.0))
+                        / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0)));
+                }
+            }
+            hits.push(SearchHit {
+                key: key.clone(),
+                row: row.clone(),
+                score,
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score.total_cmp(&a.score).then_with(|| {
+                encode_key(&a.key)
+                    .unwrap_or_default()
+                    .cmp(&encode_key(&b.key).unwrap_or_default())
+            })
+        });
+        hits.truncate(limit);
+        Ok(SearchResults {
+            hits,
+            provenance: relation.provenance,
+        })
+    }
+    fn traverse_inner(
+        &mut self,
+        edge_table: &str,
+        start: &Key,
+        max_hops: usize,
+        inbound: bool,
+    ) -> Result<Relation> {
+        if max_hops > 8 {
+            return Err(Error::ResourceLimit("graph hops".into()));
+        }
+        let t = self.table(edge_table)?;
+        let e = t
+            .edge
+            .clone()
+            .ok_or_else(|| Error::Validation("edge table required".into()))?;
+        let edges = self.scan(edge_table)?;
+        let from = if inbound { &e.to_table } else { &e.from_table };
+        let to = if inbound { &e.from_table } else { &e.to_table };
+        let from_cols = if inbound {
+            &e.to_columns
+        } else {
+            &e.from_columns
+        };
+        let to_cols = if inbound {
+            &e.from_columns
+        } else {
+            &e.to_columns
+        };
+        if self.get(from, start)?.is_none() {
+            return Ok(Relation {
+                rows: vec![],
+                provenance: edges
+                    .provenance
+                    .union(self.table(from)?.storage.provenance()),
+            });
+        }
+        let mut queue = VecDeque::from([(start.clone(), 0usize)]);
+        let mut visited = BTreeSet::from([(from.clone(), encode_key(start)?)]);
+        let mut rows = Vec::new();
+        let mut work = 0;
+        let mut adjacency = BTreeMap::<Vec<u8>, Vec<usize>>::new();
+        let mut scratch = 0usize;
+        if max_hops > 0 {
+            for (index, edge) in edges.rows.iter().enumerate() {
+                self.charge(1)?;
+                let key = from_cols
+                    .iter()
+                    .map(|column| {
+                        edge.fields
+                            .get(column)
+                            .map(|value| value.value().clone())
+                            .ok_or(Error::Denied)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if (max_hops == 1 || from != to) && key != *start {
+                    continue;
+                }
+                let encoded = encode_key(&key)?;
+                scratch = scratch.saturating_add(encoded.len()).saturating_add(128);
+                if scratch > self.database.limits.transaction_bytes {
+                    return Err(Error::ResourceLimit("graph adjacency memory".into()));
+                }
+                adjacency.entry(encoded).or_default().push(index);
+            }
+        }
+        while let Some((vertex, depth)) = queue.pop_front() {
+            if depth >= max_hops {
+                continue;
+            }
+            let encoded = encode_key(&vertex)?;
+            for index in adjacency.get(&encoded).into_iter().flatten() {
+                let edge = &edges.rows[*index];
+                self.charge(1)?;
+                work += 1;
+                if work > self.database.limits.graph_expansions {
+                    return Err(Error::ResourceLimit("graph expansions".into()));
+                }
+                let vals = edge.values();
+                let a = from_cols
+                    .iter()
+                    .map(|c| vals.get(c).cloned().ok_or(Error::Denied))
+                    .collect::<Result<Vec<_>>>()?;
+                if a != vertex {
+                    continue;
+                }
+                let b = to_cols
+                    .iter()
+                    .map(|c| vals.get(c).cloned().ok_or(Error::Denied))
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(row) = self.get(to, &b)?
+                    && visited.insert((to.clone(), encode_key(&b)?))
+                {
+                    let mut row = row;
+                    row.fields.insert(
+                        "__edge_id".into(),
+                        Datum::derived(Value::Array(t.key(&vals)?), [edges.provenance]),
+                    );
+                    scratch = scratch
+                        .saturating_add(crate::model::estimate_row(&row.values()))
+                        .saturating_add(encode_key(&b)?.len())
+                        .saturating_add(128);
+                    if scratch > self.database.limits.transaction_bytes
+                        || rows.len() >= self.database.limits.rows
+                    {
+                        return Err(Error::ResourceLimit("graph result memory/rows".into()));
+                    }
+                    rows.push(row);
+                    if from == to {
+                        queue.push_back((b, depth + 1));
+                    }
+                }
+            }
+        }
+        Ok(Relation {
+            rows,
+            provenance: edges.provenance.union(self.table(to)?.storage.provenance()),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct SearchTerm {
+    field: Option<String>,
+    word: String,
+    prefix: bool,
+}
+impl SearchTerm {
+    fn matches(&self, word: &str) -> bool {
+        if self.prefix {
+            word.starts_with(&self.word)
+        } else {
+            word == self.word
+        }
+    }
+}
+enum SearchQuery {
+    Term(SearchTerm),
+    Phrase {
+        field: Option<String>,
+        words: Vec<String>,
+    },
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Not(Box<Self>),
+}
+fn split_search<'a>(s: &'a str, separator: &str) -> Option<(&'a str, &'a str)> {
+    let mut quoted = false;
+    for (i, c) in s.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if !quoted && s[i..].starts_with(separator) {
+            return Some((&s[..i], &s[i + separator.len()..]));
+        }
+    }
+    None
+}
+impl SearchQuery {
+    fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        if s.is_empty() || s.len() > 4096 || s.split_whitespace().count() > 128 {
+            return Err(Error::Validation("search query length".into()));
+        }
+        if let Some((a, b)) = split_search(s, " OR ") {
+            return Ok(Self::Or(
+                Box::new(Self::parse(a)?),
+                Box::new(Self::parse(b)?),
+            ));
+        }
+        if let Some((a, b)) = split_search(s, " AND ") {
+            return Ok(Self::And(
+                Box::new(Self::parse(a)?),
+                Box::new(Self::parse(b)?),
+            ));
+        }
+        if let Some(s) = s.strip_prefix("NOT ") {
+            return Ok(Self::Not(Box::new(Self::parse(s)?)));
+        }
+        let (field, body) = if let Some((f, b)) = s.split_once(':') {
+            if valid_name(f) {
+                (Some(f.to_owned()), b)
+            } else {
+                (None, s)
+            }
+        } else {
+            (None, s)
+        };
+        if body.starts_with('"') && body.ends_with('"') && body.len() > 1 {
+            let inner = &body[1..body.len() - 1];
+            if inner.contains('"') {
+                return Err(Error::Validation("nested search quote".into()));
+            }
+            return Ok(Self::Phrase {
+                field,
+                words: tokens(inner),
+            });
+        }
+        if s.contains(['(', ')', '"']) {
+            return Err(Error::Unsupported(
+                "search parentheses or unmatched quote".into(),
+            ));
+        }
+        if let Some((a, b)) = split_search(s, " ") {
+            return Ok(Self::And(
+                Box::new(Self::parse(a)?),
+                Box::new(Self::parse(b.trim())?),
+            ));
+        }
+        let prefix = body.ends_with('*');
+        let words = tokens(body.trim_end_matches('*'));
+        if words.len() != 1 {
+            return Err(Error::Validation(
+                "search term must tokenize to one word".into(),
+            ));
+        }
+        Ok(Self::Term(SearchTerm {
+            field,
+            word: words[0].clone(),
+            prefix,
+        }))
+    }
+    fn analyze(self, index: &SearchIndex) -> Option<Self> {
+        match self {
+            Self::Term(t) => {
+                if index.stop_words.contains(&t.word) {
+                    None
+                } else {
+                    Some(Self::Term(t))
+                }
+            }
+            Self::Phrase { field, words } => {
+                if words.iter().all(|w| index.stop_words.contains(w)) {
+                    None
+                } else {
+                    Some(Self::Phrase { field, words })
+                }
+            }
+            Self::And(a, b) => match (a.analyze(index), b.analyze(index)) {
+                (Some(a), Some(b)) => Some(Self::And(Box::new(a), Box::new(b))),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                _ => None,
+            },
+            Self::Or(a, b) => match (a.analyze(index), b.analyze(index)) {
+                (Some(a), Some(b)) => Some(Self::Or(Box::new(a), Box::new(b))),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                _ => None,
+            },
+            Self::Not(q) => q.analyze(index).map(|q| Self::Not(Box::new(q))),
+        }
+    }
+    fn terms(&self) -> Vec<SearchTerm> {
+        match self {
+            Self::Term(t) => vec![t.clone()],
+            Self::Phrase { field, words } => words
+                .iter()
+                .map(|w| SearchTerm {
+                    field: field.clone(),
+                    word: w.clone(),
+                    prefix: false,
+                })
+                .collect(),
+            Self::And(a, b) | Self::Or(a, b) => [a.terms(), b.terms()].concat(),
+            Self::Not(_) => vec![],
+        }
+    }
+    fn matches(&self, index: &SearchIndex, d: &Derived) -> bool {
+        match self {
+            Self::Term(t) => index
+                .fields
+                .keys()
+                .filter(|f| t.field.as_ref().is_none_or(|tf| tf == *f))
+                .any(|f| {
+                    d.terms
+                        .get(&format!("{}:{f}", index.name))
+                        .is_some_and(|p| p.keys().any(|w| t.matches(w)))
+                }),
+            Self::Phrase { field, words } => {
+                let significant = words
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| !index.stop_words.contains(*w))
+                    .collect::<Vec<_>>();
+                let Some((first, word)) = significant.first() else {
+                    return false;
+                };
+                index
+                    .fields
+                    .keys()
+                    .filter(|f| field.as_ref().is_none_or(|tf| tf == *f))
+                    .any(|f| {
+                        d.terms
+                            .get(&format!("{}:{f}", index.name))
+                            .is_some_and(|p| {
+                                p.get(*word).is_some_and(|positions| {
+                                    positions.iter().any(|start| {
+                                        significant.iter().all(|(i, w)| {
+                                            p.get(*w)
+                                                .is_some_and(|ps| ps.contains(&(start + i - first)))
+                                        })
+                                    })
+                                })
+                            })
+                    })
+            }
+            Self::And(a, b) => a.matches(index, d) && b.matches(index, d),
+            Self::Or(a, b) => a.matches(index, d) || b.matches(index, d),
+            Self::Not(q) => !q.matches(index, d),
+        }
+    }
+}
+
+impl Transaction {
+    pub fn search(
+        &mut self,
+        table: &str,
+        index: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<SearchResults> {
+        let p = self.table(table)?.storage.provenance();
+        let result = self.search_inner(table, index, query, limit);
+        if result.is_err() {
+            self.observe_control(p);
+        }
+        result
+    }
+    pub fn traverse(
+        &mut self,
+        table: &str,
+        start: &Key,
+        hops: usize,
+        inbound: bool,
+    ) -> Result<Relation> {
+        let p = self.table(table)?.storage.provenance();
+        let result = self.traverse_inner(table, start, hops, inbound);
+        if result.is_err() {
+            self.observe_control(p);
+        }
+        result
+    }
+    pub fn lookup_index(&mut self, table: &str, index: &str, key: &Key) -> Result<Relation> {
+        let p = self.table(table)?.storage.provenance();
+        let result = self.lookup_index_inner(table, index, key);
+        if result.is_err() {
+            self.observe_control(p);
+        }
+        result
+    }
+}

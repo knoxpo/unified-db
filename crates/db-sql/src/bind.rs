@@ -1,0 +1,618 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use db_core::{BinaryOp, Datum, Error, Expr, Result, Table, Transaction, Value};
+use sqlparser::ast::{
+    self, BinaryOperator, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
+    ObjectNamePart, UnaryOperator,
+};
+
+use crate::unsupported;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Scope {
+    pub fields: Vec<String>,
+    names: BTreeMap<String, Option<String>>,
+    origins: BTreeMap<String, (String, String)>,
+    qualifiers: BTreeMap<String, String>,
+}
+
+impl Scope {
+    pub fn reject_file_ordering(&self, expression: &Expr, tx: &Transaction) -> Result<()> {
+        if let Expr::Column(name) = expression
+            && let Some((table, column)) = self.origins.get(name)
+            && tx.readable_table(table)?.columns.iter().any(|field| {
+                field.name == *column
+                    && matches!(field.data_type, db_core::DataType::ObjectStorage { .. })
+            })
+        {
+            return Err(unsupported("ordering object-storage files"));
+        }
+        Ok(())
+    }
+    pub fn table(table: &Table, alias: &str) -> Self {
+        let mut scope = Self::derived(
+            alias,
+            table.columns.iter().map(|column| column.name.clone()),
+        );
+        for column in &table.columns {
+            scope.origins.insert(
+                format!("{alias}.{}", column.name),
+                (table.name.clone(), column.name.clone()),
+            );
+        }
+        scope
+    }
+
+    pub fn derived(alias: &str, columns: impl IntoIterator<Item = String>) -> Self {
+        let mut scope = Self::default();
+        scope.qualifiers.insert(alias.into(), alias.into());
+        for column in columns {
+            let qualified = format!("{alias}.{column}");
+            scope.fields.push(qualified.clone());
+            scope.names.insert(column, Some(qualified.clone()));
+            scope
+                .names
+                .insert(qualified.clone(), Some(qualified.clone()));
+        }
+        scope
+    }
+
+    pub fn merge(&self, other: &Self) -> Result<Self> {
+        if self.fields.iter().any(|name| other.fields.contains(name)) {
+            return Err(Error::Validation("duplicate table alias".into()));
+        }
+        let mut merged = self.clone();
+        merged.fields.extend(other.fields.clone());
+        for (name, column) in &other.names {
+            if merged.names.contains_key(name) {
+                merged.names.insert(name.clone(), None);
+            } else {
+                merged.names.insert(name.clone(), column.clone());
+            }
+        }
+        merged.origins.extend(other.origins.clone());
+        merged.qualifiers.extend(other.qualifiers.clone());
+        Ok(merged)
+    }
+
+    pub fn raw(columns: impl IntoIterator<Item = String>) -> Self {
+        let fields: Vec<_> = columns.into_iter().collect();
+        Self {
+            names: fields
+                .iter()
+                .map(|name| (name.clone(), Some(name.clone())))
+                .collect(),
+            fields,
+            origins: BTreeMap::new(),
+            qualifiers: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_qualifier(&mut self, qualifier: &str, alias: &str) {
+        self.qualifiers.insert(qualifier.into(), alias.into());
+        let prefix = format!("{alias}.");
+        for field in &self.fields {
+            if let Some(column) = field.strip_prefix(&prefix) {
+                self.names
+                    .insert(format!("{qualifier}.{column}"), Some(field.clone()));
+            }
+        }
+    }
+
+    pub fn qualifier(&self, name: &str) -> Result<&str> {
+        self.qualifiers
+            .get(name)
+            .map(String::as_str)
+            .ok_or_else(|| Error::Validation("unknown wildcard qualifier".into()))
+    }
+
+    pub fn resolve(&self, name: &str, tx: Option<&Transaction>) -> Result<String> {
+        let resolved = self
+            .names
+            .get(name)
+            .ok_or_else(|| Error::Validation("unknown column".into()))?
+            .clone()
+            .ok_or_else(|| Error::Validation("ambiguous column".into()))?;
+        if let (Some(tx), Some((table, column))) = (tx, self.origins.get(&resolved)) {
+            tx.check_field(table, column)?;
+        }
+        Ok(resolved)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Aggregate {
+    pub name: String,
+    pub kind: String,
+    pub argument: Option<Expr>,
+    pub distinct: bool,
+}
+
+pub(crate) struct Binder<'a> {
+    pub scope: &'a Scope,
+    pub tx: Option<&'a Transaction>,
+    pub params: &'a [Datum],
+    pub aggregates: Vec<Aggregate>,
+    pub next_parameter: usize,
+    pub allow_aggregates: bool,
+    pub raw_columns: bool,
+}
+
+impl<'a> Binder<'a> {
+    pub fn new(scope: &'a Scope, tx: Option<&'a Transaction>, params: &'a [Datum]) -> Self {
+        Self {
+            scope,
+            tx,
+            params,
+            aggregates: vec![],
+            next_parameter: 0,
+            allow_aggregates: false,
+            raw_columns: false,
+        }
+    }
+
+    pub fn bind(&mut self, expression: &ast::Expr) -> Result<Expr> {
+        match expression {
+            ast::Expr::Identifier(name) => {
+                if !self.raw_columns && name.value.contains('.') {
+                    return Err(unsupported("dots inside column identifiers"));
+                }
+                self.column(&ident(name))
+            }
+            ast::Expr::CompoundIdentifier(parts) if (2..=3).contains(&parts.len()) => {
+                if !self.raw_columns && parts.iter().any(|part| part.value.contains('.')) {
+                    return Err(unsupported("dots inside column identifiers"));
+                }
+                let mut names = parts.iter().map(ident).collect::<Vec<_>>();
+                if self.raw_columns && matches!(names[0].as_str(), "new" | "old") {
+                    names[0] = names[0].to_uppercase();
+                }
+                self.column(&names.join("."))
+            }
+            ast::Expr::Nested(expr) => self.bind(expr),
+            ast::Expr::Value(value) => match &value.value {
+                ast::Value::Placeholder(name) => {
+                    let index = if name == "?" {
+                        let index = self.next_parameter;
+                        self.next_parameter += 1;
+                        index
+                    } else {
+                        name.strip_prefix('$')
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .and_then(|index| index.checked_sub(1))
+                            .ok_or_else(|| unsupported("parameters must be positional ? or $1"))?
+                    };
+                    if index >= self.params.len() {
+                        return Err(Error::Validation("missing prepared parameter".into()));
+                    }
+                    Ok(Expr::Param(index))
+                }
+                _ => Ok(Expr::Literal(literal(&value.value)?)),
+            },
+            ast::Expr::BinaryOp { left, op, right } => Ok(Expr::Binary {
+                left: Box::new(self.bind(left)?),
+                op: binary(op)?,
+                right: Box::new(self.bind(right)?),
+            }),
+            ast::Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            } => Ok(Expr::Not(Box::new(self.bind(expr)?))),
+            ast::Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } => self.bind(expr),
+            ast::Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => {
+                if let ast::Expr::Value(value) = expr.as_ref()
+                    && let ast::Value::Number(number, _) = &value.value
+                {
+                    return Ok(Expr::Literal(number_literal(&format!("-{number}"))?));
+                }
+                Ok(Expr::Binary {
+                    left: Box::new(Expr::Literal(Value::Int(0))),
+                    op: BinaryOp::Sub,
+                    right: Box::new(self.bind(expr)?),
+                })
+            }
+            ast::Expr::IsNull(expr) => Ok(Expr::IsNull(Box::new(self.bind(expr)?))),
+            ast::Expr::IsNotNull(expr) => Ok(Expr::Not(Box::new(Expr::IsNull(Box::new(
+                self.bind(expr)?,
+            ))))),
+            ast::Expr::IsTrue(expr)
+            | ast::Expr::IsNotTrue(expr)
+            | ast::Expr::IsFalse(expr)
+            | ast::Expr::IsNotFalse(expr) => {
+                let expected = matches!(expression, ast::Expr::IsTrue(_) | ast::Expr::IsNotTrue(_));
+                let value = Expr::Call {
+                    name: "COALESCE".into(),
+                    args: vec![
+                        Expr::Binary {
+                            left: Box::new(self.bind(expr)?),
+                            op: BinaryOp::Eq,
+                            right: Box::new(Expr::Literal(Value::Bool(expected))),
+                        },
+                        Expr::Literal(Value::Bool(false)),
+                    ],
+                };
+                Ok(
+                    if matches!(
+                        expression,
+                        ast::Expr::IsNotTrue(_) | ast::Expr::IsNotFalse(_)
+                    ) {
+                        Expr::Not(Box::new(value))
+                    } else {
+                        value
+                    },
+                )
+            }
+            ast::Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = self.bind(expr)?;
+                let between = Expr::Binary {
+                    left: Box::new(Expr::Binary {
+                        left: Box::new(value.clone()),
+                        op: BinaryOp::Ge,
+                        right: Box::new(self.bind(low)?),
+                    }),
+                    op: BinaryOp::And,
+                    right: Box::new(Expr::Binary {
+                        left: Box::new(value),
+                        op: BinaryOp::Le,
+                        right: Box::new(self.bind(high)?),
+                    }),
+                };
+                Ok(if *negated {
+                    Expr::Not(Box::new(between))
+                } else {
+                    between
+                })
+            }
+            ast::Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let value = self.bind(expr)?;
+                if list.len() > 1024
+                    || expression_bytes(&value).saturating_mul(list.len()) > 16 * 1024 * 1024
+                {
+                    return Err(Error::ResourceLimit(
+                        "IN list elements or expanded expression bytes".into(),
+                    ));
+                }
+                let mut conditions = Vec::with_capacity(list.len());
+                for item in list {
+                    conditions.push(Expr::Binary {
+                        left: Box::new(value.clone()),
+                        op: BinaryOp::Eq,
+                        right: Box::new(self.bind(item)?),
+                    });
+                }
+                // Keep lowering depth logarithmic; parser depth limits do not bound list length.
+                while conditions.len() > 1 {
+                    let mut next = Vec::with_capacity(conditions.len().div_ceil(2));
+                    let mut items = conditions.into_iter();
+                    while let Some(left) = items.next() {
+                        next.push(if let Some(right) = items.next() {
+                            Expr::Binary {
+                                left: Box::new(left),
+                                op: BinaryOp::Or,
+                                right: Box::new(right),
+                            }
+                        } else {
+                            left
+                        });
+                    }
+                    conditions = next;
+                }
+                let result = conditions
+                    .pop()
+                    .unwrap_or(Expr::Literal(Value::Bool(false)));
+                Ok(if *negated {
+                    Expr::Not(Box::new(result))
+                } else {
+                    result
+                })
+            }
+            ast::Expr::Function(function) => self.function(function),
+            ast::Expr::Cast {
+                expr,
+                data_type,
+                format: None,
+                ..
+            } => {
+                let name = match data_type {
+                    ast::DataType::JSON | ast::DataType::JSONB => "JSON_PARSE",
+                    _ => {
+                        return Err(unsupported(
+                            "only CAST(... AS JSON) is supported; supply other typed parameters directly",
+                        ));
+                    }
+                };
+                Ok(Expr::Call {
+                    name: name.into(),
+                    args: vec![self.bind(expr)?],
+                })
+            }
+            ast::Expr::TypedString(value)
+                if matches!(value.data_type, ast::DataType::JSON | ast::DataType::JSONB) =>
+            {
+                let ast::Value::SingleQuotedString(text) = &value.value.value else {
+                    return Err(unsupported("JSON typed literal"));
+                };
+                let json = db_core::parse_json(text)?;
+                Ok(Expr::Literal(Value::Json(json)))
+            }
+            _ => Err(unsupported("SQL expression")),
+        }
+    }
+
+    fn column(&self, name: &str) -> Result<Expr> {
+        if self.raw_columns {
+            return Ok(Expr::Column(self.scope.resolve(name, self.tx)?));
+        }
+        Ok(Expr::Column(self.scope.resolve(name, self.tx)?))
+    }
+
+    fn function(&mut self, function: &ast::Function) -> Result<Expr> {
+        if function.uses_odbc_syntax
+            || function.over.is_some()
+            || function.filter.is_some()
+            || function.null_treatment.is_some()
+            || !function.within_group.is_empty()
+            || !matches!(function.parameters, FunctionArguments::None)
+        {
+            return Err(unsupported("function modifiers/windows"));
+        }
+        let function_name = object_name(&function.name)?;
+        let name = function_name.to_uppercase();
+        let FunctionArguments::List(arguments) = &function.args else {
+            return Err(unsupported("function argument form"));
+        };
+        let returning = if arguments.clauses.is_empty() {
+            None
+        } else if let [ast::FunctionArgumentClause::JsonReturningClause(returning)] =
+            arguments.clauses.as_slice()
+        {
+            if name != "JSON_VALUE" {
+                return Err(unsupported("RETURNING is supported only for JSON_VALUE"));
+            }
+            let kind = match crate::ddl::data_type(&returning.data_type)? {
+                db_core::DataType::Int => "INTEGER",
+                db_core::DataType::Text => "TEXT",
+                db_core::DataType::Bool => "BOOLEAN",
+                _ => {
+                    return Err(unsupported(
+                        "JSON_VALUE RETURNING currently supports INTEGER, TEXT, and BOOLEAN",
+                    ));
+                }
+            };
+            Some(kind)
+        } else {
+            return Err(unsupported("function argument clauses"));
+        };
+        let aggregate = matches!(name.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX");
+        if aggregate {
+            if !self.allow_aggregates || arguments.args.len() != 1 {
+                return Err(unsupported("aggregate location or arity"));
+            }
+            let prior = self.allow_aggregates;
+            self.allow_aggregates = false;
+            let argument = match &arguments.args[0] {
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if name == "COUNT" => None,
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(self.bind(expr)?),
+                _ => return Err(unsupported("aggregate argument")),
+            };
+            self.allow_aggregates = prior;
+            let distinct = matches!(
+                arguments.duplicate_treatment,
+                Some(ast::DuplicateTreatment::Distinct)
+            );
+            if argument.is_none() && distinct {
+                return Err(unsupported("COUNT(DISTINCT *)"));
+            }
+            let column = format!("__aggregate_{}", self.aggregates.len());
+            self.aggregates.push(Aggregate {
+                name: column.clone(),
+                kind: name,
+                argument,
+                distinct,
+            });
+            return Ok(Expr::Column(column));
+        }
+        if arguments.duplicate_treatment.is_some() {
+            return Err(unsupported("DISTINCT on scalar function"));
+        }
+        let mut args = Vec::with_capacity(arguments.args.len());
+        for arg in &arguments.args {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg else {
+                return Err(unsupported("named/wildcard function argument"));
+            };
+            args.push(self.bind(expr)?);
+        }
+        if let Some(kind) = returning {
+            if args.len() != 2 {
+                return Err(Error::Validation("JSON_VALUE RETURNING arity".into()));
+            }
+            args.push(Expr::Literal(Value::Text(kind.into())));
+        }
+        Ok(Expr::Call {
+            name: function_name,
+            args,
+        })
+    }
+}
+
+fn expression_bytes(expression: &Expr) -> usize {
+    64usize.saturating_add(match expression {
+        Expr::Literal(value) => crate::execute::value_bytes(value),
+        Expr::Column(name) => name.len(),
+        Expr::Param(_) => 0,
+        Expr::Binary { left, right, .. } => {
+            expression_bytes(left).saturating_add(expression_bytes(right))
+        }
+        Expr::Not(expression) | Expr::IsNull(expression) => expression_bytes(expression),
+        Expr::Call { name, args } => args.iter().fold(name.len(), |size, expression| {
+            size.saturating_add(expression_bytes(expression))
+        }),
+    })
+}
+
+pub(crate) fn ident(id: &Ident) -> String {
+    if id.quote_style.is_some() {
+        id.value.clone()
+    } else {
+        id.value.to_lowercase()
+    }
+}
+
+pub(crate) fn object_name(name: &ObjectName) -> Result<String> {
+    match name.0.as_slice() {
+        [ObjectNamePart::Identifier(id)] => Ok(ident(id)),
+        _ => Err(unsupported("qualified names outside table references")),
+    }
+}
+
+fn qualified_identifiers(name: &ObjectName, maximum: usize) -> Result<Vec<String>> {
+    if name.0.is_empty() || name.0.len() > maximum {
+        return Err(unsupported(
+            "table names support namespace.table; database qualification is unavailable",
+        ));
+    }
+    name.0
+        .iter()
+        .map(|part| match part {
+            ObjectNamePart::Identifier(id) if !id.value.contains('.') => Ok(ident(id)),
+            _ => Err(unsupported(
+                "qualified identifiers require separate identifier parts",
+            )),
+        })
+        .collect()
+}
+
+pub(crate) fn table_name(tx: &Transaction, name: &ObjectName) -> Result<String> {
+    tx.resolve_sql_name(&qualified_identifiers(name, 2)?.join("."))
+}
+
+pub(crate) fn qualifier_name(name: &ObjectName) -> Result<String> {
+    Ok(qualified_identifiers(name, 2)?.join("."))
+}
+
+pub(crate) fn assignment_name(name: &ObjectName) -> Result<String> {
+    Ok(qualified_identifiers(name, 3)?.join("."))
+}
+
+fn binary(operator: &BinaryOperator) -> Result<BinaryOp> {
+    Ok(match operator {
+        BinaryOperator::Eq => BinaryOp::Eq,
+        BinaryOperator::NotEq => BinaryOp::Ne,
+        BinaryOperator::Lt => BinaryOp::Lt,
+        BinaryOperator::LtEq => BinaryOp::Le,
+        BinaryOperator::Gt => BinaryOp::Gt,
+        BinaryOperator::GtEq => BinaryOp::Ge,
+        BinaryOperator::And => BinaryOp::And,
+        BinaryOperator::Or => BinaryOp::Or,
+        BinaryOperator::Plus => BinaryOp::Add,
+        BinaryOperator::Minus => BinaryOp::Sub,
+        BinaryOperator::Multiply => BinaryOp::Mul,
+        BinaryOperator::Divide => BinaryOp::Div,
+        _ => return Err(unsupported("binary operator")),
+    })
+}
+
+fn literal(value: &ast::Value) -> Result<Value> {
+    match value {
+        ast::Value::Null => Ok(Value::Null),
+        ast::Value::Boolean(value) => Ok(Value::Bool(*value)),
+        ast::Value::SingleQuotedString(value) => Ok(Value::Text(value.clone())),
+        ast::Value::Number(number, _) => number_literal(number),
+        _ => Err(unsupported("literal form")),
+    }
+}
+
+fn number_literal(number: &str) -> Result<Value> {
+    if let Ok(value) = number.parse::<i64>() {
+        return Ok(Value::Int(value));
+    }
+    if let Some((whole, fraction)) = number.split_once('.') {
+        if fraction.is_empty()
+            || !fraction.bytes().all(|c| c.is_ascii_digit())
+            || fraction.len() > 38
+        {
+            return Err(Error::Validation("invalid exact numeric literal".into()));
+        }
+        let coefficient = format!("{whole}{fraction}")
+            .parse::<i128>()
+            .map_err(|_| Error::Validation("numeric overflow".into()))?;
+        return Ok(Value::Decimal {
+            coefficient,
+            scale: fraction.len() as u32,
+        });
+    }
+    Err(Error::Validation(
+        "integer overflow or unsupported exponent literal".into(),
+    ))
+}
+
+pub(crate) fn columns(expression: &Expr, out: &mut BTreeSet<String>) {
+    match expression {
+        Expr::Column(name) => {
+            out.insert(name.clone());
+        }
+        Expr::Binary { left, right, .. } => {
+            columns(left, out);
+            columns(right, out);
+        }
+        Expr::Not(expr) | Expr::IsNull(expr) => columns(expr, out),
+        Expr::Call { args, .. } => {
+            for arg in args {
+                columns(arg, out);
+            }
+        }
+        Expr::Literal(_) | Expr::Param(_) => {}
+    }
+}
+
+/// Compile a scalar expression for trusted catalog/routine construction. The returned
+/// expression still executes through the core's labeled evaluator.
+pub fn compile_expression(sql: &str, columns: &[String], parameter_count: usize) -> Result<Expr> {
+    let expression = parse_scalar(sql)?;
+    let scope = Scope::raw(columns.iter().cloned());
+    let params = vec![Datum::input(Value::Null); parameter_count];
+    let mut binder = Binder::new(&scope, None, &params);
+    binder.raw_columns = true;
+    binder.bind(&expression)
+}
+
+pub(crate) fn parse_scalar(sql: &str) -> Result<ast::Expr> {
+    let statement = crate::parse(&format!("SELECT {sql}"))?;
+    let ast::Statement::Query(query) = statement else {
+        return Err(unsupported("scalar expression"));
+    };
+    let ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(unsupported("scalar expression"));
+    };
+    let [ast::SelectItem::UnnamedExpr(expr)] = select.projection.as_slice() else {
+        return Err(unsupported("scalar expression"));
+    };
+    crate::execute::validate_query(&query, select)?;
+    if query.with.is_some()
+        || !select.from.is_empty()
+        || select.selection.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || select.distinct.is_some()
+        || select.having.is_some()
+        || !matches!(&select.group_by, ast::GroupByExpr::Expressions(expressions, modifiers) if expressions.is_empty() && modifiers.is_empty())
+    {
+        return Err(unsupported("scalar expression clauses"));
+    }
+    Ok(expr.clone())
+}

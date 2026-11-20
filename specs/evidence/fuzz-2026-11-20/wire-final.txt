@@ -1,0 +1,12 @@
+     Running `target/aarch64-apple-darwin/release/wire -artifact_prefix=/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/fuzz/artifacts/wire/ -max_total_time=1800 -max_len=16384 -timeout=5 -rss_limit_mb=2048 -seed=20261120 -print_final_stats=1 /Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/fuzz/corpus/wire`
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 20261120
+INFO: Loaded 1 modules   (206764 inline 8-bit counters): 206764 [0x101983300, 0x1019b5aac), 
+INFO: Loaded 1 PC tables (206764 PCs): 206764 [0x1019b5ab0,0x101cdd570), 
+Done 20805176 runs in 1801 second(s)
+stat::number_of_executed_units: 20805176
+stat::average_exec_per_sec:     11552
+stat::new_units_added:          25048
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              195
+exit=0

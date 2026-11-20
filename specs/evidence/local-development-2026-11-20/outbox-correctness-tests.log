@@ -1,0 +1,20 @@
+   Compiling db-kernel v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-kernel)
+   Compiling db-sql v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sql)
+   Compiling db-sim v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sim)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.07s
+     Running unittests src/lib.rs (target/debug/deps/db_sim-3330ad99d1faf227)
+
+running 4 tests
+test outbox_tests::outbox_publication_rollback_and_statement_failure_are_atomic ... ok
+test outbox_tests::outbox_duplicate_receipts_replay_once_and_survive_reopen ... ok
+test outbox_tests::outbox_key_ordered_pages_resume_at_the_same_snapshot_and_after_reopen ... ok
+test outbox_tests::outbox_expired_receipts_are_not_automatically_replayed_after_reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.40s
+
+     Running unittests src/bin/benchmark.rs (target/debug/deps/benchmark-89269332d5a5bd50)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+

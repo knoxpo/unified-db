@@ -1,0 +1,662 @@
+use crate::{Error, Expr, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Decimal { coefficient: i128, scale: u32 },
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    File(crate::FileValue),
+    Uuid([u8; 16]),
+    Timestamp(i64),
+    Array(Vec<Value>),
+    Json(#[serde(deserialize_with = "crate::json::deserialize_json")] serde_json::Value),
+}
+impl Serialize for Value {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeStructVariant};
+        match self {
+            Self::Null => s.serialize_unit_variant("Value", 0, "Null"),
+            Self::Bool(v) => s.serialize_newtype_variant("Value", 1, "Bool", v),
+            Self::Int(v) => s.serialize_newtype_variant("Value", 2, "Int", v),
+            Self::Decimal { coefficient, scale } => {
+                let mut v = s.serialize_struct_variant("Value", 3, "Decimal", 2)?;
+                v.serialize_field("coefficient", coefficient)?;
+                v.serialize_field("scale", scale)?;
+                v.end()
+            }
+            Self::Float(v) => {
+                if !v.is_finite() {
+                    return Err(S::Error::custom("nonfinite float"));
+                }
+                s.serialize_newtype_variant("Value", 4, "Float", v)
+            }
+            Self::Text(v) => s.serialize_newtype_variant("Value", 5, "Text", v),
+            Self::Bytes(v) => s.serialize_newtype_variant("Value", 6, "Bytes", v),
+            Self::File(v) => s.serialize_newtype_variant("Value", 11, "File", v),
+            Self::Uuid(v) => s.serialize_newtype_variant("Value", 7, "Uuid", v),
+            Self::Timestamp(v) => s.serialize_newtype_variant("Value", 8, "Timestamp", v),
+            Self::Array(v) => s.serialize_newtype_variant("Value", 9, "Array", v),
+            Self::Json(v) => s.serialize_newtype_variant("Value", 10, "Json", v),
+        }
+    }
+}
+pub type Row = BTreeMap<String, Value>;
+pub type Key = Vec<Value>;
+
+impl Value {
+    pub fn as_bool(&self) -> Result<bool> {
+        match self {
+            Self::Bool(v) => Ok(*v),
+            Self::Null => Ok(false),
+            _ => Err(Error::Validation("expected boolean".into())),
+        }
+    }
+    pub fn text(&self) -> Result<&str> {
+        if let Self::Text(v) = self {
+            Ok(v)
+        } else {
+            Err(Error::Validation("expected text".into()))
+        }
+    }
+    pub fn compare(&self, other: &Self) -> Result<Ordering> {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ok(Ordering::Equal),
+            (Self::Null, _) => Ok(Ordering::Less),
+            (_, Self::Null) => Ok(Ordering::Greater),
+            (Self::Bool(a), Self::Bool(b)) => Ok(a.cmp(b)),
+            (Self::Int(a), Self::Int(b)) => Ok(a.cmp(b)),
+            (
+                Self::Decimal {
+                    coefficient: a,
+                    scale: sa,
+                },
+                Self::Decimal {
+                    coefficient: b,
+                    scale: sb,
+                },
+            ) => compare_decimal(*a, *sa, *b, *sb),
+            (
+                Self::Int(a),
+                Self::Decimal {
+                    coefficient: b,
+                    scale,
+                },
+            ) => compare_decimal(i128::from(*a), 0, *b, *scale),
+            (
+                Self::Decimal {
+                    coefficient: a,
+                    scale,
+                },
+                Self::Int(b),
+            ) => compare_decimal(*a, *scale, i128::from(*b), 0),
+            (Self::Float(a), Self::Float(b)) if a.is_finite() && b.is_finite() => a
+                .partial_cmp(b)
+                .ok_or_else(|| Error::Validation("invalid float".into())),
+            (Self::Text(a), Self::Text(b)) => Ok(a.as_bytes().cmp(b.as_bytes())),
+            (Self::Bytes(a), Self::Bytes(b)) => Ok(a.cmp(b)),
+            (Self::Uuid(a), Self::Uuid(b)) => Ok(a.cmp(b)),
+            (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
+            (Self::Json(a), Self::Json(b)) if a == b => Ok(Ordering::Equal),
+            (Self::Array(a), Self::Array(b)) if a == b => Ok(Ordering::Equal),
+            _ => Err(Error::Validation("incompatible comparison".into())),
+        }
+    }
+}
+fn compare_decimal(a: i128, sa: u32, b: i128, sb: u32) -> Result<Ordering> {
+    // Compare exact digits/exponents without multiplying into an overflowing coefficient.
+    let number = |coefficient, scale| {
+        format!("{coefficient}e-{scale}")
+            .parse::<serde_json::Number>()
+            .map_err(|_| Error::Validation("decimal comparison".into()))
+    };
+    crate::json::number_compare(&number(a, sa)?, &number(b, sb)?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Provenance {
+    #[default]
+    Durable,
+    Volatile,
+}
+impl Provenance {
+    pub fn union(self, other: Self) -> Self {
+        if self == Self::Volatile || other == Self::Volatile {
+            Self::Volatile
+        } else {
+            Self::Durable
+        }
+    }
+}
+
+/// Labels are intentionally absent from the wire and persistence formats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Datum {
+    value: Value,
+    provenance: Provenance,
+}
+impl Datum {
+    /// Fresh data supplied by the trusted host or an external request.
+    pub fn input(value: Value) -> Self {
+        Self {
+            value,
+            provenance: Provenance::Durable,
+        }
+    }
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+    pub fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+    pub fn derived(value: Value, dependencies: impl IntoIterator<Item = Provenance>) -> Self {
+        Self {
+            value,
+            provenance: dependencies
+                .into_iter()
+                .fold(Provenance::Durable, Provenance::union),
+        }
+    }
+    pub fn with_provenance(mut self, p: Provenance) -> Self {
+        self.provenance = self.provenance.union(p);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LabeledRow {
+    pub fields: BTreeMap<String, Datum>,
+    pub provenance: Provenance,
+}
+impl LabeledRow {
+    pub fn input(row: Row) -> Self {
+        Self {
+            fields: row.into_iter().map(|(k, v)| (k, Datum::input(v))).collect(),
+            provenance: Provenance::Durable,
+        }
+    }
+    pub fn values(&self) -> Row {
+        self.fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.value.clone()))
+            .collect()
+    }
+    pub fn provenance(&self) -> Provenance {
+        self.fields
+            .values()
+            .fold(self.provenance, |p, v| p.union(v.provenance))
+    }
+}
+#[derive(Debug, Clone, Default)]
+pub struct Relation {
+    pub rows: Vec<LabeledRow>,
+    pub provenance: Provenance,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DataType {
+    Bool,
+    Int,
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
+    Float,
+    Text,
+    Bytes,
+    ObjectStorage {
+        connection: Option<String>,
+    },
+    Uuid,
+    Timestamp,
+    Array(Box<DataType>),
+    Enum(Vec<String>),
+    Json {
+        #[serde(default, deserialize_with = "crate::json::deserialize_optional_json")]
+        schema: Option<serde_json::Value>,
+    },
+    Domain {
+        name: String,
+        base: Box<DataType>,
+        check: Option<Box<Expr>>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Column {
+    pub name: String,
+    pub data_type: DataType,
+    pub nullable: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoragePolicy {
+    Durable,
+    MemoryOnly,
+}
+impl StoragePolicy {
+    pub fn provenance(self) -> Provenance {
+        match self {
+            Self::Durable => Provenance::Durable,
+            Self::MemoryOnly => Provenance::Volatile,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub parent_table: String,
+    pub parent_columns: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeType {
+    pub from_table: String,
+    pub to_table: String,
+    pub from_columns: Vec<String>,
+    pub to_columns: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchIndex {
+    pub name: String,
+    pub fields: BTreeMap<String, f64>,
+    pub stop_words: BTreeSet<String>,
+    pub k1: f64,
+    pub b: f64,
+}
+impl SearchIndex {
+    pub fn new(name: impl Into<String>, fields: impl IntoIterator<Item = (String, f64)>) -> Self {
+        Self {
+            name: name.into(),
+            fields: fields.into_iter().collect(),
+            stop_words: BTreeSet::new(),
+            k1: 1.2,
+            b: 0.75,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexState {
+    Building,
+    Validating,
+    Ready,
+    Failed,
+    Dropping,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrderedIndex {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub state: IndexState,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonPathIndex {
+    pub name: String,
+    pub field: String,
+    pub path: String,
+    pub data_type: DataType,
+    pub state: IndexState,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Table {
+    #[serde(default = "crate::public_namespace")]
+    pub namespace: String,
+    pub id: u64,
+    pub version: u64,
+    pub name: String,
+    pub columns: Vec<Column>,
+    pub primary_key: Vec<String>,
+    pub storage: StoragePolicy,
+    pub unique: Vec<Vec<String>>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub checks: Vec<Expr>,
+    pub search: Vec<SearchIndex>,
+    pub edge: Option<EdgeType>,
+    pub hidden_fields: BTreeSet<String>,
+    pub indexes: Vec<OrderedIndex>,
+    #[serde(default)]
+    pub json_indexes: Vec<JsonPathIndex>,
+}
+impl Table {
+    pub fn new(
+        name: impl Into<String>,
+        columns: Vec<Column>,
+        primary_key: Vec<String>,
+        storage: StoragePolicy,
+    ) -> Self {
+        Self {
+            namespace: crate::public_namespace(),
+            id: 0,
+            version: 1,
+            name: name.into(),
+            columns,
+            primary_key,
+            storage,
+            unique: vec![],
+            foreign_keys: vec![],
+            checks: vec![],
+            search: vec![],
+            edge: None,
+            hidden_fields: BTreeSet::new(),
+            indexes: vec![],
+            json_indexes: vec![],
+        }
+    }
+    pub fn key(&self, row: &Row) -> Result<Key> {
+        self.primary_key
+            .iter()
+            .map(|k| {
+                row.get(k)
+                    .cloned()
+                    .filter(|v| *v != Value::Null)
+                    .ok_or(Error::Constraint)
+            })
+            .collect()
+    }
+    pub fn validate(&self, row: &Row) -> Result<()> {
+        if row.len() != self.columns.len()
+            || row
+                .keys()
+                .any(|k| !self.columns.iter().any(|c| &c.name == k))
+        {
+            return Err(Error::Validation("row fields differ from schema".into()));
+        }
+        for c in &self.columns {
+            let v = row
+                .get(&c.name)
+                .ok_or_else(|| Error::Validation("missing field".into()))?;
+            if v == &Value::Null {
+                if !c.nullable || self.primary_key.contains(&c.name) {
+                    return Err(Error::Constraint);
+                }
+            } else {
+                validate_value(&c.data_type, v)?;
+            }
+        }
+        self.key(row)?;
+        Ok(())
+    }
+}
+pub fn validate_value(t: &DataType, v: &Value) -> Result<()> {
+    match (t, v) {
+        (DataType::ObjectStorage { .. }, Value::File(crate::FileValue::Inline(bytes)))
+            if bytes.len() <= crate::MAX_FILE_BYTES =>
+        {
+            Ok(())
+        }
+        (DataType::ObjectStorage { .. }, Value::File(crate::FileValue::Remote(object)))
+            if object.byte_length <= crate::MAX_FILE_BYTES as u64
+                && object.key.len() <= 1024
+                && object.content_type == "application/octet-stream" =>
+        {
+            Ok(())
+        }
+        (DataType::Bool, Value::Bool(_))
+        | (DataType::Int, Value::Int(_))
+        | (DataType::Text, Value::Text(_))
+        | (DataType::Bytes, Value::Bytes(_))
+        | (DataType::Uuid, Value::Uuid(_))
+        | (DataType::Timestamp, Value::Timestamp(_)) => Ok(()),
+        (DataType::Float, Value::Float(v)) if v.is_finite() => Ok(()),
+        (
+            DataType::Decimal { precision, scale },
+            Value::Decimal {
+                coefficient,
+                scale: s,
+            },
+        ) if *precision > 0
+            && *precision <= 38
+            && *scale <= *precision
+            && u32::from(*scale) == *s
+            && coefficient.unsigned_abs().to_string().len() <= usize::from(*precision) =>
+        {
+            Ok(())
+        }
+        (DataType::Enum(labels), Value::Text(label)) if labels.contains(label) => Ok(()),
+        (DataType::Array(t), Value::Array(vs)) => {
+            for v in vs {
+                if *v != Value::Null {
+                    validate_value(t, v)?;
+                }
+            }
+            Ok(())
+        }
+        (DataType::Domain { base, check, .. }, v) => {
+            validate_value(base, v)?;
+            if let Some(check) = check {
+                let result = domain_expression(check, v, 0)?;
+                if result != Value::Null && !result.as_bool()? {
+                    return Err(Error::Constraint);
+                }
+            }
+            Ok(())
+        }
+        (DataType::Json { schema }, Value::Json(v)) => {
+            let size = serde_json::to_vec(v)
+                .map_err(|_| Error::Validation("JSON".into()))?
+                .len();
+            if size > 1024 * 1024 {
+                return Err(Error::ResourceLimit("JSON bytes".into()));
+            }
+            crate::json::check_depth(v, 0)?;
+            if let Some(s) = schema {
+                crate::json::validate_json_schema(s, v)?;
+            }
+            Ok(())
+        }
+        _ => Err(Error::Validation(
+            "value does not match declared type".into(),
+        )),
+    }
+}
+
+pub(crate) fn domain_expression(e: &Expr, value: &Value, depth: usize) -> Result<Value> {
+    if depth > 32 {
+        return Err(Error::ResourceLimit("domain expression nesting".into()));
+    }
+    match e {
+        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Column(n) if n.eq_ignore_ascii_case("value") => Ok(value.clone()),
+        Expr::Binary { left, op, right } => crate::binary(
+            *op,
+            &domain_expression(left, value, depth + 1)?,
+            &domain_expression(right, value, depth + 1)?,
+        ),
+        Expr::Not(e) => {
+            let v = domain_expression(e, value, depth + 1)?;
+            if v == Value::Null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Bool(!v.as_bool()?))
+            }
+        }
+        Expr::IsNull(e) => Ok(Value::Bool(
+            domain_expression(e, value, depth + 1)? == Value::Null,
+        )),
+        _ => Err(Error::Unsupported(
+            "domain CHECK must be a pure expression over VALUE".into(),
+        )),
+    }
+}
+
+/// Portable memcomparable tuple encoder. No host struct layout reaches storage.
+pub fn encode_key(key: &Key) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for v in key {
+        match v {
+            Value::Null => return Err(Error::Constraint),
+            Value::Bool(v) => {
+                out.push(1);
+                out.push(u8::from(*v));
+            }
+            Value::Int(v) => {
+                out.push(2);
+                out.extend_from_slice(&((*v as u64) ^ (1 << 63)).to_be_bytes());
+            }
+            Value::Decimal { coefficient, scale } => {
+                out.push(3);
+                out.extend_from_slice(&scale.to_be_bytes());
+                out.extend_from_slice(&((*coefficient as u128) ^ (1 << 127)).to_be_bytes());
+            }
+            Value::Float(v) if v.is_finite() => {
+                out.push(4);
+                let bits = if *v == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    v.to_bits()
+                };
+                out.extend_from_slice(
+                    &(if bits >> 63 != 0 {
+                        !bits
+                    } else {
+                        bits ^ (1 << 63)
+                    })
+                    .to_be_bytes(),
+                );
+            }
+            Value::Text(v) => {
+                out.push(5);
+                escape(v.as_bytes(), &mut out);
+            }
+            Value::Bytes(v) => {
+                out.push(6);
+                escape(v, &mut out);
+            }
+            Value::Uuid(v) => {
+                out.push(7);
+                out.extend_from_slice(v);
+            }
+            Value::Timestamp(v) => {
+                out.push(8);
+                out.extend_from_slice(&((*v as u64) ^ (1 << 63)).to_be_bytes());
+            }
+            _ => {
+                return Err(Error::Validation(
+                    "unsupported primary/index key type".into(),
+                ));
+            }
+        }
+    }
+    if out.len() > 1024 * 1024 {
+        return Err(Error::ResourceLimit("key bytes".into()));
+    }
+    Ok(out)
+}
+fn escape(bytes: &[u8], out: &mut Vec<u8>) {
+    for b in bytes {
+        out.push(*b);
+        if *b == 0 {
+            out.push(255);
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    pub request_bytes: usize,
+    pub transaction_bytes: usize,
+    pub statement_ms: u64,
+    pub transaction_ms: u64,
+    pub rows: usize,
+    pub graph_expansions: usize,
+    pub routine_steps: u64,
+    pub routine_frames: usize,
+    pub instance_bytes: usize,
+    pub audit_events: usize,
+    pub audit_retention_seconds: u64,
+    pub receipt_retention_seconds: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            request_bytes: 16 * 1024 * 1024,
+            transaction_bytes: 64 * 1024 * 1024,
+            statement_ms: 30_000,
+            transaction_ms: 60_000,
+            rows: 100_000,
+            graph_expansions: 100_000,
+            routine_steps: 1_000_000,
+            routine_frames: 32,
+            instance_bytes: 256 * 1024 * 1024,
+            audit_events: 100_000,
+            audit_retention_seconds: 86400,
+            receipt_retention_seconds: 86400,
+        }
+    }
+}
+
+pub(crate) fn estimate_row(row: &Row) -> usize {
+    row.iter().fold(0usize, |n, (k, v)| {
+        n.saturating_add(k.len()).saturating_add(estimate_value(v))
+    })
+}
+fn estimate_value(v: &Value) -> usize {
+    match v {
+        Value::Text(v) => v.len(),
+        Value::Bytes(v) => v.len(),
+        Value::File(crate::FileValue::Inline(v)) => v.len(),
+        Value::File(crate::FileValue::Remote(v)) => v.key.len().saturating_add(512),
+        Value::Array(a) => a
+            .iter()
+            .fold(0usize, |n, v| n.saturating_add(estimate_value(v))),
+        Value::Json(v) => v.to_string().len(),
+        _ => 32,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AccessPolicy {
+    pub read: bool,
+    pub write: bool,
+    pub export_volatile: bool,
+    #[serde(default)]
+    pub constraint_probe: bool,
+    pub denied_fields: BTreeSet<String>,
+    pub denied_paths: BTreeMap<String, Vec<String>>,
+    pub using: Option<Expr>,
+    pub check: Option<Expr>,
+}
+
+#[cfg(test)]
+mod decimal_comparison_tests {
+    use super::*;
+
+    #[test]
+    fn exact_decimal_order_handles_full_coefficients_and_scales() {
+        let cases = [
+            ((0, 38), (0, 0), Ordering::Equal),
+            ((1, 38), (i128::from(i64::MAX), 0), Ordering::Less),
+            ((-1, 38), (-i128::from(i64::MAX), 0), Ordering::Greater),
+            ((i128::MIN, 0), (i128::MAX, 0), Ordering::Less),
+            ((i128::MIN, 38), (i128::MIN, 37), Ordering::Greater),
+            ((100, 2), (1, 0), Ordering::Equal),
+            ((-100, 2), (-1, 0), Ordering::Equal),
+            ((1, u32::MAX), (0, 0), Ordering::Greater),
+            ((-1, u32::MAX), (0, 0), Ordering::Less),
+        ];
+        for ((a, sa), (b, sb), expected) in cases {
+            assert_eq!(compare_decimal(a, sa, b, sb).unwrap(), expected);
+            assert_eq!(compare_decimal(b, sb, a, sa).unwrap(), expected.reverse());
+        }
+        for a in -10..=10 {
+            for b in -10..=10 {
+                for sa in 0..=3 {
+                    for sb in 0..=3 {
+                        let scale = sa.max(sb);
+                        let expected =
+                            (a * 10i128.pow(scale - sa)).cmp(&(b * 10i128.pow(scale - sb)));
+                        assert_eq!(compare_decimal(a, sa, b, sb).unwrap(), expected);
+                    }
+                }
+            }
+        }
+    }
+}

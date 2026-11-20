@@ -1,0 +1,37 @@
+    Checking db-kernel v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-kernel)
+    Checking db-sql v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sql)
+    Checking db-client v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-client)
+    Checking db-server v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-server)
+    Checking db-sim v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-sim)
+    Checking db-admin v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-admin)
+error: this looks like an `else if` but the `else` is missing
+   --> crates/db-admin/src/studio/hosted.rs:255:36
+    |
+255 |         if count==0{return Ok(());}if count>MAX_BYTES||bytes.last()!=Some(&b'\n'){return Err("Invalid hosted control frame".into());}
+    |                                    ^
+    |
+    = note: to remove this lint, add the missing `else` or add a new line before the second `if`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.93.0/index.html#possible_missing_else
+    = note: `-D clippy::possible-missing-else` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::possible_missing_else)]`
+
+error: this `if` statement can be collapsed
+   --> crates/db-admin/src/studio/hosted.rs:175:9
+    |
+175 | / ...   if action=="save"||action=="remove" {
+176 | | ...       if body.get("revision").and_then(Json::as_u64)!=Some(store.revision){return Err("Connection profiles changed; reload before sav...
+177 | | ...   }
+    | |_______^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.93.0/index.html#collapsible_if
+    = note: `-D clippy::collapsible-if` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::collapsible_if)]`
+help: collapse nested if block
+    |
+175 ~         if (action=="save"||action=="remove") {
+176 ~             && body.get("revision").and_then(Json::as_u64)!=Some(store.revision){return Err("Connection profiles changed; reload before saving".into());}
+    |
+
+error: could not compile `db-admin` (lib) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `db-admin` (lib test) due to 2 previous errors

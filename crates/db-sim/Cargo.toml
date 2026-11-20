@@ -1,0 +1,20 @@
+[package]
+name = "db-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+db-core = { path = "../db-core" }
+db-sql = { path = "../db-sql" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+db-core = { path = "../db-core", features = ["simulation"] }
+sha2.workspace = true
+
+[lints]
+workspace = true
