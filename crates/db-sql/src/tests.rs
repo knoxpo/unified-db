@@ -3631,3 +3631,190 @@ fn alter_table_uses_the_migration_path_for_columns_and_names() {
     );
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn index_probe_joins_match_scan_joins_and_skip_the_inner_scan() {
+    let (_directory, db) = database();
+    // `big` is probed through its primary key and indexes. `flat` holds the same rows
+    // with no usable key on the joined columns, so every join against it is the scan.
+    run(
+        &db,
+        "CREATE TABLE big (id INTEGER PRIMARY KEY, n INTEGER, code TEXT NOT NULL)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE flat (rid INTEGER PRIMARY KEY, id INTEGER, n INTEGER, code TEXT NOT NULL)",
+        &[],
+    );
+    let rows = |extra: bool| -> String {
+        (0..300)
+            .map(|i| {
+                let n = if i % 11 == 0 {
+                    "NULL".to_string()
+                } else {
+                    (i % 7).to_string()
+                };
+                let rid = if extra {
+                    format!("{i}, ")
+                } else {
+                    String::new()
+                };
+                format!("({rid}{i}, {n}, 'code-{i}')")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    run(&db, &format!("INSERT INTO big VALUES {}", rows(false)), &[]);
+    run(&db, &format!("INSERT INTO flat VALUES {}", rows(true)), &[]);
+    run(&db, "CREATE INDEX big_n ON big (n)", &[]);
+    run(&db, "CREATE UNIQUE INDEX big_code ON big (code)", &[]);
+    run(
+        &db,
+        "CREATE TABLE small (sid INTEGER PRIMARY KEY, k INTEGER, t TEXT, d DECIMAL(10, 1))",
+        &[],
+    );
+    // NULL keys, duplicates, keys with no match, and a decimal of another scale.
+    run(
+        &db,
+        "INSERT INTO small VALUES (1, 5, 'code-5', 5.0), (2, 5, 'code-7', 6.0), (3, NULL, NULL, NULL), \
+         (4, 999, 'missing', 999.0), (5, 0, 'code-0', 0.0), (6, 3, 'code-3', 3.5)",
+        &[],
+    );
+    run(&db, "CREATE TABLE many (k INTEGER PRIMARY KEY)", &[]);
+    let many: Vec<_> = (0..300).map(|i| format!("({i})")).collect();
+    run(
+        &db,
+        &format!("INSERT INTO many VALUES {}", many.join(", ")),
+        &[],
+    );
+
+    for (query, operator) in [
+        (
+            "SELECT s.sid, b.id, b.n FROM small s JOIN {T} b ON s.k = b.id",
+            Some("Index-probe join b on id via primary key"),
+        ),
+        (
+            "SELECT s.sid, b.id, b.n FROM small s LEFT JOIN {T} b ON b.id = s.k",
+            Some("Index-probe join b on id via primary key"),
+        ),
+        (
+            "SELECT s.sid, b.id FROM small s JOIN {T} b ON s.k = b.n",
+            Some("Index-probe join b on n via big_n"),
+        ),
+        (
+            "SELECT s.sid, b.id FROM small s LEFT JOIN {T} b ON s.k = b.n WHERE b.id IS NULL OR b.id > 100",
+            Some("Index-probe join b on n via big_n"),
+        ),
+        (
+            "SELECT s.sid, b.id FROM small s LEFT JOIN {T} b ON s.t = b.code",
+            Some("Index-probe join b on code via big_code"),
+        ),
+        (
+            "SELECT s.sid, b.id, c.id FROM small s JOIN {T} b ON s.k = b.id JOIN {T} c ON c.n = b.n",
+            Some("Index-probe join c on n via big_n"),
+        ),
+        // Outer keys of another scale, or too many of them: eligible, falls back to the scan.
+        (
+            "SELECT s.sid, b.id FROM small s JOIN {T} b ON s.d = b.id",
+            Some("Index-probe join b on id via primary key"),
+        ),
+        (
+            "SELECT m.k, b.code FROM many m JOIN {T} b ON m.k = b.id",
+            Some("Index-probe join b on id via primary key"),
+        ),
+        // A RIGHT join needs every inner row; extra conjuncts could raise on skipped pairs.
+        (
+            "SELECT s.sid, b.id FROM small s RIGHT JOIN {T} b ON s.k = b.id",
+            None,
+        ),
+        (
+            "SELECT s.sid, b.id FROM small s JOIN {T} b ON s.k = b.id AND b.n > 0",
+            None,
+        ),
+        (
+            "SELECT s.sid, b.id FROM small s JOIN {T} b ON s.k < b.id",
+            None,
+        ),
+    ] {
+        let probed = query.replace("{T}", "big");
+        let reference = query.replace("{T}", "flat");
+        let chosen = plan(&db, &probed, &[]);
+        assert_eq!(
+            operator.is_some_and(|operator| chosen.contains(operator)),
+            operator.is_some(),
+            "{query}: {chosen}"
+        );
+        assert_eq!(
+            chosen.contains("Index-probe"),
+            operator.is_some(),
+            "{query}"
+        );
+        assert!(
+            !plan(&db, &reference, &[]).contains("Index-probe"),
+            "{query}"
+        );
+        assert_eq!(
+            sorted_rows(run(&db, &probed, &[])),
+            sorted_rows(run(&db, &reference, &[])),
+            "{query}"
+        );
+    }
+
+    // Incomparable types keep the scan and its error.
+    for table in ["big", "flat"] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        assert!(matches!(
+            execute(
+                &mut tx,
+                &format!("SELECT s.sid FROM small s JOIN {table} b ON s.t = b.id"),
+                &[]
+            ),
+            Err(Error::Validation(_))
+        ));
+    }
+
+    // The probe sees the transaction's own uncommitted writes.
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    execute(&mut tx, "INSERT INTO big VALUES (999, 5, 'code-999')", &[]).unwrap();
+    execute(&mut tx, "DELETE FROM big WHERE id = 5", &[]).unwrap();
+    let own = execute(
+        &mut tx,
+        "SELECT s.sid, b.id FROM small s JOIN big b ON s.k = b.id",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        sorted_rows(own),
+        ["[Int(4), Int(999)]", "[Int(5), Int(0)]", "[Int(6), Int(3)]"]
+    );
+    drop(tx);
+
+    // With a row limit below the table size the scan join is refused; the probe join never
+    // scans the inner table, so it still answers.
+    let limited = db.clone().with_limits(db_core::Limits {
+        rows: 100,
+        ..db_core::Limits::default()
+    });
+    let mut tx = limited.begin(&limited.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT s.sid, b.code FROM small s JOIN big b ON s.k = b.id",
+            &[]
+        )
+        .unwrap()
+        .rows
+        .len(),
+        4
+    );
+    let mut tx = limited.begin(&limited.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(
+            &mut tx,
+            "SELECT s.sid, b.code FROM small s JOIN flat b ON s.k = b.id",
+            &[]
+        ),
+        Err(Error::ResourceLimit(_))
+    ));
+}

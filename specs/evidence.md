@@ -2,6 +2,30 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL ALTER TABLE and index-probe joins: 21 November 2026
+
+`ALTER TABLE` (add, drop and rename column, rename table, set and drop NOT NULL)
+maps onto the core migration path (commit `6f4dea7`); column type changes are
+rejected. An INNER or LEFT join on one column equality now reads the inner table
+through its single-column primary key or ordered index, one lookup per distinct
+outer key, when there are 1 to 256 such keys of exactly the inner column's type.
+
+`index_probe_joins_match_scan_joins_and_skip_the_inner_scan` compares each probed
+join with the same join against an unindexed copy of the table: NULL, duplicate
+and missing outer keys, LEFT padding, a three-table join, decimal keys of another
+scale and 300 distinct keys (both fall back to the scan), RIGHT joins and extra ON
+conjuncts (never probed), incomparable types (same error on both), and the
+transaction's own uncommitted insert and delete. With the row limit set below the
+inner table's size the scan join is refused and the probe join answers, which
+shows the inner table is not scanned.
+
+Executed on a working tree that also held another contributor's uncommitted
+`db-core` and `db-sim` changes: rustfmt check on the changed SQL files, strict
+all-target workspace Clippy, `cargo test --workspace --locked` (**399 passed,
+zero failed, three ignored** opt-in gates) and the `db-sql` catalog example. The
+committed tree alone was not re-run. No timing was measured; the 256-key cut-over
+is a fixed number, not a cost estimate.
+
 ## Full-text search: postings, facets, analyzers, highlighting: 21 November 2026
 
 "Full-text search" now means the capability set below, not the earlier term match.

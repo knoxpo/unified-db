@@ -59,13 +59,22 @@ ready ordered index is used, narrowed by `<`, `<=`, `>`, `>=` bounds on the
 index column after it; at least a prefix or one bound must narrow the read.
 Rows with NULL in any index column have no index entry, so such a range is
 chosen only when every index column the predicate does not force non-null is
-declared NOT NULL. Primary-key ranges, JSON-path indexes and joined queries do
-not select an index. SQL equality joins between
+declared NOT NULL. Primary-key ranges and JSON-path indexes do not select an
+index, and WHERE predicates of joined queries are not pushed into an index. An
+INNER or LEFT join whose whole ON condition is one column equality, with the
+inner table's column being its single-column primary key or a ready
+single-column ordered index, reads the inner table by one lookup per distinct
+outer key instead of scanning it. This applies only when there are 1 to 256
+distinct non-NULL outer keys and each has exactly the inner column's type
+(no float keys, no mixed decimal scales); otherwise the inner table is scanned
+as before. The limit is a fixed number, not a cost estimate. SQL equality joins between
 columns on opposite sides use a bounded hash lookup for compatible scalars,
 including exact integer/decimal equality and signed floating zero. NULL never
 matches NULL. Duplicate matches retain multiplicity. Expressions, JSON/arrays,
 incompatible comparison families and oversized hash estimates retain the
-nested-loop path. No general predicate pushdown or join reordering is claimed.
+nested-loop path. No general predicate pushdown or join reordering is claimed;
+RIGHT joins, composite join keys and ON conditions with further conjuncts always
+scan the inner table.
 
 ## Core types and native methods
 

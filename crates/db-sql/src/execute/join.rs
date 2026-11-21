@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -72,6 +72,124 @@ struct HashLookup<'a> {
     left_column: &'a str,
     right_rows: HashMap<EqualityKey, Vec<usize>>,
     bytes: usize,
+}
+
+/// Most distinct outer keys answered by index lookups before the inner table is scanned.
+// ponytail: fixed cap, no table statistics. Compare against the inner row count once the
+// core maintains one.
+pub(super) const INDEX_JOIN_KEYS: usize = 256;
+
+/// For `outer.column = inner.column` on an INNER or LEFT join whose inner column is the
+/// whole primary key or a ready single-column ordered index: the outer field, the inner
+/// column, and the index name (`None` = primary key).
+pub(super) fn probe_path<'a>(
+    source: &'a Source,
+    left_fields: &[String],
+) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+    let SourceKind::Table(table) = &source.kind else {
+        return None;
+    };
+    // A RIGHT join returns unmatched inner rows, so it needs all of them. Only a pure
+    // equality can skip nonmatching pairs without suppressing errors.
+    let (
+        JoinKind::Inner | JoinKind::Left,
+        Some(Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        }),
+    ) = source.join.as_ref()?
+    else {
+        return None;
+    };
+    let (Expr::Column(a), Expr::Column(b)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    let (outer, inner) = if left_fields.contains(a) {
+        (a, b)
+    } else if left_fields.contains(b) {
+        (b, a)
+    } else {
+        return None;
+    };
+    let column = inner.strip_prefix(&source.alias)?.strip_prefix('.')?;
+    let column = &table.columns.iter().find(|c| c.name == column)?.name;
+    if table.primary_key.len() == 1 && &table.primary_key[0] == column {
+        return Some((outer, column, None));
+    }
+    table
+        .indexes
+        .iter()
+        .filter(|index| index.state == IndexState::Ready && index.columns.len() == 1)
+        .filter(|index| &index.columns[0] == column)
+        .max_by_key(|index| index.unique)
+        .map(|index| (outer.as_str(), column.as_str(), Some(index.name.as_str())))
+}
+
+/// Inner-side rows of an equality join fetched by one index lookup per distinct outer key
+/// instead of a scan. The ordinary join then runs on them and rechecks the condition.
+///
+/// `None` means the scan is required: every non-NULL outer key must have exactly the inner
+/// column's type, otherwise the scan could report a comparison error the lookups would hide.
+/// Rows with a NULL inner column have no index entry and never satisfy an equality.
+pub(super) fn index_probe(
+    tx: &mut Transaction,
+    source: &Source,
+    left: &Relation,
+    left_fields: &[String],
+) -> Result<Option<Relation>> {
+    let Some((outer, column, index)) = probe_path(source, left_fields) else {
+        return Ok(None);
+    };
+    let table = source.table()?;
+    let Some(data_type) = table.columns.iter().find(|c| c.name == column) else {
+        return Ok(None);
+    };
+    // Float keys stay on the scan: 0.0 and -0.0 are equal but need not share an index key.
+    if data_type.data_type == DataType::Float {
+        return Ok(None);
+    }
+    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
+    for row in &left.rows {
+        tx.charge(1)?;
+        let Some(value) = row.fields.get(outer).map(Datum::value) else {
+            return Ok(None);
+        };
+        if *value == Value::Null {
+            continue;
+        }
+        let Some(key) = equality_key(value) else {
+            return Ok(None);
+        };
+        if !exact_value(&data_type.data_type, value, false) {
+            return Ok(None);
+        }
+        if seen.insert(key) {
+            if keys.len() == INDEX_JOIN_KEYS {
+                return Ok(None);
+            }
+            keys.push(value.clone());
+        }
+    }
+    // With no key there is no lookup to take the table's labels from; the scan supplies them.
+    let Some((first, rest)) = keys.split_first() else {
+        return Ok(None);
+    };
+    let lookup = |tx: &mut Transaction, key: &Value| match index {
+        Some(index) => tx.lookup_index(&table.name, index, &vec![key.clone()]),
+        None => tx.lookup_primary(&table.name, &vec![key.clone()]),
+    };
+    let mut result = lookup(tx, first)?;
+    for key in rest {
+        let found = lookup(tx, key)?;
+        result.provenance = result.provenance.union(found.provenance);
+        result.rows.extend(found.rows);
+        if result.rows.len() > tx.limits().rows {
+            return Err(Error::ResourceLimit("scan rows".into()));
+        }
+    }
+    Ok(Some(result))
 }
 
 impl<'a> Join<'a> {

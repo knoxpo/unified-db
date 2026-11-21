@@ -107,8 +107,14 @@ duplicates, missing keys, empty and inverted ranges, text, decimal and float key
 row policies, field denial and own writes. That comparison caught one defect before
 it was recorded as working: a prefix-only read of a composite index omitted rows
 whose later index column was NULL, because such rows have no index entry; ranges
-now require those columns to be NOT NULL. Typed plan nodes, predicate pushdown
-below joins, join reordering, build-side choice, indexed nested loops, merge joins,
+now require those columns to be NOT NULL. An INNER or LEFT join on a single column equality now fetches the inner table
+through its single-column primary key or ordered index, one lookup per distinct
+outer key (at most 256, exact type match, no float keys), and hands those rows to
+the unchanged hash join; it is compared with scan joins over NULL, duplicate and
+missing keys, mixed scales, own writes and a row limit the scan cannot meet. The
+cut-over is a fixed key count because the core keeps no row counts. Typed plan
+nodes, predicate pushdown below joins, join reordering, build-side choice,
+composite-key and RIGHT-join index probes, merge joins,
 primary-key ranges and JSON-path access remain open. The
 existing benchmark has no secondary-index SQL profile, so no timing is recorded.
 

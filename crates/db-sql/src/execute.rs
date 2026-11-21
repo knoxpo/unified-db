@@ -770,8 +770,13 @@ fn exact_constant<'a>(
         _ => return None,
     };
     let data_type = &table.columns.iter().find(|c| c.name == column)?.data_type;
-    // Encoded key identity must agree with equality; mixed numeric scales use the scan.
-    let exact = match (data_type, value) {
+    exact_value(data_type, value, ordering).then_some(value)
+}
+
+/// Whether `value` has exactly the column's type, so encoded key identity agrees with
+/// equality; mixed numeric scales use the scan.
+fn exact_value(data_type: &DataType, value: &Value, ordering: bool) -> bool {
+    match (data_type, value) {
         (DataType::Int, Value::Int(_))
         | (DataType::Text, Value::Text(_))
         | (DataType::Timestamp, Value::Timestamp(_)) => true,
@@ -786,8 +791,7 @@ fn exact_constant<'a>(
             },
         ) => u32::from(*scale) == *value_scale,
         _ => false,
-    };
-    exact.then_some(value)
+    }
 }
 
 /// Chooses a primary-key or ordered-index lookup for a conjunction of column comparisons.
@@ -943,6 +947,10 @@ fn load_sources(
             // One transient copy, renamed below; charged like the scan it replaces.
             tx.charge(result.relation.rows.len() as u64)?;
             result.relation.clone()
+        } else if access.is_none()
+            && let Some(rows) = join::index_probe(tx, source, &result, &left_fields)?
+        {
+            rows
         } else {
             let table = &source.table()?.name;
             match access {
@@ -1682,6 +1690,18 @@ fn select_body(
             })
             .collect();
         if sources.len() > 1 {
+            let mut left_fields = Vec::new();
+            for source in &sources {
+                if let Some((_, column, index)) = join::probe_path(source, &left_fields) {
+                    operators.push(format!(
+                        "Index-probe join {} on {column} via {} (at most {} distinct outer keys of the column's exact type; otherwise scan)",
+                        source.alias,
+                        index.unwrap_or("primary key"),
+                        join::INDEX_JOIN_KEYS
+                    ));
+                }
+                left_fields.extend(source.scope.fields.iter().cloned());
+            }
             operators.push("Bounded join: scalar equality hash lookup with nested-loop fallback; outer NULL padding".into());
         }
         if predicate.is_some() {
