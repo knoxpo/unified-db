@@ -1,7 +1,23 @@
 /** Pure helpers for the search screen: request building and highlight rendering data. */
 
 export type TaggedValue = unknown;
-export type SearchFilterChip = { field: string; value: TaggedValue };
+/** One value, or with `upper` the half-open range a histogram bucket covers. */
+export type SearchFilterChip = {
+  field: string;
+  value: TaggedValue;
+  upper?: TaggedValue;
+};
+export type SearchHistogram = { field: string; interval: number };
+
+/** A histogram width typed by hand: a positive whole number, or nothing yet. */
+export function histogramInterval(text: string): number | null {
+  const interval = Number(text);
+  return /^\d+$/.test(text.trim()) &&
+    Number.isSafeInteger(interval) &&
+    interval > 0
+    ? interval
+    : null;
+}
 export type SearchSortChoice = "score" | { field: string; descending: boolean };
 
 export const SEARCH_PAGE = 20;
@@ -74,6 +90,8 @@ export function searchRequest(options: {
   query: string;
   filters: SearchFilterChip[];
   facetFields: string[];
+  histogram?: SearchHistogram | null;
+  statFields?: string[];
   sort: SearchSortChoice;
   offset: number;
   highlight: string[];
@@ -83,12 +101,17 @@ export function searchRequest(options: {
       table: options.table,
       index: options.index,
       query: options.query,
-      filters: options.filters.map(({ field, value }) => ({
-        Equals: { field, value },
-      })),
-      facets: options.facetFields.map((field) => ({
-        Terms: { field, size: 10 },
-      })),
+      filters: options.filters.map(({ field, value, upper }) =>
+        upper === undefined || upper === null
+          ? { Equals: { field, value } }
+          : { Range: { field, lower: [value, true], upper: [upper, false] } },
+      ),
+      facets: [
+        ...options.facetFields.map((field) => ({
+          Terms: { field, size: 10 },
+        })),
+        ...(options.histogram ? [{ Histogram: options.histogram }] : []),
+      ],
       sort:
         options.sort === "score"
           ? "Score"
@@ -102,6 +125,7 @@ export function searchRequest(options: {
       limit: SEARCH_PAGE,
       after: null,
       highlight: options.highlight,
+      stats: options.statFields ?? [],
     },
   };
 }

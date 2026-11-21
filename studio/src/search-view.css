@@ -218,3 +218,35 @@
 .sv-card {
   grid-column: 1 / -1;
 }
+.sv-facets select,
+.sv-facets input[type="number"] {
+  height: 26px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+.sv-facets input[type="number"] {
+  width: 72px;
+  margin-left: auto;
+}
+.sv-facets input[aria-invalid="true"] {
+  border-color: var(--danger, #c0392b);
+}
+.sv-stats {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 8px;
+  margin: 4px 0 0;
+}
+.sv-stats dt {
+  color: var(--muted);
+}
+.sv-stats dd {
+  margin: 0;
+  text-align: right;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}

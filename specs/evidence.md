@@ -2,6 +2,17 @@
 
 Results below describe executed checks, not release certification.
 
+## Studio histogram and summary controls: 22 November 2026
+
+The Studio search screen gained a Summarize column list, a Histogram column and
+bucket-width control, and rendering of both; choosing a histogram bucket applies
+its half-open range as a filter. No engine change. `bun run check`, `bun test`
+(140 passed) and Prettier on the changed files passed. Checked in a browser on a
+throwaway profile with five rows: summary of `id` (5 values, 1 to 5, sum 15),
+histogram of `id` by 2 (1, 2 and 2 rows), choosing `2 to 4` left ids 2 and 3
+with the summary recomputed, light and dark themes, no console errors. Not
+checked: a timestamp column, large bucket counts, narrow viewports.
+
 ## Search term suggestions: 22 November 2026
 
 `search_suggest` returns the indexed terms that complete a typed word, with the
@@ -28,6 +39,15 @@ phrases; Studio sends one request per keystroke with no debounce. Executed on a 
 checkout of `473211d` plus only this change: `cargo fmt --all -- --check`, strict
 all-target workspace Clippy, `cargo test --workspace --locked` (**400 passed,
 zero failed, three ignored** opt-in gates) and the `db-sql` catalog example.
+
+The `search` fuzz target was then extended to send an id range filter through
+the ordered index, a histogram, statistics and a suggest call for every input,
+asserting that histogram buckets and statistics counts equal the total, that
+every hit satisfies the filter and that suggestion counts stay within the
+corpus. Built from a clean checkout of `fa62e2c` and run with seed 20261123:
+7,083,765 inputs in 1,801 s, no crash, hang, failed assertion or memory-limit
+stop; peak RSS 750 MB. The corpus is six short rows, so this exercises parsing
+and bookkeeping, not large-data behaviour.
 
 ## Search filter narrowing, histograms and statistics: 22 November 2026
 

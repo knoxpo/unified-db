@@ -1,5 +1,8 @@
 #![no_main]
-use db_core::{Column, DataType, Database, Row, SearchIndex, StoragePolicy, Table, Value};
+use db_core::{
+    Column, DataType, Database, IndexState, OrderedIndex, Row, SearchFacet, SearchFilter,
+    SearchIndex, StoragePolicy, Table, Value,
+};
 use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
@@ -32,6 +35,17 @@ fn fixture() -> &'static Database {
                 .insert("flax".into(), ["linen".to_owned()].into_iter().collect());
             tx.create_search_index("docs", index).unwrap();
         }
+        // Lets the id filter below narrow candidates through the ordered index.
+        tx.create_index(
+            "docs",
+            OrderedIndex {
+                name: "by_id".into(),
+                columns: vec!["id".into()],
+                unique: false,
+                state: IndexState::Ready,
+            },
+        )
+        .unwrap();
         tx.commit("fuzz-schema").unwrap();
         let mut tx = db.begin(&db.admin_session("fuzz")).unwrap();
         for (id, title) in [
@@ -60,7 +74,8 @@ fn fixture() -> &'static Database {
 }
 
 // Any query text must either be answered or rejected; it must never panic, overflow the
-// stack or stage a write.
+// stack or stage a write. The first byte also picks an id filter and a histogram width, and
+// the text is offered as a suggest prefix.
 fuzz_target!(|data: &[u8]| {
     let Some((selector, rest)) = data.split_first() else {
         return;
@@ -71,19 +86,40 @@ fuzz_target!(|data: &[u8]| {
     let db = fixture();
     let mut tx = db.begin(&db.admin_session("fuzz")).unwrap();
     let index = ANALYZERS[usize::from(*selector) % ANALYZERS.len()];
-    let _ = tx.search_request(&db_core::SearchRequest {
+    let lower = i64::from(*selector >> 2) % 8 - 1;
+    let response = tx.search_request(&db_core::SearchRequest {
         table: "docs".into(),
         index: index.into(),
         query: query.into(),
-        filters: vec![],
-        facets: vec![],
+        filters: vec![SearchFilter::Range {
+            field: "id".into(),
+            lower: Some((Value::Int(lower), *selector & 0x80 != 0)),
+            upper: None,
+        }],
+        facets: vec![SearchFacet::Histogram {
+            field: "id".into(),
+            interval: 1 + i64::from(*selector >> 5),
+        }],
         sort: db_core::SearchSort::Score,
         offset: 0,
         limit: 10,
         after: None,
         highlight: vec!["title".into()],
-        stats: vec![],
+        stats: vec!["id".into(), "title".into()],
     });
+    if let Ok(response) = response {
+        // Every summary describes the filtered matches, none of which has a NULL here.
+        let bucketed: u64 = response.facets[0].buckets.iter().map(|b| b.count).sum();
+        assert_eq!(bucketed, response.total, "histogram total");
+        assert!(response.stats.iter().all(|s| s.count == response.total));
+        assert!(response.hits.iter().all(|h| match h.hit.key[0] {
+            Value::Int(id) => id > lower || (id == lower && *selector & 0x80 != 0),
+            _ => false,
+        }));
+    }
+    if let Ok(suggestions) = tx.search_suggest("docs", index, None, query, 10) {
+        assert!(suggestions.iter().all(|s| (1..=6).contains(&s.documents)));
+    }
     assert!(!tx.has_writes(), "search staged writes");
     tx.rollback().unwrap();
 });

@@ -165,7 +165,9 @@ claimed.
   the term dictionary; any other caller is answered from a scan of the rows it
   may read, so a term held only by hidden rows is never offered. More than
   10,000 distinct completions fails the request. Studio offers these as
-  completions of the last word in the search box. Not provided: phrase slop,
+  completions of the last word in the search box, and its search screen can
+  request a summary per column and one fixed-width histogram over an integer or
+  timestamp column; choosing a histogram bucket filters to that bucket's range. Not provided: phrase slop,
   spelling correction, whole-phrase or popularity-ranked suggestions, per-field
   analyzers, index-time synonyms, nested aggregations, calendar (month, year,
   time-zone) histogram intervals, averages and percentiles,

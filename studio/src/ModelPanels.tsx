@@ -1402,6 +1402,13 @@ function SearchPanel({
               indexes.find((index) => index.name === selected)?.fields ?? {},
             )}
             columns={table.columns.map((column) => column.name)}
+            histogramColumns={table.columns
+              .filter(
+                (column) =>
+                  column.data_type === "Int" ||
+                  column.data_type === "Timestamp",
+              )
+              .map((column) => column.name)}
             execute={execute}
             cell={modelCell}
           />

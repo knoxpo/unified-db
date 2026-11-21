@@ -5,15 +5,24 @@ import {
   completionTarget,
   excerpt,
   highlightSegments,
+  histogramInterval,
   SEARCH_PAGE,
   searchRequest,
   smallInteger,
   suggestRequest,
   type SearchFilterChip,
+  type SearchHistogram,
   type SearchSortChoice,
 } from "./search-view";
 
-type Bucket = { value: unknown; count: unknown };
+type Bucket = { value: unknown; upper?: unknown; count: unknown };
+type Stats = {
+  field: string;
+  count: unknown;
+  min: unknown;
+  max: unknown;
+  sum: unknown;
+};
 type Facet = { field: string; buckets: Bucket[]; other_values: unknown };
 type Hit = {
   key: unknown[];
@@ -21,7 +30,12 @@ type Hit = {
   score: unknown;
   highlights: { field: string; ranges: [unknown, unknown][] }[];
 };
-type Response = { hits: Hit[]; total: unknown; facets: Facet[] };
+type Response = {
+  hits: Hit[];
+  total: unknown;
+  facets: Facet[];
+  stats?: Stats[];
+};
 
 /** Search screen for one index: query, facet sidebar, highlighted hits and paging. */
 export function SearchView({
@@ -29,6 +43,7 @@ export function SearchView({
   index,
   indexFields,
   columns,
+  histogramColumns,
   execute,
   cell,
 }: {
@@ -38,6 +53,8 @@ export function SearchView({
   indexFields: string[];
   /** Readable columns offered as facets and sort keys. */
   columns: string[];
+  /** Integer and timestamp columns, which can be bucketed by a fixed width. */
+  histogramColumns: string[];
   execute: (
     operation: unknown,
     independent?: boolean,
@@ -48,6 +65,9 @@ export function SearchView({
   const [query, setQuery] = useState("");
   const [facetFields, setFacetFields] = useState<string[]>([]);
   const [filters, setFilters] = useState<SearchFilterChip[]>([]);
+  const [statFields, setStatFields] = useState<string[]>([]);
+  const [histogramField, setHistogramField] = useState("");
+  const [histogramWidth, setHistogramWidth] = useState("10");
   const [sort, setSort] = useState<SearchSortChoice>("score");
   const [offset, setOffset] = useState(0);
   const [response, setResponse] = useState<Response | null>(null);
@@ -87,18 +107,31 @@ export function SearchView({
     next: {
       filters?: SearchFilterChip[];
       facetFields?: string[];
+      statFields?: string[];
+      histogramField?: string;
+      histogramWidth?: string;
       sort?: SearchSortChoice;
       offset?: number;
     } = {},
   ) {
+    const field = next.histogramField ?? histogramField;
+    const width = next.histogramWidth ?? histogramWidth;
+    setHistogramField(field);
+    setHistogramWidth(width);
+    const interval = histogramInterval(width);
+    const histogram: SearchHistogram | null =
+      field && interval ? { field, interval } : null;
     const state = {
       filters: next.filters ?? filters,
       facetFields: next.facetFields ?? facetFields,
+      statFields: next.statFields ?? statFields,
+      histogram,
       sort: next.sort ?? sort,
       offset: next.offset ?? 0,
     };
     setFilters(state.filters);
     setFacetFields(state.facetFields);
+    setStatFields(state.statFields);
     setSort(state.sort);
     setOffset(state.offset);
     if (!query.trim()) return;
@@ -125,6 +158,13 @@ export function SearchView({
     }
   }
 
+  const present = (value: unknown) =>
+    value !== null && value !== undefined && value !== "Null";
+  /** A value, or the half-open range of a histogram bucket. */
+  const chip = (item: { value: unknown; upper?: unknown }) =>
+    present(item.upper)
+      ? `${cell(item.value)} to ${cell(item.upper)}`
+      : cell(item.value);
   const total = response ? smallInteger(response.total) : 0;
   const sortValue =
     sort === "score"
@@ -224,14 +264,66 @@ export function SearchView({
               </label>
             ))}
           </fieldset>
+          <fieldset>
+            <legend>Summarize</legend>
+            {columns.map((column) => (
+              <label key={column}>
+                <input
+                  type="checkbox"
+                  checked={statFields.includes(column)}
+                  onChange={(event) =>
+                    void run({
+                      statFields: event.target.checked
+                        ? [...statFields, column]
+                        : statFields.filter((field) => field !== column),
+                      offset,
+                    })
+                  }
+                />
+                {column}
+              </label>
+            ))}
+          </fieldset>
+          {histogramColumns.length > 0 && (
+            <fieldset>
+              <legend>Histogram</legend>
+              <select
+                aria-label="Histogram column"
+                value={histogramField}
+                onChange={(event) =>
+                  void run({ histogramField: event.target.value, offset })
+                }
+              >
+                <option value="">None</option>
+                {histogramColumns.map((column) => (
+                  <option key={column} value={column}>
+                    {column}
+                  </option>
+                ))}
+              </select>
+              <label>
+                Bucket width
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  aria-invalid={histogramInterval(histogramWidth) === null}
+                  value={histogramWidth}
+                  onChange={(event) =>
+                    void run({ histogramWidth: event.target.value, offset })
+                  }
+                />
+              </label>
+            </fieldset>
+          )}
           {filters.length > 0 && (
             <ul className="sv-chips" aria-label="Active filters">
               {filters.map((filter, position) => (
-                <li key={`${filter.field}:${cell(filter.value)}`}>
-                  {filter.field}: {cell(filter.value)}
+                <li key={`${filter.field}:${chip(filter)}`}>
+                  {filter.field}: {chip(filter)}
                   <button
                     type="button"
-                    aria-label={`Remove filter ${filter.field} ${cell(filter.value)}`}
+                    aria-label={`Remove filter ${filter.field} ${chip(filter)}`}
                     onClick={() =>
                       void run({
                         filters: filters.filter((_, i) => i !== position),
@@ -244,19 +336,46 @@ export function SearchView({
               ))}
             </ul>
           )}
-          {response?.facets.map((facet) => (
-            <section key={facet.field} className="sv-facet">
-              <h4>{facet.field}</h4>
+          {response?.stats?.map((stats) => (
+            <section key={stats.field} className="sv-facet">
+              <h4>{stats.field} summary</h4>
+              <dl className="sv-stats">
+                <dt>Values</dt>
+                <dd>{smallInteger(stats.count)}</dd>
+                {present(stats.min) && (
+                  <>
+                    <dt>Minimum</dt>
+                    <dd>{cell(stats.min)}</dd>
+                    <dt>Maximum</dt>
+                    <dd>{cell(stats.max)}</dd>
+                  </>
+                )}
+                {present(stats.sum) && (
+                  <>
+                    <dt>Sum</dt>
+                    <dd>{cell(stats.sum)}</dd>
+                  </>
+                )}
+              </dl>
+            </section>
+          ))}
+          {response?.facets.map((facet, position) => (
+            <section key={`${position}:${facet.field}`} className="sv-facet">
+              <h4>
+                {facet.field}
+                {facet.buckets.some((bucket) => present(bucket.upper)) &&
+                  " histogram"}
+              </h4>
               {facet.buckets.length === 0 && <p>No values</p>}
               <ul>
                 {facet.buckets.map((bucket) => (
-                  <li key={cell(bucket.value)}>
+                  <li key={chip(bucket)}>
                     <button
                       type="button"
                       disabled={filters.some(
                         (filter) =>
                           filter.field === facet.field &&
-                          cell(filter.value) === cell(bucket.value),
+                          chip(filter) === chip(bucket),
                       )}
                       onClick={() =>
                         void run({
@@ -264,12 +383,16 @@ export function SearchView({
                             ...filters.filter(
                               (filter) => filter.field !== facet.field,
                             ),
-                            { field: facet.field, value: bucket.value },
+                            {
+                              field: facet.field,
+                              value: bucket.value,
+                              upper: bucket.upper,
+                            },
                           ],
                         })
                       }
                     >
-                      <span>{cell(bucket.value)}</span>
+                      <span>{chip(bucket)}</span>
                       <span>{smallInteger(bucket.count)}</span>
                     </button>
                   </li>

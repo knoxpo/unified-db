@@ -3,6 +3,7 @@ import {
   completionTarget,
   excerpt,
   highlightSegments,
+  histogramInterval,
   searchRequest,
   smallInteger,
   suggestRequest,
@@ -97,6 +98,7 @@ test("requests carry filters, facets, sort and page in the native shape", () => 
       limit: 20,
       after: null,
       highlight: ["title"],
+      stats: [],
     },
   });
   expect(
@@ -163,4 +165,53 @@ test("suggest requests use the native shape", () => {
       limit: 8,
     },
   });
+});
+
+test("histograms, summaries and bucket ranges use the native shape", () => {
+  const request = searchRequest({
+    table: "docs",
+    index: "text",
+    query: "cotton",
+    filters: [
+      { field: "kind", value: { Text: "k1" } },
+      // A histogram bucket filters its half-open range, never a single value.
+      { field: "n", value: { Int: "10" }, upper: { Int: "20" } },
+    ],
+    facetFields: ["kind"],
+    histogram: { field: "n", interval: 10 },
+    statFields: ["n", "price"],
+    sort: "score",
+    offset: 0,
+    highlight: [],
+  }).SearchRequest;
+  expect(request.filters).toEqual([
+    { Equals: { field: "kind", value: { Text: "k1" } } },
+    {
+      Range: {
+        field: "n",
+        lower: [{ Int: "10" }, true],
+        upper: [{ Int: "20" }, false],
+      },
+    },
+  ]);
+  expect(request.facets).toEqual([
+    { Terms: { field: "kind", size: 10 } },
+    { Histogram: { field: "n", interval: 10 } },
+  ]);
+  expect(request.stats).toEqual(["n", "price"]);
+});
+
+test("a histogram width must be a positive whole number", () => {
+  expect(histogramInterval("10")).toBe(10);
+  expect(histogramInterval(" 86400 ")).toBe(86400);
+  for (const text of [
+    "",
+    "0",
+    "-5",
+    "1.5",
+    "1e3",
+    "ten",
+    "99999999999999999999",
+  ])
+    expect(histogramInterval(text)).toBeNull();
 });
