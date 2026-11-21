@@ -82,6 +82,7 @@ fuzz_target!(|data: &[u8]| {
         limit: 10,
         after: None,
         highlight: vec!["title".into()],
+        stats: vec![],
     });
     assert!(!tx.has_writes(), "search staged writes");
     tx.rollback().unwrap();

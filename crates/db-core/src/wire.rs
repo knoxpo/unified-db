@@ -342,6 +342,8 @@ pub struct WireSearchResponse {
     /// Matches after filters, before paging.
     pub total: u64,
     pub facets: Vec<crate::FacetResult>,
+    #[serde(default)]
+    pub stats: Vec<crate::FieldStats>,
 }
 pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> std::io::Result<T> {
     let mut length = [0; 4];

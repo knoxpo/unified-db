@@ -29,8 +29,8 @@ mod system_catalog;
 mod transaction_state_tests;
 use management::decode_scope;
 pub use search::{
-    FacetBucket, FacetResult, SearchFacet, SearchFilter, SearchHighlight, SearchRequest,
-    SearchResponse, SearchResponseHit, SearchSort, search_analyzers,
+    FacetBucket, FacetResult, FieldStats, SearchFacet, SearchFilter, SearchHighlight,
+    SearchRequest, SearchResponse, SearchResponseHit, SearchSort, search_analyzers,
 };
 use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
 
@@ -3559,6 +3559,7 @@ impl Transaction {
         query: &str,
         limit: usize,
         force_reference: bool,
+        narrow: &[SearchFilter],
     ) -> Result<(SearchResults, bool)> {
         // Read authority first: a caller without it learns nothing about index names.
         let t = self.readable_table(table)?;
@@ -3586,8 +3587,13 @@ impl Transaction {
                 .any(|c| t.hidden_fields.contains(c) || policy.denied_fields.contains(c));
         if whole_corpus
             && !force_reference
-            && let Some(candidates) = self.search_candidates(&t, &i, &parsed)?
+            && let Some(mut candidates) = self.search_candidates(&t, &i, &parsed)?
         {
+            // Filters never change scoring statistics, which come from whole-corpus
+            // postings; they only drop candidates before records are read and scored.
+            if let Some(allowed) = self.search_filter_set(&t, narrow)? {
+                candidates = candidates.intersection(allowed);
+            }
             return Ok((
                 self.search_postings(&t, &i, &parsed, candidates, limit)?,
                 true,
@@ -4170,7 +4176,7 @@ impl Transaction {
     ) -> Result<SearchResults> {
         let p = self.table(table)?.storage.provenance();
         let result = self
-            .search_inner(table, index, query, limit, false)
+            .search_inner(table, index, query, limit, false, &[])
             .map(|(results, _)| results);
         if result.is_err() {
             self.observe_control(p);
@@ -4217,6 +4223,80 @@ impl Transaction {
         }
         result
     }
+    /// Record keys that can satisfy every filter an ordered index answers exactly, or
+    /// `None` when no filter has one. A superset of the rows the filters accept: each
+    /// filter is still evaluated on the rows that remain.
+    ///
+    /// An index answers a filter when it is ready, covers exactly the filtered column, and
+    /// every filter value has exactly the column's type, so index key identity and order
+    /// agree with comparison and no comparison the filter would make can fail. Rows with a
+    /// NULL in the column have no entry and satisfy no filter.
+    fn search_filter_set(
+        &mut self,
+        t: &Table,
+        filters: &[SearchFilter],
+    ) -> Result<Option<imbl::OrdSet<String>>> {
+        let mut allowed: Option<imbl::OrdSet<String>> = None;
+        for filter in filters {
+            let field = filter.field();
+            let Some(column) = t.columns.iter().find(|c| c.name == field) else {
+                continue;
+            };
+            let Some(index) = t.indexes.iter().find(|i| {
+                i.state == IndexState::Ready && i.columns.len() == 1 && i.columns[0] == field
+            }) else {
+                continue;
+            };
+            let base = format!(
+                "{}{}:",
+                access_prefix(t, &self.session.tenant, "ordered"),
+                index.name
+            );
+            let exact = |value: &Value, ordering| column.data_type.holds_exactly(value, ordering);
+            let mut found = imbl::OrdSet::new();
+            match filter {
+                SearchFilter::Equals { value, .. } if exact(value, false) => {
+                    let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
+                    found = self.working.access.get(&entry).cloned().unwrap_or_default();
+                }
+                SearchFilter::In { values, .. } if values.iter().all(|v| exact(v, false)) => {
+                    for value in values {
+                        self.charge(1)?;
+                        let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
+                        if let Some(references) = self.working.access.get(&entry) {
+                            found = found.union(references.clone());
+                        }
+                    }
+                }
+                SearchFilter::Range { lower, upper, .. }
+                    if (lower.is_some() || upper.is_some())
+                        && lower.iter().chain(upper).all(|(v, _)| exact(v, true)) =>
+                {
+                    let (start, end) = ordered_bounds(
+                        &base,
+                        &vec![],
+                        lower.as_ref().map(|(v, i)| (v, *i)),
+                        upper.as_ref().map(|(v, i)| (v, *i)),
+                    )?;
+                    if start < end {
+                        let mut entries = 0u64;
+                        for (_, references) in self.working.access.range(start..end) {
+                            entries += 1;
+                            found = found.union(references.clone());
+                        }
+                        self.charge(entries)?;
+                    }
+                }
+                _ => continue,
+            }
+            self.charge(1)?;
+            allowed = Some(match allowed {
+                Some(allowed) => allowed.intersection(found),
+                None => found,
+            });
+        }
+        Ok(allowed)
+    }
     fn range_index_inner(
         &mut self,
         table: &str,
@@ -4252,27 +4332,7 @@ impl Transaction {
             "{}{index}:",
             access_prefix(&t, &self.session.tenant, "ordered")
         );
-        let edge = |next: Option<&Value>| -> Result<String> {
-            let mut key = prefix.clone();
-            key.extend(next.cloned());
-            Ok(format!("{base}{}", hex(&encode_key(&key)?)))
-        };
-        // Entries are hex of an order-preserving, prefix-free key encoding. Hex digits sort
-        // below 'g', so appending it steps just past every entry that extends a key.
-        let past = |mut entry: String| {
-            entry.push('g');
-            entry
-        };
-        let start = match lower {
-            None => edge(None)?,
-            Some((value, true)) => edge(Some(value))?,
-            Some((value, false)) => past(edge(Some(value))?),
-        };
-        let end = match upper {
-            None => past(edge(None)?),
-            Some((value, true)) => past(edge(Some(value))?),
-            Some((value, false)) => edge(Some(value))?,
-        };
+        let (start, end) = ordered_bounds(&base, prefix, lower, upper)?;
         let mut result = Relation {
             rows: vec![],
             provenance: t.storage.provenance(),
@@ -4304,4 +4364,36 @@ impl Transaction {
         result.provenance = result.provenance.union(self.control);
         Ok(result)
     }
+}
+
+/// Start and end access-map entries of an ordered index for keys that begin with `prefix`
+/// and whose next column lies within the bounds (`true` = inclusive).
+fn ordered_bounds(
+    base: &str,
+    prefix: &Key,
+    lower: Option<(&Value, bool)>,
+    upper: Option<(&Value, bool)>,
+) -> Result<(String, String)> {
+    let edge = |next: Option<&Value>| -> Result<String> {
+        let mut key = prefix.clone();
+        key.extend(next.cloned());
+        Ok(format!("{base}{}", hex(&encode_key(&key)?)))
+    };
+    // Entries are hex of an order-preserving, prefix-free key encoding. Hex digits sort
+    // below 'g', so appending it steps just past every entry that extends a key.
+    let past = |mut entry: String| {
+        entry.push('g');
+        entry
+    };
+    let start = match lower {
+        None => edge(None)?,
+        Some((value, true)) => edge(Some(value))?,
+        Some((value, false)) => past(edge(Some(value))?),
+    };
+    let end = match upper {
+        None => past(edge(None)?),
+        Some((value, true)) => past(edge(Some(value))?),
+        Some((value, false)) => edge(Some(value))?,
+    };
+    Ok((start, end))
 }

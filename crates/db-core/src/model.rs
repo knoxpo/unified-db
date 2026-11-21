@@ -201,6 +201,30 @@ pub struct Relation {
     pub provenance: Provenance,
 }
 
+impl DataType {
+    /// Whether `value` has exactly this type, so that its encoded key identity agrees with
+    /// equality (and, with `ordering`, its encoded order with comparison) against every
+    /// stored value of a column of this type, and such a comparison cannot fail.
+    pub fn holds_exactly(&self, value: &Value, ordering: bool) -> bool {
+        match (self, value) {
+            (DataType::Int, Value::Int(_))
+            | (DataType::Text, Value::Text(_))
+            | (DataType::Timestamp, Value::Timestamp(_)) => true,
+            (DataType::Bool, Value::Bool(_))
+            | (DataType::Bytes, Value::Bytes(_))
+            | (DataType::Uuid, Value::Uuid(_)) => !ordering,
+            (DataType::Float, Value::Float(value)) => value.is_finite(),
+            (
+                DataType::Decimal { scale, .. },
+                Value::Decimal {
+                    scale: value_scale, ..
+                },
+            ) => u32::from(*scale) == *value_scale,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DataType {
     Bool,

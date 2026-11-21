@@ -1731,6 +1731,7 @@ fn execute(tx: &mut Transaction, operation: &Operation) -> db_core::Result<Outpu
                     .collect(),
                 total: response.total,
                 facets: response.facets,
+                stats: response.stats,
             }))
         }
         Operation::Traverse {

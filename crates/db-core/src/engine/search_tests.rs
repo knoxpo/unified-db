@@ -102,9 +102,11 @@ fn assert_paths_agree(tx: &mut Transaction, expect_postings: bool) -> usize {
     for query in QUERIES {
         for limit in [0, 1, 5, usize::MAX] {
             let (fast, postings) = tx
-                .search_inner("docs", "text", query, limit, false)
+                .search_inner("docs", "text", query, limit, false, &[])
                 .unwrap();
-            let (reference, forced) = tx.search_inner("docs", "text", query, limit, true).unwrap();
+            let (reference, forced) = tx
+                .search_inner("docs", "text", query, limit, true, &[])
+                .unwrap();
             assert!(!forced);
             let shape = |results: &SearchResults| {
                 results
@@ -350,6 +352,7 @@ fn request(query: &str) -> SearchRequest {
         limit: 1_000,
         after: None,
         highlight: vec![],
+        stats: vec![],
     }
 }
 
@@ -742,10 +745,10 @@ fn corpus(analyzer: &str, texts: &[&str], adjust: impl FnOnce(&mut SearchIndex))
 fn ids(db: &Database, query: &str) -> Vec<i64> {
     let mut tx = db.begin(&db.admin_session("t")).unwrap();
     let (fast, _) = tx
-        .search_inner("docs", "text", query, usize::MAX, false)
+        .search_inner("docs", "text", query, usize::MAX, false, &[])
         .unwrap();
     let (reference, _) = tx
-        .search_inner("docs", "text", query, usize::MAX, true)
+        .search_inner("docs", "text", query, usize::MAX, true, &[])
         .unwrap();
     let shape = |results: &SearchResults| {
         results
@@ -1094,4 +1097,615 @@ fn highlights_locate_matching_words_by_scalar_offsets() {
         tx.search_request(&wanted),
         Err(Error::Validation(_))
     ));
+}
+
+/// `cat`, `n`, `at` and `price` have ordered indexes; `cat2` and `n2` hold the same values
+/// without one, so a filter on them is the unnarrowed reference.
+fn items(path: &std::path::Path) -> Database {
+    let db = Database::open(path, [37; 32]).unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let column = |name: &str, data_type, nullable| Column {
+        name: name.into(),
+        data_type,
+        nullable,
+    };
+    tx.create_table(Table::new(
+        "docs",
+        vec![
+            column("id", DataType::Int, false),
+            column("title", DataType::Text, false),
+            column("cat", DataType::Text, true),
+            column("cat2", DataType::Text, true),
+            column("n", DataType::Int, true),
+            column("n2", DataType::Int, true),
+            column("at", DataType::Timestamp, true),
+            column(
+                "price",
+                DataType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                },
+                false,
+            ),
+        ],
+        vec!["id".into()],
+        StoragePolicy::Durable,
+    ))
+    .unwrap();
+    tx.create_search_index("docs", SearchIndex::new("text", [("title".into(), 1.0)]))
+        .unwrap();
+    for id in 0..200i64 {
+        tx.insert("docs", item(id)).unwrap();
+    }
+    for name in ["cat", "n", "at", "price"] {
+        tx.create_index(
+            "docs",
+            OrderedIndex {
+                name: format!("by_{name}"),
+                columns: vec![name.into()],
+                unique: false,
+                state: IndexState::Ready,
+            },
+        )
+        .unwrap();
+    }
+    tx.commit("items").unwrap();
+    db
+}
+
+fn item(id: i64) -> Row {
+    let cat = if id % 13 == 0 {
+        Value::Null
+    } else {
+        Value::Text(format!("c{}", id % 5))
+    };
+    let n = if id % 11 == 0 {
+        Value::Null
+    } else {
+        Value::Int(id % 17 - 5)
+    };
+    Row::from([
+        ("id".into(), Value::Int(id)),
+        (
+            "title".into(),
+            Value::Text(text(id as u64, 1 + id as u64 % 4)),
+        ),
+        ("cat".into(), cat.clone()),
+        ("cat2".into(), cat),
+        ("n".into(), n.clone()),
+        ("n2".into(), n),
+        (
+            "at".into(),
+            if id % 19 == 0 {
+                Value::Null
+            } else {
+                Value::Timestamp(id * 3_600 - 7_200)
+            },
+        ),
+        (
+            "price".into(),
+            Value::Decimal {
+                coefficient: i128::from(id) * 25,
+                scale: 2,
+            },
+        ),
+    ])
+}
+
+fn equals(field: &str, value: Value) -> SearchFilter {
+    SearchFilter::Equals {
+        field: field.into(),
+        value,
+    }
+}
+
+fn range(field: &str, lower: Option<(Value, bool)>, upper: Option<(Value, bool)>) -> SearchFilter {
+    SearchFilter::Range {
+        field: field.into(),
+        lower,
+        upper,
+    }
+}
+
+fn cents(coefficient: i128) -> Value {
+    Value::Decimal {
+        coefficient,
+        scale: 2,
+    }
+}
+
+#[test]
+fn filter_index_sets_are_exactly_the_rows_the_filters_accept() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = items(directory.path());
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    // Own uncommitted writes are part of the answer.
+    tx.insert("docs", item(200)).unwrap();
+    tx.delete("docs", &vec![Value::Int(7)]).unwrap();
+    let table = tx.table("docs").unwrap();
+    let rows = tx.scan("docs").unwrap().rows;
+    let accepted = |filters: &[SearchFilter]| -> imbl::OrdSet<String> {
+        rows.iter()
+            .filter(|row| filters.iter().all(|filter| filter.accepts(row).unwrap()))
+            .map(|row| record_key(&table, "t", &table.key(&row.values()).unwrap()).unwrap())
+            .collect()
+    };
+    let int = |n: i64, inclusive: bool| Some((Value::Int(n), inclusive));
+    for filters in [
+        vec![equals("cat", text_value("c2"))],
+        vec![equals("cat", text_value("absent"))],
+        vec![SearchFilter::In {
+            field: "cat".into(),
+            values: vec![text_value("c0"), text_value("c4"), text_value("absent")],
+        }],
+        vec![equals("n", Value::Int(0))],
+        vec![equals("n", Value::Int(-5))],
+        vec![range("n", int(-2, true), int(3, false))],
+        vec![range("n", int(-2, false), None)],
+        vec![range("n", None, int(0, true))],
+        vec![range("n", int(5, true), int(1, true))],
+        vec![range("n", int(4, true), int(4, true))],
+        vec![range("n", int(4, false), int(4, true))],
+        vec![equals("at", Value::Timestamp(3_600))],
+        vec![range(
+            "at",
+            Some((Value::Timestamp(-3_600), false)),
+            Some((Value::Timestamp(86_400), true)),
+        )],
+        vec![equals("price", cents(2_500))],
+        vec![range(
+            "price",
+            Some((cents(1_000), true)),
+            Some((cents(2_000), false)),
+        )],
+        // Several answered filters intersect; an unanswered one beside them is ignored
+        // here and checked on the rows later.
+        vec![
+            equals("cat", text_value("c2")),
+            range("n", int(0, true), None),
+        ],
+    ] {
+        let found = tx.search_filter_set(&table, &filters).unwrap();
+        assert_eq!(found, Some(accepted(&filters)), "{filters:?}");
+    }
+    let mixed = [equals("cat", text_value("c2")), equals("n2", Value::Int(3))];
+    assert_eq!(
+        tx.search_filter_set(&table, &mixed).unwrap(),
+        Some(accepted(&mixed[..1]))
+    );
+    // No index, or a value that is not exactly the column's type: nothing is narrowed, so
+    // the filter's own comparison (and its error, if any) decides on every match.
+    for filter in [
+        equals("cat2", text_value("c2")),
+        equals("n2", Value::Int(0)),
+        equals("n", text_value("0")),
+        equals("n", cents(0)),
+        equals("cat", Value::Null),
+        equals(
+            "price",
+            Value::Decimal {
+                coefficient: 250,
+                scale: 1,
+            },
+        ),
+        equals("price", Value::Int(25)),
+        SearchFilter::In {
+            field: "n".into(),
+            values: vec![Value::Int(1), text_value("1")],
+        },
+        range("n", None, None),
+        range("n", Some((text_value("1"), true)), None),
+    ] {
+        assert_eq!(
+            tx.search_filter_set(&table, std::slice::from_ref(&filter))
+                .unwrap(),
+            None,
+            "{filter:?}"
+        );
+    }
+}
+
+#[test]
+fn narrowed_requests_answer_like_unnarrowed_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = items(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    admin
+        .grant(
+            "filtered",
+            "t",
+            "docs",
+            AccessPolicy {
+                read: true,
+                using: Some(Expr::eq(
+                    Expr::column("cat"),
+                    Expr::Literal(text_value("c1")),
+                )),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("grant").unwrap();
+    let twin = |filter: &SearchFilter| {
+        let rename = |field: &str| format!("{field}2");
+        match filter.clone() {
+            SearchFilter::Equals { field, value } => SearchFilter::Equals {
+                field: rename(&field),
+                value,
+            },
+            SearchFilter::In { field, values } => SearchFilter::In {
+                field: rename(&field),
+                values,
+            },
+            SearchFilter::Range {
+                field,
+                lower,
+                upper,
+            } => SearchFilter::Range {
+                field: rename(&field),
+                lower,
+                upper,
+            },
+        }
+    };
+    let int = |n: i64, inclusive: bool| Some((Value::Int(n), inclusive));
+    let filters = [
+        equals("cat", text_value("c2")),
+        equals("cat", text_value("absent")),
+        SearchFilter::In {
+            field: "cat".into(),
+            values: vec![text_value("c0"), text_value("c4")],
+        },
+        equals("n", Value::Int(3)),
+        range("n", int(-2, true), int(3, false)),
+        range("n", None, int(-4, true)),
+        // Not exactly the column's type: unnarrowed on both sides, same outcome.
+        equals("n", cents(300)),
+        equals("n", text_value("3")),
+    ];
+    for principal in ["admin", "filtered"] {
+        let session = if principal == "admin" {
+            db.admin_session("t")
+        } else {
+            db.session(principal, "t")
+        };
+        let mut tx = db.begin(&session).unwrap();
+        if principal == "admin" {
+            tx.insert("docs", item(200)).unwrap();
+            tx.delete("docs", &vec![Value::Int(9)]).unwrap();
+        }
+        for query in ["cotton OR linen", "cot*", "cotton NOT linen", "NOT cotton"] {
+            for filter in &filters {
+                let mut narrowed = request(query);
+                narrowed.filters = vec![filter.clone(), range("id", int(3, true), None)];
+                narrowed.facets = vec![SearchFacet::Terms {
+                    field: "cat".into(),
+                    size: 10,
+                }];
+                narrowed.stats = vec!["n".into()];
+                let mut reference = narrowed.clone();
+                reference.filters[0] = twin(filter);
+                let label = format!("{principal} {query} {filter:?}");
+                match (tx.search_request(&narrowed), tx.search_request(&reference)) {
+                    (Ok(a), Ok(b)) => {
+                        let hits = |r: &SearchResponse| {
+                            r.hits
+                                .iter()
+                                .map(|h| (h.hit.key.clone(), h.hit.score.to_bits()))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(hits(&a), hits(&b), "{label}");
+                        assert_eq!(a.total, b.total, "{label}");
+                        assert_eq!(a.facets, b.facets, "{label}");
+                        assert_eq!(a.stats, b.stats, "{label}");
+                        assert_eq!(a.provenance, b.provenance, "{label}");
+                    }
+                    (Err(a), Err(b)) => assert_eq!(a, b, "{label}"),
+                    (a, b) => panic!(
+                        "{label}: {:?} vs {:?}",
+                        a.map(|r| r.total),
+                        b.map(|r| r.total)
+                    ),
+                }
+            }
+        }
+    }
+    // The narrowing is real: a filter no row satisfies leaves nothing to read or score.
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let mut none = request("cotton OR linen");
+    none.filters = vec![equals("cat", text_value("absent"))];
+    assert_eq!(tx.search_request(&none).unwrap().total, 0);
+}
+
+#[test]
+fn histograms_and_stats_summarize_exactly_the_filtered_matches() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = items(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    let read = AccessPolicy {
+        read: true,
+        ..AccessPolicy::default()
+    };
+    admin
+        .grant(
+            "filtered",
+            "t",
+            "docs",
+            AccessPolicy {
+                using: Some(Expr::eq(
+                    Expr::column("cat"),
+                    Expr::Literal(text_value("c1")),
+                )),
+                ..read.clone()
+            },
+        )
+        .unwrap();
+    admin
+        .grant(
+            "masked",
+            "t",
+            "docs",
+            AccessPolicy {
+                denied_fields: ["n".into()].into_iter().collect(),
+                ..read
+            },
+        )
+        .unwrap();
+    admin.commit("grants").unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let all = tx
+        .search("docs", "text", "cotton OR linen", usize::MAX)
+        .unwrap()
+        .hits;
+    assert!(all.len() > 30);
+    let field = |hit: &SearchHit, name: &str| hit.row.values()[name].clone();
+
+    let mut summarized = request("cotton OR linen");
+    summarized.limit = 3;
+    summarized.facets = vec![
+        SearchFacet::Histogram {
+            field: "n".into(),
+            interval: 5,
+        },
+        SearchFacet::Histogram {
+            field: "at".into(),
+            interval: 86_400,
+        },
+    ];
+    summarized.stats = vec!["n".into(), "price".into(), "cat".into(), "at".into()];
+    let response = tx.search_request(&summarized).unwrap();
+    assert_eq!(response.hits.len(), 3);
+
+    // Buckets start at multiples of the interval, floor toward negative infinity, hold
+    // every non-NULL match once, and empty buckets are absent.
+    let hand = |name: &str, interval: i64| {
+        let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
+        for hit in &all {
+            let value = match field(hit, name) {
+                Value::Int(value) | Value::Timestamp(value) => value,
+                _ => continue,
+            };
+            let mut start = value / interval * interval;
+            if start > value {
+                start -= interval;
+            }
+            *counts.entry(start).or_default() += 1;
+        }
+        counts
+    };
+    let numbers = hand("n", 5);
+    assert!(numbers.contains_key(&-5) && numbers.len() > 2);
+    assert_eq!(
+        response.facets[0].buckets,
+        numbers
+            .iter()
+            .map(|(start, count)| FacetBucket {
+                value: Value::Int(*start),
+                upper: Some(Value::Int(start + 5)),
+                count: *count,
+            })
+            .collect::<Vec<_>>()
+    );
+    let days = hand("at", 86_400);
+    assert!(days.contains_key(&-86_400));
+    assert_eq!(
+        response.facets[1].buckets,
+        days.iter()
+            .map(|(start, count)| FacetBucket {
+                value: Value::Timestamp(*start),
+                upper: Some(Value::Timestamp(start + 86_400)),
+                count: *count,
+            })
+            .collect::<Vec<_>>()
+    );
+
+    // Statistics cover every match, not the page.
+    let numbers: Vec<i64> = all
+        .iter()
+        .filter_map(|hit| match field(hit, "n") {
+            Value::Int(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert!(numbers.len() < all.len());
+    assert_eq!(
+        response.stats[0],
+        FieldStats {
+            field: "n".into(),
+            count: numbers.len() as u64,
+            min: Value::Int(*numbers.iter().min().unwrap()),
+            max: Value::Int(*numbers.iter().max().unwrap()),
+            sum: Value::Int(numbers.iter().sum()),
+        }
+    );
+    let ids: Vec<i128> = all
+        .iter()
+        .map(|hit| match hit.key[0] {
+            Value::Int(id) => i128::from(id),
+            _ => unreachable!(),
+        })
+        .collect();
+    let price = &response.stats[1];
+    assert_eq!(price.count as usize, all.len());
+    assert_eq!(price.min, cents(ids.iter().min().unwrap() * 25));
+    assert_eq!(price.max, cents(ids.iter().max().unwrap() * 25));
+    assert!(
+        price
+            .sum
+            .compare(&cents(ids.iter().sum::<i128>() * 25))
+            .unwrap()
+            .is_eq()
+    );
+    // A text column has an order but no sum.
+    let cats: BTreeSet<String> = all
+        .iter()
+        .filter_map(|hit| match field(hit, "cat") {
+            Value::Text(cat) => Some(cat),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(response.stats[2].min, text_value(cats.first().unwrap()));
+    assert_eq!(response.stats[2].max, text_value(cats.last().unwrap()));
+    assert_eq!(response.stats[2].sum, Value::Null);
+    assert_eq!(response.stats[3].sum, Value::Null);
+
+    // Filters narrow the summaries with the hits; no match leaves NULLs and a zero count.
+    let mut filtered = summarized.clone();
+    filtered.filters = vec![equals("cat", text_value("c1"))];
+    let narrowed = tx.search_request(&filtered).unwrap();
+    let kept: Vec<i64> = all
+        .iter()
+        .filter(|hit| field(hit, "cat") == text_value("c1"))
+        .filter_map(|hit| match field(hit, "n") {
+            Value::Int(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert!(!kept.is_empty() && kept.len() < numbers.len());
+    assert_eq!(narrowed.stats[0].count as usize, kept.len());
+    assert_eq!(narrowed.stats[0].sum, Value::Int(kept.iter().sum()));
+    assert_eq!(
+        narrowed.facets[0]
+            .buckets
+            .iter()
+            .map(|b| b.count)
+            .sum::<u64>() as usize,
+        kept.len()
+    );
+    let mut empty = summarized.clone();
+    empty.query = "zzzz".into();
+    let nothing = tx.search_request(&empty).unwrap();
+    assert!(nothing.facets[0].buckets.is_empty());
+    assert_eq!(
+        nothing.stats[0],
+        FieldStats {
+            field: "n".into(),
+            count: 0,
+            min: Value::Null,
+            max: Value::Null,
+            sum: Value::Null,
+        }
+    );
+
+    // A caller under a row condition summarizes only the rows it may see.
+    let mut restricted = db.begin(&db.session("filtered", "t")).unwrap();
+    let visible = restricted.search_request(&summarized).unwrap();
+    assert_eq!(visible.stats[0], narrowed.stats[0]);
+    assert_eq!(visible.facets, narrowed.facets);
+    // A denied field can be neither summarized nor bucketed.
+    let mut masked = db.begin(&db.session("masked", "t")).unwrap();
+    assert_eq!(
+        masked.search_request(&summarized).unwrap_err(),
+        Error::Denied
+    );
+    let mut only_stats = request("cotton");
+    only_stats.stats = vec!["n".into()];
+    assert_eq!(
+        masked.search_request(&only_stats).unwrap_err(),
+        Error::Denied
+    );
+
+    // Rejected shapes.
+    let with_facet = |facet: SearchFacet| {
+        let mut bad = request("cotton");
+        bad.facets = vec![facet];
+        bad
+    };
+    for (bad, unsupported) in [
+        (
+            with_facet(SearchFacet::Histogram {
+                field: "n".into(),
+                interval: 0,
+            }),
+            false,
+        ),
+        (
+            with_facet(SearchFacet::Histogram {
+                field: "n".into(),
+                interval: -5,
+            }),
+            false,
+        ),
+        (
+            with_facet(SearchFacet::Histogram {
+                field: "cat".into(),
+                interval: 5,
+            }),
+            true,
+        ),
+        (
+            with_facet(SearchFacet::Histogram {
+                field: "price".into(),
+                interval: 5,
+            }),
+            true,
+        ),
+        (
+            with_facet(SearchFacet::Histogram {
+                field: "nope".into(),
+                interval: 5,
+            }),
+            true,
+        ),
+    ] {
+        let error = tx.search_request(&bad).unwrap_err();
+        assert_eq!(
+            matches!(error, Error::Unsupported(_)),
+            unsupported,
+            "{error:?}"
+        );
+    }
+    let mut unknown = request("cotton");
+    unknown.stats = vec!["nope".into()];
+    assert!(matches!(
+        tx.search_request(&unknown).unwrap_err(),
+        Error::Validation(_)
+    ));
+    // More buckets than the bound is an error, never a truncated histogram.
+    for id in 300..1_400i64 {
+        let mut row = item(id);
+        row.insert("title".into(), text_value("cotton"));
+        row.insert("n".into(), Value::Int(id));
+        row.insert("n2".into(), Value::Int(id));
+        tx.insert("docs", row).unwrap();
+    }
+    assert!(matches!(
+        tx.search_request(&with_facet(SearchFacet::Histogram {
+            field: "n".into(),
+            interval: 1,
+        }))
+        .unwrap_err(),
+        Error::ResourceLimit(_)
+    ));
+    // A sum that does not fit is an error, never a wrapped or rounded total.
+    for id in [2_000, 2_001] {
+        let mut row = item(id);
+        row.insert("title".into(), text_value("overflowing"));
+        row.insert("n".into(), Value::Int(i64::MAX));
+        row.insert("n2".into(), Value::Int(i64::MAX));
+        tx.insert("docs", row).unwrap();
+    }
+    let mut overflow = request("overflowing");
+    overflow.stats = vec!["n".into()];
+    assert!(tx.search_request(&overflow).is_err());
 }

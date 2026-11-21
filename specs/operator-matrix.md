@@ -142,13 +142,24 @@ claimed.
   time and each alternative is scored as its own term. Wildcard and fuzzy terms
   read the field's term dictionary; that work is charged, not capped by a count.
   A structured request adds column filters (which narrow results without
-  changing scoring statistics), term and range facet counts over all authorized
+  changing scoring statistics), term, range and fixed-width histogram counts and
+  per-column statistics (count, minimum, maximum, exact sum) over all authorized
   matches, ordering by score or one column, paging by offset or continuation
   key, the total, and highlights as scalar-offset ranges into the stored text
   (words of a phrase are located individually). Counts are exact or the request
   fails on a bound: 1,000 hits per page, 16 facets, 1,000 buckets returned and
-  10,000 distinct values per facet. Not provided: phrase slop, per-field
-  analyzers, index-time synonyms, nested or date-histogram aggregations,
+  10,000 distinct values per facet. A histogram buckets an integer or timestamp
+  column by a positive interval given in the column's own unit; buckets start at
+  multiples of the interval and only non-empty ones are returned. A sum that
+  overflows fails the request; an average is left to the caller as sum over
+  count. For a caller answered from postings, an equality, IN or range filter on
+  a column with a ready single-column ordered index narrows the candidates
+  before any record is read, when every filter value has exactly the column's
+  type; every filter is still evaluated on the remaining matches, and filters
+  on other columns, composite indexes and restricted callers are evaluated on
+  the matches only. Not provided: phrase slop, per-field
+  analyzers, index-time synonyms, nested aggregations, calendar (month, year,
+  time-zone) histogram intervals, averages and percentiles,
   relevance models other than BM25, and Elasticsearch request compatibility.
   A caller who sees every row of the table unmodified is answered from stored
   postings: candidates come from posting sets, are confirmed by the same matcher,

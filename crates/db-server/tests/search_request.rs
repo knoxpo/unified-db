@@ -65,6 +65,7 @@ fn search_request_returns_hits_totals_and_facets_and_respects_grants() {
         limit: 2,
         after: None,
         highlight: vec![],
+        stats: vec!["id".into()],
     };
     let response = admin.search(None, request.clone()).unwrap();
     assert_eq!(response.total, 3);
@@ -73,6 +74,12 @@ fn search_request_returns_hits_totals_and_facets_and_respects_grants() {
     assert!(response.hits[0].score > response.hits[1].score);
     assert_eq!(response.facets[0].buckets.len(), 2);
     assert_eq!(response.facets[0].other_values, 1);
+    // Statistics cross the protocol and describe every match, not the page.
+    assert_eq!(response.stats.len(), 1);
+    assert_eq!(response.stats[0].count, 3);
+    assert_eq!(response.stats[0].min, Value::Text("a".into()));
+    assert_eq!(response.stats[0].max, Value::Text("d".into()));
+    assert_eq!(response.stats[0].sum, Value::Null);
     assert_eq!(
         response.facets[0]
             .buckets

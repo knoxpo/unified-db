@@ -30,6 +30,10 @@ pub enum SearchFacet {
     Terms { field: String, size: usize },
     /// Counts for the half-open ranges between consecutive ascending bounds.
     Ranges { field: String, bounds: Vec<Value> },
+    /// Counts per fixed-width bucket of an integer or timestamp column. A bucket starts at
+    /// a multiple of `interval`, given in the column's own unit, and only buckets that
+    /// hold a match are returned, ascending.
+    Histogram { field: String, interval: i64 },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -61,6 +65,9 @@ pub struct SearchRequest {
     /// Indexed text fields whose matching words should be located in each returned hit.
     #[serde(default)]
     pub highlight: Vec<String>,
+    /// Columns to summarize over the matches: count, minimum, maximum and sum.
+    #[serde(default)]
+    pub stats: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +96,19 @@ pub struct SearchHighlight {
     pub ranges: Vec<(usize, usize)>,
 }
 
+/// A column summarized over the matches. `min`, `max` and `sum` are NULL when no match has
+/// a value; `sum` is also NULL for a column that is not numeric. Sums are exact or the
+/// request fails; an average is `sum / count`, left to the caller's choice of rounding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldStats {
+    pub field: String,
+    /// Matches with a non-NULL value.
+    pub count: u64,
+    pub min: Value,
+    pub max: Value,
+    pub sum: Value,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchResponseHit {
     pub hit: SearchHit,
@@ -101,6 +121,7 @@ pub struct SearchResponse {
     /// Matches after filters, before paging.
     pub total: u64,
     pub facets: Vec<FacetResult>,
+    pub stats: Vec<FieldStats>,
     pub provenance: Provenance,
 }
 
@@ -121,7 +142,7 @@ fn bucket_key(value: &Value) -> Result<Vec<u8>> {
 }
 
 impl SearchFilter {
-    fn field(&self) -> &str {
+    pub(super) fn field(&self) -> &str {
         match self {
             Self::Equals { field, .. } | Self::In { field, .. } | Self::Range { field, .. } => {
                 field
@@ -130,7 +151,7 @@ impl SearchFilter {
     }
 
     /// NULL satisfies no filter, as in SQL comparisons.
-    fn accepts(&self, row: &LabeledRow) -> Result<bool> {
+    pub(super) fn accepts(&self, row: &LabeledRow) -> Result<bool> {
         let actual = field_value(row, self.field());
         if actual == &Value::Null {
             return Ok(false);
@@ -181,6 +202,7 @@ impl Transaction {
     fn search_request_inner(&mut self, request: &SearchRequest) -> Result<SearchResponse> {
         if request.limit > MAX_PAGE
             || request.facets.len() > MAX_FACETS
+            || request.stats.len() > MAX_FACETS
             || request.filters.len() > 64
             || request.highlight.len() > 16
             || (request.after.is_some() && request.offset != 0)
@@ -221,8 +243,25 @@ impl Transaction {
                     }
                     used.push(field);
                 }
+                SearchFacet::Histogram { field, interval } => {
+                    if *interval <= 0 {
+                        return Err(Error::Validation(
+                            "histogram interval must be positive".into(),
+                        ));
+                    }
+                    if !table.columns.iter().any(|column| {
+                        column.name == *field
+                            && matches!(column.data_type, DataType::Int | DataType::Timestamp)
+                    }) {
+                        return Err(Error::Unsupported(
+                            "histogram needs an integer or timestamp column".into(),
+                        ));
+                    }
+                    used.push(field);
+                }
             }
         }
+        used.extend(request.stats.iter().map(String::as_str));
         if let SearchSort::Field { field, .. } = &request.sort {
             used.push(field);
         }
@@ -241,14 +280,17 @@ impl Transaction {
             self.check_field(&request.table, field)?;
         }
 
-        // ponytail: filters run over the scored matches. Push them into candidate
-        // selection once a workload shows selective filters over broad text queries.
+        // Filters an ordered index answers narrow the candidates before any record is
+        // read; every filter is still checked on the matches below.
+        // ponytail: other filters run over the scored matches, and composite indexes are
+        // not used. Extend when such a filter shows up as the selective one.
         let (results, _) = self.search_inner(
             &request.table,
             &request.index,
             &request.query,
             usize::MAX,
             false,
+            &request.filters,
         )?;
         let mut provenance = results.provenance;
         let mut hits = Vec::new();
@@ -344,7 +386,89 @@ impl Transaction {
                         other_values: 0,
                     }
                 }
+                SearchFacet::Histogram { field, interval } => {
+                    let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
+                    let mut timestamps = false;
+                    for hit in &hits {
+                        self.charge(1)?;
+                        let value = match field_value(&hit.row, field) {
+                            Value::Int(value) => *value,
+                            Value::Timestamp(value) => {
+                                timestamps = true;
+                                *value
+                            }
+                            _ => continue,
+                        };
+                        // Floor toward negative infinity, so buckets tile the whole range.
+                        let start = value.div_euclid(*interval).saturating_mul(*interval);
+                        *counts.entry(start).or_default() += 1;
+                        if counts.len() > MAX_FACET_SIZE {
+                            return Err(Error::ResourceLimit("histogram buckets".into()));
+                        }
+                    }
+                    let wrap = |value: i64| {
+                        if timestamps {
+                            Value::Timestamp(value)
+                        } else {
+                            Value::Int(value)
+                        }
+                    };
+                    FacetResult {
+                        field: field.clone(),
+                        buckets: counts
+                            .into_iter()
+                            .map(|(start, count)| FacetBucket {
+                                value: wrap(start),
+                                upper: start.checked_add(*interval).map(wrap),
+                                count,
+                            })
+                            .collect(),
+                        other_values: 0,
+                    }
+                }
             });
+        }
+
+        let mut stats = Vec::with_capacity(request.stats.len());
+        for field in &request.stats {
+            let numeric = table.columns.iter().any(|column| {
+                column.name == *field
+                    && matches!(
+                        column.data_type,
+                        DataType::Int | DataType::Decimal { .. } | DataType::Float
+                    )
+            });
+            let mut summary = FieldStats {
+                field: field.clone(),
+                count: 0,
+                min: Value::Null,
+                max: Value::Null,
+                sum: Value::Null,
+            };
+            for hit in &hits {
+                self.charge(1)?;
+                let value = field_value(&hit.row, field);
+                if value == &Value::Null {
+                    continue;
+                }
+                // Only values with a total order can be summarized.
+                bucket_key(value)?;
+                summary.count += 1;
+                if summary.min == Value::Null || value.compare(&summary.min)?.is_lt() {
+                    summary.min = value.clone();
+                }
+                if summary.max == Value::Null || value.compare(&summary.max)?.is_gt() {
+                    summary.max = value.clone();
+                }
+                if numeric {
+                    summary.sum = if summary.sum == Value::Null {
+                        value.clone()
+                    } else {
+                        crate::expression::binary(BinaryOp::Add, &summary.sum, value)?
+                    };
+                }
+            }
+            stats.push(summary);
         }
 
         if let SearchSort::Field { field, descending } = &request.sort {
@@ -403,6 +527,7 @@ impl Transaction {
             hits: page,
             total,
             facets,
+            stats,
             provenance,
         })
     }

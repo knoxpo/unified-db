@@ -2,6 +2,37 @@
 
 Results below describe executed checks, not release certification.
 
+## Search filter narrowing, histograms and statistics: 22 November 2026
+
+Structured search filters on a column with a ready single-column ordered index
+now narrow the posting candidates before records are read. Requests gained a
+fixed-width `Histogram` facet over integer and timestamp columns and per-column
+statistics (count, minimum, maximum, exact sum), carried by the protocol.
+
+`filter_index_sets_are_exactly_the_rows_the_filters_accept` compares the index
+set of sixteen filter combinations (equality, IN, open, closed, exclusive, empty
+and inverted ranges over text, integer, timestamp and decimal columns, with an
+uncommitted insert and delete) with the rows the filter itself accepts, and
+requires no narrowing for ten cases without an index or with a value not
+exactly of the column's type. `narrowed_requests_answer_like_unnarrowed_ones`
+runs four queries and eight filters against the indexed columns and against
+unindexed twin columns, for an unrestricted caller and one under a row
+condition, and requires identical keys, score bits, totals, facets, statistics,
+labels and errors. `histograms_and_stats_summarize_exactly_the_filtered_matches`
+checks buckets and statistics against hand counts over the unfiltered match set,
+including negative values, NULLs, a filter, no match, a row-condition caller, a
+denied field, rejected shapes, more than 1,000 buckets and an overflowing sum.
+The server test checks statistics across the protocol.
+
+Not done: no timing or work-count measurement of the narrowing; no Studio
+controls for histograms or statistics; calendar intervals, averages and
+percentiles are not provided. Executed on a clean checkout of `862a479` plus
+only this change: `cargo fmt --all -- --check`, strict all-target workspace
+Clippy, `cargo test --workspace --locked` (**399 passed, zero failed, three
+ignored** opt-in gates) and the `db-sql` catalog example. That run is also the
+first clean-checkout gate for the three SQL commits before it, which had been
+run only beside another contributor's uncommitted changes.
+
 ## SQL ALTER TABLE and index-probe joins: 21 November 2026
 
 `ALTER TABLE` (add, drop and rename column, rename table, set and drop NOT NULL)

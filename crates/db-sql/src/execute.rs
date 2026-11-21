@@ -780,22 +780,7 @@ fn exact_constant<'a>(
 /// Whether `value` has exactly the column's type, so encoded key identity agrees with
 /// equality; mixed numeric scales use the scan.
 fn exact_value(data_type: &DataType, value: &Value, ordering: bool) -> bool {
-    match (data_type, value) {
-        (DataType::Int, Value::Int(_))
-        | (DataType::Text, Value::Text(_))
-        | (DataType::Timestamp, Value::Timestamp(_)) => true,
-        (DataType::Bool, Value::Bool(_))
-        | (DataType::Bytes, Value::Bytes(_))
-        | (DataType::Uuid, Value::Uuid(_)) => !ordering,
-        (DataType::Float, Value::Float(value)) => value.is_finite(),
-        (
-            DataType::Decimal { scale, .. },
-            Value::Decimal {
-                scale: value_scale, ..
-            },
-        ) => u32::from(*scale) == *value_scale,
-        _ => false,
-    }
+    data_type.holds_exactly(value, ordering)
 }
 
 /// Chooses a primary-key or ordered-index lookup for a conjunction of column comparisons.
