@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -16,8 +17,9 @@ use sqlparser::ast::{
 use crate::{
     LabeledResult,
     bind::{
-        Aggregate, Binder, Precomputed, Scope, Subqueries, assignment_name, columns, ident,
-        object_name, qualifier_name, table_name,
+        Aggregate, Binder, Correlated, Outer, Precomputed, Resolved, Scope, Subqueries,
+        SubqueryKind, assignment_name, columns, ident, object_name, qualifier_name, subquery_value,
+        table_name,
     },
     ddl, singleton, unsupported,
 };
@@ -425,6 +427,8 @@ struct Ctes {
     results: BTreeMap<String, Rc<LabeledResult>>,
     /// Estimated bytes of materialized relations alive in this and enclosing scopes.
     held: usize,
+    /// Row of the enclosing query while one of its correlated subqueries is bound or run.
+    outer: Option<Rc<Outer>>,
 }
 
 impl Ctes {
@@ -1345,8 +1349,9 @@ fn select_with(
     select_body(tx, query, select, params, explain, ctes, None)
 }
 
-/// Executes the uncorrelated subqueries a binder met and appends their values to the
-/// statement parameters, where they keep row and relation provenance.
+/// Classifies the subqueries a binder met. One that references a column of `outer` is
+/// correlated and left to run per row; the rest are executed once and their values appended
+/// to the statement parameters, where they keep row and relation provenance.
 fn resolve_subqueries(
     tx: &mut Transaction,
     missing: Vec<ast::Query>,
@@ -1354,50 +1359,128 @@ fn resolve_subqueries(
     ctes: &mut Ctes,
     subqueries: &mut Subqueries,
     extended: &mut Vec<Datum>,
+    outer: Option<&Scope>,
 ) -> Result<()> {
     for query in missing {
         let text = query.to_string();
         if subqueries.contains_key(&text) {
             continue;
         }
+        if let Some(scope) = outer {
+            // Bind without executing: reports unknown columns now, whatever the outer
+            // row count, and tells whether the outer row is referenced at all.
+            let probe = Rc::new(Outer {
+                scope: scope.clone(),
+                base: params.len(),
+                probe: true,
+                used: Cell::new(false),
+            });
+            let mut probing = ctes.clone();
+            probing.outer = Some(probe.clone());
+            let shape = select_with(tx, &query, params, false, &probing)?;
+            if probe.used.get() {
+                let columns = shape.columns.len();
+                subqueries.insert(text, Resolved::PerRow { columns });
+                continue;
+            }
+        }
         // The subquery sees the caller's parameters and CTEs, never the outer row.
         let result = select_with(tx, &query, params, false, ctes)?;
         ctes.hold(tx, &result)?;
-        let mut provenance = result.relation.provenance;
+        let found = append_result(tx, &result, extended)?;
+        subqueries.insert(text, Resolved::Constant(found));
+    }
+    Ok(())
+}
+
+/// Appends a subquery result to the parameters: its single column's values, then whether
+/// it returned a row, then a NULL carrying its provenance.
+fn append_result(
+    tx: &mut Transaction,
+    result: &LabeledResult,
+    extended: &mut Vec<Datum>,
+) -> Result<Precomputed> {
+    let mut provenance = result.relation.provenance;
+    for row in &result.relation.rows {
+        provenance = provenance.union(row.provenance());
+    }
+    // Whether and what the subquery returned decides the outer result.
+    tx.observe_control(provenance);
+    let columns = result.columns.len();
+    let start = extended.len();
+    if let [column] = result.columns.as_slice() {
         for row in &result.relation.rows {
-            provenance = provenance.union(row.provenance());
+            let value = row
+                .fields
+                .get(column)
+                .ok_or_else(|| Error::Validation("missing projected field".into()))?;
+            extended.push(Datum::derived(
+                value.value().clone(),
+                [value.provenance(), row.provenance, provenance],
+            ));
         }
-        // Whether and what the subquery returned decides the outer result.
-        tx.observe_control(provenance);
-        let columns = result.columns.len();
-        let start = extended.len();
-        if let [column] = result.columns.as_slice() {
-            for row in &result.relation.rows {
-                let value = row
-                    .fields
-                    .get(column)
-                    .ok_or_else(|| Error::Validation("missing projected field".into()))?;
-                extended.push(Datum::derived(
-                    value.value().clone(),
-                    [value.provenance(), row.provenance, provenance],
-                ));
-            }
+    }
+    let values = start..extended.len();
+    extended.push(Datum::derived(
+        Value::Bool(!result.relation.rows.is_empty()),
+        [provenance],
+    ));
+    extended.push(Datum::derived(Value::Null, [provenance]));
+    Ok(Precomputed {
+        columns,
+        values,
+        exists: extended.len() - 2,
+        null: extended.len() - 1,
+    })
+}
+
+/// Runs each correlated subquery use once per row and stores its value on the row.
+// ponytail: one execution per outer row and use, no decorrelation into a join and no
+// cache for repeated outer values; the inner query still picks index lookups for
+// `inner.column = outer.column`. Rewrite to a semi-join if large outer inputs matter.
+fn correlate(
+    tx: &mut Transaction,
+    rows: &mut [LabeledRow],
+    uses: &[&Correlated],
+    scope: &Scope,
+    params: &[Datum],
+    ctes: &Ctes,
+) -> Result<()> {
+    if uses.is_empty() {
+        return Ok(());
+    }
+    // A field the caller may not read is never handed to the subquery, not even by position.
+    let readable: Vec<bool> = scope
+        .fields
+        .iter()
+        .map(|field| scope.resolve(field, Some(tx)).is_ok())
+        .collect();
+    let mut inner = ctes.clone();
+    inner.outer = Some(Rc::new(Outer {
+        scope: scope.clone(),
+        base: params.len(),
+        probe: false,
+        used: Cell::new(false),
+    }));
+    for row in rows {
+        let mut extended = params.to_vec();
+        for (field, readable) in scope.fields.iter().zip(&readable) {
+            extended.push(match row.fields.get(field) {
+                Some(value) if *readable => {
+                    Datum::derived(value.value().clone(), [value.provenance(), row.provenance])
+                }
+                _ => Datum::input(Value::Null),
+            });
         }
-        let values = start..extended.len();
-        extended.push(Datum::derived(
-            Value::Bool(!result.relation.rows.is_empty()),
-            [provenance],
-        ));
-        extended.push(Datum::derived(Value::Null, [provenance]));
-        subqueries.insert(
-            text,
-            Precomputed {
-                columns,
-                values,
-                exists: extended.len() - 2,
-                null: extended.len() - 1,
-            },
-        );
+        let base = extended.len();
+        for item in uses {
+            tx.charge(1)?;
+            let result = select_with(tx, &item.query, &extended, false, &inner)?;
+            let found = append_result(tx, &result, &mut extended)?;
+            let value = tx.evaluate(&subquery_value(&item.kind, &found)?, row, &extended)?;
+            extended.truncate(base);
+            row.fields.insert(item.column.clone(), value);
+        }
     }
     Ok(())
 }
@@ -1417,6 +1500,7 @@ fn select_body(
     if !explain {
         binder.subqueries = Some(resolved.unwrap_or(&unresolved));
     }
+    binder.outer = ctes.outer.as_deref();
     let predicate = select
         .selection
         .as_ref()
@@ -1589,7 +1673,18 @@ fn select_body(
     }
     let aggregates = std::mem::take(&mut binder.aggregates);
     let missing = std::mem::take(&mut binder.missing);
+    let correlated = std::mem::take(&mut binder.correlated);
     drop(binder);
+    if ctes.outer.as_ref().is_some_and(|outer| outer.probe) {
+        return Ok(LabeledResult {
+            columns: projections.into_iter().map(|p| p.name).collect(),
+            relation: Relation {
+                rows: vec![],
+                provenance: Provenance::Durable,
+            },
+            affected: 0,
+        });
+    }
     if !missing.is_empty() {
         if resolved.is_some() {
             return Err(Error::Validation("unresolved subquery expression".into()));
@@ -1606,6 +1701,7 @@ fn select_body(
             &mut held,
             &mut subqueries,
             &mut extended,
+            Some(&scope),
         )?;
         return select_body(
             tx,
@@ -1618,6 +1714,27 @@ fn select_body(
         );
     }
     let grouped = !aggregates.is_empty() || !group.is_empty();
+    // Uses the WHERE clause needs are computed before filtering, the rest only for the
+    // rows that pass it. A use inside an IN operand pulls the uses that operand needs.
+    let mut early = BTreeSet::new();
+    if let Some(predicate) = &predicate {
+        columns(predicate, &mut early);
+    }
+    for item in correlated.iter().rev() {
+        if early.contains(&item.column)
+            && let SubqueryKind::In { value, .. } = &item.kind
+        {
+            columns(value, &mut early);
+        }
+    }
+    let (before, after): (Vec<_>, Vec<_>) = correlated
+        .iter()
+        .partition(|item| early.contains(&item.column));
+    if grouped && !after.is_empty() {
+        return Err(unsupported(
+            "correlated subquery outside WHERE in a grouped query",
+        ));
+    }
     if grouped {
         for expression in projections
             .iter_mut()
@@ -1730,6 +1847,7 @@ fn select_body(
         });
     }
     let mut relation = load_sources(tx, &sources, params, point.as_ref())?;
+    correlate(tx, &mut relation.rows, &before, &scope, params, ctes)?;
     if let Some(predicate) = predicate {
         tx.observe_control(relation.provenance);
         let mut retained = Vec::new();
@@ -1745,6 +1863,7 @@ fn select_body(
         }
         relation.rows = retained;
     }
+    correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
     if grouped {
         relation = aggregate(tx, relation, &group, &aggregates, params)?;
     }
@@ -2558,7 +2677,7 @@ fn update_rows(
     let mut held = Ctes::default();
     let mut extended = params.to_vec();
     let mut subqueries = Subqueries::new();
-    let (predicate, assignments) = loop {
+    let (predicate, assignments, correlated) = loop {
         let mut binder = Binder::new(&source.scope, Some(tx), &extended);
         binder.subqueries = Some(&subqueries);
         let predicate = update
@@ -2585,9 +2704,10 @@ fn update_rows(
             assignments.push((column, binder.bind(&assignment.value)?));
         }
         let missing = std::mem::take(&mut binder.missing);
+        let correlated = std::mem::take(&mut binder.correlated);
         drop(binder);
         if missing.is_empty() {
-            break (predicate, assignments);
+            break (predicate, assignments, correlated);
         }
         resolve_subqueries(
             tx,
@@ -2596,10 +2716,15 @@ fn update_rows(
             &mut held,
             &mut subqueries,
             &mut extended,
+            Some(&source.scope),
         )?;
     };
     let params = extended.as_slice();
-    let relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    let mut relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    // Every correlated subquery is answered for every row before the first row changes,
+    // so none of them observes this statement's own writes.
+    let uses: Vec<_> = correlated.iter().collect();
+    correlate(tx, &mut relation.rows, &uses, &source.scope, params, &held)?;
     tx.observe_control(relation.provenance);
     let mut returning = Returning::new(tx, source.table()?, update.returning.as_deref())?;
     let mut affected = 0;
@@ -2665,7 +2790,7 @@ fn delete_rows(
     let mut held = Ctes::default();
     let mut extended = params.to_vec();
     let mut subqueries = Subqueries::new();
-    let predicate = loop {
+    let (predicate, correlated) = loop {
         let mut binder = Binder::new(&source.scope, Some(tx), &extended);
         binder.subqueries = Some(&subqueries);
         let predicate = delete
@@ -2674,9 +2799,10 @@ fn delete_rows(
             .map(|expr| binder.bind(expr))
             .transpose()?;
         let missing = std::mem::take(&mut binder.missing);
+        let correlated = std::mem::take(&mut binder.correlated);
         drop(binder);
         if missing.is_empty() {
-            break predicate;
+            break (predicate, correlated);
         }
         resolve_subqueries(
             tx,
@@ -2685,10 +2811,15 @@ fn delete_rows(
             &mut held,
             &mut subqueries,
             &mut extended,
+            Some(&source.scope),
         )?;
     };
     let params = extended.as_slice();
-    let relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    let mut relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    // Every correlated subquery is answered for every row before the first row changes,
+    // so none of them observes this statement's own writes.
+    let uses: Vec<_> = correlated.iter().collect();
+    correlate(tx, &mut relation.rows, &uses, &source.scope, params, &held)?;
     tx.observe_control(relation.provenance);
     let mut returning = Returning::new(tx, source.table()?, delete.returning.as_deref())?;
     let mut affected = 0;

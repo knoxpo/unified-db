@@ -26,6 +26,38 @@ zero failed, three ignored** opt-in gates) and the `db-sql` catalog example. The
 committed tree alone was not re-run. No timing was measured; the 256-key cut-over
 is a fixed number, not a cost estimate.
 
+## Correlated subqueries: 22 November 2026
+
+`EXISTS`, `IN` and scalar subqueries may reference the directly enclosing
+query's row in SELECT, UPDATE and DELETE. Each is bound once and executed once
+per enclosing row, with that row's readable values appended to the parameters.
+
+`correlated_subqueries_run_per_outer_row_under_scoping_and_authorization`
+checks hand-computed answers for EXISTS and NOT EXISTS, scalar counts and
+maxima in the select list, WHERE and ORDER BY, IN and NOT IN with a NULL in the
+inner result, inner-name shadowing, unqualified outer names, use over a join,
+beside an uncorrelated subquery and under an aggregate, and an empty outer
+table. It checks the failures: several rows for a scalar, unknown names with no
+outer row, wrong IN arity, a reference two levels up, use outside WHERE in a
+grouped query and inside JOIN ... ON. It checks that a denied outer field is
+refused by name, that a memory-only inner table labels the answer volatile, and
+that UPDATE and DELETE answer every subquery before the first row changes (a
+self-referencing DELETE removes both of two rows that each see the other).
+
+One defect in existing behaviour was found and closed while doing this: a
+parameter number above the supplied count could address values execution
+appends after the caller's parameters (subquery results, and now the outer
+row). Such numbers are now rejected before execution, and the outer row never
+carries a denied field's value. Two earlier test cases asserted that correlated
+subqueries are rejected; they were replaced, not relaxed.
+
+Not done: no join rewrite, no reuse across equal outer values, no timing, no
+fuzz campaign since this change. Executed on a working tree that also held
+another contributor's uncommitted changes: rustfmt check on the changed SQL
+files, strict all-target workspace Clippy, `cargo test --workspace --locked`
+(**406 passed, zero failed, three ignored** opt-in gates) and the `db-sql`
+catalog example. The committed tree alone was not re-run.
+
 ## Full-text search: postings, facets, analyzers, highlighting: 21 November 2026
 
 "Full-text search" now means the capability set below, not the earlier term match.

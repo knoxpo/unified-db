@@ -756,7 +756,6 @@ fn unsupported_constructs_and_ambiguous_columns_never_succeed_silently() {
         "SELECT id FROM products UNION SELECT id FROM products ORDER BY id",
         "WITH RECURSIVE r AS (SELECT id FROM products) SELECT id FROM r",
         "WITH r (x) AS (SELECT id FROM products) SELECT x FROM r",
-        "SELECT id FROM products p WHERE EXISTS (SELECT 1 FROM suppliers s WHERE s.id = p.supplier_id)",
         "SELECT id FROM products, LATERAL (SELECT 1 AS one) AS l",
         "EXPLAIN SELECT id FROM (SELECT id FROM products) AS d",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT DO NOTHING",
@@ -2542,8 +2541,8 @@ fn uncorrelated_subquery_expressions_match_hand_computed_results() {
         result.unwrap_err()
     };
     for sql in [
-        // Correlated references are not in the subquery's scope.
-        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.n = a.n)",
+        // A name that is in neither the subquery's scope nor the enclosing one.
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.n = a.missing)",
         "SELECT id FROM a WHERE n = (SELECT n FROM b)",
         "SELECT id FROM a WHERE n = (SELECT id, n FROM b WHERE id = 1)",
         "SELECT id FROM a WHERE n IN (SELECT id, n FROM b)",
@@ -3817,4 +3816,270 @@ fn index_probe_joins_match_scan_joins_and_skip_the_inner_scan() {
         ),
         Err(Error::ResourceLimit(_))
     ));
+}
+
+#[test]
+fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier INTEGER, secret INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO customers VALUES (1, 'ann', 1, 50), (2, 'bob', 2, 0), (3, 'cy', NULL, 0), (4, 'dee', 1, 0)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, cid INTEGER, amount INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO orders VALUES (10, 1, 50), (11, 1, 70), (12, 2, 5), (13, NULL, 99), (14, 4, 20)",
+        &[],
+    );
+    run(&db, "CREATE INDEX orders_cid ON orders (cid)", &[]);
+    run(&db, "CREATE TABLE nobody (id INTEGER PRIMARY KEY)", &[]);
+    let ids = |sql: &str, params: &[Value]| ints(run(&db, sql, params));
+    let none = Vec::<Vec<i64>>::new();
+
+    for (sql, expected) in [
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id) ORDER BY c.id",
+            vec![vec![1], vec![2], vec![4]],
+        ),
+        (
+            "SELECT c.id FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id)",
+            vec![vec![3]],
+        ),
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id AND o.amount > 10) ORDER BY c.id",
+            vec![vec![1], vec![4]],
+        ),
+        // Scalar: a value per row, zero for an empty aggregate, NULL for no row.
+        (
+            "SELECT c.id, (SELECT COUNT(*) FROM orders o WHERE o.cid = c.id) AS n FROM customers c ORDER BY c.id",
+            vec![vec![1, 2], vec![2, 1], vec![3, 0], vec![4, 1]],
+        ),
+        (
+            "SELECT c.id FROM customers c WHERE (SELECT MAX(o.amount) FROM orders o WHERE o.cid = c.id) > 15 ORDER BY c.id",
+            vec![vec![1], vec![4]],
+        ),
+        (
+            "SELECT c.id FROM customers c ORDER BY (SELECT COUNT(*) FROM orders o WHERE o.cid = c.id) DESC, c.id",
+            vec![vec![1], vec![2], vec![4], vec![3]],
+        ),
+        // IN keeps three-valued logic per row: customer 2 sees a NULL and no match.
+        (
+            "SELECT c.id FROM customers c WHERE c.id IN (SELECT o.cid FROM orders o WHERE o.amount > c.tier * 10) ORDER BY c.id",
+            vec![vec![1], vec![4]],
+        ),
+        (
+            "SELECT c.id FROM customers c WHERE c.id NOT IN (SELECT o.cid FROM orders o WHERE o.amount > c.tier * 10)",
+            vec![vec![3]],
+        ),
+        // The subquery's own column wins: `id` is orders.id, not customers.id.
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders WHERE cid = c.id AND id > 12)",
+            vec![vec![4]],
+        ),
+        // An unqualified name only the enclosing query has.
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount = tier * 50) ORDER BY c.id",
+            vec![vec![1], vec![4]],
+        ),
+        // Over a join, next to an uncorrelated subquery, and under an aggregate.
+        (
+            "SELECT c.id, o.id FROM customers c JOIN orders o ON o.cid = c.id \
+             WHERE o.amount = (SELECT MAX(x.amount) FROM orders x WHERE x.cid = c.id) ORDER BY c.id",
+            vec![vec![1, 11], vec![2, 12], vec![4, 14]],
+        ),
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id) \
+             AND c.id < (SELECT MAX(id) FROM customers) ORDER BY c.id",
+            vec![vec![1], vec![2]],
+        ),
+        (
+            "SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id)",
+            vec![vec![3]],
+        ),
+        (
+            "SELECT e.id FROM nobody e WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = e.id)",
+            vec![],
+        ),
+    ] {
+        assert_eq!(ids(sql, &[]), expected, "{sql}");
+    }
+    assert_eq!(
+        ids(
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id AND o.amount > $1)",
+            &[Value::Int(60)]
+        ),
+        [[1]]
+    );
+
+    let fails = |sql: &str, params: &[Value]| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, params);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    for (sql, unsupported) in [
+        // More than one row for some outer row.
+        (
+            "SELECT c.id FROM customers c WHERE 10 = (SELECT o.id FROM orders o WHERE o.cid = c.id)",
+            false,
+        ),
+        // Unknown names fail at binding, even when there is no outer row to run for.
+        (
+            "SELECT e.id FROM nobody e WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = e.nope)",
+            false,
+        ),
+        (
+            "SELECT c.id FROM customers c WHERE c.id IN (SELECT o.id, o.cid FROM orders o WHERE o.cid = c.id)",
+            false,
+        ),
+        // Only the directly enclosing query is in reach.
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
+             (SELECT 1 FROM orders x WHERE x.cid = c.id))",
+            false,
+        ),
+        (
+            "SELECT c.tier, (SELECT COUNT(*) FROM orders o WHERE o.cid = c.tier) FROM customers c GROUP BY c.tier",
+            true,
+        ),
+        (
+            "SELECT c.id FROM customers c JOIN orders o ON EXISTS (SELECT 1 FROM orders x WHERE x.cid = c.id)",
+            true,
+        ),
+    ] {
+        let error = fails(sql, &[]);
+        assert_eq!(
+            matches!(error, Error::Unsupported(_)),
+            unsupported,
+            "{sql}: {error:?}"
+        );
+    }
+    // A caller's parameter number cannot reach the outer row or subquery values that
+    // execution appends after the caller's parameters.
+    for sql in [
+        "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id AND o.amount = $4)",
+        "SELECT id FROM customers WHERE id = (SELECT MAX(id) FROM customers) AND id = $1",
+    ] {
+        assert!(matches!(fails(sql, &[]), Error::Validation(_)), "{sql}");
+    }
+
+    // A denied outer field is refused by name, and the outer row carries no value for it.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "customers",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "orders",
+            AccessPolicy {
+                read: true,
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("correlated-grant").unwrap();
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount = c.secret)",
+            &[]
+        )
+        .unwrap_err(),
+        Error::Denied
+    );
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        ints(
+            execute(
+                &mut tx,
+                "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id AND o.amount > 60)",
+                &[]
+            )
+            .unwrap()
+        ),
+        [[1]]
+    );
+    drop(tx);
+
+    // The answer carries the label of what the subquery read.
+    run(
+        &db,
+        "CREATE TABLE live (cid INTEGER PRIMARY KEY) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(&db, "INSERT INTO live VALUES (1)", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let labeled = execute_labeled(
+        &mut tx,
+        "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM live l WHERE l.cid = c.id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(labeled.relation.rows.len(), 1);
+    assert_eq!(labeled.relation.provenance, Provenance::Volatile);
+    assert_eq!(labeled.relation.rows[0].provenance, Provenance::Volatile);
+    drop(tx);
+
+    // Writes: every subquery is answered before the first row changes.
+    assert_eq!(
+        run(
+            &db,
+            "UPDATE customers SET tier = (SELECT COUNT(*) FROM orders o WHERE o.cid = customers.id) \
+             WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = customers.id)",
+            &[]
+        )
+        .affected,
+        3
+    );
+    assert_eq!(
+        ids(
+            "SELECT id, tier FROM customers WHERE tier IS NOT NULL ORDER BY id",
+            &[]
+        ),
+        [[1, 2], [2, 1], [4, 1]]
+    );
+    // Orders 10 and 11 each see the other; a delete that saw its own writes would keep one.
+    assert_eq!(
+        run(
+            &db,
+            "DELETE FROM orders WHERE EXISTS (SELECT 1 FROM orders x WHERE x.cid = orders.cid AND x.id <> orders.id)",
+            &[]
+        )
+        .affected,
+        2
+    );
+    assert_eq!(
+        run(
+            &db,
+            "DELETE FROM customers WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cid = customers.id)",
+            &[]
+        )
+        .affected,
+        2
+    );
+    assert_eq!(ids("SELECT id FROM customers ORDER BY id", &[]), [[2], [4]]);
+    assert_eq!(none, ids("SELECT id FROM nobody", &[]));
+    db.check_integrity().unwrap();
 }

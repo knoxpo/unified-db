@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use db_core::{BinaryOp, Datum, Error, Expr, Result, Table, Transaction, Value};
@@ -20,9 +21,72 @@ pub(crate) struct Precomputed {
     pub null: usize,
 }
 
-/// Precomputed subqueries keyed by their SQL text: within one statement and snapshot,
+/// How a subquery met during binding is answered.
+pub(crate) enum Resolved {
+    /// Uncorrelated: executed once for the statement.
+    Constant(Precomputed),
+    /// Correlated: references the enclosing query's row, so it runs once per row.
+    PerRow { columns: usize },
+}
+
+/// Resolved subqueries keyed by their SQL text: within one statement and snapshot,
 /// identical uncorrelated text has one result.
-pub(crate) type Subqueries = BTreeMap<String, Precomputed>;
+pub(crate) type Subqueries = BTreeMap<String, Resolved>;
+
+pub(crate) enum SubqueryKind {
+    Exists { negated: bool },
+    Scalar,
+    In { value: Expr, negated: bool },
+}
+
+/// One use of a correlated subquery. The executor runs `query` for every outer row and
+/// stores the use's value on that row under `column`.
+pub(crate) struct Correlated {
+    pub column: String,
+    pub query: ast::Query,
+    pub kind: SubqueryKind,
+}
+
+/// The enclosing query's row as seen from a correlated subquery: its readable field
+/// values are appended to the parameters starting at `base`, in `scope.fields` order.
+pub(crate) struct Outer {
+    pub scope: Scope,
+    pub base: usize,
+    /// Bind only, to learn the subquery's shape and whether it is correlated.
+    pub probe: bool,
+    pub used: Cell<bool>,
+}
+
+/// The expression a subquery use stands for, given its executed result.
+pub(crate) fn subquery_value(kind: &SubqueryKind, result: &Precomputed) -> Result<Expr> {
+    let negate = |expression: Expr, negated: bool| {
+        if negated {
+            Expr::Not(Box::new(expression))
+        } else {
+            expression
+        }
+    };
+    match kind {
+        SubqueryKind::Exists { negated } => Ok(negate(Expr::Param(result.exists), *negated)),
+        SubqueryKind::Scalar => match result.values.len() {
+            0 => Ok(Expr::Param(result.null)),
+            1 => Ok(Expr::Param(result.values.start)),
+            _ => Err(Error::Validation(
+                "scalar subquery returned more than one row".into(),
+            )),
+        },
+        // ponytail: lowered to the bounded IN-list form, so at most 1,024 values;
+        // join against a derived table for larger sets (hash join).
+        // An empty result is false for every row and keeps the subquery's label.
+        SubqueryKind::In { value, negated } => membership(
+            value.clone(),
+            result.values.clone().map(Expr::Param).collect(),
+            result.values.len(),
+            *negated,
+            Expr::Param(result.exists),
+        ),
+    }
+}
 
 /// `value IN (items)`, lowered to a balanced OR of equalities.
 fn membership(
@@ -202,6 +266,10 @@ pub(crate) struct Binder<'a> {
     pub subqueries: Option<&'a Subqueries>,
     /// Subqueries met during binding that still have to be executed.
     pub missing: Vec<ast::Query>,
+    /// Enclosing row a correlated subquery may reference; unknown columns resolve there.
+    pub outer: Option<&'a Outer>,
+    /// Correlated subquery uses met during binding, in the order they must be computed.
+    pub correlated: Vec<Correlated>,
     depth: usize,
 }
 
@@ -217,21 +285,51 @@ impl<'a> Binder<'a> {
             raw_columns: false,
             subqueries: None,
             missing: vec![],
+            outer: None,
+            correlated: vec![],
             depth: 0,
         }
     }
 
-    fn precomputed(&mut self, query: &ast::Query) -> Result<Option<&'a Precomputed>> {
+    fn subquery(&mut self, query: &ast::Query, kind: SubqueryKind) -> Result<Expr> {
         let Some(subqueries) = self.subqueries else {
             return Err(unsupported(
                 "subquery expression here; supported in SELECT, UPDATE and DELETE clauses other than JOIN ... ON",
             ));
         };
-        let found = subqueries.get(&query.to_string());
-        if found.is_none() {
-            self.missing.push(query.clone());
+        let columns = match subqueries.get(&query.to_string()) {
+            None => {
+                self.missing.push(query.clone());
+                return Ok(Expr::Literal(Value::Null));
+            }
+            Some(Resolved::Constant(result)) => result.columns,
+            Some(Resolved::PerRow { columns }) => *columns,
+        };
+        match kind {
+            SubqueryKind::In { .. } if columns != 1 => {
+                return Err(Error::Validation(
+                    "IN subquery must return one column".into(),
+                ));
+            }
+            SubqueryKind::Scalar if columns != 1 => {
+                return Err(Error::Validation(
+                    "scalar subquery must return one column".into(),
+                ));
+            }
+            _ => {}
         }
-        Ok(found)
+        match &subqueries[&query.to_string()] {
+            Resolved::Constant(result) => subquery_value(&kind, result),
+            Resolved::PerRow { .. } => {
+                let column = format!("__subquery_{}", self.correlated.len());
+                self.correlated.push(Correlated {
+                    column: column.clone(),
+                    query: query.clone(),
+                    kind,
+                });
+                Ok(Expr::Column(column))
+            }
+        }
     }
 
     pub fn bind(&mut self, expression: &ast::Expr) -> Result<Expr> {
@@ -395,54 +493,13 @@ impl<'a> Binder<'a> {
                 negated,
             } => {
                 let value = self.bind(expr)?;
-                let Some(result) = self.precomputed(subquery)? else {
-                    return Ok(Expr::Literal(Value::Null));
-                };
-                if result.columns != 1 {
-                    return Err(Error::Validation(
-                        "IN subquery must return one column".into(),
-                    ));
-                }
-                // ponytail: lowered to the bounded IN-list form, so at most 1,024 values;
-                // join against a derived table for larger sets (hash join).
-                let items = result.values.clone().map(Expr::Param).collect();
-                // An empty result is false for every row and keeps the subquery's label.
-                membership(
-                    value,
-                    items,
-                    result.values.len(),
-                    *negated,
-                    Expr::Param(result.exists),
-                )
+                let negated = *negated;
+                self.subquery(subquery, SubqueryKind::In { value, negated })
             }
             ast::Expr::Exists { subquery, negated } => {
-                let Some(result) = self.precomputed(subquery)? else {
-                    return Ok(Expr::Literal(Value::Null));
-                };
-                let exists = Expr::Param(result.exists);
-                Ok(if *negated {
-                    Expr::Not(Box::new(exists))
-                } else {
-                    exists
-                })
+                self.subquery(subquery, SubqueryKind::Exists { negated: *negated })
             }
-            ast::Expr::Subquery(subquery) => {
-                let Some(result) = self.precomputed(subquery)? else {
-                    return Ok(Expr::Literal(Value::Null));
-                };
-                if result.columns != 1 {
-                    return Err(Error::Validation(
-                        "scalar subquery must return one column".into(),
-                    ));
-                }
-                match result.values.len() {
-                    0 => Ok(Expr::Param(result.null)),
-                    1 => Ok(Expr::Param(result.values.start)),
-                    _ => Err(Error::Validation(
-                        "scalar subquery returned more than one row".into(),
-                    )),
-                }
-            }
+            ast::Expr::Subquery(subquery) => self.subquery(subquery, SubqueryKind::Scalar),
             ast::Expr::Function(function) => self.function(function),
             ast::Expr::Cast {
                 expr,
@@ -477,10 +534,22 @@ impl<'a> Binder<'a> {
     }
 
     fn column(&self, name: &str) -> Result<Expr> {
-        if self.raw_columns {
-            return Ok(Expr::Column(self.scope.resolve(name, self.tx)?));
+        match (self.scope.resolve(name, self.tx), self.outer) {
+            // The subquery's own columns win; only an unknown name reaches the outer row.
+            // Field authorization is checked by the outer scope like any other reference.
+            (Err(Error::Validation(reason)), Some(outer)) if reason == "unknown column" => {
+                let field = outer.scope.resolve(name, self.tx)?;
+                let index = outer
+                    .scope
+                    .fields
+                    .iter()
+                    .position(|candidate| *candidate == field)
+                    .ok_or_else(|| Error::Validation("unknown column".into()))?;
+                outer.used.set(true);
+                Ok(Expr::Param(outer.base + index))
+            }
+            (resolved, _) => Ok(Expr::Column(resolved?)),
         }
-        Ok(Expr::Column(self.scope.resolve(name, self.tx)?))
     }
 
     fn function(&mut self, function: &ast::Function) -> Result<Expr> {

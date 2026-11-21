@@ -4,11 +4,12 @@
 //! inner/left/right/cross joins, predicates, grouping, COUNT/SUM/AVG/MIN/MAX,
 //! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
 //! column-only RETURNING, primary-key ON CONFLICT, non-recursive CTEs,
-//! uncorrelated derived tables and IN/EXISTS/scalar subqueries,
+//! uncorrelated derived tables, IN/EXISTS/scalar subqueries (uncorrelated or
+//! correlated with the directly enclosing query),
 //! UNION [ALL]/INTERSECT/EXCEPT, DROP TABLE/INDEX/FUNCTION/PROCEDURE/TRIGGER,
 //! ALTER TABLE column and name changes, and table-level GRANT/REVOKE.
 //! Unsupported syntax is rejected explicitly, including windows, recursive
-//! CTEs, correlated subqueries, and dialect-specific DML options.
+//! CTEs, and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.
 
 mod bind;
@@ -101,6 +102,11 @@ impl LabeledResult {
 }
 
 fn parse(sql: &str) -> Result<Statement> {
+    parse_counted(sql).map(|(statement, _)| statement)
+}
+
+/// The statement and the highest parameter number it names.
+fn parse_counted(sql: &str) -> Result<(Statement, usize)> {
     if sql.len() > 16 * 1024 * 1024 {
         return Err(Error::ResourceLimit("SQL request bytes".into()));
     }
@@ -124,6 +130,14 @@ fn parse(sql: &str) -> Result<Statement> {
             *value = format!("${positional}");
         }
     }
+    let highest = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Placeholder(value) => value.strip_prefix('$')?.parse::<usize>().ok(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
     // Infix and postfix chains parse iteratively into a left-deep tree, so the parser's
     // recursion limit does not bound their depth, while binding and dropping the tree
     // recurse. Bound the tokens between separators at each parenthesis level instead.
@@ -194,7 +208,7 @@ fn parse(sql: &str) -> Result<Statement> {
             "submit exactly one statement per operation".into(),
         ));
     }
-    Ok(statements.remove(0))
+    Ok((statements.remove(0), highest))
 }
 
 /// Execute one statement with a rollback boundary. Parameter indices are one-based `$1`,
@@ -218,7 +232,12 @@ pub fn execute_in_scope(
     if let Some(result) = procedural::try_execute(tx, sql)? {
         return Ok(result);
     }
-    let statement = parse(sql)?;
+    let (statement, highest) = parse_counted(sql)?;
+    // Execution appends internal values (subquery results, the outer row of a correlated
+    // subquery) after the caller's parameters; a caller's number must never reach them.
+    if highest > params.len() {
+        return Err(Error::Validation("missing prepared parameter".into()));
+    }
     execute::run(tx, &statement, params)
 }
 

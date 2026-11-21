@@ -13,7 +13,7 @@ compatibility is claimed.
 | Parameters | Positional `$1` and `?` with typed values | No named SQL parameters |
 | SELECT | Expressions, aliases, qualified columns, wildcards, DISTINCT | Unique output names required; use aliases |
 | Joins | INNER, LEFT, RIGHT table joins and CROSS; ON predicates; correlated INNER/LEFT UNNEST | No FULL, RIGHT UNNEST, NATURAL, USING or general lateral subqueries |
-| Predicates | Comparisons, AND/OR/NOT, NULL tests, BETWEEN, IN lists; uncorrelated `IN (SELECT)`, `EXISTS (SELECT)` and scalar `(SELECT)` in SELECT, UPDATE and DELETE clauses | No correlated subqueries; none in JOIN ... ON, INSERT VALUES or EXPLAIN; IN subqueries share the 1,024-value IN-list bound |
+| Predicates | Comparisons, AND/OR/NOT, NULL tests, BETWEEN, IN lists; `IN (SELECT)`, `EXISTS (SELECT)` and scalar `(SELECT)` in SELECT, UPDATE and DELETE clauses, uncorrelated or referencing the directly enclosing query's row | No subqueries in JOIN ... ON, INSERT VALUES or EXPLAIN; no reference past the directly enclosing query, from the subquery's own JOIN ... ON, or from a grouped query outside WHERE; IN subqueries share the 1,024-value IN-list bound per evaluation |
 | Arithmetic | Checked integer/decimal arithmetic; finite floats | Overflow and division by zero are errors |
 | Aggregates | COUNT, SUM, AVG, MIN, MAX; scalar GROUP BY keys and HAVING | Selected nonaggregate subtrees must match group keys; no windows/ROLLUP/CUBE |
 | Array expansion | UNNEST of one native/JSON-expanded array, alias, optional WITH ORDINALITY | No multi-array expansion or WITH OFFSET; row/byte/work budgets apply |
@@ -40,8 +40,20 @@ rejects these sources. Uncorrelated subquery expressions run once before
 the outer statement binds; identical subquery text is evaluated once. Their
 values keep row and relation provenance, an empty result keeps the subquery's
 label, a scalar subquery with no row is NULL and with several rows is an error,
-and `NOT IN` follows three-valued logic. `WITH RECURSIVE`, CTE column lists, `INTERSECT ALL`,
-`EXCEPT ALL`, LATERAL, correlated subqueries, windows,
+and `NOT IN` follows three-valued logic. A subquery that names a column of the
+directly enclosing query is correlated: it is bound once, then executed once per
+enclosing row with that row's readable field values, and follows the same rules
+per row. Its own columns shadow the enclosing ones; a denied enclosing field is
+refused by name and is not passed to the subquery. Subqueries the WHERE clause
+uses run for every source row, as every conjunct does; the others run only for
+rows that pass it. In UPDATE and DELETE all of them run for every row of the
+table before the first row changes, so a subquery in SET can report an error for
+a row WHERE excludes, and none observes the statement's own writes. There is no
+rewrite into a join and no reuse across equal outer values: cost is one inner
+query per row, each free to use an index for `inner.column = outer.column`.
+Parameter numbers above the supplied count are rejected before execution.
+`WITH RECURSIVE`, CTE column lists, `INTERSECT ALL`,
+`EXCEPT ALL`, LATERAL, windows,
 broad SQL casts, and PostgreSQL/COPY compatibility are not implemented. Supply UUID, timestamp,
 bytes, arrays and other supported native types through typed parameters where
 the SQL literal/cast surface does not provide them.
