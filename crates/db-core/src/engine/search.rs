@@ -125,6 +125,28 @@ pub struct SearchResponse {
     pub provenance: Provenance,
 }
 
+/// An indexed term that completes a typed prefix, with the number of the caller's
+/// authorized rows that hold it. Terms are in indexed form: lowercase, and folded or
+/// stemmed where the index's analyzer does that.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchSuggestion {
+    pub term: String,
+    pub documents: u64,
+}
+
+const MAX_SUGGESTIONS: usize = 100;
+
+/// Postings and maintained statistics describe every stored row of the tenant. They are
+/// exact only for a caller who sees every row unmodified; a row condition, a masked JSON
+/// path or a hidden key column needs the scan over the authorized subset instead.
+pub(super) fn sees_whole_corpus(table: &Table, policy: &AccessPolicy) -> bool {
+    policy.using.is_none()
+        && policy.denied_paths.is_empty()
+        && !table.primary_key.iter().any(|column| {
+            table.hidden_fields.contains(column) || policy.denied_fields.contains(column)
+        })
+}
+
 const MAX_PAGE: usize = 1_000;
 const MAX_FACETS: usize = 16;
 const MAX_FACET_SIZE: usize = 1_000;
@@ -530,6 +552,152 @@ impl Transaction {
             stats,
             provenance,
         })
+    }
+
+    /// The most frequent indexed terms that start with `prefix`, for completing a word as
+    /// it is typed. `field` limits the answer to one field of the index.
+    ///
+    /// Counts are rows the caller may read: a term held only by rows a policy hides is
+    /// not suggested. The prefix is one word, matched in the index's case and accent
+    /// form and never stemmed. Ordered by rows descending, then term.
+    pub fn search_suggest(
+        &mut self,
+        table: &str,
+        index: &str,
+        field: Option<&str>,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchSuggestion>> {
+        let provenance = self.table(table)?.storage.provenance();
+        let result = self.search_suggest_inner(table, index, field, prefix, limit, false);
+        if result.is_err() {
+            self.observe_control(provenance);
+        }
+        result
+    }
+
+    pub(super) fn search_suggest_inner(
+        &mut self,
+        table: &str,
+        index: &str,
+        field: Option<&str>,
+        prefix: &str,
+        limit: usize,
+        force_reference: bool,
+    ) -> Result<Vec<SearchSuggestion>> {
+        if limit == 0 || limit > MAX_SUGGESTIONS {
+            return Err(Error::ResourceLimit("suggestions 1..100".into()));
+        }
+        // Read authority first: a caller without it learns nothing about indexes or fields.
+        let t = self.readable_table(table)?;
+        let i = t
+            .search
+            .iter()
+            .find(|i| i.name == index)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        for f in i.fields.keys() {
+            self.check_field(table, f)?;
+        }
+        if field.is_some_and(|field| !i.fields.contains_key(field)) {
+            return Err(Error::Validation(
+                "suggest needs a field of this search index".into(),
+            ));
+        }
+        let policy = self.policy(table, false)?;
+        let prefix = Analyzer::named(&i.analyzer)?.pattern(prefix.trim());
+        if prefix.is_empty() || prefix.len() > 256 || prefix.contains(char::is_whitespace) {
+            return Err(Error::Validation(
+                "suggest prefix must be one word of at most 256 bytes".into(),
+            ));
+        }
+        let fields: Vec<&String> = i
+            .fields
+            .keys()
+            .filter(|f| field.is_none_or(|field| field == *f))
+            .collect();
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut count = |term: &str, rows: u64| -> Result<()> {
+            *counts.entry(term.to_owned()).or_default() += rows;
+            if counts.len() > MAX_FACET_VALUES {
+                return Err(Error::ResourceLimit("distinct suggested terms".into()));
+            }
+            Ok(())
+        };
+        if sees_whole_corpus(&t, &policy) && !force_reference {
+            self.charge(1)?;
+            self.read_tables.insert(t.name.clone());
+            // A row holding the term in several fields counts once: union the postings.
+            let mut holders: BTreeMap<String, imbl::OrdSet<String>> = BTreeMap::new();
+            for f in &fields {
+                let base = format!(
+                    "{}{}:{f}:",
+                    access_prefix(&t, &self.session.tenant, "text"),
+                    i.name
+                );
+                let start = format!("{base}{prefix}");
+                let mut entries = 0u64;
+                for (entry, references) in self.working.access.range(start.clone()..) {
+                    if !entry.starts_with(&start) {
+                        break;
+                    }
+                    entries += 1;
+                    let term = &entry[base.len()..];
+                    if i.stop_words.contains(term) {
+                        continue;
+                    }
+                    if fields.len() == 1 {
+                        count(term, references.len() as u64)?;
+                    } else {
+                        let held = holders.entry(term.to_owned()).or_default();
+                        *held = std::mem::take(held).union(references.clone());
+                        if holders.len() > MAX_FACET_VALUES {
+                            return Err(Error::ResourceLimit("distinct suggested terms".into()));
+                        }
+                    }
+                }
+                self.charge(entries)?;
+            }
+            for (term, held) in holders {
+                count(&term, held.len() as u64)?;
+            }
+        } else {
+            // The authorized subset: terms come only from rows the caller may read.
+            for row in self.scan(table)?.rows {
+                self.charge(1)?;
+                let key = record_key(&t, &self.session.tenant, &t.key(&row.values())?)?;
+                let stored = self
+                    .working
+                    .records
+                    .get(&key)
+                    .ok_or(Error::Corruption)?
+                    .clone();
+                let mut held = BTreeSet::new();
+                for f in &fields {
+                    if let Some(terms) = stored.derived.terms.get(&format!("{}:{f}", i.name)) {
+                        self.charge(terms.len() as u64)?;
+                        held.extend(terms.keys().filter(|term| {
+                            term.starts_with(&prefix) && !i.stop_words.contains(*term)
+                        }));
+                    }
+                }
+                for term in held {
+                    count(term, 1)?;
+                }
+            }
+        }
+        let mut suggestions: Vec<_> = counts
+            .into_iter()
+            .filter(|(_, documents)| *documents > 0)
+            .map(|(term, documents)| SearchSuggestion { term, documents })
+            .collect();
+        suggestions.sort_by(|a, b| {
+            b.documents
+                .cmp(&a.documents)
+                .then_with(|| a.term.cmp(&b.term))
+        });
+        suggestions.truncate(limit);
+        Ok(suggestions)
     }
 
     /// Locates the query's words in the stored text of the requested fields.

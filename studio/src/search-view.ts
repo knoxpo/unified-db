@@ -36,6 +36,38 @@ export function smallInteger(value: unknown): number {
   return number;
 }
 
+export const SUGGESTIONS = 8;
+
+/**
+ * The word being typed at the end of a query, if it is one a term can complete: at
+ * least two letters or digits, not an operator, and not a fuzzy distance or boost
+ * number. `field` is set when the word follows `field:` for a field of the index.
+ */
+export function completionTarget(
+  query: string,
+  indexFields: string[],
+): { head: string; prefix: string; field: string | null } | null {
+  const match = /^(.*?)([\p{L}\p{N}]{2,})$/su.exec(query);
+  if (!match) return null;
+  const [, head, prefix] = match;
+  if (/[~^]$/.test(head) || ["AND", "OR", "NOT"].includes(prefix)) return null;
+  const scope = /([\p{L}\p{N}_]+):$/u.exec(head)?.[1];
+  return {
+    head,
+    prefix,
+    field: scope && indexFields.includes(scope) ? scope : null,
+  };
+}
+
+export function suggestRequest(options: {
+  table: string;
+  index: string;
+  field: string | null;
+  prefix: string;
+}) {
+  return { SearchSuggest: { ...options, limit: SUGGESTIONS } };
+}
+
 export function searchRequest(options: {
   table: string;
   index: string;

@@ -1,12 +1,14 @@
 import { ChevronLeft, ChevronRight, Search, X } from "lucide-react";
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import "./search-view.css";
 import {
+  completionTarget,
   excerpt,
   highlightSegments,
   SEARCH_PAGE,
   searchRequest,
   smallInteger,
+  suggestRequest,
   type SearchFilterChip,
   type SearchSortChoice,
 } from "./search-view";
@@ -36,7 +38,11 @@ export function SearchView({
   indexFields: string[];
   /** Readable columns offered as facets and sort keys. */
   columns: string[];
-  execute: (operation: unknown, independent?: boolean) => Promise<any>;
+  execute: (
+    operation: unknown,
+    independent?: boolean,
+    quiet?: boolean,
+  ) => Promise<any>;
   cell: (value: unknown) => string;
 }) {
   const [query, setQuery] = useState("");
@@ -47,6 +53,35 @@ export function SearchView({
   const [response, setResponse] = useState<Response | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [completions, setCompletions] = useState<string[]>([]);
+  const completionList = useId();
+  const typed = useRef(0);
+
+  /** Offers the query with its last word completed by indexed terms. */
+  async function complete(text: string) {
+    const turn = ++typed.current;
+    const target = completionTarget(text, indexFields);
+    let next: string[] = [];
+    if (target) {
+      try {
+        // ponytail: one request per keystroke, no debounce; the engine is local.
+        const found: { term: string }[] = await execute(
+          suggestRequest({
+            table,
+            index,
+            field: target.field,
+            prefix: target.prefix,
+          }),
+          true,
+          true,
+        );
+        next = found.map(({ term }) => target.head + term);
+      } catch {
+        // Completion is a convenience; the search itself reports errors.
+      }
+    }
+    if (turn === typed.current) setCompletions(next);
+  }
 
   async function run(
     next: {
@@ -110,8 +145,18 @@ export function SearchView({
             aria-label="Search query"
             placeholder='cotton~ (twill OR "blue denim") NOT wool'
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            list={completionList}
+            autoComplete="off"
+            onChange={(event) => {
+              setQuery(event.target.value);
+              void complete(event.target.value);
+            }}
           />
+          <datalist id={completionList}>
+            {completions.map((completion) => (
+              <option key={completion} value={completion} />
+            ))}
+          </datalist>
         </label>
         <button
           type="submit"

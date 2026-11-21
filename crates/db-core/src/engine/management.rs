@@ -36,6 +36,7 @@ impl Transaction {
                 "graph",
                 "search",
                 "search_request",
+                "search_suggest",
                 "json",
                 "routines",
                 "indexes",

@@ -89,6 +89,22 @@ fn search_request_returns_hits_totals_and_facets_and_respects_grants() {
         2
     );
 
+    // Suggestions cross the protocol: `cotton` is in three rows, counted once per row.
+    assert_eq!(
+        admin
+            .suggest(None, "records", "text", None, "co", 5)
+            .unwrap(),
+        [db_core::SearchSuggestion {
+            term: "cotton".into(),
+            documents: 3,
+        }]
+    );
+    let mut denied = running.client("reader");
+    assert!(matches!(
+        denied.suggest(None, "records", "text", None, "co", 5),
+        Err(ClientError::Database(Error::Denied))
+    ));
+
     // The reader identity has no grant on this table: denied, nothing counted.
     let mut reader = running.client("reader");
     assert!(matches!(

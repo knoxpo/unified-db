@@ -198,6 +198,15 @@ pub enum Operation {
     },
     /// Text search with filters, facets, ordering, paging and highlights.
     SearchRequest(crate::SearchRequest),
+    /// The most frequent indexed terms that start with a typed prefix.
+    SearchSuggest {
+        table: String,
+        index: String,
+        #[serde(default)]
+        field: Option<String>,
+        prefix: String,
+        limit: usize,
+    },
     Traverse {
         table: String,
         start: Key,
@@ -300,6 +309,7 @@ pub enum Output {
     Records(Vec<Row>),
     Search(Vec<WireSearchHit>),
     SearchResponse(WireSearchResponse),
+    Suggestions(Vec<crate::SearchSuggestion>),
     Receipt(CommitReceipt),
     Outcome(Option<CommitReceipt>),
     Status(DatabaseStatus),

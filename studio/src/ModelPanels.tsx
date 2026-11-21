@@ -39,7 +39,11 @@ export interface ModelCatalog {
   routine_kinds?: Record<string, string>;
 }
 type Run = (operation: unknown | string, transaction?: string) => Promise<any>;
-type Execute = (operation: unknown, independent?: boolean) => Promise<any>;
+type Execute = (
+  operation: unknown,
+  independent?: boolean,
+  quiet?: boolean,
+) => Promise<any>;
 const json = (value: unknown, indent?: number) =>
   stringify(value, undefined, indent) ?? "null";
 export function parseModelJSON(source: string): any {
@@ -505,7 +509,14 @@ export function ModelPanels({
       setCancelling(false);
     }
   }
-  async function execute(operation: unknown, independent = false) {
+  async function execute(
+    operation: unknown,
+    independent = false,
+    quiet = false,
+  ) {
+    // Background reads (completion while typing) leave the panel's state alone: no
+    // busy lock, result, error banner or catalog refresh.
+    if (quiet) return run(json(operation), undefined);
     const startedIn = activeContext.current;
     setError("");
     setWorking(true);

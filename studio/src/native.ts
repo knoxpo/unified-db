@@ -256,6 +256,7 @@ const readOperations = new Set([
   "Traverse",
   "Search",
   "SearchRequest",
+  "SearchSuggest",
   "EffectiveAccess",
   "CheckPolicy",
   "PreviewMigration",

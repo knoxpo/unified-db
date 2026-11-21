@@ -238,6 +238,29 @@ impl Client {
         }
     }
 
+    /// Indexed terms that complete `prefix`, most frequent first.
+    pub fn suggest(
+        &mut self,
+        transaction: Option<u64>,
+        table: &str,
+        index: &str,
+        field: Option<&str>,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<db_core::SearchSuggestion>> {
+        let operation = Operation::SearchSuggest {
+            table: table.into(),
+            index: index.into(),
+            field: field.map(Into::into),
+            prefix: prefix.into(),
+            limit,
+        };
+        match self.execute(transaction, request_id(), operation)? {
+            Output::Suggestions(suggestions) => Ok(suggestions),
+            _ => Err(ClientError::Protocol("expected suggestions")),
+        }
+    }
+
     pub fn begin(&mut self) -> Result<u64> {
         match self.execute(None, request_id(), Operation::Begin)? {
             Output::Transaction(id) => Ok(id),

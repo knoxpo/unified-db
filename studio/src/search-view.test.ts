@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import {
+  completionTarget,
   excerpt,
   highlightSegments,
   searchRequest,
   smallInteger,
+  suggestRequest,
 } from "./search-view";
 
 test("highlight ranges count scalar values, not UTF-16 units", () => {
@@ -116,4 +118,49 @@ test("counts from the database must be small non-negative integers", () => {
   expect(smallInteger({ toString: () => "7" })).toBe(7);
   for (const bad of ["-1", "1.5", "abc", "9007199254740993"])
     expect(() => smallInteger(bad)).toThrow();
+});
+
+test("only a plain trailing word is offered for completion", () => {
+  const fields = ["title", "body"];
+  expect(completionTarget("cot", fields)).toEqual({
+    head: "",
+    prefix: "cot",
+    field: null,
+  });
+  expect(completionTarget('blue (denim OR "indigo ya', fields)).toEqual({
+    head: 'blue (denim OR "indigo ',
+    prefix: "ya",
+    field: null,
+  });
+  // A field of the index scopes the completion; any other name does not.
+  expect(completionTarget("wool title:caf", fields)?.field).toBe("title");
+  expect(completionTarget("kind:caf", fields)?.field).toBeNull();
+  expect(completionTarget("crè", fields)?.prefix).toBe("crè");
+  // Too short, finished, operators, fuzzy distances, boosts and patterns.
+  for (const query of [
+    "",
+    "c",
+    "cotton ",
+    "cotton AND",
+    "cotton~12",
+    "cotton^25",
+    "cot*",
+    "co?",
+    'cotton"',
+  ])
+    expect(completionTarget(query, fields)).toBeNull();
+});
+
+test("suggest requests use the native shape", () => {
+  expect(
+    suggestRequest({ table: "t", index: "i", field: null, prefix: "co" }),
+  ).toEqual({
+    SearchSuggest: {
+      table: "t",
+      index: "i",
+      field: null,
+      prefix: "co",
+      limit: 8,
+    },
+  });
 });

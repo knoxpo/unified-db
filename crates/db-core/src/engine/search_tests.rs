@@ -1709,3 +1709,226 @@ fn histograms_and_stats_summarize_exactly_the_filtered_matches() {
     overflow.stats = vec!["n".into()];
     assert!(tx.search_request(&overflow).is_err());
 }
+
+#[test]
+fn suggestions_count_authorized_rows_and_agree_with_the_scan() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    let read = AccessPolicy {
+        read: true,
+        ..AccessPolicy::default()
+    };
+    admin
+        .grant(
+            "filtered",
+            "t",
+            "docs",
+            AccessPolicy {
+                using: Some(Expr::eq(
+                    Expr::column("kind"),
+                    Expr::Literal(text_value("k1")),
+                )),
+                ..read.clone()
+            },
+        )
+        .unwrap();
+    admin
+        .grant(
+            "masked",
+            "t",
+            "docs",
+            AccessPolicy {
+                denied_fields: ["body".into()].into_iter().collect(),
+                ..read
+            },
+        )
+        .unwrap();
+    admin.commit("grants").unwrap();
+
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    // Own uncommitted writes count: id 1 is kind k1, id 0 was kind k0.
+    let mut zebra = document(1);
+    zebra.insert("id".into(), Value::Int(500));
+    zebra.insert("title".into(), text_value("Zebra zebra cotton"));
+    tx.insert("docs", zebra).unwrap();
+    let mut hidden = document(3);
+    hidden.insert("id".into(), Value::Int(501));
+    hidden.insert("title".into(), text_value("zeppelin"));
+    tx.insert("docs", hidden).unwrap();
+    tx.delete("docs", &vec![Value::Int(2)]).unwrap();
+
+    // A hand count: rows whose chosen fields hold a word starting with the prefix.
+    let rows = tx.scan("docs").unwrap().rows;
+    let hand = |fields: &[&str], prefix: &str| {
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        for row in &rows {
+            let mut held = BTreeSet::new();
+            for field in fields {
+                if let Value::Text(text) = &row.values()[*field] {
+                    held.extend(
+                        text.split_whitespace()
+                            .map(str::to_lowercase)
+                            .filter(|word| word.starts_with(prefix) && word != "the"),
+                    );
+                }
+            }
+            for word in held {
+                *counts.entry(word).or_default() += 1;
+            }
+        }
+        let mut expected: Vec<_> = counts
+            .into_iter()
+            .map(|(term, documents)| SearchSuggestion { term, documents })
+            .collect();
+        expected.sort_by(|a, b| {
+            b.documents
+                .cmp(&a.documents)
+                .then_with(|| a.term.cmp(&b.term))
+        });
+        expected
+    };
+    for (field, fields) in [
+        (None, &["title", "body"][..]),
+        (Some("title"), &["title"][..]),
+        (Some("body"), &["body"][..]),
+    ] {
+        for prefix in ["c", "co", "cot", "cotton", "w", "z", "ze", "t", "th", "q"] {
+            let fast = tx
+                .search_suggest_inner("docs", "text", field, prefix, 100, false)
+                .unwrap();
+            let reference = tx
+                .search_suggest_inner("docs", "text", field, prefix, 100, true)
+                .unwrap();
+            assert_eq!(fast, reference, "{field:?} {prefix}");
+            assert_eq!(fast, hand(fields, prefix), "{field:?} {prefix}");
+        }
+    }
+    // Case is the index's, the limit truncates after ordering, the stop word is absent.
+    assert_eq!(
+        tx.search_suggest("docs", "text", None, " COT ", 1).unwrap(),
+        hand(&["title", "body"], "cot")[..1]
+    );
+    assert_eq!(
+        tx.search_suggest("docs", "text", Some("title"), "ze", 10)
+            .unwrap(),
+        [
+            SearchSuggestion {
+                term: "zebra".into(),
+                documents: 1
+            },
+            SearchSuggestion {
+                term: "zeppelin".into(),
+                documents: 1
+            }
+        ]
+    );
+    assert!(
+        tx.search_suggest("docs", "text", None, "the", 10)
+            .unwrap()
+            .is_empty()
+    );
+    tx.commit("writes").unwrap();
+
+    // A caller under a row condition is offered only terms of rows it may read.
+    let mut restricted = db.begin(&db.session("filtered", "t")).unwrap();
+    assert_eq!(
+        restricted
+            .search_suggest("docs", "text", None, "ze", 10)
+            .unwrap(),
+        [SearchSuggestion {
+            term: "zebra".into(),
+            documents: 1
+        }]
+    );
+    let visible = restricted
+        .search_suggest("docs", "text", None, "c", 100)
+        .unwrap();
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    let everything = admin
+        .search_suggest("docs", "text", None, "c", 100)
+        .unwrap();
+    assert!(!visible.is_empty());
+    for suggestion in &visible {
+        let all = everything
+            .iter()
+            .find(|other| other.term == suggestion.term)
+            .unwrap();
+        assert!(suggestion.documents <= all.documents);
+    }
+    assert!(
+        visible.iter().map(|s| s.documents).sum::<u64>()
+            < everything.iter().map(|s| s.documents).sum::<u64>()
+    );
+
+    // Refusals: denied index field, no grant, unknown names and out-of-bound shapes.
+    let mut masked = db.begin(&db.session("masked", "t")).unwrap();
+    assert_eq!(
+        masked
+            .search_suggest("docs", "text", Some("title"), "c", 10)
+            .unwrap_err(),
+        Error::Denied
+    );
+    let mut stranger = db.begin(&db.session("stranger", "t")).unwrap();
+    for index in ["text", "missing"] {
+        assert_eq!(
+            stranger
+                .search_suggest("docs", index, None, "c", 10)
+                .unwrap_err(),
+            Error::Denied
+        );
+    }
+    assert_eq!(
+        admin
+            .search_suggest("docs", "missing", None, "c", 10)
+            .unwrap_err(),
+        Error::NotFound
+    );
+    for (field, prefix, limit) in [
+        (Some("kind"), "c", 10),
+        (None, "", 10),
+        (None, "   ", 10),
+        (None, "two words", 10),
+    ] {
+        assert!(matches!(
+            admin
+                .search_suggest("docs", "text", field, prefix, limit)
+                .unwrap_err(),
+            Error::Validation(_)
+        ));
+    }
+    for limit in [0, 101] {
+        assert!(matches!(
+            admin
+                .search_suggest("docs", "text", None, "c", limit)
+                .unwrap_err(),
+            Error::ResourceLimit(_)
+        ));
+    }
+
+    // Folding analyzers complete an unaccented prefix; terms come back as indexed.
+    let folded = corpus(
+        "english_v1",
+        &["Café crème", "cafés running", "Cab"],
+        |_| {},
+    );
+    let mut tx = folded.begin(&folded.admin_session("t")).unwrap();
+    let terms = |tx: &mut Transaction, prefix: &str| {
+        let fast = tx
+            .search_suggest_inner("docs", "text", None, prefix, 10, false)
+            .unwrap();
+        let reference = tx
+            .search_suggest_inner("docs", "text", None, prefix, 10, true)
+            .unwrap();
+        assert_eq!(fast, reference, "{prefix}");
+        fast.into_iter()
+            .map(|s| (s.term, s.documents))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(terms(&mut tx, "CAF"), [("cafe".to_string(), 2)]);
+    assert_eq!(
+        terms(&mut tx, "ca"),
+        [("cafe".to_string(), 2), ("cab".to_string(), 1)]
+    );
+    assert_eq!(terms(&mut tx, "run"), [("run".to_string(), 1)]);
+}

@@ -157,7 +157,16 @@ claimed.
   before any record is read, when every filter value has exactly the column's
   type; every filter is still evaluated on the remaining matches, and filters
   on other columns, composite indexes and restricted callers are evaluated on
-  the matches only. Not provided: phrase slop, per-field
+  the matches only. A suggest request returns up to 100 indexed terms that start
+  with one typed word, optionally within one field of the index, with the number
+  of the caller's authorized rows holding each, most rows first. Terms are in
+  indexed form (lowercase; folded or stemmed where the analyzer does that) and
+  the prefix is folded but never stemmed. A caller answered from postings reads
+  the term dictionary; any other caller is answered from a scan of the rows it
+  may read, so a term held only by hidden rows is never offered. More than
+  10,000 distinct completions fails the request. Studio offers these as
+  completions of the last word in the search box. Not provided: phrase slop,
+  spelling correction, whole-phrase or popularity-ranked suggestions, per-field
   analyzers, index-time synonyms, nested aggregations, calendar (month, year,
   time-zone) histogram intervals, averages and percentiles,
   relevance models other than BM25, and Elasticsearch request compatibility.

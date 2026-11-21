@@ -1734,6 +1734,19 @@ fn execute(tx: &mut Transaction, operation: &Operation) -> db_core::Result<Outpu
                 stats: response.stats,
             }))
         }
+        Operation::SearchSuggest {
+            table,
+            index,
+            field,
+            prefix,
+            limit,
+        } => Ok(Output::Suggestions(tx.search_suggest(
+            table,
+            index,
+            field.as_deref(),
+            prefix,
+            *limit,
+        )?)),
         Operation::Traverse {
             table,
             start,
@@ -1853,7 +1866,9 @@ fn operation_family(operation: &Operation) -> &'static str {
         Operation::GraphExplore { .. } | Operation::Traverse { .. } | Operation::GraphCatalog => {
             "graph"
         }
-        Operation::Search { .. } | Operation::SearchRequest(_) => "search",
+        Operation::Search { .. }
+        | Operation::SearchRequest(_)
+        | Operation::SearchSuggest { .. } => "search",
         Operation::CreateTable(_)
         | Operation::CreateIndex { .. }
         | Operation::CreateJsonIndex { .. }

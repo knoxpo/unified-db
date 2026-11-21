@@ -30,7 +30,8 @@ mod transaction_state_tests;
 use management::decode_scope;
 pub use search::{
     FacetBucket, FacetResult, FieldStats, SearchFacet, SearchFilter, SearchHighlight,
-    SearchRequest, SearchResponse, SearchResponseHit, SearchSort, search_analyzers,
+    SearchRequest, SearchResponse, SearchResponseHit, SearchSort, SearchSuggestion,
+    search_analyzers,
 };
 use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
 
@@ -3579,12 +3580,7 @@ impl Transaction {
         // Postings and maintained statistics describe every stored row of the tenant. They
         // are exact only for a caller who sees every row unmodified; a row condition, a
         // masked JSON path or a hidden key column keeps the scan over the authorized subset.
-        let whole_corpus = policy.using.is_none()
-            && policy.denied_paths.is_empty()
-            && !t
-                .primary_key
-                .iter()
-                .any(|c| t.hidden_fields.contains(c) || policy.denied_fields.contains(c));
+        let whole_corpus = search::sees_whole_corpus(&t, &policy);
         if whole_corpus
             && !force_reference
             && let Some(mut candidates) = self.search_candidates(&t, &i, &parsed)?

@@ -2,6 +2,33 @@
 
 Results below describe executed checks, not release certification.
 
+## Search term suggestions: 22 November 2026
+
+`search_suggest` returns the indexed terms that complete a typed word, with the
+number of authorized rows holding each; the protocol carries it as
+`SearchSuggest`, the client as `suggest`, and Studio offers the results as
+completions of the last word typed in the search box.
+
+`suggestions_count_authorized_rows_and_agree_with_the_scan` requires the
+dictionary answer, the scan answer and a hand count over the stored text to be
+identical for ten prefixes over each field and both fields, including the
+transaction's own insert and delete, the stop word and upper-case input. It
+checks that a caller under a row condition is not offered a term held only by a
+hidden row, the refusals (denied index field, no grant with a known and an
+unknown index, unknown index and field, empty and two-word prefixes, limits 0
+and 101), and that a folding, stemming analyzer completes an unaccented prefix
+with terms in indexed form. The server test checks the operation and its denial
+across the protocol. Studio: `bun run check`, `bun test` (138 passed), Prettier
+on the changed files, and a browser check on a throwaway profile (completions
+for `wool OR co` and field-scoped `title:cot`, focus kept, no busy state, search
+still runs).
+
+Not done: no timing; suggestions are indexed terms, not corrected spellings or
+phrases; Studio sends one request per keystroke with no debounce. Executed on a clean
+checkout of `473211d` plus only this change: `cargo fmt --all -- --check`, strict
+all-target workspace Clippy, `cargo test --workspace --locked` (**400 passed,
+zero failed, three ignored** opt-in gates) and the `db-sql` catalog example.
+
 ## Search filter narrowing, histograms and statistics: 22 November 2026
 
 Structured search filters on a column with a ready single-column ordered index
@@ -82,8 +109,12 @@ row). Such numbers are now rejected before execution, and the outer row never
 carries a denied field's value. Two earlier test cases asserted that correlated
 subqueries are rejected; they were replaced, not relaxed.
 
-Not done: no join rewrite, no reuse across equal outer values, no timing, no
-fuzz campaign since this change. Executed on a working tree that also held
+Not done: no join rewrite, no reuse across equal outer values, no timing.
+A `sql` fuzz campaign afterwards (seed 20261122, three correlated-subquery
+seeds added to the corpus) ran 4,367,823 inputs in 1,801 s with no crash, hang
+or memory-limit stop; peak RSS 1,582 MB of a 2,048 MB limit. Its binary was
+built from the working tree at `862a479`, which also held another
+contributor's uncommitted `db-core` changes. Executed on a working tree that also held
 another contributor's uncommitted changes: rustfmt check on the changed SQL
 files, strict all-target workspace Clippy, `cargo test --workspace --locked`
 (**406 passed, zero failed, three ignored** opt-in gates) and the `db-sql`
