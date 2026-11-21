@@ -149,6 +149,16 @@ pub(crate) fn run(
             })?;
             Ok(LabeledResult::affected(0))
         }
+        Statement::AlterTable(ast::AlterTable {
+            name,
+            if_exists: false,
+            only: false,
+            operations,
+            location: None,
+            on_cluster: None,
+            table_type: None,
+            ..
+        }) => alter_table(tx, name, operations, params),
         Statement::Grant(ast::Grant {
             privileges,
             objects,
@@ -179,6 +189,134 @@ pub(crate) fn run(
             "SQL statement; transaction control uses the native session protocol",
         )),
     }
+}
+
+/// ALTER TABLE through the schema-migration path, which owns dependency checks, row
+/// rewrites, constraint revalidation and index rebuilds. Every action in one statement
+/// is one atomic migration.
+fn alter_table(
+    tx: &mut Transaction,
+    name: &ast::ObjectName,
+    operations: &[ast::AlterTableOperation],
+    params: &[Datum],
+) -> Result<LabeledResult> {
+    use ast::{AlterColumnOperation, AlterTableOperation, ColumnOption};
+    use db_core::SchemaChange;
+    let table = table_name(tx, name)?;
+    let mut cascade = false;
+    let mut changes = Vec::new();
+    for operation in operations {
+        changes.push(match operation {
+            AlterTableOperation::AddColumn {
+                if_not_exists: false,
+                column_def,
+                column_position: None,
+                ..
+            } => {
+                let mut nullable = true;
+                let mut default = None;
+                for option in &column_def.options {
+                    match &option.option {
+                        ColumnOption::Null => nullable = true,
+                        ColumnOption::NotNull => nullable = false,
+                        // The value backfills existing rows; no default is stored for
+                        // later inserts.
+                        ColumnOption::Default(value) if default.is_none() => {
+                            let scope = Scope::default();
+                            let bound = Binder::new(&scope, Some(tx), params).bind(value)?;
+                            let datum = tx.evaluate(&bound, &LabeledRow::default(), params)?;
+                            if datum.provenance() != Provenance::Durable {
+                                return Err(Error::MixedDurability);
+                            }
+                            default = Some(datum.value().clone());
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "added column option; use NULL, NOT NULL and DEFAULT",
+                            ));
+                        }
+                    }
+                }
+                SchemaChange::AddColumn {
+                    table: table.clone(),
+                    column: db_core::Column {
+                        name: ident(&column_def.name),
+                        data_type: ddl::column_type(&column_def.data_type, tx)?,
+                        nullable,
+                    },
+                    default,
+                }
+            }
+            AlterTableOperation::DropColumn {
+                column_names,
+                if_exists: false,
+                drop_behavior,
+                ..
+            } => {
+                let [column] = column_names.as_slice() else {
+                    return Err(unsupported("DROP COLUMN of several columns"));
+                };
+                cascade |= matches!(drop_behavior, Some(ast::DropBehavior::Cascade));
+                SchemaChange::DropColumn {
+                    table: table.clone(),
+                    column: ident(column),
+                }
+            }
+            AlterTableOperation::RenameColumn {
+                old_column_name,
+                new_column_name,
+            } => SchemaChange::RenameColumn {
+                table: table.clone(),
+                column: ident(old_column_name),
+                new_name: ident(new_column_name),
+            },
+            AlterTableOperation::RenameTable {
+                table_name: ast::RenameTableNameKind::To(new_name),
+            } => SchemaChange::RenameTable {
+                table: table.clone(),
+                new_name: qualifier_name(new_name)?,
+            },
+            AlterTableOperation::AlterColumn { column_name, op } => {
+                let column = ident(column_name);
+                let (data_type, nullable, conversion) = match op {
+                    AlterColumnOperation::SetNotNull => (None, Some(false), None),
+                    AlterColumnOperation::DropNotNull => (None, Some(true), None),
+                    // The parser's dialect has no USING clause, so no conversion can be given
+                    // here; the core accepts the change only where it needs none.
+                    AlterColumnOperation::SetDataType {
+                        data_type,
+                        using: None,
+                        ..
+                    } => (Some(ddl::column_type(data_type, tx)?), None, None),
+                    _ => {
+                        return Err(unsupported(
+                            "column default or generation; defaults are not stored",
+                        ));
+                    }
+                };
+                SchemaChange::AlterColumn {
+                    table: table.clone(),
+                    column,
+                    data_type,
+                    nullable,
+                    conversion,
+                }
+            }
+            _ => {
+                return Err(unsupported(
+                    "ALTER TABLE action; use ADD COLUMN, DROP COLUMN, RENAME COLUMN, RENAME TO or ALTER COLUMN",
+                ));
+            }
+        });
+    }
+    let catalog = tx.admin_catalog()?;
+    tx.apply_migration(&db_core::SchemaMigration {
+        catalog_epoch: catalog.catalog_epoch,
+        security_epoch: catalog.security_epoch,
+        changes,
+        cascade,
+    })?;
+    Ok(LabeledResult::affected(0))
 }
 
 /// GRANT and REVOKE of table privileges for principals in the session's tenant.

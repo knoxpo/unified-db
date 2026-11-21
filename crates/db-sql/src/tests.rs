@@ -3408,3 +3408,226 @@ fn fulltext_ddl_selects_a_stored_analyzer_and_sql_search_uses_the_query_language
         Err(Error::Unsupported(_))
     ));
 }
+
+#[test]
+fn alter_table_uses_the_migration_path_for_columns_and_names() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let db = Database::open(directory.path(), [17; 32]).unwrap();
+        run(
+            &db,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, qty INTEGER)",
+            &[],
+        );
+        run(&db, "CREATE INDEX items_name ON items (name)", &[]);
+        run(
+            &db,
+            "INSERT INTO items VALUES (1, 'bolt', 5), (2, 'nut', NULL), (3, 'washer', 12)",
+            &[],
+        );
+        let fails = |session: db_core::Session, sql: &str| {
+            let mut tx = db.begin(&session).unwrap();
+            let result = execute(&mut tx, sql, &[]);
+            tx.rollback().unwrap();
+            result.unwrap_err()
+        };
+        let admin = || db.admin_session("catalog");
+        let rows = |sql: &str| run(&db, sql, &[]).rows;
+
+        // ADD COLUMN: nullable, or NOT NULL with a value that backfills existing rows.
+        run(&db, "ALTER TABLE items ADD COLUMN note TEXT", &[]);
+        run(
+            &db,
+            "ALTER TABLE items ADD COLUMN grade INTEGER NOT NULL DEFAULT 7",
+            &[],
+        );
+        assert_eq!(
+            rows("SELECT id, note, grade FROM items ORDER BY id"),
+            [1, 2, 3].map(|id| vec![Value::Int(id), Value::Null, Value::Int(7)])
+        );
+        assert!(matches!(
+            fails(
+                admin(),
+                "ALTER TABLE items ADD COLUMN must INTEGER NOT NULL"
+            ),
+            Error::Validation(_)
+        ));
+        assert!(matches!(
+            fails(admin(), "ALTER TABLE items ADD COLUMN grade INTEGER"),
+            Error::Validation(_)
+        ));
+        // The new column takes writes and constraints like any other.
+        run(
+            &db,
+            "INSERT INTO items VALUES (4, 'pin', 1, 'spare', 2)",
+            &[],
+        );
+        assert!(
+            fails(
+                admin(),
+                "INSERT INTO items (id, name, grade) VALUES (5, 'x', NULL)"
+            ) != Error::NotFound
+        );
+
+        // RENAME COLUMN keeps data and the index that covers it.
+        run(&db, "ALTER TABLE items RENAME COLUMN name TO label", &[]);
+        assert_eq!(
+            rows("SELECT id FROM items WHERE label = 'nut'"),
+            vec![vec![Value::Int(2)]]
+        );
+        assert!(
+            plan(&db, "SELECT id FROM items WHERE label = 'nut'", &[])
+                .starts_with("Ordered-index lookup items_name")
+        );
+        assert!(matches!(
+            fails(admin(), "SELECT name FROM items"),
+            Error::Validation(_)
+        ));
+
+        // SET NOT NULL is refused while NULLs exist, then accepted; DROP NOT NULL reverses it.
+        assert!(
+            fails(admin(), "ALTER TABLE items ALTER COLUMN qty SET NOT NULL") != Error::NotFound
+        );
+        assert_eq!(
+            rows("SELECT COUNT(*) AS c FROM items WHERE qty IS NULL"),
+            vec![vec![Value::Int(1)]]
+        );
+        run(&db, "UPDATE items SET qty = 0 WHERE qty IS NULL", &[]);
+        run(&db, "ALTER TABLE items ALTER COLUMN qty SET NOT NULL", &[]);
+        assert!(
+            fails(
+                admin(),
+                "INSERT INTO items (id, label, grade) VALUES (6, 'x', 1)"
+            ) != Error::NotFound
+        );
+        run(&db, "ALTER TABLE items ALTER COLUMN qty DROP NOT NULL", &[]);
+        run(
+            &db,
+            "INSERT INTO items (id, label, grade) VALUES (6, 'clip', 1)",
+            &[],
+        );
+
+        // A type change needs a conversion, which this SQL dialect cannot express: the core
+        // refuses it and the column keeps its type and values.
+        for sql in [
+            "ALTER TABLE items ALTER COLUMN grade SET DATA TYPE TEXT",
+            "ALTER TABLE items ALTER COLUMN qty SET DATA TYPE DECIMAL(10, 2)",
+        ] {
+            assert!(matches!(fails(admin(), sql), Error::Validation(_)), "{sql}");
+        }
+        assert_eq!(
+            rows("SELECT qty FROM items WHERE id = 3"),
+            vec![vec![Value::Int(12)]]
+        );
+
+        // Several actions are one migration: a failing action undoes the others.
+        assert!(matches!(
+            fails(
+                admin(),
+                "ALTER TABLE items ADD COLUMN extra INTEGER, DROP COLUMN missing"
+            ),
+            Error::NotFound | Error::Validation(_)
+        ));
+        assert!(matches!(
+            fails(admin(), "SELECT extra FROM items"),
+            Error::Validation(_)
+        ));
+        run(
+            &db,
+            "ALTER TABLE items ADD COLUMN extra INTEGER, DROP COLUMN note",
+            &[],
+        );
+        assert!(matches!(
+            fails(admin(), "SELECT note FROM items"),
+            Error::Validation(_)
+        ));
+        assert_eq!(
+            rows("SELECT extra FROM items WHERE id = 1"),
+            vec![vec![Value::Null]]
+        );
+        // An indexed column is kept unless CASCADE is explicit.
+        assert!(matches!(
+            fails(admin(), "ALTER TABLE items DROP COLUMN label"),
+            Error::Validation(_)
+        ));
+
+        // RENAME TO moves rows, indexes and grants to the new name; a rollback undoes it.
+        run(&db, "GRANT SELECT ON items TO reader", &[]);
+        let mut tx = db.begin(&admin()).unwrap();
+        execute(&mut tx, "ALTER TABLE items RENAME TO parts", &[]).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(
+            rows("SELECT COUNT(*) AS c FROM items"),
+            vec![vec![Value::Int(5)]]
+        );
+        run(&db, "ALTER TABLE items RENAME TO parts", &[]);
+        assert_eq!(fails(admin(), "SELECT id FROM items"), Error::NotFound);
+        assert_eq!(
+            rows("SELECT COUNT(*) AS c FROM parts"),
+            vec![vec![Value::Int(5)]]
+        );
+        let mut reader = db.begin(&db.session("reader", "catalog")).unwrap();
+        assert_eq!(
+            execute(
+                &mut reader,
+                "SELECT id FROM parts WHERE label = 'bolt'",
+                &[]
+            )
+            .unwrap()
+            .rows,
+            vec![vec![Value::Int(1)]]
+        );
+        reader.rollback().unwrap();
+
+        // Only an admin may alter; unsupported forms are explicit.
+        assert_eq!(
+            fails(
+                db.session("reader", "catalog"),
+                "ALTER TABLE parts ADD COLUMN x INTEGER"
+            ),
+            Error::Denied
+        );
+        assert_eq!(
+            fails(admin(), "ALTER TABLE missing ADD COLUMN x INTEGER"),
+            Error::NotFound
+        );
+        for sql in [
+            "ALTER TABLE IF EXISTS parts ADD COLUMN x INTEGER",
+            "ALTER TABLE parts ADD COLUMN IF NOT EXISTS x INTEGER",
+            "ALTER TABLE parts ADD COLUMN x INTEGER PRIMARY KEY",
+            "ALTER TABLE parts ADD COLUMN x INTEGER UNIQUE",
+            "ALTER TABLE parts DROP COLUMN IF EXISTS extra",
+            "ALTER TABLE parts ALTER COLUMN extra SET DEFAULT 1",
+            "ALTER TABLE parts ALTER COLUMN extra DROP DEFAULT",
+            "ALTER TABLE parts ADD CONSTRAINT c CHECK (grade > 0)",
+            "ALTER TABLE parts DROP CONSTRAINT c",
+        ] {
+            assert!(
+                matches!(fails(admin(), sql), Error::Unsupported(_)),
+                "{sql}"
+            );
+        }
+        db.check_integrity().unwrap();
+    }
+    // The altered shape and data survive reopening from the log.
+    let db = Database::open(directory.path(), [17; 32]).unwrap();
+    assert_eq!(
+        run(
+            &db,
+            "SELECT id, label, grade, extra FROM parts WHERE id = 4",
+            &[]
+        )
+        .rows,
+        vec![vec![
+            Value::Int(4),
+            Value::Text("pin".into()),
+            Value::Int(2),
+            Value::Null
+        ]]
+    );
+    assert!(
+        plan(&db, "SELECT id FROM parts WHERE label = 'pin'", &[])
+            .starts_with("Ordered-index lookup items_name")
+    );
+    db.check_integrity().unwrap();
+}
