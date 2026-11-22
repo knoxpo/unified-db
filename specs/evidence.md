@@ -2,6 +2,14 @@
 
 Results below describe executed checks, not release certification.
 
+## `sql` fuzz campaign: 23 November 2026
+
+On a clean checkout of `e84cdb0` (windows over grouped queries, USING and FULL
+OUTER JOIN included; modulo and outer joins onto derived tables not): 1,800 s,
+seed 20261123, 4,352,195 inputs, no crash, timeout or out-of-memory. Five seeds
+for those features were added to the local corpus; the harness schema
+(`records(id, n, text, payload)`) matches them.
+
 ## SQL modulo and outer joins onto derived tables: 23 November 2026
 
 `a % b` and `MOD(a, b)` return the exact remainder of truncated division on
