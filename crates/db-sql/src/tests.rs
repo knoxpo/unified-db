@@ -4254,14 +4254,14 @@ fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
         "SELECT SUM(amount) OVER w FROM sales WINDOW w AS (ORDER BY id)",
         "SELECT COUNT(DISTINCT region) OVER () FROM sales",
         "SELECT SUM(amount) FILTER (WHERE id > 1) OVER () FROM sales",
-        "SELECT NTILE(2) OVER (ORDER BY id) FROM sales",
+        "SELECT PERCENT_RANK() OVER (ORDER BY id) FROM sales",
         "SELECT ROW_NUMBER(id) OVER (ORDER BY id) FROM sales",
         "SELECT RANK() OVER (ORDER BY nope) FROM sales",
     ] {
         fails(sql);
     }
     assert!(matches!(
-        fails("SELECT NTILE(2) OVER (ORDER BY id) FROM sales"),
+        fails("SELECT PERCENT_RANK() OVER (ORDER BY id) FROM sales"),
         Error::Unsupported(_)
     ));
     // Incomparable ordering keys fail, as they do in ORDER BY.
@@ -5234,4 +5234,198 @@ fn full_joins_keep_both_sides_and_using_merges_the_join_column() {
         .len(),
         4
     );
+}
+
+#[test]
+fn value_and_ntile_window_functions_match_hand_computed_frames_and_buckets() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)",
+        &[],
+    );
+    // Group 1 has a tie on v and a NULL v; group 2 has two rows.
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 1, 20), (4, 1, NULL), (5, 1, 50), \
+         (6, 2, 7), (7, 2, 8)",
+        &[],
+    );
+    let rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
+        run(&db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Int(n) => Some(n),
+                        Value::Null => None,
+                        other => panic!("integer or NULL, got {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    // One column of values in id order.
+    let column = |expression: &str| -> Vec<Option<i64>> {
+        rows(&format!("SELECT {expression} AS c FROM t ORDER BY id"))
+            .into_iter()
+            .map(|row| row[0])
+            .collect()
+    };
+    let n = None::<i64>;
+
+    // Default frame: partition start through the current row (ids are unique).
+    let by_id = "OVER (PARTITION BY g ORDER BY id)";
+    assert_eq!(
+        column(&format!("FIRST_VALUE(v) {by_id}")),
+        [
+            Some(10),
+            Some(10),
+            Some(10),
+            Some(10),
+            Some(10),
+            Some(7),
+            Some(7)
+        ]
+    );
+    assert_eq!(
+        column(&format!("LAST_VALUE(v) {by_id}")),
+        [Some(10), Some(20), Some(20), n, Some(50), Some(7), Some(8)]
+    );
+    assert_eq!(
+        column(&format!("NTH_VALUE(v, 2) {by_id}")),
+        [n, Some(20), Some(20), Some(20), Some(20), n, Some(8)]
+    );
+    // The default frame ends at the last peer: ids 2 and 3 tie on v, NULL orders last.
+    assert_eq!(
+        column("LAST_VALUE(id) OVER (PARTITION BY g ORDER BY v)"),
+        [
+            Some(1),
+            Some(3),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7)
+        ]
+    );
+    // ROWS frames: the whole partition, a frame ahead of the row that runs off the
+    // partition, and a three-row frame cut short at both ends.
+    assert_eq!(
+        column(
+            "LAST_VALUE(v) OVER (PARTITION BY g ORDER BY id \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+        ),
+        [
+            Some(50),
+            Some(50),
+            Some(50),
+            Some(50),
+            Some(50),
+            Some(8),
+            Some(8)
+        ]
+    );
+    assert_eq!(
+        column(
+            "FIRST_VALUE(v) OVER (PARTITION BY g ORDER BY id \
+             ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)"
+        ),
+        [Some(20), Some(20), n, Some(50), n, Some(8), n]
+    );
+    assert_eq!(
+        column(
+            "NTH_VALUE(v, 3) OVER (PARTITION BY g ORDER BY id \
+             ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)"
+        ),
+        [n, Some(20), n, Some(50), n, n, n]
+    );
+    // FIRST_VALUE and LAST_VALUE are NTH_VALUE at the ends of a fixed frame.
+    let whole = "OVER (PARTITION BY g ORDER BY id \
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
+    assert_eq!(
+        column(&format!("FIRST_VALUE(v) {whole}")),
+        column(&format!("NTH_VALUE(v, 1) {whole}"))
+    );
+    assert_eq!(
+        column(&format!("LAST_VALUE(id) {whole}")),
+        column("MAX(id) OVER (PARTITION BY g)")
+    );
+
+    // NTILE: bucket sizes differ by at most one, larger buckets first.
+    assert_eq!(
+        column("NTILE(2) OVER (PARTITION BY g ORDER BY id)"),
+        [
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(1),
+            Some(2)
+        ]
+    );
+    assert_eq!(
+        column("NTILE(3) OVER (ORDER BY id)"),
+        [
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(3),
+            Some(3)
+        ]
+    );
+    // More buckets than rows: one row each. One bucket: everything in it.
+    assert_eq!(
+        column("NTILE(10) OVER (PARTITION BY g ORDER BY id)"),
+        [
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(1),
+            Some(2)
+        ]
+    );
+    assert_eq!(
+        column("NTILE(7) OVER (ORDER BY id DESC)"),
+        column("ROW_NUMBER() OVER (ORDER BY id DESC)")
+    );
+    assert_eq!(column("NTILE(1) OVER (ORDER BY id)"), [Some(1); 7]);
+
+    // Over groups: the group with the larger key comes first.
+    assert_eq!(
+        rows(
+            "SELECT g, FIRST_VALUE(SUM(v)) OVER (ORDER BY g DESC) AS f, \
+             NTILE(2) OVER (ORDER BY g) AS b FROM t GROUP BY g ORDER BY g"
+        ),
+        vec![
+            vec![Some(1), Some(15), Some(1)],
+            vec![Some(2), Some(15), Some(2)]
+        ]
+    );
+
+    for sql in [
+        "SELECT NTILE(0) OVER (ORDER BY id) FROM t",
+        "SELECT NTH_VALUE(v, 0) OVER (ORDER BY id) FROM t",
+        "SELECT NTILE(id) OVER (ORDER BY id) FROM t",
+        "SELECT NTILE($1) OVER (ORDER BY id) FROM t",
+        "SELECT NTILE() OVER (ORDER BY id) FROM t",
+        "SELECT NTILE(2, 3) OVER (ORDER BY id) FROM t",
+        "SELECT FIRST_VALUE() OVER (ORDER BY id) FROM t",
+        "SELECT LAST_VALUE(v, 1) OVER (ORDER BY id) FROM t",
+        "SELECT NTH_VALUE(v) OVER (ORDER BY id) FROM t",
+        "SELECT NTILE(2) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM t",
+        "SELECT FIRST_VALUE(v) IGNORE NULLS OVER (ORDER BY id) FROM t",
+        "SELECT FIRST_VALUE(nope) OVER (ORDER BY id) FROM t",
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[Value::Int(2)]);
+        tx.rollback().unwrap();
+        assert!(result.is_err(), "{sql}");
+    }
 }

@@ -2,6 +2,32 @@
 
 Results below describe executed checks, not release certification.
 
+## Window value functions and NTILE: 23 November 2026
+
+`FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE(value, n)` read a row of the frame
+(the default frame or a ROWS frame) and are NULL when the frame lacks that row.
+`NTILE(buckets)` deals the sorted partition into buckets whose sizes differ by
+at most one, larger first, and refuses a frame like the other ranking
+functions.
+
+`value_and_ntile_window_functions_match_hand_computed_frames_and_buckets`
+checks hand-computed values under the default frame with unique and tied
+ordering keys and a NULL value, three ROWS frames including one that runs off
+the partition and one cut short at both ends, FIRST_VALUE against NTH_VALUE 1
+and LAST_VALUE against MAX over a whole-partition frame, NTILE with uneven
+buckets, more buckets than rows, one bucket, and as many buckets as rows
+against ROW_NUMBER, both kinds over a grouped query, and twelve refused forms
+(zero, column and parameter counts, wrong arity, a frame on NTILE, IGNORE
+NULLS, an unknown column). The earlier rejection case for NTILE was replaced by
+PERCENT_RANK, which is still refused.
+
+Not done: PERCENT_RANK, CUME_DIST, `FROM LAST`, IGNORE NULLS, RANGE and GROUPS
+frames; no timing; no fuzz campaign since this change or since `a1e17aa`.
+Executed on a clean checkout of `b3c372f` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**411 passed, zero failed, three ignored** opt-in gates) and the
+`db-sql` catalog example.
+
 ## `sql` fuzz campaign: 23 November 2026
 
 On a clean checkout of `e84cdb0` (windows over grouped queries, USING and FULL

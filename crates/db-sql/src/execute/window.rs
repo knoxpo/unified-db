@@ -27,8 +27,11 @@ pub(super) fn expressions_mut(window: &mut Window) -> impl Iterator<Item = &mut 
 /// Without a ROWS frame, and with ORDER BY, the frame of a row is its partition from the
 /// first row through the row's last peer (the SQL default, `RANGE UNBOUNDED PRECEDING`);
 /// without ORDER BY, the whole partition. A ROWS frame counts rows in sorted order.
-/// LAG and LEAD read the row a fixed number of positions away in the partition. Rows that tie on every ordering key are peers and receive the same value,
-/// except from ROW_NUMBER, which numbers them in input order.
+/// LAG and LEAD read the row a fixed number of positions away in the partition; FIRST_VALUE,
+/// LAST_VALUE and NTH_VALUE read a row of the frame, and are NULL when the frame lacks it.
+/// NTILE deals the sorted partition into buckets whose sizes differ by at most one, larger
+/// first. Rows that tie on every ordering key are peers and receive the same value, except
+/// from ROW_NUMBER and NTILE, which take them in input order.
 // ponytail: partitions are found by pairwise comparison and an aggregate is
 // recomputed for every peer group or framed row, so a large partition costs quadratic charged work.
 // Hash partitions and keep accumulators if window queries over large inputs matter.
@@ -92,8 +95,15 @@ pub(super) fn compute(
             for (row, _) in &members {
                 provenance = provenance.union(row.provenance);
             }
-            let ranking = matches!(window.kind.as_str(), "ROW_NUMBER" | "RANK" | "DENSE_RANK");
+            let ranking = matches!(
+                window.kind.as_str(),
+                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE"
+            );
             let navigation = matches!(window.kind.as_str(), "LAG" | "LEAD");
+            let positional = matches!(
+                window.kind.as_str(),
+                "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+            );
             let sorted: Vec<LabeledRow> = if ranking {
                 Vec::new()
             } else {
@@ -115,6 +125,18 @@ pub(super) fn compute(
                 Ok(true)
             };
             let total = members.len();
+            // The rows `[low, high)` of the sorted partition a row at `position` sees, given
+            // where its peer group ends.
+            let frame = |position: usize, end: usize| match window.frame {
+                None => (0, end),
+                Some((first, last)) => {
+                    // Row offsets from the current row, clamped to the partition.
+                    let edge =
+                        |offset: i64| (position as i64 + offset).clamp(0, total as i64) as usize;
+                    let low = first.map_or(0, edge);
+                    (low, last.map_or(total, |offset| edge(offset + 1)).max(low))
+                }
+            };
             let (mut start, mut groups) = (0, 0i64);
             while start < total {
                 // Without ORDER BY every row of the partition is a peer of every other.
@@ -125,7 +147,7 @@ pub(super) fn compute(
                 }
                 groups += 1;
                 // The default frame ends at the last peer, so peers share one value.
-                let shared = if ranking || navigation || window.frame.is_some() {
+                let shared = if ranking || navigation || positional || window.frame.is_some() {
                     None
                 } else {
                     Some(aggregate_value(
@@ -143,6 +165,37 @@ pub(super) fn compute(
                         }
                         ("RANK", ..) => Datum::derived(Value::Int(start as i64 + 1), [provenance]),
                         ("DENSE_RANK", ..) => Datum::derived(Value::Int(groups), [provenance]),
+                        ("NTILE", ..) => {
+                            // The first `total % buckets` buckets hold one row more.
+                            let (size, larger) = (total / window.offset, total % window.offset);
+                            let boundary = larger * (size + 1);
+                            let bucket = if position < boundary {
+                                position / (size + 1)
+                            } else {
+                                larger + (position - boundary) / size
+                            };
+                            Datum::derived(Value::Int(bucket as i64 + 1), [provenance])
+                        }
+                        ("FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE", ..) => {
+                            let (low, high) = frame(position, end);
+                            let row = match window.kind.as_str() {
+                                "FIRST_VALUE" => Some(low),
+                                "LAST_VALUE" => high.checked_sub(1),
+                                _ => low.checked_add(window.offset - 1),
+                            }
+                            .filter(|row| (low..high).contains(row));
+                            match (row, &window.argument) {
+                                (Some(row), Some(argument)) => {
+                                    let found = tx.evaluate(argument, &sorted[row], params)?;
+                                    Datum::derived(
+                                        found.value().clone(),
+                                        [found.provenance(), provenance],
+                                    )
+                                }
+                                // A frame without that row.
+                                _ => Datum::derived(Value::Null, [provenance]),
+                            }
+                        }
                         ("LAG" | "LEAD", ..) => {
                             let target = if window.kind == "LAG" {
                                 position.checked_sub(window.offset)
@@ -163,20 +216,9 @@ pub(super) fn compute(
                             Datum::derived(found.value().clone(), [found.provenance(), provenance])
                         }
                         (_, Some(shared), _) => shared.clone(),
-                        (_, None, Some((first, last))) => {
-                            // Row offsets from the current row, clamped to the partition.
-                            let edge = |offset: i64| {
-                                (position as i64 + offset).clamp(0, total as i64) as usize
-                            };
-                            let low = first.map_or(0, edge);
-                            let high = last.map_or(total, |offset| edge(offset + 1));
-                            aggregate_value(
-                                tx,
-                                &sorted[low..high.max(low)],
-                                &aggregate,
-                                params,
-                                provenance,
-                            )?
+                        (_, None, Some(_)) => {
+                            let (low, high) = frame(position, end);
+                            aggregate_value(tx, &sorted[low..high], &aggregate, params, provenance)?
                         }
                         (_, None, None) => return Err(Error::Corruption),
                     };

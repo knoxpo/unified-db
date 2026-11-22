@@ -713,7 +713,7 @@ impl<'a> Binder<'a> {
         if frame.is_some()
             && matches!(
                 kind.as_str(),
-                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "LAG" | "LEAD"
+                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "LAG" | "LEAD"
             )
         {
             return Err(unsupported(
@@ -738,6 +738,23 @@ impl<'a> Binder<'a> {
                 }
                 Some(self.bind(expr)?)
             }
+            ("NTILE", [FunctionArg::Unnamed(FunctionArgExpr::Expr(rows))]) => {
+                offset = Self::row_count(rows)? as usize;
+                None
+            }
+            (
+                "NTH_VALUE",
+                [
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(rows)),
+                ],
+            ) => {
+                offset = Self::row_count(rows)? as usize;
+                Some(self.bind(expr)?)
+            }
+            ("FIRST_VALUE" | "LAST_VALUE", [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))]) => {
+                Some(self.bind(expr)?)
+            }
             ("COUNT", [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) => None,
             (
                 "COUNT" | "SUM" | "AVG" | "MIN" | "MAX",
@@ -745,10 +762,15 @@ impl<'a> Binder<'a> {
             ) => Some(self.bind(expr)?),
             _ => {
                 return Err(unsupported(
-                    "window function; ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, COUNT, SUM, AVG, MIN and MAX are supported",
+                    "window function; ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, COUNT, SUM, AVG, MIN and MAX are supported",
                 ));
             }
         };
+        if offset == 0 && matches!(kind.as_str(), "NTILE" | "NTH_VALUE") {
+            return Err(Error::Validation(
+                "NTILE and NTH_VALUE take a positive row count".into(),
+            ));
+        }
         let mut partition = Vec::with_capacity(partition_by.len());
         for expression in partition_by {
             partition.push(self.bind(expression)?);
