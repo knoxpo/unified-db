@@ -4,6 +4,10 @@
 //! fractional digits than the target keeps is rounded half away from zero (to an integer,
 //! or to the target decimal scale). Text is parsed strictly: no surrounding whitespace, no
 //! exponents, no digit separators.
+//!
+//! A UUID converts to and from its canonical text, 8-4-4-4-12 hexadecimal digits, written
+//! in lower case and read in either. A timestamp converts to and from the integer it
+//! stores; the core defines no unit and no text form for it, so text is refused.
 use crate::{DataType, Error, Result, Value, model::validate_value};
 
 fn refused(from: &Value, to: &str) -> Error {
@@ -14,6 +18,8 @@ fn refused(from: &Value, to: &str) -> Error {
         Value::Decimal { .. } => "DECIMAL",
         Value::Float(_) => "DOUBLE",
         Value::Text(_) => "TEXT",
+        Value::Uuid(_) => "UUID",
+        Value::Timestamp(_) => "TIMESTAMP",
         _ => "this value",
     };
     Error::Validation(format!("cannot cast {kind} to {to}"))
@@ -88,6 +94,42 @@ fn decimal_text(coefficient: i128, scale: u32) -> String {
     }
 }
 
+const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
+
+/// Canonical UUID text only: no braces, no `urn:` prefix, no missing hyphens.
+fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let text = text.as_bytes();
+    if text.len() != 36 {
+        return None;
+    }
+    let mut nibbles = Vec::with_capacity(32);
+    for (index, byte) in text.iter().enumerate() {
+        if UUID_HYPHENS.contains(&index) {
+            if *byte != b'-' {
+                return None;
+            }
+        } else {
+            nibbles.push(char::from(*byte).to_digit(16)? as u8);
+        }
+    }
+    let mut uuid = [0; 16];
+    for (byte, pair) in uuid.iter_mut().zip(nibbles.chunks(2)) {
+        *byte = pair[0] << 4 | pair[1];
+    }
+    Some(uuid)
+}
+
+fn uuid_text(uuid: &[u8; 16]) -> String {
+    let mut text = String::with_capacity(36);
+    for (index, byte) in uuid.iter().enumerate() {
+        if [4, 6, 8, 10].contains(&index) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
 /// Converts `value` to `target`. NULL converts to NULL of any type.
 pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
     if value == &Value::Null {
@@ -100,6 +142,7 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
             Value::Bool(b) => b.to_string(),
             Value::Decimal { coefficient, scale } => decimal_text(*coefficient, *scale),
             Value::Float(f) if f.is_finite() => f.to_string(),
+            Value::Uuid(uuid) => uuid_text(uuid),
             _ => return Err(refused(value, "TEXT")),
         }),
         DataType::Int => Value::Int(match value {
@@ -120,7 +163,18 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
                 Some((n, 0)) => i64::try_from(n).map_err(|_| overflow())?,
                 _ => return Err(Error::Validation("text is not an integer".into())),
             },
+            Value::Timestamp(raw) => *raw,
             _ => return Err(refused(value, "INTEGER")),
+        }),
+        DataType::Timestamp => Value::Timestamp(match value {
+            Value::Timestamp(raw) | Value::Int(raw) => *raw,
+            _ => return Err(refused(value, "TIMESTAMP")),
+        }),
+        DataType::Uuid => Value::Uuid(match value {
+            Value::Uuid(uuid) => *uuid,
+            Value::Text(text) => parse_uuid(text)
+                .ok_or_else(|| Error::Validation("text is not a canonical UUID".into()))?,
+            _ => return Err(refused(value, "UUID")),
         }),
         DataType::Bool => Value::Bool(match value {
             Value::Bool(b) => *b,
@@ -179,6 +233,83 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uuids_and_timestamps_convert_only_through_their_exact_forms() {
+        let bytes: [u8; 16] = std::array::from_fn(|index| (index as u8) * 17);
+        let text = "00112233-4455-6677-8899-aabbccddeeff";
+        assert_eq!(uuid_text(&bytes), text);
+        // Every UUID round trips; upper case reads back to the same bytes.
+        for uuid in [[0; 16], [255; 16], bytes] {
+            let text = uuid_text(&uuid);
+            assert_eq!(parse_uuid(&text), Some(uuid));
+            assert_eq!(parse_uuid(&text.to_uppercase()), Some(uuid));
+            assert_eq!(
+                cast(&Value::Text(text.clone()), &DataType::Uuid).unwrap(),
+                Value::Uuid(uuid)
+            );
+            assert_eq!(
+                cast(&Value::Uuid(uuid), &DataType::Text).unwrap(),
+                Value::Text(text)
+            );
+        }
+        for bad in [
+            "",
+            "00112233445566778899aabbccddeeff",
+            "{00112233-4455-6677-8899-aabbccddeeff}",
+            "00112233-4455-6677-8899-aabbccddeef",
+            "00112233-4455-6677-8899-aabbccddeefff",
+            "00112233-4455-6677-8899_aabbccddeeff",
+            "0011223-34455-6677-8899-aabbccddeeff",
+            "00112233-4455-6677-8899-aabbccddeefg",
+            "+0112233-4455-6677-8899-aabbccddeeff",
+            " 0112233-4455-6677-8899-aabbccddeeff",
+            "００112233-4455-6677-8899-aabbccdd",
+        ] {
+            assert_eq!(parse_uuid(bad), None, "{bad:?}");
+            assert!(matches!(
+                cast(&Value::Text(bad.into()), &DataType::Uuid),
+                Err(Error::Validation(_))
+            ));
+        }
+        // A timestamp is exactly the integer it stores, at both extremes.
+        for raw in [i64::MIN, -1, 0, 1_700_000_000_000_000, i64::MAX] {
+            assert_eq!(
+                cast(&Value::Int(raw), &DataType::Timestamp).unwrap(),
+                Value::Timestamp(raw)
+            );
+            assert_eq!(
+                cast(&Value::Timestamp(raw), &DataType::Int).unwrap(),
+                Value::Int(raw)
+            );
+        }
+        assert_eq!(cast(&Value::Null, &DataType::Uuid).unwrap(), Value::Null);
+        assert_eq!(
+            cast(&Value::Null, &DataType::Timestamp).unwrap(),
+            Value::Null
+        );
+        for (value, target) in [
+            (
+                Value::Text("2026-11-23T00:00:00Z".into()),
+                DataType::Timestamp,
+            ),
+            (Value::Text("0".into()), DataType::Timestamp),
+            (Value::Float(1.0), DataType::Timestamp),
+            (Value::Bool(true), DataType::Timestamp),
+            (Value::Uuid(bytes), DataType::Timestamp),
+            (Value::Timestamp(0), DataType::Text),
+            (Value::Timestamp(0), DataType::Uuid),
+            (Value::Timestamp(0), DataType::Float),
+            (Value::Int(1), DataType::Uuid),
+            (Value::Uuid(bytes), DataType::Int),
+            (Value::Uuid(bytes), DataType::Bool),
+        ] {
+            assert!(
+                matches!(cast(&value, &target), Err(Error::Validation(_))),
+                "{value:?} to {target:?}"
+            );
+        }
+    }
 
     fn decimal(coefficient: i128, scale: u32) -> Value {
         Value::Decimal { coefficient, scale }
@@ -323,25 +454,33 @@ mod tests {
         fails(text("1e2"), &dec(10, 2));
         fails(Value::Bool(true), &dec(10, 2));
 
-        for value in [
-            Value::Bytes(vec![1]),
-            Value::Uuid([0; 16]),
-            Value::Timestamp(1),
+        // Bytes convert to nothing; a UUID only to text and a timestamp only to integer.
+        for (value, targets) in [
+            (
+                Value::Bytes(vec![1]),
+                vec![
+                    DataType::Int,
+                    DataType::Text,
+                    DataType::Bool,
+                    DataType::Float,
+                ],
+            ),
+            (
+                Value::Uuid([0; 16]),
+                vec![DataType::Int, DataType::Bool, DataType::Float],
+            ),
+            (
+                Value::Timestamp(1),
+                vec![DataType::Text, DataType::Bool, DataType::Float],
+            ),
         ] {
-            for target in [
-                DataType::Int,
-                DataType::Text,
-                DataType::Bool,
-                DataType::Float,
-            ] {
+            for target in targets {
                 fails(value.clone(), &target);
             }
         }
-        for target in [DataType::Bytes, DataType::Uuid, DataType::Timestamp] {
-            assert!(matches!(
-                cast(&Value::Int(1), &target),
-                Err(Error::Unsupported(_))
-            ));
-        }
+        assert!(matches!(
+            cast(&Value::Int(1), &DataType::Bytes),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

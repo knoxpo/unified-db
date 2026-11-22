@@ -2,6 +2,28 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL casts for UUID and timestamp: 23 November 2026
+
+A UUID casts to and from its canonical text (8-4-4-4-12 hexadecimal digits,
+written in lower case, read in either case). A timestamp casts to and from the
+integer it stores. Text to or from a timestamp stays refused: the core defines
+no unit and no text form for timestamps.
+
+`uuids_and_timestamps_convert_only_through_their_exact_forms` (core) checks
+round trips for three UUIDs in both cases, eleven malformed texts, timestamps
+at both integer extremes, NULL, and eleven refused pairs.
+`casts_convert_exactly_round_half_away_or_fail` now also checks UUID casts of
+a parameter in both directions, timestamp casts of stored integers, cast
+values stored into UUID and TIMESTAMP columns and found again by key and by
+range, and a malformed UUID. The earlier assertions that UUID to text and
+integer to timestamp are refused were replaced by pairs that still are.
+
+Not done: text to or from a timestamp, date functions, bytes casts; no timing;
+no fuzz campaign since this change. Executed on a clean checkout of `57380d4`
+plus only this change: `cargo fmt --all -- --check`, strict all-target
+workspace Clippy, `cargo test --workspace --locked` (**412 passed, zero
+failed, three ignored** opt-in gates) and the `db-sql` catalog example.
+
 ## Window value functions and NTILE: 23 November 2026
 
 `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE(value, n)` read a row of the frame

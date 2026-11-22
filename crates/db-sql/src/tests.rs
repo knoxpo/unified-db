@@ -4957,8 +4957,10 @@ fn casts_convert_exactly_round_half_away_or_fail() {
         );
     }
     for expression in [
-        "CAST(n AS TIMESTAMP)",
+        "CAST(t AS TIMESTAMP)",
+        "CAST(n AS UUID)",
         "CAST(t AS UUID)",
+        "CAST(CAST(n AS TIMESTAMP) AS TEXT)",
         "CAST(t AS BYTEA)",
         "CAST(n AS DECIMAL)",
         "CAST(n AS VARCHAR(5))",
@@ -4968,6 +4970,76 @@ fn casts_convert_exactly_round_half_away_or_fail() {
     ] {
         fails(&format!("SELECT {expression} FROM c WHERE id = 1"));
     }
+    // A UUID converts through its canonical text and a timestamp through its integer.
+    let uuid = "00112233-4455-6677-8899-aabbccddeeff";
+    let bytes: [u8; 16] = std::array::from_fn(|index| (index as u8) * 17);
+    assert_eq!(
+        run(
+            &db,
+            "SELECT CAST($1 AS UUID) AS v",
+            &[Value::Text(uuid.to_uppercase())]
+        )
+        .rows,
+        [[Value::Uuid(bytes)]]
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT CAST($1 AS TEXT) AS v, $1::UUID AS w",
+            &[Value::Uuid(bytes)]
+        )
+        .rows,
+        [[Value::Text(uuid.into()), Value::Uuid(bytes)]]
+    );
+    // Earlier statements rewrote some rows, so compare with the stored integer.
+    for id in [1, 2] {
+        let Value::Int(raw) = one("n", id) else {
+            panic!("row {id} holds an integer");
+        };
+        assert_eq!(one("CAST(n AS TIMESTAMP)", id), Value::Timestamp(raw));
+        assert_eq!(
+            one("CAST(CAST(n AS TIMESTAMP) AS INTEGER)", id),
+            Value::Int(raw)
+        );
+    }
+    assert_eq!(one("CAST(-7 AS TIMESTAMP)", 1), Value::Timestamp(-7));
+    assert_eq!(one("CAST(n AS TIMESTAMP)", 3), Value::Null);
+    // Cast values have exactly the column types, so they store, compare and find by key.
+    run(
+        &db,
+        "CREATE TABLE stamped (id UUID PRIMARY KEY, at TIMESTAMP)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO stamped VALUES (CAST('00112233-4455-6677-8899-aabbccddeeff' AS UUID), CAST(1700 AS TIMESTAMP)), \
+         ('ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID, 5::TIMESTAMP)",
+        &[],
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT CAST(id AS TEXT) AS id, CAST(at AS INTEGER) AS at FROM stamped \
+             WHERE id = CAST($1 AS UUID) AND at > CAST(1000 AS TIMESTAMP)",
+            &[Value::Text(uuid.into())]
+        )
+        .rows,
+        [[Value::Text(uuid.into()), Value::Int(1700)]]
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT CAST(at AS INTEGER) AS at FROM stamped ORDER BY at",
+            &[]
+        )
+        .rows,
+        [[Value::Int(5)], [Value::Int(1700)]]
+    );
+    assert!(matches!(
+        fails("SELECT CAST('00112233-4455-6677-8899-aabbccddeef' AS UUID) FROM c WHERE id = 1"),
+        Error::Validation(_)
+    ));
+
     // A failing cast fails the statement for the row it meets; nothing is skipped.
     assert!(matches!(
         fails("SELECT CAST(t AS INTEGER) FROM c ORDER BY id"),

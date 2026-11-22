@@ -575,6 +575,8 @@ impl<'a> Binder<'a> {
                         | db_core::DataType::Bool
                         | db_core::DataType::Float
                         | db_core::DataType::Decimal { .. }
+                        | db_core::DataType::Uuid
+                        | db_core::DataType::Timestamp
                 ) {
                     return Err(unsupported(
                         "CAST to this type; INTEGER, TEXT, BOOLEAN, DOUBLE, DECIMAL(p, s) and JSON are supported",

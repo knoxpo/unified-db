@@ -79,10 +79,13 @@ case for booleans; surrounding whitespace, exponents and other spellings are
 errors. Integers convert to boolean as zero or non-zero and booleans to integer
 as 0 or 1. Results outside the target's range or decimal precision, and
 non-finite doubles, are errors. NULL converts to NULL. A double converts to
-decimal through its shortest decimal text. `TRY_CAST`, `SAFE_CAST`, `FORMAT`,
-unparameterized DECIMAL, length-limited VARCHAR, and casts to or from UUID,
-timestamp, bytes, arrays and files are not provided: supply those native types
-through typed parameters.
+decimal through its shortest decimal text. A UUID converts to and from its
+canonical text (8-4-4-4-12 hexadecimal digits, written in lower case, read in
+either). A timestamp converts to and from the integer it stores: the core
+defines no unit and no text form for timestamps, so text to or from a
+timestamp is refused. `TRY_CAST`, `SAFE_CAST`, `FORMAT`, unparameterized
+DECIMAL, length-limited VARCHAR, and casts to or from bytes, arrays and files
+are not provided: supply those native types through typed parameters.
 
 Single-table SELECT chooses an exact lookup when its WHERE clause is a
 conjunction of column comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=` against a
