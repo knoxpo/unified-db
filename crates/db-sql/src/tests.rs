@@ -4990,3 +4990,195 @@ fn casts_convert_exactly_round_half_away_or_fail() {
         Provenance::Volatile
     );
 }
+
+#[test]
+fn full_joins_keep_both_sides_and_using_merges_the_join_column() {
+    let (_directory, db) = database();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, y INTEGER)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, k INTEGER, z INTEGER)",
+        // Key 2 matches twice, 1 and 5 only on the left, 3 only on the right; NULL keys on
+        // both sides never match.
+        "INSERT INTO a VALUES (1, 1, 10), (2, 2, 20), (3, NULL, 30), (4, 5, 40)",
+        "INSERT INTO b VALUES (1, 2, 200), (2, 2, 201), (3, 3, 300), (4, NULL, 400)",
+        "INSERT INTO c VALUES (1, 3, 7), (2, 9, 8)",
+    ] {
+        run(&db, sql, &[]);
+    }
+    let rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
+        run(&db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Int(n) => Some(n),
+                        Value::Null => None,
+                        other => panic!("integer or NULL, got {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let n = None::<i64>;
+
+    // FULL keeps unmatched rows of both sides, padded with NULL.
+    let full = rows("SELECT a.id, b.id FROM a FULL JOIN b ON a.k = b.k ORDER BY a.id, b.id");
+    assert_eq!(
+        full,
+        vec![
+            vec![Some(1), n],
+            vec![Some(2), Some(1)],
+            vec![Some(2), Some(2)],
+            vec![Some(3), n],
+            vec![Some(4), n],
+            vec![n, Some(3)],
+            vec![n, Some(4)],
+        ]
+    );
+    // It is the LEFT join plus the RIGHT join's unmatched rows.
+    let mut parts = rows("SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k");
+    parts.extend(rows(
+        "SELECT a.id, b.id FROM a RIGHT JOIN b ON a.k = b.k WHERE a.id IS NULL",
+    ));
+    let mut sorted = full.clone();
+    sorted.sort();
+    parts.sort();
+    assert_eq!(sorted, parts);
+    // A condition that is not an equality takes the nested loop and keeps both sides too.
+    assert_eq!(
+        rows("SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.k > b.k + 2 ORDER BY a.id, b.id"),
+        vec![
+            vec![Some(1), n],
+            vec![Some(2), n],
+            vec![Some(3), n],
+            vec![Some(4), Some(1)],
+            vec![Some(4), Some(2)],
+            vec![n, Some(3)],
+            vec![n, Some(4)],
+        ]
+    );
+
+    // USING is the equality on the named columns.
+    assert_eq!(
+        rows("SELECT k, a.id, b.id FROM a JOIN b USING (k) ORDER BY b.id"),
+        rows("SELECT a.k, a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY b.id")
+    );
+    assert_eq!(
+        rows("SELECT k, id, x, y FROM a JOIN b USING (k, id)"),
+        vec![vec![Some(2), Some(2), Some(20), Some(201)]]
+    );
+    // The merged column takes whichever side has the row; the qualified columns do not.
+    assert_eq!(
+        rows("SELECT k, a.k, b.k, x, y FROM a FULL JOIN b USING (k) ORDER BY k, a.id, b.id"),
+        vec![
+            vec![Some(1), Some(1), n, Some(10), n],
+            vec![Some(2), Some(2), Some(2), Some(20), Some(200)],
+            vec![Some(2), Some(2), Some(2), Some(20), Some(201)],
+            vec![Some(3), n, Some(3), n, Some(300)],
+            vec![Some(5), Some(5), n, Some(40), n],
+            vec![n, n, n, Some(30), n],
+            vec![n, n, n, n, Some(400)],
+        ]
+    );
+    assert_eq!(
+        rows("SELECT k, x, y FROM a RIGHT JOIN b USING (k) ORDER BY b.id"),
+        vec![
+            vec![Some(2), Some(20), Some(200)],
+            vec![Some(2), Some(20), Some(201)],
+            vec![Some(3), n, Some(300)],
+            vec![n, n, Some(400)],
+        ]
+    );
+    assert_eq!(
+        rows("SELECT a.id FROM a LEFT JOIN b USING (k) WHERE k = 5 OR k = 1 ORDER BY a.id"),
+        vec![vec![Some(1)], vec![Some(4)]]
+    );
+    // A second USING joins on the merged column: key 3 exists only in b and c.
+    assert_eq!(
+        rows(
+            "SELECT k, x, y, z FROM a FULL JOIN b USING (k) FULL JOIN c USING (k) \
+             ORDER BY k, x, y"
+        ),
+        vec![
+            vec![Some(1), Some(10), n, n],
+            vec![Some(2), Some(20), Some(200), n],
+            vec![Some(2), Some(20), Some(201), n],
+            vec![Some(3), n, Some(300), Some(7)],
+            vec![Some(5), Some(40), n, n],
+            vec![Some(9), n, n, Some(8)],
+            vec![n, Some(30), n, n],
+            vec![n, n, Some(400), n],
+        ]
+    );
+    // `*` lists the merged column once, first, and not the two columns it merges.
+    assert_eq!(
+        run(&db, "SELECT * FROM a JOIN b USING (k) ORDER BY b.id", &[]).columns,
+        ["k", "a.id", "a.x", "b.id", "b.y"]
+    );
+    assert_eq!(
+        run(&db, "SELECT b.* FROM a JOIN b USING (k) ORDER BY b.id", &[]).columns,
+        ["b.id", "b.k", "b.y"]
+    );
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    for sql in [
+        "SELECT 1 FROM a JOIN b USING (nope)",
+        "SELECT 1 FROM a JOIN b USING (x)",
+        "SELECT 1 FROM a JOIN b USING (k, k)",
+        "SELECT 1 FROM a JOIN b USING (a.k)",
+        // `id` is in both a and b, so it names no single left column.
+        "SELECT 1 FROM a JOIN b USING (k) JOIN c USING (id)",
+        "SELECT id FROM a JOIN b USING (k)",
+    ] {
+        assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
+    }
+    for sql in [
+        "SELECT 1 FROM a NATURAL JOIN b",
+        "SELECT 1 FROM a FULL JOIN b",
+        "SELECT 1 FROM a FULL JOIN (SELECT k FROM b) d ON a.k = d.k",
+    ] {
+        assert!(matches!(fails(sql), Error::Unsupported(_)), "{sql}");
+    }
+
+    // USING reads the join column on both sides, so a denied one refuses the join.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    for (table, denied) in [("a", None), ("b", Some("k"))] {
+        admin
+            .grant(
+                "reader",
+                "catalog",
+                table,
+                AccessPolicy {
+                    read: true,
+                    denied_fields: denied.into_iter().map(String::from).collect(),
+                    ..AccessPolicy::default()
+                },
+            )
+            .unwrap();
+    }
+    admin.commit("using-grant").unwrap();
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(&mut tx, "SELECT a.id FROM a JOIN b USING (k)", &[]).unwrap_err(),
+        Error::Denied
+    );
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT a.id, b.y FROM a FULL JOIN b USING (id) ORDER BY a.id",
+            &[]
+        )
+        .unwrap()
+        .rows
+        .len(),
+        4
+    );
+}

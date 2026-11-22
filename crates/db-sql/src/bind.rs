@@ -140,6 +140,8 @@ pub(crate) struct Scope {
     names: BTreeMap<String, Option<String>>,
     origins: BTreeMap<String, (String, String)>,
     qualifiers: BTreeMap<String, String>,
+    /// Join columns named by USING: reachable when qualified, left out of `*`.
+    hidden: BTreeSet<String>,
 }
 
 impl Scope {
@@ -198,7 +200,26 @@ impl Scope {
         }
         merged.origins.extend(other.origins.clone());
         merged.qualifiers.extend(other.qualifiers.clone());
+        merged.hidden.extend(other.hidden.clone());
         Ok(merged)
+    }
+
+    /// `USING (column)`: the unqualified name now means the single merged field `column`,
+    /// listed before the other fields, and `*` omits the two columns it merges.
+    pub fn merge_using(&mut self, column: &str, sides: [&str; 2]) {
+        for side in sides {
+            if side != column {
+                self.hidden.insert(side.into());
+            }
+        }
+        if !self.fields.iter().any(|field| field == column) {
+            self.fields.insert(0, column.into());
+        }
+        self.names.insert(column.into(), Some(column.into()));
+    }
+
+    pub fn hidden(&self, field: &str) -> bool {
+        self.hidden.contains(field)
     }
 
     pub fn raw(columns: impl IntoIterator<Item = String>) -> Self {
@@ -211,6 +232,7 @@ impl Scope {
             fields,
             origins: BTreeMap::new(),
             qualifiers: BTreeMap::new(),
+            hidden: BTreeSet::new(),
         }
     }
 

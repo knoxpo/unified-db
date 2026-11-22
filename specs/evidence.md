@@ -2,6 +2,33 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL USING and FULL OUTER JOIN: 23 November 2026
+
+`FULL [OUTER] JOIN` keeps the unmatched rows of both sides, padded with NULL.
+`USING (columns)` binds to the equality on those columns, after resolving and
+authorizing one column per name on each side, and adds one merged column per
+name: the value from the side whose rows are all kept, else the other side's.
+The unqualified name and `*` refer to the merged column; the qualified columns
+stay reachable.
+
+`full_joins_keep_both_sides_and_using_merges_the_join_column` checks a FULL
+join with duplicate, one-sided and NULL keys against hand-computed rows and
+against the LEFT join plus the RIGHT join's unmatched rows, a non-equality
+FULL join, USING against the ON form, a two-column USING, the merged and
+qualified columns under FULL and RIGHT, a chained USING that matches on a key
+present only on the right of the first join, the `*` column list, nine refused
+forms (unknown, one-sided, duplicate, qualified or ambiguous USING names,
+NATURAL, FULL without a condition, FULL onto a derived table), and that a
+denied USING column refuses the join while a readable one does not. The join
+unit test comparing the hash path with the nested loop now covers FULL.
+
+Not done: NATURAL; RIGHT or FULL joins onto derived tables or CTEs; USING on
+UNNEST; no index probe for FULL; no timing; no fuzz campaign since this
+change. Executed on a clean checkout of `90f6824` plus only this change:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy, `cargo test
+--workspace --locked` (**409 passed, zero failed, three ignored** opt-in gates)
+and the `db-sql` catalog example.
+
 ## Window functions over grouped queries: 22 November 2026
 
 A query with GROUP BY, HAVING or aggregates may now use window functions in its

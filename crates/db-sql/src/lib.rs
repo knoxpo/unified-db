@@ -1,7 +1,8 @@
 //! SQL is an adapter over the core transaction, never a separate engine.
 //!
 //! Supported: CREATE TABLE/INDEX, parameterized INSERT/UPDATE/DELETE, SELECT,
-//! inner/left/right/cross joins, predicates, grouping, COUNT/SUM/AVG/MIN/MAX,
+//! inner/left/right/full/cross joins with ON or USING, predicates, grouping,
+//! COUNT/SUM/AVG/MIN/MAX,
 //! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
 //! column-only RETURNING, primary-key ON CONFLICT, CTEs including WITH RECURSIVE,
 //! uncorrelated derived tables, IN/EXISTS/scalar subqueries (uncorrelated or

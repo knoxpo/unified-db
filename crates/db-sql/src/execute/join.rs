@@ -7,6 +7,7 @@ pub(super) enum JoinKind {
     Inner,
     Left,
     Right,
+    Full,
 }
 
 pub(super) struct Join<'a> {
@@ -276,7 +277,11 @@ impl<'a> Join<'a> {
         let lookup = self.hash_lookup(tx, &left, &right)?;
         let mut rows = Vec::new();
         let mut bytes = lookup.as_ref().map_or(0, |lookup| lookup.bytes);
-        let mut right_matched = if self.kind == JoinKind::Right {
+        let (keep_left, keep_right) = (
+            matches!(self.kind, JoinKind::Left | JoinKind::Full),
+            matches!(self.kind, JoinKind::Right | JoinKind::Full),
+        );
+        let mut right_matched = if keep_right {
             bytes = bytes.saturating_add(right.rows.len());
             if bytes > tx.limits().transaction_bytes {
                 return Err(Error::ResourceLimit("SQL join memory".into()));
@@ -312,18 +317,18 @@ impl<'a> Join<'a> {
                     row.provenance = row.provenance.union(value.provenance());
                 }
                 matched = true;
-                if self.kind == JoinKind::Right {
+                if keep_right {
                     right_matched[index] = true;
                 }
                 push_row(tx, &mut rows, row, &mut bytes)?;
             }
-            if self.kind == JoinKind::Left && !matched {
+            if keep_left && !matched {
                 let mut row = left.clone();
                 pad_nulls(&mut row, self.right_fields, membership);
                 push_row(tx, &mut rows, row, &mut bytes)?;
             }
         }
-        if self.kind == JoinKind::Right {
+        if keep_right {
             for (row, matched) in right.rows.into_iter().zip(right_matched) {
                 tx.charge(1)?;
                 if !matched {
@@ -453,7 +458,12 @@ mod tests {
             };
             let left = relation("a", values(0), Provenance::Durable);
             let right = relation("b", values(2), Provenance::Volatile);
-            for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Right] {
+            for kind in [
+                JoinKind::Inner,
+                JoinKind::Left,
+                JoinKind::Right,
+                JoinKind::Full,
+            ] {
                 let join = Join {
                     kind,
                     condition: Some(&equality),

@@ -408,6 +408,8 @@ struct Source {
     alias: String,
     scope: Scope,
     join: Option<(JoinKind, Option<Expr>)>,
+    /// `USING` columns: the merged field, then the field read first and its fallback.
+    merged: Vec<(String, String, String)>,
 }
 
 enum SourceKind {
@@ -506,6 +508,7 @@ fn table_factor(tx: &Transaction, factor: &TableFactor) -> Result<Source> {
         alias,
         scope,
         join: None,
+        merged: vec![],
     })
 }
 
@@ -518,6 +521,7 @@ fn derived_source(alias: String, result: Rc<LabeledResult>) -> Result<Source> {
         kind: SourceKind::Derived(result),
         alias,
         join: None,
+        merged: vec![],
     })
 }
 
@@ -656,6 +660,7 @@ fn query_factor(
         alias: alias_name,
         scope,
         join: None,
+        merged: vec![],
     })
 }
 
@@ -704,20 +709,67 @@ fn sources(
                 {
                     (JoinKind::Right, c)
                 }
+                JoinOperator::FullOuter(c) if matches!(source.kind, SourceKind::Table(_)) => {
+                    (JoinKind::Full, c)
+                }
                 _ => {
                     return Err(unsupported(
-                        "only INNER, LEFT, RIGHT table joins, and CROSS joins are supported",
+                        "only INNER, LEFT, RIGHT and FULL table joins, and CROSS joins are supported",
                     ));
                 }
             };
+            let mut next_scope = next_scope;
             let condition = match constraint {
                 JoinConstraint::None if kind == JoinKind::Inner => None,
                 JoinConstraint::On(expr) => {
                     Some(Binder::new(&next_scope, Some(tx), params).bind(expr)?)
                 }
+                JoinConstraint::Using(names)
+                    if !matches!(source.kind, SourceKind::Unnest { .. }) =>
+                {
+                    if names.len() > 16 {
+                        return Err(Error::ResourceLimit("USING columns".into()));
+                    }
+                    let mut condition = None;
+                    for name in names {
+                        let column = qualifier_name(name)?;
+                        if column.contains('.') {
+                            return Err(Error::Validation(
+                                "USING takes unqualified column names".into(),
+                            ));
+                        }
+                        if source.merged.iter().any(|(merged, ..)| *merged == column) {
+                            return Err(Error::Validation("duplicate USING column".into()));
+                        }
+                        // Each side must have exactly one such column, readable by the caller.
+                        let left = scope.resolve(&column, Some(tx))?;
+                        let right = source.scope.resolve(&column, Some(tx))?;
+                        let equal = Expr::Binary {
+                            left: Box::new(Expr::Column(left.clone())),
+                            op: BinaryOp::Eq,
+                            right: Box::new(Expr::Column(right.clone())),
+                        };
+                        condition = Some(match condition {
+                            None => equal,
+                            Some(previous) => Expr::Binary {
+                                left: Box::new(previous),
+                                op: BinaryOp::And,
+                                right: Box::new(equal),
+                            },
+                        });
+                        next_scope.merge_using(&column, [&left, &right]);
+                        // The merged value comes from the side whose rows are all kept.
+                        source.merged.push(if kind == JoinKind::Right {
+                            (column, right, left)
+                        } else {
+                            (column, left, right)
+                        });
+                    }
+                    condition
+                }
                 _ => {
                     return Err(unsupported(
-                        "join requires ON; USING/NATURAL are unsupported",
+                        "join requires ON or USING; NATURAL and USING on UNNEST are unsupported",
                     ));
                 }
             };
@@ -989,6 +1041,31 @@ fn load_sources(
         }
         .execute(tx, result, right, params)?;
         left_fields.extend(source.scope.fields.iter().cloned());
+        let mut bytes = 0usize;
+        for (name, first, fallback) in &source.merged {
+            for row in &mut result.rows {
+                tx.charge(1)?;
+                let value = row.fields.get(first).ok_or(Error::Corruption)?;
+                let value = if *value.value() == Value::Null {
+                    // Only an outer join leaves the first side NULL where the other is not.
+                    let other = row.fields.get(fallback).ok_or(Error::Corruption)?;
+                    Datum::derived(
+                        other.value().clone(),
+                        [value.provenance(), other.provenance()],
+                    )
+                } else {
+                    value.clone()
+                };
+                bytes = bytes.saturating_add(value_bytes(value.value()));
+                if bytes > tx.limits().transaction_bytes {
+                    return Err(Error::ResourceLimit("SQL join memory".into()));
+                }
+                row.fields.insert(name.clone(), value);
+            }
+            if !left_fields.contains(name) {
+                left_fields.push(name.clone());
+            }
+        }
     }
     Ok(result)
 }
@@ -1527,7 +1604,7 @@ fn select_body(
             SelectItem::Wildcard(options)
                 if options == &ast::WildcardAdditionalOptions::default() =>
             {
-                for field in &scope.fields {
+                for field in scope.fields.iter().filter(|field| !scope.hidden(field)) {
                     let field = scope.resolve(field, Some(tx))?;
                     let name = if sources.len() == 1 {
                         field
