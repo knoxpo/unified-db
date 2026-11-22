@@ -2,6 +2,31 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL modulo and outer joins onto derived tables: 23 November 2026
+
+`a % b` and `MOD(a, b)` return the exact remainder of truncated division on
+INTEGER and DECIMAL operands through a new core scalar: the sign follows the
+dividend, a decimal result keeps the larger scale, NULL operands give NULL,
+a zero divisor fails, DOUBLE is refused. RIGHT and FULL joins now accept a
+derived table or CTE on the right; only UNNEST stays refused there.
+
+`modulo_is_the_exact_remainder_of_truncated_division` (core) checks signs
+against the division identity, the minimum integer over -1, mixed integer and
+decimal scales, NULL, and five failing pairs. The join test
+`full_joins_keep_both_sides_and_using_merges_the_join_column` now also checks a
+FULL join onto a derived table and onto a CTE against the table form, a RIGHT
+join with USING onto a filtered derived table, `%` and `MOD` in the select list
+and WHERE with precedence and NULL, a decimal remainder, three failing `%`
+forms, and RIGHT and FULL onto UNNEST as unsupported (the error kind is
+asserted, not its reason). The earlier case asserting that FULL onto a derived
+table is refused was replaced by those UNNEST cases.
+
+Not done: `%` on DOUBLE; no timing; no fuzz campaign since this change.
+Executed on a clean checkout of `e84cdb0` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**410 passed, zero failed, three ignored** opt-in gates) and the
+`db-sql` catalog example.
+
 ## SQL USING and FULL OUTER JOIN: 23 November 2026
 
 `FULL [OUTER] JOIN` keeps the unmatched rows of both sides, padded with NULL.

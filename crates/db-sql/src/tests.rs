@@ -5122,6 +5122,55 @@ fn full_joins_keep_both_sides_and_using_merges_the_join_column() {
         ["b.id", "b.k", "b.y"]
     );
 
+    // A derived table or CTE can be the kept side of a RIGHT or FULL join.
+    assert_eq!(
+        rows(
+            "SELECT a.id, d.id FROM a FULL JOIN (SELECT id, k FROM b) d ON a.k = d.k \
+             ORDER BY a.id, d.id"
+        ),
+        full
+    );
+    assert_eq!(
+        rows(
+            "WITH d AS (SELECT id, k FROM b) SELECT a.id, d.id FROM a FULL JOIN d \
+             ON a.k = d.k ORDER BY a.id, d.id"
+        ),
+        full
+    );
+    assert_eq!(
+        rows(
+            "SELECT k, a.id, d.id FROM a RIGHT JOIN (SELECT id, k FROM b WHERE k IS NOT NULL) d \
+             USING (k) ORDER BY d.id"
+        ),
+        vec![
+            vec![Some(2), Some(2), Some(1)],
+            vec![Some(2), Some(2), Some(2)],
+            vec![Some(3), n, Some(3)],
+        ]
+    );
+
+    // `%` is the remainder of truncated division, binds like `*`, and is NULL on NULL.
+    assert_eq!(
+        rows("SELECT id % 3 AS p, -id % 3 AS q, MOD(id, 2) AS r, k % 2 AS s FROM a ORDER BY id"),
+        vec![
+            vec![Some(1), Some(-1), Some(1), Some(1)],
+            vec![Some(2), Some(-2), Some(0), Some(0)],
+            vec![Some(0), Some(0), Some(1), n],
+            vec![Some(1), Some(-1), Some(0), Some(1)],
+        ]
+    );
+    assert_eq!(
+        rows("SELECT 7 + id % 2 * 3 AS v FROM a WHERE k % 2 = 1 ORDER BY id"),
+        vec![vec![Some(10)], vec![Some(7)]]
+    );
+    assert_eq!(
+        run(&db, "SELECT 7.5 % 2 AS v", &[]).rows,
+        [[Value::Decimal {
+            coefficient: 15,
+            scale: 1
+        }]]
+    );
+
     let fails = |sql: &str| {
         let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
         let result = execute(&mut tx, sql, &[]);
@@ -5129,6 +5178,9 @@ fn full_joins_keep_both_sides_and_using_merges_the_join_column() {
         result.unwrap_err()
     };
     for sql in [
+        "SELECT id % 0 FROM a",
+        "SELECT CAST(id AS DOUBLE) % 2 FROM a",
+        "SELECT x % '2' FROM a",
         "SELECT 1 FROM a JOIN b USING (nope)",
         "SELECT 1 FROM a JOIN b USING (x)",
         "SELECT 1 FROM a JOIN b USING (k, k)",
@@ -5142,7 +5194,8 @@ fn full_joins_keep_both_sides_and_using_merges_the_join_column() {
     for sql in [
         "SELECT 1 FROM a NATURAL JOIN b",
         "SELECT 1 FROM a FULL JOIN b",
-        "SELECT 1 FROM a FULL JOIN (SELECT k FROM b) d ON a.k = d.k",
+        "SELECT 1 FROM a FULL JOIN UNNEST(JSON_EXPAND(JSON '[1]', '$')) AS item(value) ON a.k = 1",
+        "SELECT 1 FROM a RIGHT JOIN UNNEST(JSON_EXPAND(JSON '[1]', '$')) AS item(value) ON a.k = 1",
     ] {
         assert!(matches!(fails(sql), Error::Unsupported(_)), "{sql}");
     }

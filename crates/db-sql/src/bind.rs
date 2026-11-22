@@ -427,6 +427,14 @@ impl<'a> Binder<'a> {
                 }
                 _ => Ok(Expr::Literal(literal(&value.value)?)),
             },
+            ast::Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Modulo,
+                right,
+            } => Ok(Expr::Call {
+                name: "MOD".into(),
+                args: vec![self.bind(left)?, self.bind(right)?],
+            }),
             ast::Expr::BinaryOp { left, op, right } => Ok(Expr::Binary {
                 left: Box::new(self.bind(left)?),
                 op: binary(op)?,

@@ -141,6 +141,7 @@ impl Transaction {
                 .find(|a| a.value() != &Value::Null)
                 .map_or(Value::Null, |a| a.value().clone()),
             ("JSON_PARSE", [v]) => Value::Json(crate::parse_json(v.value().text()?)?),
+            ("MOD", [a, b]) => modulo(a.value(), b.value())?,
             // The target is the serialized data type the SQL adapter bound.
             ("CAST", [v, target]) => crate::cast::cast(
                 v.value(),
@@ -449,5 +450,91 @@ pub fn binary(op: BinaryOp, a: &Value, b: &Value) -> Result<Value> {
             },
         ),
         _ => Err(Error::Validation("numeric operands required".into())),
+    }
+}
+
+/// Exact remainder of truncated division: the result has the sign of the dividend, and a
+/// decimal result keeps the larger scale. NULL if either operand is. DOUBLE is refused.
+fn modulo(a: &Value, b: &Value) -> Result<Value> {
+    let fail = || Error::Validation("numeric overflow or division by zero".into());
+    let exact = |value: &Value| match value {
+        Value::Int(v) => Ok((i128::from(*v), 0)),
+        Value::Decimal { coefficient, scale } => Ok((*coefficient, *scale)),
+        _ => Err(Error::Validation(
+            "MOD requires INTEGER or DECIMAL operands".into(),
+        )),
+    };
+    if a == &Value::Null || b == &Value::Null {
+        return Ok(Value::Null);
+    }
+    let ((a, sa), (b, sb)) = (exact(a)?, exact(b)?);
+    let scale = sa.max(sb);
+    let align = |value: i128, from: u32| {
+        10i128
+            .checked_pow(scale - from)
+            .and_then(|factor| value.checked_mul(factor))
+            .ok_or_else(fail)
+    };
+    let (a, b) = (align(a, sa)?, align(b, sb)?);
+    if b == 0 {
+        return Err(fail());
+    }
+    // `checked_rem` reports the minimum over -1 as overflow; the remainder is zero.
+    let remainder = if b == -1 { 0 } else { a % b };
+    Ok(if scale == 0 {
+        Value::Int(i64::try_from(remainder).map_err(|_| fail())?)
+    } else {
+        Value::Decimal {
+            coefficient: remainder,
+            scale,
+        }
+    })
+}
+
+#[cfg(test)]
+mod modulo_tests {
+    use super::*;
+
+    #[test]
+    fn modulo_is_the_exact_remainder_of_truncated_division() {
+        let int = Value::Int;
+        let dec = |coefficient: i128, scale| Value::Decimal { coefficient, scale };
+        // The sign follows the dividend, never the divisor.
+        for (a, b, r) in [
+            (7, 3, 1),
+            (-7, 3, -1),
+            (7, -3, 1),
+            (-7, -3, -1),
+            (6, 3, 0),
+            (2, 5, 2),
+        ] {
+            assert_eq!(modulo(&int(a), &int(b)).unwrap(), int(r), "{a} % {b}");
+            // a = (a / b) * b + (a % b) with truncating division.
+            assert_eq!((a / b) * b + r, a);
+        }
+        assert_eq!(modulo(&int(i64::MIN), &int(-1)).unwrap(), int(0));
+        assert_eq!(
+            modulo(&int(i64::MAX), &int(i64::MIN)).unwrap(),
+            int(i64::MAX)
+        );
+        // 7.5 % 2 = 1.5, -7.25 % 0.5 = -0.25, 7 % 2.0 = 1.0 at the larger scale.
+        assert_eq!(modulo(&dec(75, 1), &int(2)).unwrap(), dec(15, 1));
+        assert_eq!(modulo(&dec(-725, 2), &dec(5, 1)).unwrap(), dec(-25, 2));
+        assert_eq!(modulo(&int(7), &dec(20, 1)).unwrap(), dec(10, 1));
+        assert_eq!(modulo(&Value::Null, &int(0)).unwrap(), Value::Null);
+        assert_eq!(modulo(&int(1), &Value::Null).unwrap(), Value::Null);
+        for (a, b) in [
+            (int(1), int(0)),
+            (dec(10, 1), dec(0, 3)),
+            (int(1), Value::Float(2.0)),
+            (Value::Text("7".into()), int(2)),
+            // Aligning the scales overflows.
+            (dec(i128::MAX, 0), dec(1, 38)),
+        ] {
+            assert!(
+                matches!(modulo(&a, &b), Err(Error::Validation(_))),
+                "{a:?} % {b:?}"
+            );
+        }
     }
 }

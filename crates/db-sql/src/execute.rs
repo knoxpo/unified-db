@@ -704,17 +704,18 @@ fn sources(
                     (JoinKind::Inner, c)
                 }
                 JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (JoinKind::Left, c),
+                // UNNEST reads the rows to its left, so it cannot be the kept side.
                 JoinOperator::Right(c) | JoinOperator::RightOuter(c)
-                    if matches!(source.kind, SourceKind::Table(_)) =>
+                    if !matches!(source.kind, SourceKind::Unnest { .. }) =>
                 {
                     (JoinKind::Right, c)
                 }
-                JoinOperator::FullOuter(c) if matches!(source.kind, SourceKind::Table(_)) => {
+                JoinOperator::FullOuter(c) if !matches!(source.kind, SourceKind::Unnest { .. }) => {
                     (JoinKind::Full, c)
                 }
                 _ => {
                     return Err(unsupported(
-                        "only INNER, LEFT, RIGHT and FULL table joins, and CROSS joins are supported",
+                        "only INNER, LEFT, RIGHT, FULL and CROSS joins; RIGHT and FULL not onto UNNEST",
                     ));
                 }
             };
