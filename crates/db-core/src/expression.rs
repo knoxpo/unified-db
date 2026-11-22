@@ -225,6 +225,23 @@ impl Transaction {
             _ => sizes.iter().sum(),
         };
         self.charge(work / 64)?;
+        // Compiling a pattern costs up to its bounded program size whatever the text, so
+        // it is charged at that bound, once per distinct pattern of the transaction.
+        if let Some(source) = crate::scalar::regex_source(&n, &plain) {
+            const COMPILE_WORK: u64 = (1 << 20) / 64;
+            const CACHED: usize = 16;
+            let key = source?;
+            if !self.regexes.contains_key(&key) {
+                self.charge(COMPILE_WORK)?;
+                let compiled = crate::scalar::regex(&key.0, key.1)?;
+                if self.regexes.len() >= CACHED {
+                    self.regexes.clear();
+                }
+                self.regexes.insert(key.clone(), compiled);
+            }
+            let matched = self.regexes[&key].is_match(plain[0].text()?);
+            return Ok(Datum::derived(Value::Bool(matched), [p]));
+        }
         if let Some(result) = crate::scalar::call(&n, &plain) {
             return Ok(Datum::derived(result?, [p]));
         }

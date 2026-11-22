@@ -2,6 +2,22 @@
 
 Results below describe executed checks, not release certification.
 
+## Review fix for regular expression compilation: 23 November 2026
+
+A review of `a22eb32` found that a regular expression was compiled on every
+evaluation and charged only text times pattern, so over empty text it cost
+nothing. Compilation is now charged at the bound of the compiled program, once
+per distinct pattern, and compiled patterns are kept for the transaction
+(sixteen at a time). `text_function_work_is_charged_before_it_is_done` checks
+one pattern over 700 rows, 100 distinct patterns, and 700 distinct patterns
+refused with `ResourceLimit`.
+
+Not done: no timing; no fuzz campaign since `b1c2223` has finished. Executed on
+a clean checkout of `a22eb32` plus only this fix: `cargo fmt --all -- --check`,
+strict all-target workspace Clippy, `cargo test --workspace --locked` (**429
+passed, zero failed, three ignored** opt-in gates, no test binary aborted) and
+the `db-sql` catalog example, all offline.
+
 ## INTERVAL type and timestamp arithmetic: 23 November 2026
 
 A new core value and column type, INTERVAL: whole months plus microseconds.

@@ -599,6 +599,7 @@ impl Database {
             call_depth: 0,
             evaluation_depth: 0,
             clock: None,
+            regexes: BTreeMap::new(),
             routine_steps: 0,
             request_digest: None,
             audit_operation: None,
@@ -975,6 +976,8 @@ pub struct Transaction {
     pub(crate) evaluation_depth: usize,
     /// The instant NOW() reports, read once so a transaction sees one time.
     pub(crate) clock: Option<i64>,
+    /// Regular expressions compiled in this transaction, by source and case flag.
+    pub(crate) regexes: BTreeMap<(String, bool), regex::Regex>,
     pub(crate) routine_steps: u64,
     request_digest: Option<[u8; 32]>,
     audit_operation: Option<String>,

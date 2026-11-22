@@ -90,9 +90,7 @@ fn like(text: &str, pattern: &str, escape: Option<char>) -> Result<bool> {
 
 /// Compiles a pattern for one use. The regex crate matches in time linear in the text
 /// and bounds the compiled program, so neither a pattern nor a text can blow up.
-// ponytail: compiled on every call; cache per statement if regular expressions over many
-// rows matter.
-fn regex(pattern: &str, insensitive: bool) -> Result<regex::Regex> {
+pub(crate) fn regex(pattern: &str, insensitive: bool) -> Result<regex::Regex> {
     if pattern.len() > MAX_PATTERN {
         return Err(Error::ResourceLimit("regular expression length".into()));
     }
@@ -331,6 +329,39 @@ fn date_trunc(unit: &str, micros: i64) -> Result<i64> {
         .ok_or_else(overflow)
 }
 
+/// For REGEXP_LIKE and SIMILAR with arguments that are not NULL: the regular expression to
+/// compile and whether it ignores case. `None` for anything else.
+pub(crate) fn regex_source(name: &str, args: &[&Value]) -> Option<Result<(String, bool)>> {
+    if !(2..=3).contains(&args.len()) || args.iter().any(|value| **value == Value::Null) {
+        return None;
+    }
+    Some(match name {
+        // A match anywhere in the text; flags: `i` ignores case.
+        "REGEXP_LIKE" => (|| {
+            let insensitive = match args.get(2).map(|flags| flags.text()).transpose()? {
+                None | Some("") | Some("c") => false,
+                Some("i") => true,
+                Some(_) => return Err(invalid("regular expression flags are `i` or `c`")),
+            };
+            Ok((args[1].text()?.to_owned(), insensitive))
+        })(),
+        "SIMILAR" => (|| {
+            let escape = match args.get(2) {
+                None => None,
+                Some(escape) => {
+                    let mut characters = escape.text()?.chars();
+                    match (characters.next(), characters.next()) {
+                        (Some(character), None) => Some(character),
+                        _ => return Err(invalid("SIMILAR TO escape must be one character")),
+                    }
+                }
+            };
+            Ok((similar(args[1].text()?, escape)?, false))
+        })(),
+        _ => return None,
+    })
+}
+
 /// The function's value, or `None` when `name` is not one of these functions with this
 /// number of arguments.
 pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
@@ -385,27 +416,12 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 _,
             ) if null => Value::Null,
             // A match anywhere in the text; flags: `i` ignores case.
-            ("REGEXP_LIKE", [text, pattern, ..]) if args.len() <= 3 => {
-                let insensitive = match args.get(2).map(|flags| flags.text()).transpose()? {
-                    None | Some("") | Some("c") => false,
-                    Some("i") => true,
-                    Some(_) => return Err(invalid("regular expression flags are `i` or `c`")),
-                };
-                Value::Bool(regex(pattern.text()?, insensitive)?.is_match(text.text()?))
-            }
-            ("SIMILAR", [text, pattern, ..]) if args.len() <= 3 => {
-                let escape = match args.get(2) {
-                    None => None,
-                    Some(escape) => {
-                        let mut characters = escape.text()?.chars();
-                        match (characters.next(), characters.next()) {
-                            (Some(character), None) => Some(character),
-                            _ => return Err(invalid("SIMILAR TO escape must be one character")),
-                        }
-                    }
-                };
-                let pattern = similar(pattern.text()?, escape)?;
-                Value::Bool(regex(&pattern, false)?.is_match(text.text()?))
+            // The engine answers these from its compiled-pattern cache; this is the same
+            // result, compiled for the one call.
+            ("REGEXP_LIKE" | "SIMILAR", [text, ..]) if (2..=3).contains(&args.len()) => {
+                let (source, insensitive) = regex_source(name, args)
+                    .ok_or_else(|| invalid("regular expression arguments"))??;
+                Value::Bool(regex(&source, insensitive)?.is_match(text.text()?))
             }
             // A negative count keeps all but that many characters from the other end.
             ("LEFT" | "RIGHT", [text, count]) => {

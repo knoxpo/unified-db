@@ -6210,6 +6210,44 @@ fn text_function_work_is_charged_before_it_is_done() {
     };
     assert_eq!(replace(700).unwrap().rows, [[Value::Int(700)]]);
     assert!(matches!(replace(700_000), Err(Error::ResourceLimit(_))));
+
+    // Compiling a regular expression is charged whatever the text, once per distinct
+    // pattern: one pattern over many rows is cheap, a different pattern per row is not.
+    run(
+        &db,
+        "CREATE TABLE patterns (id INTEGER PRIMARY KEY, p TEXT)",
+        &[],
+    );
+    let values: Vec<String> = (0..700).map(|id| format!("({id}, 'x{id}')")).collect();
+    run(
+        &db,
+        &format!("INSERT INTO patterns VALUES {}", values.join(", ")),
+        &[],
+    );
+    let matching = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result
+    };
+    assert_eq!(
+        matching("SELECT COUNT(*) AS c FROM patterns WHERE p ~ '^x[0-9]+$'")
+            .unwrap()
+            .rows,
+        [[Value::Int(700)]]
+    );
+    assert_eq!(
+        matching(
+            "SELECT COUNT(*) AS c FROM (SELECT p FROM patterns WHERE id < 100) d WHERE 'x5' ~ d.p"
+        )
+        .unwrap()
+        .rows,
+        [[Value::Int(1)]]
+    );
+    assert!(matches!(
+        matching("SELECT COUNT(*) AS c FROM patterns WHERE '' ~ p"),
+        Err(Error::ResourceLimit(_))
+    ));
 }
 
 #[test]
