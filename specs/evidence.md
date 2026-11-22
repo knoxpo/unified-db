@@ -2,6 +2,70 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL scalars, TRY_CAST, window and grouping extensions, NATURAL: 23 November 2026
+
+Five changes, developed together and gated once as one tree.
+
+Scalars. `CASE` (searched and simple) is evaluated lazily by the core: conditions
+in order, then only the chosen result. `LIKE`/`ILIKE` with optional `ESCAPE`,
+`||`, `CONCAT`, `SUBSTRING`, `TRIM`/`LTRIM`/`RTRIM`, `REPLACE`,
+`POSITION`/`STRPOS`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL` and `NULLIF` are
+new core scalars. Core tests check LIKE against a recursive reference matcher
+over every pattern and text of up to four characters from a four-letter
+alphabet, escapes, character (not byte) positions, NULL propagation, exact
+rounding half away from zero and overflow. `case_like_and_scalar_functions_
+follow_sql_semantics` checks through SQL that an untaken CASE branch that would
+divide by zero does not fail and a taken one does, simple CASE with a NULL
+operand, CASE in WHERE, GROUP BY and inside an aggregate, the SQL spellings of
+each function, ten refused forms, and that a denied field stays denied inside
+an untaken CASE branch, LIKE and a function.
+
+Casts. `TRY_CAST`/`SAFE_CAST` return NULL where the value does not convert; an
+operand error or unsupported target still fails. `DECIMAL`/`NUMERIC` without
+precision keeps the value's digits. Checked by a core test and thirteen SQL
+conversions plus agreement of TRY_CAST with CAST on stored values.
+
+Windows. `OVER name` with a `WINDOW` clause, `PERCENT_RANK`, `CUME_DIST`,
+`GROUPS` frames, and `RANGE` frames bounded by UNBOUNDED and CURRENT ROW.
+`named_windows_distribution_ranks_and_peer_frames_match_hand_computed_values`
+checks named windows against the inline form, hand-computed distribution
+values with ties and one-row partitions, RANGE against the default frame,
+RANGE and GROUPS against ROWS where peers make them differ, GROUPS frames that
+run off both ends, and eleven refused forms.
+
+Grouping. `ROLLUP`, `CUBE` and `GROUPING SETS`. `rollup_cube_and_grouping_sets_
+equal_the_union_of_their_groupings` checks each against the UNION ALL of the
+plain GROUP BY queries it stands for, with a NULL key in the data, a plain key
+beside ROLLUP, HAVING, a window over the rollup rows, the empty set on empty
+input, and five refused forms.
+
+Joins. `NATURAL` joins, checked in the join test against USING over the shared
+names for INNER, LEFT and FULL, the `*` column list, no shared name, and an
+ambiguous shared name.
+
+Four earlier rejection cases these changes make valid were replaced with cases
+that are still refused. While developing, the depth-guard test
+`deep_operator_chains_are_rejected_before_they_exhaust_the_stack` overflowed
+its 2 MiB stack because binder arms had moved so that each nesting level took
+three stack frames; the arms were moved back and the test passes unchanged.
+
+Not done: text to or from timestamps and date functions (no unit is defined),
+bytes casts, VARCHAR(n), `GROUPING()`, RANGE frames with offsets, IGNORE NULLS,
+EXCLUDE, regular expressions, correlated subqueries outside WHERE in a grouped
+query, RIGHT/FULL onto UNNEST, recursion with more than one self-reference.
+`LOWER`, `UPPER` and `LENGTH` still fail on NULL. No timing; no fuzz campaign
+since these changes. Executed on a clean checkout of `46b77eb` plus only these
+changes: `cargo fmt --all -- --check`, strict all-target workspace Clippy
+(a first run failed on one type-complexity lint, fixed before the run recorded
+here), `cargo test --workspace --locked` (**419 passed, zero failed, three
+ignored** opt-in gates, no test binary aborted) and the `db-sql` catalog
+example.
+
+`sql` fuzz target before these changes, on a clean checkout of `57380d4`
+(modulo, outer joins onto derived tables, NTILE and the value window functions
+included; UUID and timestamp casts and the changes above not): 1,801 s, seed
+20261124, 5,530,072 inputs, no crash, timeout or out-of-memory.
+
 ## SQL casts for UUID and timestamp: 23 November 2026
 
 A UUID casts to and from its canonical text (8-4-4-4-12 hexadecimal digits,

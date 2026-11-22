@@ -1,0 +1,499 @@
+//! Pure scalar SQL functions over values: text, pattern matching and exact numerics.
+//!
+//! Unless a function says otherwise, a NULL argument gives NULL. Positions and lengths
+//! count characters, starting at 1. Numeric functions are exact on INTEGER and DECIMAL
+//! and fail on overflow; rounding is half away from zero.
+use crate::{Error, Result, Value, cast::scale_down};
+use std::cmp::Ordering;
+
+// ponytail: one fixed cap on text a function may build, not the transaction byte budget;
+// thread the limits through if callers need a different bound.
+const MAX_TEXT: usize = 1 << 24;
+const MAX_PATTERN: usize = 1024;
+
+fn invalid(reason: &str) -> Error {
+    Error::Validation(reason.into())
+}
+
+fn overflow() -> Error {
+    invalid("numeric overflow or division by zero")
+}
+
+fn bounded(text: String) -> Result<Value> {
+    if text.len() > MAX_TEXT {
+        return Err(Error::ResourceLimit("text function result".into()));
+    }
+    Ok(Value::Text(text))
+}
+
+fn int(value: &Value) -> Result<i64> {
+    match value {
+        Value::Int(n) => Ok(*n),
+        _ => Err(invalid("integer argument required")),
+    }
+}
+
+/// `%` matches any run of characters and `_` exactly one; `escape` makes the next pattern
+/// character literal. Work is at most text length times pattern length.
+fn like(text: &str, pattern: &str, escape: Option<char>) -> Result<bool> {
+    enum Token {
+        Any,
+        One,
+        Literal(char),
+    }
+    let mut tokens = Vec::new();
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        tokens.push(if Some(character) == escape {
+            Token::Literal(
+                characters
+                    .next()
+                    .ok_or_else(|| invalid("LIKE pattern ends with its escape character"))?,
+            )
+        } else if character == '%' {
+            Token::Any
+        } else if character == '_' {
+            Token::One
+        } else {
+            Token::Literal(character)
+        });
+    }
+    if tokens.len() > MAX_PATTERN {
+        return Err(Error::ResourceLimit("LIKE pattern length".into()));
+    }
+    let text: Vec<char> = text.chars().collect();
+    // Greedy match that retries only from the most recent `%`.
+    let (mut t, mut p) = (0, 0);
+    let mut retry: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match tokens.get(p) {
+            Some(Token::Any) => {
+                retry = Some((p, t));
+                p += 1;
+            }
+            Some(Token::One) => (t, p) = (t + 1, p + 1),
+            Some(Token::Literal(character)) if *character == text[t] => (t, p) = (t + 1, p + 1),
+            _ => match retry {
+                Some((any, from)) => {
+                    retry = Some((any, from + 1));
+                    (t, p) = (from + 1, any + 1);
+                }
+                None => return Ok(false),
+            },
+        }
+    }
+    Ok(tokens[p..].iter().all(|token| matches!(token, Token::Any)))
+}
+
+fn trim(name: &str, text: &str, set: Option<&str>) -> String {
+    let strip = |character: char| set.map_or(character == ' ', |set| set.contains(character));
+    match name {
+        "LTRIM" => text.trim_start_matches(strip),
+        "RTRIM" => text.trim_end_matches(strip),
+        _ => text.trim_matches(strip),
+    }
+    .to_owned()
+}
+
+/// Characters `start..start + length` of `text`, 1-based, clipped to the text.
+fn substring(text: &str, start: i64, length: Option<i64>) -> Result<String> {
+    if length.is_some_and(|length| length < 0) {
+        return Err(invalid("negative substring length"));
+    }
+    let first = i128::from(start).max(1);
+    let end = length.map(|length| i128::from(start) + i128::from(length));
+    Ok(text
+        .chars()
+        .enumerate()
+        .filter(|(index, _)| {
+            let position = *index as i128 + 1;
+            position >= first && end.is_none_or(|end| position < end)
+        })
+        .map(|(_, character)| character)
+        .collect())
+}
+
+/// Rounds to `digits` decimal places; negative digits round to tens, hundreds and so on.
+fn round(value: &Value, digits: i64) -> Result<Value> {
+    let (coefficient, scale) = match value {
+        Value::Int(n) => (i128::from(*n), 0),
+        Value::Decimal { coefficient, scale } => (*coefficient, *scale),
+        _ => return Err(invalid("ROUND with digits requires INTEGER or DECIMAL")),
+    };
+    if !(-38..=38).contains(&digits) {
+        return Err(invalid("ROUND digits out of range"));
+    }
+    let target = digits.max(0) as u32;
+    let rounded = if digits >= i64::from(scale) {
+        return Ok(value.clone());
+    } else if digits >= 0 {
+        scale_down(coefficient, scale - target)?
+    } else {
+        let places = digits.unsigned_abs() as u32;
+        10i128
+            .checked_pow(places)
+            .and_then(|factor| {
+                scale_down(coefficient, scale + places)
+                    .ok()?
+                    .checked_mul(factor)
+            })
+            .ok_or_else(overflow)?
+    };
+    Ok(match value {
+        Value::Int(_) => Value::Int(i64::try_from(rounded).map_err(|_| overflow())?),
+        _ => Value::Decimal {
+            coefficient: rounded,
+            scale: target,
+        },
+    })
+}
+
+/// FLOOR (`up == false`) or CEIL of an exact or floating value, as a whole number of the
+/// same kind.
+fn whole(value: &Value, up: bool) -> Result<Value> {
+    Ok(match value {
+        Value::Int(n) => Value::Int(*n),
+        Value::Decimal { coefficient, scale } => {
+            let unit = 10i128.checked_pow(*scale).ok_or_else(overflow)?;
+            let floor = coefficient.div_euclid(unit);
+            Value::Decimal {
+                coefficient: if up && coefficient.rem_euclid(unit) != 0 {
+                    floor + 1
+                } else {
+                    floor
+                },
+                scale: 0,
+            }
+        }
+        Value::Float(f) => Value::Float(if up { f.ceil() } else { f.floor() }),
+        _ => return Err(invalid("numeric operand required")),
+    })
+}
+
+/// The function's value, or `None` when `name` is not one of these functions with this
+/// number of arguments.
+pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
+    let null = args.iter().any(|value| **value == Value::Null);
+    Some((|| -> Result<Value> {
+        Ok(match (name, args) {
+            // NULLIF and CONCAT define their own NULL handling.
+            ("NULLIF", [a, b]) => {
+                if !null && a.compare(b)? == Ordering::Equal {
+                    Value::Null
+                } else {
+                    (*a).clone()
+                }
+            }
+            ("CONCAT", _) => {
+                let mut text = String::new();
+                for value in args.iter().filter(|value| ***value != Value::Null) {
+                    text.push_str(value.text()?);
+                    if text.len() > MAX_TEXT {
+                        return Err(Error::ResourceLimit("text function result".into()));
+                    }
+                }
+                Value::Text(text)
+            }
+            (
+                "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "POSITION"
+                | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING"
+                | "SIGN",
+                _,
+            ) if null => Value::Null,
+            ("TEXT_CONCAT", [a, b]) => bounded(format!("{}{}", a.text()?, b.text()?))?,
+            ("SUBSTRING", [text, start]) => {
+                Value::Text(substring(text.text()?, int(start)?, None)?)
+            }
+            ("SUBSTRING", [text, start, length]) => {
+                Value::Text(substring(text.text()?, int(start)?, Some(int(length)?))?)
+            }
+            ("TRIM" | "LTRIM" | "RTRIM", [text]) => Value::Text(trim(name, text.text()?, None)),
+            ("TRIM" | "LTRIM" | "RTRIM", [text, set]) => {
+                Value::Text(trim(name, text.text()?, Some(set.text()?)))
+            }
+            ("REPLACE", [text, from, to]) => {
+                let (text, from, to) = (text.text()?, from.text()?, to.text()?);
+                if from.is_empty() {
+                    Value::Text(text.to_owned())
+                } else if text.matches(from).count().saturating_mul(to.len()) > MAX_TEXT {
+                    return Err(Error::ResourceLimit("text function result".into()));
+                } else {
+                    bounded(text.replace(from, to))?
+                }
+            }
+            // POSITION(needle IN text) and STRPOS(text, needle): 0 when absent.
+            ("POSITION", [needle, text]) | ("STRPOS", [text, needle]) => {
+                let text = text.text()?;
+                Value::Int(
+                    text.find(needle.text()?)
+                        .map_or(0, |byte| text[..byte].chars().count() as i64 + 1),
+                )
+            }
+            ("LIKE" | "ILIKE", [text, pattern, ..]) if args.len() <= 3 => {
+                let escape = match args.get(2) {
+                    None => None,
+                    Some(escape) => {
+                        let mut characters = escape.text()?.chars();
+                        match (characters.next(), characters.next()) {
+                            (Some(character), None) => Some(character),
+                            _ => return Err(invalid("LIKE escape must be one character")),
+                        }
+                    }
+                };
+                let (text, pattern) = (text.text()?, pattern.text()?);
+                Value::Bool(if name == "ILIKE" {
+                    like(&text.to_lowercase(), &pattern.to_lowercase(), escape)?
+                } else {
+                    like(text, pattern, escape)?
+                })
+            }
+            ("ABS", [Value::Int(n)]) => Value::Int(n.checked_abs().ok_or_else(overflow)?),
+            ("ABS", [Value::Decimal { coefficient, scale }]) => Value::Decimal {
+                coefficient: coefficient.checked_abs().ok_or_else(overflow)?,
+                scale: *scale,
+            },
+            ("ABS", [Value::Float(f)]) => Value::Float(f.abs()),
+            ("ROUND", [Value::Float(f)]) => Value::Float(f.round()),
+            ("ROUND", [value]) => round(value, 0)?,
+            ("ROUND", [value, digits]) => round(value, int(digits)?)?,
+            ("FLOOR", [value]) => whole(value, false)?,
+            ("CEIL" | "CEILING", [value]) => whole(value, true)?,
+            ("SIGN", [Value::Int(n)]) => Value::Int(n.signum()),
+            ("SIGN", [Value::Decimal { coefficient, .. }]) => {
+                Value::Int(coefficient.signum() as i64)
+            }
+            ("SIGN", [Value::Float(f)]) => Value::Float(if *f == 0.0 { 0.0 } else { f.signum() }),
+            ("ABS" | "SIGN", [_]) => return Err(invalid("numeric operand required")),
+            _ => return Err(Error::Unsupported(String::new())),
+        })
+    })())
+    .filter(|result| !matches!(result, Err(Error::Unsupported(reason)) if reason.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(value: &str) -> Value {
+        Value::Text(value.into())
+    }
+    fn dec(coefficient: i128, scale: u32) -> Value {
+        Value::Decimal { coefficient, scale }
+    }
+    fn run(name: &str, args: &[Value]) -> Result<Value> {
+        call(name, &args.iter().collect::<Vec<_>>()).expect("known function")
+    }
+
+    /// Reference matcher: plain recursion over both strings.
+    fn reference(text: &[char], pattern: &[char]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some(('%', rest)) => (0..=text.len()).any(|skip| reference(&text[skip..], rest)),
+            Some((expected, rest)) => text.split_first().is_some_and(|(character, tail)| {
+                (*expected == '_' || expected == character) && reference(tail, rest)
+            }),
+        }
+    }
+
+    #[test]
+    fn like_agrees_with_a_recursive_matcher_on_every_small_input() {
+        let alphabet = ['a', 'b', '%', '_'];
+        let mut strings = vec![String::new()];
+        for _ in 0..4 {
+            for prefix in strings.clone() {
+                for character in alphabet {
+                    strings.push(format!("{prefix}{character}"));
+                }
+            }
+            strings.sort();
+            strings.dedup();
+        }
+        let texts: Vec<&String> = strings.iter().filter(|s| !s.contains(['%', '_'])).collect();
+        for pattern in &strings {
+            for text in &texts {
+                let expected = reference(
+                    &text.chars().collect::<Vec<_>>(),
+                    &pattern.chars().collect::<Vec<_>>(),
+                );
+                assert_eq!(
+                    like(text, pattern, None).unwrap(),
+                    expected,
+                    "{text:?} LIKE {pattern:?}"
+                );
+            }
+        }
+        // An escaped wildcard is a literal; a dangling escape is an error.
+        assert!(like("50%", "50!%", Some('!')).unwrap());
+        assert!(!like("500", "50!%", Some('!')).unwrap());
+        assert!(like("a_b", "a!_b", Some('!')).unwrap());
+        assert!(!like("axb", "a!_b", Some('!')).unwrap());
+        assert!(like("a!b", "a!!b", Some('!')).unwrap());
+        assert!(like("ça va", "ç_ %", None).unwrap());
+        assert!(like("a", "a!", Some('!')).is_err());
+        assert!(like("a", &"%".repeat(MAX_PATTERN + 1), None).is_err());
+        assert_eq!(
+            run("ILIKE", &[text("HeLLo"), text("h_l%")]).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run("LIKE", &[text("HeLLo"), text("h_l%")]).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(run("LIKE", &[Value::Null, text("%")]).unwrap(), Value::Null);
+        assert!(run("LIKE", &[text("a"), text("a"), text("ab")]).is_err());
+        assert!(run("LIKE", &[Value::Int(1), text("1")]).is_err());
+    }
+
+    #[test]
+    fn text_functions_count_characters_and_propagate_null() {
+        let ok = |name: &str, args: &[Value], expected: Value| {
+            assert_eq!(run(name, args).unwrap(), expected, "{name} {args:?}");
+        };
+        ok("TEXT_CONCAT", &[text("a"), text("b")], text("ab"));
+        ok("TEXT_CONCAT", &[text("a"), Value::Null], Value::Null);
+        ok("CONCAT", &[text("a"), Value::Null, text("b")], text("ab"));
+        ok("CONCAT", &[], text(""));
+        // 1-based characters; a start before the text shortens the piece.
+        ok("SUBSTRING", &[text("héllo"), Value::Int(2)], text("éllo"));
+        ok(
+            "SUBSTRING",
+            &[text("héllo"), Value::Int(2), Value::Int(3)],
+            text("éll"),
+        );
+        ok(
+            "SUBSTRING",
+            &[text("hello"), Value::Int(0), Value::Int(3)],
+            text("he"),
+        );
+        ok(
+            "SUBSTRING",
+            &[text("hello"), Value::Int(-5), Value::Int(3)],
+            text(""),
+        );
+        ok(
+            "SUBSTRING",
+            &[text("hello"), Value::Int(4), Value::Int(100)],
+            text("lo"),
+        );
+        ok("SUBSTRING", &[text("hello"), Value::Int(9)], text(""));
+        ok(
+            "SUBSTRING",
+            &[text("hello"), Value::Int(i64::MAX), Value::Int(i64::MAX)],
+            text(""),
+        );
+        ok("TRIM", &[text("  a b  ")], text("a b"));
+        ok("LTRIM", &[text("  a b  ")], text("a b  "));
+        ok("RTRIM", &[text("  a b  ")], text("  a b"));
+        ok("TRIM", &[text("\ta ")], text("\ta"));
+        ok("TRIM", &[text("xyaxy"), text("xy")], text("a"));
+        ok(
+            "REPLACE",
+            &[text("banana"), text("an"), text("AN")],
+            text("bANANa"),
+        );
+        ok(
+            "REPLACE",
+            &[text("banana"), text(""), text("x")],
+            text("banana"),
+        );
+        ok("POSITION", &[text("lé"), text("hélé")], Value::Int(3));
+        ok("STRPOS", &[text("hélé"), text("z")], Value::Int(0));
+        ok("POSITION", &[text(""), text("abc")], Value::Int(1));
+        for name in [
+            "SUBSTRING",
+            "TRIM",
+            "REPLACE",
+            "POSITION",
+            "ABS",
+            "ROUND",
+            "FLOOR",
+            "SIGN",
+        ] {
+            let args = [Value::Null, Value::Null, Value::Null];
+            let arity = if matches!(name, "ABS" | "FLOOR" | "SIGN" | "TRIM") {
+                1
+            } else {
+                2
+            };
+            let arity = if name == "REPLACE" { 3 } else { arity };
+            assert_eq!(run(name, &args[..arity]).unwrap(), Value::Null, "{name}");
+        }
+        assert!(run("SUBSTRING", &[text("a"), Value::Int(1), Value::Int(-1)]).is_err());
+        assert!(run("SUBSTRING", &[text("a"), text("1")]).is_err());
+        assert!(run("TEXT_CONCAT", &[text("a"), Value::Int(1)]).is_err());
+        assert!(
+            run(
+                "REPLACE",
+                &[
+                    text(&"a".repeat(1 << 13)),
+                    text("a"),
+                    text(&"b".repeat(1 << 12))
+                ]
+            )
+            .is_err()
+        );
+        // An unknown name or arity is not handled here.
+        assert!(call("REVERSE", &[&text("a")]).is_none());
+        assert!(call("REPLACE", &[&text("a")]).is_none());
+    }
+
+    #[test]
+    fn numeric_functions_are_exact_and_round_half_away_from_zero() {
+        let ok = |name: &str, args: &[Value], expected: Value| {
+            assert_eq!(run(name, args).unwrap(), expected, "{name} {args:?}");
+        };
+        ok("ABS", &[Value::Int(-5)], Value::Int(5));
+        ok("ABS", &[dec(-125, 2)], dec(125, 2));
+        ok("ABS", &[Value::Float(-0.5)], Value::Float(0.5));
+        assert!(run("ABS", &[Value::Int(i64::MIN)]).is_err());
+        assert!(run("ABS", &[text("1")]).is_err());
+        ok("ROUND", &[dec(125, 1)], dec(13, 0));
+        ok("ROUND", &[dec(-125, 1)], dec(-13, 0));
+        ok("ROUND", &[dec(124, 1)], dec(12, 0));
+        ok("ROUND", &[dec(12345, 3), Value::Int(2)], dec(1235, 2));
+        ok("ROUND", &[dec(-12345, 3), Value::Int(2)], dec(-1235, 2));
+        // No more digits than the value has: unchanged.
+        ok("ROUND", &[dec(125, 1), Value::Int(3)], dec(125, 1));
+        ok(
+            "ROUND",
+            &[Value::Int(1250), Value::Int(-2)],
+            Value::Int(1300),
+        );
+        ok(
+            "ROUND",
+            &[Value::Int(-1250), Value::Int(-2)],
+            Value::Int(-1300),
+        );
+        ok(
+            "ROUND",
+            &[Value::Int(1249), Value::Int(-2)],
+            Value::Int(1200),
+        );
+        ok("ROUND", &[dec(12345, 1), Value::Int(-1)], dec(1230, 0));
+        ok("ROUND", &[Value::Int(7)], Value::Int(7));
+        ok("ROUND", &[Value::Float(2.5)], Value::Float(3.0));
+        ok("ROUND", &[Value::Float(-2.5)], Value::Float(-3.0));
+        assert!(run("ROUND", &[Value::Int(i64::MAX), Value::Int(-1)]).is_err());
+        assert!(run("ROUND", &[Value::Float(2.5), Value::Int(1)]).is_err());
+        assert!(run("ROUND", &[dec(1, 1), Value::Int(99)]).is_err());
+        ok("FLOOR", &[dec(-125, 2)], dec(-2, 0));
+        ok("CEIL", &[dec(-125, 2)], dec(-1, 0));
+        ok("FLOOR", &[dec(125, 2)], dec(1, 0));
+        ok("CEILING", &[dec(125, 2)], dec(2, 0));
+        ok("CEIL", &[dec(200, 2)], dec(2, 0));
+        ok("FLOOR", &[Value::Int(-3)], Value::Int(-3));
+        ok("FLOOR", &[Value::Float(-0.5)], Value::Float(-1.0));
+        ok("CEIL", &[Value::Float(0.5)], Value::Float(1.0));
+        ok("SIGN", &[Value::Int(-9)], Value::Int(-1));
+        ok("SIGN", &[dec(0, 3)], Value::Int(0));
+        ok("SIGN", &[dec(1, 3)], Value::Int(1));
+        ok("SIGN", &[Value::Float(-0.0)], Value::Float(0.0));
+        // NULLIF returns its first argument unless the two are equal.
+        ok("NULLIF", &[Value::Int(1), Value::Int(1)], Value::Null);
+        ok("NULLIF", &[Value::Int(1), dec(10, 1)], Value::Null);
+        ok("NULLIF", &[Value::Int(1), Value::Int(2)], Value::Int(1));
+        ok("NULLIF", &[Value::Int(1), Value::Null], Value::Int(1));
+        ok("NULLIF", &[Value::Null, Value::Int(1)], Value::Null);
+        assert!(run("NULLIF", &[Value::Int(1), text("1")]).is_err());
+    }
+}

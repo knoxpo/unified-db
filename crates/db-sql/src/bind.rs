@@ -218,6 +218,14 @@ impl Scope {
         self.names.insert(column.into(), Some(column.into()));
     }
 
+    /// Every name a column can be referred to by without a qualifier.
+    pub fn unqualified(&self) -> impl Iterator<Item = &str> {
+        self.names
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !name.contains('.'))
+    }
+
     pub fn hidden(&self, field: &str) -> bool {
         self.hidden.contains(field)
     }
@@ -289,6 +297,8 @@ pub(crate) struct Window {
     /// `ROWS` frame of an aggregate as row offsets from the current row, both inclusive;
     /// `None` on a side is unbounded. Without a frame the SQL default applies.
     pub frame: Option<(Option<i64>, Option<i64>)>,
+    /// What the frame offsets count: rows, or peer groups; RANGE has no offsets.
+    pub units: ast::WindowFrameUnits,
     pub partition: Vec<Expr>,
     /// Expression, descending, NULLs first.
     pub order: Vec<(Expr, bool, bool)>,
@@ -304,6 +314,8 @@ pub(crate) struct Binder<'a> {
     /// Window functions are accepted only in a select list and its ORDER BY.
     pub allow_windows: bool,
     pub windows: Vec<Window>,
+    /// The query's `WINDOW name AS (...)` definitions.
+    pub named: &'a [ast::NamedWindowDefinition],
     pub raw_columns: bool,
     /// Precomputed uncorrelated subqueries; `None` where subquery expressions are rejected.
     pub subqueries: Option<&'a Subqueries>,
@@ -327,6 +339,7 @@ impl<'a> Binder<'a> {
             allow_aggregates: false,
             allow_windows: false,
             windows: vec![],
+            named: &[],
             raw_columns: false,
             subqueries: None,
             missing: vec![],
@@ -429,40 +442,17 @@ impl<'a> Binder<'a> {
             },
             ast::Expr::BinaryOp {
                 left,
-                op: BinaryOperator::Modulo,
+                op: op @ (BinaryOperator::Modulo | BinaryOperator::StringConcat),
                 right,
             } => Ok(Expr::Call {
-                name: "MOD".into(),
+                name: if *op == BinaryOperator::Modulo {
+                    "MOD"
+                } else {
+                    "TEXT_CONCAT"
+                }
+                .into(),
                 args: vec![self.bind(left)?, self.bind(right)?],
             }),
-            ast::Expr::BinaryOp { left, op, right } => Ok(Expr::Binary {
-                left: Box::new(self.bind(left)?),
-                op: binary(op)?,
-                right: Box::new(self.bind(right)?),
-            }),
-            ast::Expr::UnaryOp {
-                op: UnaryOperator::Not,
-                expr,
-            } => Ok(Expr::Not(Box::new(self.bind(expr)?))),
-            ast::Expr::UnaryOp {
-                op: UnaryOperator::Plus,
-                expr,
-            } => self.bind(expr),
-            ast::Expr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr,
-            } => {
-                if let ast::Expr::Value(value) = expr.as_ref()
-                    && let ast::Value::Number(number, _) = &value.value
-                {
-                    return Ok(Expr::Literal(number_literal(&format!("-{number}"))?));
-                }
-                Ok(Expr::Binary {
-                    left: Box::new(Expr::Literal(Value::Int(0))),
-                    op: BinaryOp::Sub,
-                    right: Box::new(self.bind(expr)?),
-                })
-            }
             ast::Expr::IsNull(expr) => Ok(Expr::IsNull(Box::new(self.bind(expr)?))),
             ast::Expr::IsNotNull(expr) => Ok(Expr::Not(Box::new(Expr::IsNull(Box::new(
                 self.bind(expr)?,
@@ -554,14 +544,72 @@ impl<'a> Binder<'a> {
             }
             ast::Expr::Subquery(subquery) => self.subquery(subquery, SubqueryKind::Scalar),
             ast::Expr::Function(function) => self.function(function),
+            ast::Expr::BinaryOp { left, op, right } => Ok(Expr::Binary {
+                left: Box::new(self.bind(left)?),
+                op: binary(op)?,
+                right: Box::new(self.bind(right)?),
+            }),
+            ast::Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            } => Ok(Expr::Not(Box::new(self.bind(expr)?))),
+            ast::Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } => self.bind(expr),
+            ast::Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => {
+                if let ast::Expr::Value(value) = expr.as_ref()
+                    && let ast::Value::Number(number, _) = &value.value
+                {
+                    return Ok(Expr::Literal(number_literal(&format!("-{number}"))?));
+                }
+                Ok(Expr::Binary {
+                    left: Box::new(Expr::Literal(Value::Int(0))),
+                    op: BinaryOp::Sub,
+                    right: Box::new(self.bind(expr)?),
+                })
+            }
+            _ => self.bind_form(expression),
+        }
+    }
+
+    /// Conditional, pattern and text forms. Kept out of `bind_inner` so that function's
+    /// stack frame, paid once per nesting level, stays small.
+    #[inline(never)]
+    fn bind_form(&mut self, expression: &ast::Expr) -> Result<Expr> {
+        match expression {
             ast::Expr::Cast {
-                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                kind,
                 expr,
                 data_type,
                 format: None,
                 ..
             } => {
-                if matches!(data_type, ast::DataType::JSON | ast::DataType::JSONB) {
+                // TRY_CAST and SAFE_CAST give NULL where the conversion itself fails.
+                let name = match kind {
+                    ast::CastKind::Cast | ast::CastKind::DoubleColon => "CAST",
+                    ast::CastKind::TryCast | ast::CastKind::SafeCast => "TRY_CAST",
+                };
+                // DECIMAL without precision keeps the digits the value has.
+                if matches!(
+                    data_type,
+                    ast::DataType::Decimal(ast::ExactNumberInfo::None)
+                        | ast::DataType::Numeric(ast::ExactNumberInfo::None)
+                        | ast::DataType::Dec(ast::ExactNumberInfo::None)
+                ) {
+                    return Ok(Expr::Call {
+                        name: name.into(),
+                        args: vec![
+                            self.bind(expr)?,
+                            Expr::Literal(Value::Text("NUMERIC".into())),
+                        ],
+                    });
+                }
+                if name == "CAST" && matches!(data_type, ast::DataType::JSON | ast::DataType::JSONB)
+                {
                     return Ok(Expr::Call {
                         name: "JSON_PARSE".into(),
                         args: vec![self.bind(expr)?],
@@ -579,13 +627,13 @@ impl<'a> Binder<'a> {
                         | db_core::DataType::Timestamp
                 ) {
                     return Err(unsupported(
-                        "CAST to this type; INTEGER, TEXT, BOOLEAN, DOUBLE, DECIMAL(p, s) and JSON are supported",
+                        "CAST to this type; INTEGER, TEXT, BOOLEAN, DOUBLE, DECIMAL, UUID, TIMESTAMP and JSON are supported",
                     ));
                 }
                 let target = serde_json::to_string(&target)
                     .map_err(|_| Error::Validation("cast target".into()))?;
                 Ok(Expr::Call {
-                    name: "CAST".into(),
+                    name: name.into(),
                     args: vec![self.bind(expr)?, Expr::Literal(Value::Text(target))],
                 })
             }
@@ -598,6 +646,131 @@ impl<'a> Binder<'a> {
                 let json = db_core::parse_json(text)?;
                 Ok(Expr::Literal(Value::Json(json)))
             }
+            ast::Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if conditions.len() > 64 {
+                    return Err(Error::ResourceLimit("CASE branches".into()));
+                }
+                let operand = operand.as_ref().map(|expr| self.bind(expr)).transpose()?;
+                let mut args = Vec::with_capacity(conditions.len() * 2 + 1);
+                for branch in conditions {
+                    let condition = self.bind(&branch.condition)?;
+                    // `CASE x WHEN v` tests `x = v`.
+                    args.push(match &operand {
+                        Some(operand) => Expr::eq(operand.clone(), condition),
+                        None => condition,
+                    });
+                    args.push(self.bind(&branch.result)?);
+                }
+                args.push(match else_result {
+                    Some(expr) => self.bind(expr)?,
+                    None => Expr::Literal(Value::Null),
+                });
+                Ok(Expr::Call {
+                    name: "CASE".into(),
+                    args,
+                })
+            }
+            ast::Expr::Like {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char,
+            }
+            | ast::Expr::ILike {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char,
+            } => {
+                let mut args = vec![self.bind(expr)?, self.bind(pattern)?];
+                if let Some(escape) = escape_char {
+                    args.push(self.bind(escape)?);
+                }
+                let call = Expr::Call {
+                    name: if matches!(expression, ast::Expr::Like { .. }) {
+                        "LIKE"
+                    } else {
+                        "ILIKE"
+                    }
+                    .into(),
+                    args,
+                };
+                Ok(if *negated {
+                    Expr::Not(Box::new(call))
+                } else {
+                    call
+                })
+            }
+            ast::Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                let mut args = vec![
+                    self.bind(expr)?,
+                    match substring_from {
+                        Some(start) => self.bind(start)?,
+                        None => Expr::Literal(Value::Int(1)),
+                    },
+                ];
+                if let Some(length) = substring_for {
+                    args.push(self.bind(length)?);
+                }
+                Ok(Expr::Call {
+                    name: "SUBSTRING".into(),
+                    args,
+                })
+            }
+            ast::Expr::Trim {
+                trim_where,
+                trim_what,
+                expr,
+                trim_characters,
+            } => {
+                let mut args = vec![self.bind(expr)?];
+                match (trim_what.as_deref(), trim_characters.as_deref()) {
+                    (None, None) => {}
+                    (Some(set), None) | (None, Some([set])) => args.push(self.bind(set)?),
+                    _ => return Err(unsupported("TRIM argument form")),
+                }
+                Ok(Expr::Call {
+                    name: match trim_where {
+                        None | Some(ast::TrimWhereField::Both) => "TRIM",
+                        Some(ast::TrimWhereField::Leading) => "LTRIM",
+                        Some(ast::TrimWhereField::Trailing) => "RTRIM",
+                    }
+                    .into(),
+                    args,
+                })
+            }
+            ast::Expr::Position { expr, r#in } => Ok(Expr::Call {
+                name: "POSITION".into(),
+                args: vec![self.bind(expr)?, self.bind(r#in)?],
+            }),
+            ast::Expr::Ceil {
+                expr,
+                field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime),
+            }
+            | ast::Expr::Floor {
+                expr,
+                field: ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime),
+            } => Ok(Expr::Call {
+                name: if matches!(expression, ast::Expr::Ceil { .. }) {
+                    "CEIL"
+                } else {
+                    "FLOOR"
+                }
+                .into(),
+                args: vec![self.bind(expr)?],
+            }),
             _ => Err(unsupported("SQL expression")),
         }
     }
@@ -637,21 +810,46 @@ impl<'a> Binder<'a> {
 
     /// `function(...) OVER (PARTITION BY ... ORDER BY ... [ROWS ...])`.
     fn window(&mut self, function: &ast::Function) -> Result<Expr> {
-        let Some(ast::WindowType::WindowSpec(ast::WindowSpec {
+        let spec = match &function.over {
+            Some(ast::WindowType::WindowSpec(spec)) => spec,
+            Some(ast::WindowType::NamedWindow(name)) => {
+                let name = ident(name);
+                let mut found = self
+                    .named
+                    .iter()
+                    .filter(|definition| ident(&definition.0) == name);
+                match (found.next(), found.next()) {
+                    (
+                        Some(ast::NamedWindowDefinition(_, ast::NamedWindowExpr::WindowSpec(spec))),
+                        None,
+                    ) => spec,
+                    (Some(_), None) => {
+                        return Err(unsupported("a named window defined as another window"));
+                    }
+                    (None, _) => return Err(Error::Validation("unknown window name".into())),
+                    _ => return Err(Error::Validation("duplicate window name".into())),
+                }
+            }
+            None => return Err(Error::Corruption),
+        };
+        let ast::WindowSpec {
             window_name: None,
             partition_by,
             order_by,
             window_frame,
-        })) = &function.over
+        } = spec
         else {
-            return Err(unsupported("named windows"));
+            return Err(unsupported("a window that extends a named window"));
         };
+        let units = window_frame
+            .as_ref()
+            .map_or(ast::WindowFrameUnits::Rows, |frame| frame.units);
         let frame = match window_frame {
             None => None,
             Some(ast::WindowFrame {
-                units: ast::WindowFrameUnits::Rows,
                 start_bound,
                 end_bound,
+                ..
             }) => {
                 let bound = |bound: &ast::WindowFrameBound| -> Result<Option<i64>> {
                     Ok(match bound {
@@ -684,12 +882,28 @@ impl<'a> Binder<'a> {
                         "window frame starts after it ends".into(),
                     ));
                 }
+                match units {
+                    ast::WindowFrameUnits::Rows => {}
+                    // A RANGE offset is a distance in the ordering key's own type.
+                    ast::WindowFrameUnits::Range => {
+                        if [start, end]
+                            .iter()
+                            .any(|bound| bound.is_some_and(|n| n != 0))
+                        {
+                            return Err(unsupported(
+                                "RANGE frames with a value offset; use UNBOUNDED, CURRENT ROW, ROWS or GROUPS",
+                            ));
+                        }
+                    }
+                    ast::WindowFrameUnits::Groups => {
+                        if order_by.is_empty() {
+                            return Err(Error::Validation(
+                                "a GROUPS frame requires ORDER BY".into(),
+                            ));
+                        }
+                    }
+                }
                 Some((start, end))
-            }
-            Some(_) => {
-                return Err(unsupported(
-                    "RANGE and GROUPS window frames; ROWS frames are supported",
-                ));
             }
         };
         if !self.allow_windows {
@@ -715,7 +929,14 @@ impl<'a> Binder<'a> {
         if frame.is_some()
             && matches!(
                 kind.as_str(),
-                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "LAG" | "LEAD"
+                "ROW_NUMBER"
+                    | "RANK"
+                    | "DENSE_RANK"
+                    | "PERCENT_RANK"
+                    | "CUME_DIST"
+                    | "NTILE"
+                    | "LAG"
+                    | "LEAD"
             )
         {
             return Err(unsupported(
@@ -723,7 +944,7 @@ impl<'a> Binder<'a> {
             ));
         }
         let argument = match (kind.as_str(), arguments.args.as_slice()) {
-            ("ROW_NUMBER" | "RANK" | "DENSE_RANK", []) => None,
+            ("ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST", []) => None,
             (_, [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)), rest @ ..])
                 if navigation && rest.len() <= 2 =>
             {
@@ -764,7 +985,7 @@ impl<'a> Binder<'a> {
             ) => Some(self.bind(expr)?),
             _ => {
                 return Err(unsupported(
-                    "window function; ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, COUNT, SUM, AVG, MIN and MAX are supported",
+                    "window function; ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, COUNT, SUM, AVG, MIN and MAX are supported",
                 ));
             }
         };
@@ -807,6 +1028,7 @@ impl<'a> Binder<'a> {
             offset,
             default,
             frame,
+            units,
             partition,
             order,
         });

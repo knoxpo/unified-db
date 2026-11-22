@@ -104,6 +104,38 @@ impl Transaction {
                     [a.provenance()],
                 ))
             }
+            // CASE evaluates conditions in order and only the result it chooses, so a branch
+            // that would fail is harmless unless taken. Arguments are condition and result
+            // pairs followed by the ELSE result.
+            Expr::Call { name, args } if name == "CASE" => {
+                let mut control = row.provenance;
+                for branch in args.chunks(2) {
+                    let chosen = match branch {
+                        [condition, result] => {
+                            let test = self.evaluate(condition, row, params)?;
+                            control = control.union(test.provenance());
+                            let holds = match test.value() {
+                                Value::Null => Ok(false),
+                                value => value.as_bool(),
+                            };
+                            if holds.is_err() {
+                                self.observe_control(control);
+                            }
+                            holds?.then_some(result)
+                        }
+                        [otherwise] => Some(otherwise),
+                        _ => None,
+                    };
+                    if let Some(result) = chosen {
+                        let value = self.evaluate(result, row, params)?;
+                        return Ok(Datum::derived(
+                            value.value().clone(),
+                            [control, value.provenance()],
+                        ));
+                    }
+                }
+                Err(Error::Validation("CASE without an ELSE result".into()))
+            }
             Expr::Call { name, args } => {
                 let values = args
                     .iter()
@@ -128,6 +160,10 @@ impl Transaction {
         if n.starts_with("JSON_") && args.first().is_some_and(|v| v.value() == &Value::Null) {
             return Ok(Datum::derived(Value::Null, [p]));
         }
+        let plain: Vec<&Value> = args.iter().map(Datum::value).collect();
+        if let Some(result) = crate::scalar::call(&n, &plain) {
+            return Ok(Datum::derived(result?, [p]));
+        }
         let value = match (n.as_str(), args) {
             ("CURRENT_TENANT_ID", []) => Value::Text(self.tenant().to_owned()),
             ("LOWER", [s]) => Value::Text(s.value().text()?.to_lowercase()),
@@ -142,12 +178,23 @@ impl Transaction {
                 .map_or(Value::Null, |a| a.value().clone()),
             ("JSON_PARSE", [v]) => Value::Json(crate::parse_json(v.value().text()?)?),
             ("MOD", [a, b]) => modulo(a.value(), b.value())?,
-            // The target is the serialized data type the SQL adapter bound.
-            ("CAST", [v, target]) => crate::cast::cast(
-                v.value(),
-                &serde_json::from_str(target.value().text()?)
-                    .map_err(|_| Error::Validation("cast target".into()))?,
-            )?,
+            // The target is the serialized data type the SQL adapter bound, or NUMERIC for
+            // a decimal of whatever scale the value has.
+            ("CAST" | "TRY_CAST", [v, target]) => {
+                let converted = match target.value().text()? {
+                    "NUMERIC" => crate::cast::numeric(v.value()),
+                    target => crate::cast::cast(
+                        v.value(),
+                        &serde_json::from_str(target)
+                            .map_err(|_| Error::Validation("cast target".into()))?,
+                    ),
+                };
+                match converted {
+                    // A value that does not convert; an unsupported target still fails.
+                    Err(Error::Validation(_)) if n == "TRY_CAST" => Value::Null,
+                    converted => converted?,
+                }
+            }
             ("JSON_EXISTS", [v, path]) => Value::Bool(
                 crate::json_path(json_value(v.value())?, path.value().text()?)?.is_some(),
             ),

@@ -97,7 +97,7 @@ pub(super) fn compute(
             }
             let ranking = matches!(
                 window.kind.as_str(),
-                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE"
+                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" | "NTILE"
             );
             let navigation = matches!(window.kind.as_str(), "LAG" | "LEAD");
             let positional = matches!(
@@ -125,19 +125,9 @@ pub(super) fn compute(
                 Ok(true)
             };
             let total = members.len();
-            // The rows `[low, high)` of the sorted partition a row at `position` sees, given
-            // where its peer group ends.
-            let frame = |position: usize, end: usize| match window.frame {
-                None => (0, end),
-                Some((first, last)) => {
-                    // Row offsets from the current row, clamped to the partition.
-                    let edge =
-                        |offset: i64| (position as i64 + offset).clamp(0, total as i64) as usize;
-                    let low = first.map_or(0, edge);
-                    (low, last.map_or(total, |offset| edge(offset + 1)).max(low))
-                }
-            };
-            let (mut start, mut groups) = (0, 0i64);
+            // Peer groups of the sorted partition, as `[start, end)` row ranges.
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let mut start = 0;
             while start < total {
                 // Without ORDER BY every row of the partition is a peer of every other.
                 let mut end = if specs.is_empty() { total } else { start + 1 };
@@ -145,7 +135,49 @@ pub(super) fn compute(
                     tx.charge(1)?;
                     end += 1;
                 }
-                groups += 1;
+                ranges.push((start, end));
+                start = end;
+            }
+            // The rows `[low, high)` of the sorted partition that a row at `position` in
+            // peer group `group` sees.
+            let frame = |position: usize, group: usize| {
+                let (start, end) = ranges[group];
+                let Some((first, last)) = window.frame else {
+                    return (0, end);
+                };
+                let (low, high) = match window.units {
+                    ast::WindowFrameUnits::Rows => {
+                        // Row offsets from the current row, clamped to the partition.
+                        let edge = |offset: i64| {
+                            (position as i64 + offset).clamp(0, total as i64) as usize
+                        };
+                        (
+                            first.map_or(0, edge),
+                            last.map_or(total, |offset| edge(offset + 1)),
+                        )
+                    }
+                    // CURRENT ROW means the row's whole peer group.
+                    ast::WindowFrameUnits::Range => {
+                        (first.map_or(0, |_| start), last.map_or(total, |_| end))
+                    }
+                    // Offsets count peer groups; past either end is the partition's edge.
+                    ast::WindowFrameUnits::Groups => {
+                        let at = |offset: i64, pick: fn(&(usize, usize)) -> usize| {
+                            match usize::try_from(group as i64 + offset) {
+                                Ok(index) => ranges.get(index).map_or(total, pick),
+                                Err(_) => 0,
+                            }
+                        };
+                        (
+                            first.map_or(0, |offset| at(offset, |range| range.0)),
+                            last.map_or(total, |offset| at(offset, |range| range.1)),
+                        )
+                    }
+                };
+                (low, high.max(low))
+            };
+            for (group, &(start, end)) in ranges.iter().enumerate() {
+                let groups = group as i64 + 1;
                 // The default frame ends at the last peer, so peers share one value.
                 let shared = if ranking || navigation || positional || window.frame.is_some() {
                     None
@@ -165,6 +197,19 @@ pub(super) fn compute(
                         }
                         ("RANK", ..) => Datum::derived(Value::Int(start as i64 + 1), [provenance]),
                         ("DENSE_RANK", ..) => Datum::derived(Value::Int(groups), [provenance]),
+                        // Rows ranked before this one, and rows up to its last peer, as
+                        // fractions of the partition.
+                        ("PERCENT_RANK", ..) => Datum::derived(
+                            Value::Float(if total == 1 {
+                                0.0
+                            } else {
+                                start as f64 / (total - 1) as f64
+                            }),
+                            [provenance],
+                        ),
+                        ("CUME_DIST", ..) => {
+                            Datum::derived(Value::Float(end as f64 / total as f64), [provenance])
+                        }
                         ("NTILE", ..) => {
                             // The first `total % buckets` buckets hold one row more.
                             let (size, larger) = (total / window.offset, total % window.offset);
@@ -177,7 +222,7 @@ pub(super) fn compute(
                             Datum::derived(Value::Int(bucket as i64 + 1), [provenance])
                         }
                         ("FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE", ..) => {
-                            let (low, high) = frame(position, end);
+                            let (low, high) = frame(position, group);
                             let row = match window.kind.as_str() {
                                 "FIRST_VALUE" => Some(low),
                                 "LAST_VALUE" => high.checked_sub(1),
@@ -217,7 +262,7 @@ pub(super) fn compute(
                         }
                         (_, Some(shared), _) => shared.clone(),
                         (_, None, Some(_)) => {
-                            let (low, high) = frame(position, end);
+                            let (low, high) = frame(position, group);
                             aggregate_value(tx, &sorted[low..high], &aggregate, params, provenance)?
                         }
                         (_, None, None) => return Err(Error::Corruption),
@@ -228,7 +273,6 @@ pub(super) fn compute(
                         .fields
                         .insert(window.column.clone(), value);
                 }
-                start = end;
             }
             for (row, mut keys) in members {
                 let Some(Value::Int(position)) = keys.pop().map(|datum| datum.value().clone())

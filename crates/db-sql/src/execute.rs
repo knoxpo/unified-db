@@ -725,15 +725,29 @@ fn sources(
                 JoinConstraint::On(expr) => {
                     Some(Binder::new(&next_scope, Some(tx), params).bind(expr)?)
                 }
-                JoinConstraint::Using(names)
+                JoinConstraint::Using(_) | JoinConstraint::Natural
                     if !matches!(source.kind, SourceKind::Unnest { .. }) =>
                 {
-                    if names.len() > 16 {
+                    // NATURAL is USING over every column name the two sides share.
+                    let columns = match constraint {
+                        JoinConstraint::Using(names) => names
+                            .iter()
+                            .map(qualifier_name)
+                            .collect::<Result<Vec<_>>>()?,
+                        _ => {
+                            let right: BTreeSet<&str> = source.scope.unqualified().collect();
+                            scope
+                                .unqualified()
+                                .filter(|name| right.contains(name))
+                                .map(str::to_owned)
+                                .collect()
+                        }
+                    };
+                    if columns.len() > 16 {
                         return Err(Error::ResourceLimit("USING columns".into()));
                     }
                     let mut condition = None;
-                    for name in names {
-                        let column = qualifier_name(name)?;
+                    for column in columns {
                         if column.contains('.') {
                             return Err(Error::Validation(
                                 "USING takes unqualified column names".into(),
@@ -770,7 +784,7 @@ fn sources(
                 }
                 _ => {
                     return Err(unsupported(
-                        "join requires ON or USING; NATURAL and USING on UNNEST are unsupported",
+                        "join requires ON, USING or NATURAL; USING and NATURAL on UNNEST are unsupported",
                     ));
                 }
             };
@@ -1200,7 +1214,6 @@ pub(crate) fn validate_query(query: &ast::Query, select: &ast::Select) -> Result
         || !select.cluster_by.is_empty()
         || !select.distribute_by.is_empty()
         || !select.sort_by.is_empty()
-        || !select.named_window.is_empty()
         || select.qualify.is_some()
         || select.value_table_mode.is_some()
         || select.flavor != ast::SelectFlavor::Standard
@@ -1569,17 +1582,21 @@ fn select_body(
         binder.subqueries = Some(resolved.unwrap_or(&unresolved));
     }
     binder.outer = ctes.outer.as_deref();
+    binder.named = &select.named_window;
     let predicate = select
         .selection
         .as_ref()
         .map(|expr| binder.bind(expr))
         .transpose()?;
-    let group = match &select.group_by {
-        GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => expressions
-            .iter()
-            .map(|expr| binder.bind(expr))
-            .collect::<Result<Vec<_>>>()?,
-        _ => return Err(unsupported("GROUP BY ALL, ROLLUP, CUBE, or grouping sets")),
+    let (group, grouping_sets) = match &select.group_by {
+        GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => {
+            grouping(&mut binder, expressions)?
+        }
+        _ => {
+            return Err(unsupported(
+                "GROUP BY ALL or WITH ROLLUP/CUBE/TOTALS modifiers",
+            ));
+        }
     };
     binder.allow_aggregates = true;
     binder.allow_windows = true;
@@ -1787,7 +1804,7 @@ fn select_body(
             Some(&subqueries),
         );
     }
-    let grouped = !aggregates.is_empty() || !group.is_empty();
+    let grouped = !aggregates.is_empty() || !group.is_empty() || grouping_sets.is_some();
     // Uses the WHERE clause needs are computed before filtering, the rest only for the
     // rows that pass it. A use inside an IN operand pulls the uses that operand needs.
     let mut early = BTreeSet::new();
@@ -1945,7 +1962,42 @@ fn select_body(
         relation.rows = retained;
     }
     correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
-    if grouped {
+    if let Some(sets) = &grouping_sets {
+        // One aggregation per grouping set over the same filtered rows; keys a set
+        // leaves out are NULL in its rows.
+        // ponytail: the input is copied and regrouped per set. Aggregate the finest set
+        // once and roll it up if grouping sets over large inputs matter.
+        let mut rows = Vec::new();
+        for set in sets {
+            tx.charge(relation.rows.len() as u64 + 1)?;
+            let keys: Vec<Expr> = set.iter().map(|index| group[*index].clone()).collect();
+            let part = aggregate(tx, relation.clone(), &keys, &aggregates, params)?;
+            relation.provenance = relation.provenance.union(part.provenance);
+            for mut row in part.rows {
+                let values: Vec<Datum> = (0..set.len())
+                    .map(|position| {
+                        row.fields
+                            .remove(&format!("__group_{position}"))
+                            .ok_or(Error::Corruption)
+                    })
+                    .collect::<Result<_>>()?;
+                for index in 0..group.len() {
+                    row.fields.insert(
+                        format!("__group_{index}"),
+                        Datum::derived(Value::Null, [part.provenance]),
+                    );
+                }
+                for (index, value) in set.iter().zip(values) {
+                    row.fields.insert(format!("__group_{index}"), value);
+                }
+                rows.push(row);
+                if rows.len() > tx.limits().rows {
+                    return Err(Error::ResourceLimit("SQL result memory/rows".into()));
+                }
+            }
+        }
+        relation.rows = rows;
+    } else if grouped {
         relation = aggregate(tx, relation, &group, &aggregates, params)?;
     }
     if let Some(having) = having {
@@ -2056,6 +2108,98 @@ fn select_body(
         },
         affected: 0,
     })
+}
+
+/// Grouping sets as indexes into the GROUP BY keys.
+type GroupingSets = Vec<Vec<usize>>;
+
+/// Binds GROUP BY into its distinct key expressions and, when it uses ROLLUP, CUBE or
+/// GROUPING SETS, the grouping sets as indexes into those keys. Several elements combine
+/// as the cross product of their sets, as SQL defines.
+fn grouping(
+    binder: &mut Binder,
+    expressions: &[ast::Expr],
+) -> Result<(Vec<Expr>, Option<GroupingSets>)> {
+    const KEYS: usize = 16;
+    const SETS: usize = 64;
+    let mut group: Vec<Expr> = Vec::new();
+    let key = |binder: &mut Binder, group: &mut Vec<Expr>, expr: &ast::Expr| -> Result<usize> {
+        let bound = binder.bind(expr)?;
+        if let Some(index) = group.iter().position(|existing| *existing == bound) {
+            return Ok(index);
+        }
+        group.push(bound);
+        Ok(group.len() - 1)
+    };
+    let mut sets: Vec<Vec<usize>> = vec![vec![]];
+    let mut special = false;
+    for expression in expressions {
+        // Each list entry of ROLLUP, CUBE or GROUPING SETS is a group of key columns.
+        let columns = |binder: &mut Binder, group: &mut Vec<Expr>, lists: &[Vec<ast::Expr>]| {
+            lists
+                .iter()
+                .map(|list| {
+                    list.iter()
+                        .map(|expr| key(binder, group, expr))
+                        .collect::<Result<Vec<usize>>>()
+                })
+                .collect::<Result<Vec<Vec<usize>>>>()
+        };
+        let choices: Vec<Vec<usize>> = match expression {
+            ast::Expr::Rollup(lists) => {
+                special = true;
+                let lists = columns(binder, &mut group, lists)?;
+                (0..=lists.len())
+                    .rev()
+                    .map(|length| lists[..length].concat())
+                    .collect()
+            }
+            ast::Expr::Cube(lists) => {
+                special = true;
+                let lists = columns(binder, &mut group, lists)?;
+                if lists.len() > 6 {
+                    return Err(Error::ResourceLimit("CUBE columns".into()));
+                }
+                (0..1usize << lists.len())
+                    .rev()
+                    .map(|mask| {
+                        lists
+                            .iter()
+                            .enumerate()
+                            .filter(|(bit, _)| mask & (1 << (lists.len() - 1 - bit)) != 0)
+                            .flat_map(|(_, list)| list.iter().copied())
+                            .collect()
+                    })
+                    .collect()
+            }
+            ast::Expr::GroupingSets(lists) => {
+                special = true;
+                columns(binder, &mut group, lists)?
+            }
+            plain => vec![vec![key(binder, &mut group, plain)?]],
+        };
+        if choices.is_empty() || sets.len().saturating_mul(choices.len()) > SETS {
+            return Err(Error::ResourceLimit("grouping sets".into()));
+        }
+        sets = sets
+            .iter()
+            .flat_map(|set| {
+                choices.iter().map(move |choice| {
+                    let mut combined = set.clone();
+                    for index in choice {
+                        if !combined.contains(index) {
+                            combined.push(*index);
+                        }
+                    }
+                    combined
+                })
+            })
+            .collect();
+    }
+    if group.len() > KEYS {
+        return Err(Error::ResourceLimit("GROUP BY keys".into()));
+    }
+    Ok((group, special.then_some(sets)))
 }
 
 fn replace_group_keys(expression: &mut Expr, group: &[Expr]) {

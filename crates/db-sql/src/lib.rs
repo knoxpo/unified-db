@@ -1,7 +1,8 @@
 //! SQL is an adapter over the core transaction, never a separate engine.
 //!
 //! Supported: CREATE TABLE/INDEX, parameterized INSERT/UPDATE/DELETE, SELECT,
-//! inner/left/right/full/cross joins with ON or USING, predicates, grouping,
+//! inner/left/right/full/cross joins with ON, USING or NATURAL, predicates,
+//! grouping with ROLLUP/CUBE/GROUPING SETS,
 //! COUNT/SUM/AVG/MIN/MAX,
 //! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
 //! column-only RETURNING, primary-key ON CONFLICT, CTEs including WITH RECURSIVE,
@@ -10,12 +11,14 @@
 //! UNION [ALL]/INTERSECT/EXCEPT, DROP TABLE/INDEX/FUNCTION/PROCEDURE/TRIGGER,
 //! ALTER TABLE column and name changes, and table-level GRANT/REVOKE.
 //! Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD,
-//! FIRST_VALUE, LAST_VALUE, NTH_VALUE and the
-//! aggregates, with the default or a ROWS frame) are supported in select
+//! FIRST_VALUE, LAST_VALUE, NTH_VALUE, PERCENT_RANK, CUME_DIST and the
+//! aggregates, with the default, a ROWS, GROUPS or offset-free RANGE frame,
+//! inline or named in a WINDOW clause) are supported in select
 //! lists and ORDER BY; in a grouped query they run over the groups.
 //! CAST and `::` convert between INTEGER, TEXT, BOOLEAN, DOUBLE and DECIMAL,
 //! between UUID and its canonical text, and between TIMESTAMP and INTEGER.
-//! Unsupported syntax is rejected explicitly, including RANGE frames, LATERAL,
+//! CASE, LIKE/ILIKE, `||` and common text and numeric functions are supported.
+//! Unsupported syntax is rejected explicitly, including RANGE frames with offsets, LATERAL,
 //! and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.
 

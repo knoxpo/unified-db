@@ -30,7 +30,7 @@ fn overflow() -> Error {
 }
 
 /// `coefficient / 10^digits`, rounded half away from zero.
-fn scale_down(coefficient: i128, digits: u32) -> Result<i128> {
+pub(crate) fn scale_down(coefficient: i128, digits: u32) -> Result<i128> {
     if digits == 0 {
         return Ok(coefficient);
     }
@@ -92,6 +92,26 @@ fn decimal_text(coefficient: i128, scale: u32) -> String {
     } else {
         format!("{sign}{whole}.{fraction}")
     }
+}
+
+/// Converts `value` to a decimal that keeps every digit the value has.
+pub(crate) fn numeric(value: &Value) -> Result<Value> {
+    let (coefficient, scale) = match value {
+        Value::Null => return Ok(Value::Null),
+        Value::Decimal { coefficient, scale } => (*coefficient, *scale),
+        Value::Int(n) => (i128::from(*n), 0),
+        Value::Float(f) if f.is_finite() => parse_decimal(&f.to_string()).ok_or_else(overflow)?,
+        Value::Text(text) => parse_decimal(text)
+            .ok_or_else(|| Error::Validation("text is not a decimal number".into()))?,
+        _ => return Err(refused(value, "DECIMAL")),
+    };
+    let result = Value::Decimal { coefficient, scale };
+    let widest = DataType::Decimal {
+        precision: 38,
+        scale: u8::try_from(scale).map_err(|_| overflow())?,
+    };
+    validate_value(&widest, &result).map_err(|_| overflow())?;
+    Ok(result)
 }
 
 const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
@@ -233,6 +253,38 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_keeps_every_digit_of_the_value() {
+        let text = |s: &str| Value::Text(s.into());
+        for (value, coefficient, scale) in [
+            (Value::Int(-7), -7, 0),
+            (decimal(1250, 3), 1250, 3),
+            (text("12.3400"), 123400, 4),
+            (text("-0.05"), -5, 2),
+            (Value::Float(2.5), 25, 1),
+        ] {
+            assert_eq!(
+                numeric(&value).unwrap(),
+                decimal(coefficient, scale),
+                "{value:?}"
+            );
+        }
+        assert_eq!(numeric(&Value::Null).unwrap(), Value::Null);
+        for value in [
+            text("1e3"),
+            text(""),
+            Value::Bool(true),
+            Value::Uuid([0; 16]),
+            // More fractional digits than a decimal holds.
+            text(&format!("0.{}", "1".repeat(39))),
+        ] {
+            assert!(
+                matches!(numeric(&value), Err(Error::Validation(_))),
+                "{value:?}"
+            );
+        }
+    }
 
     #[test]
     fn uuids_and_timestamps_convert_only_through_their_exact_forms() {

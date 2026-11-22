@@ -8,6 +8,7 @@ mod json;
 mod model;
 mod object_storage;
 mod routine;
+mod scalar;
 pub mod storage;
 pub mod wire;
 

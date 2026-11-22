@@ -4250,18 +4250,18 @@ fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
         "SELECT SUM(RANK() OVER (ORDER BY id)) FROM sales",
         "SELECT SUM(SUM(amount) OVER ()) OVER () FROM sales",
         // RANGE frames, named windows, DISTINCT, FILTER, unknown functions, wrong arity.
-        "SELECT SUM(amount) OVER (ORDER BY id RANGE UNBOUNDED PRECEDING) FROM sales",
-        "SELECT SUM(amount) OVER w FROM sales WINDOW w AS (ORDER BY id)",
+        "SELECT SUM(amount) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales",
+        "SELECT SUM(amount) OVER (w ORDER BY id) FROM sales WINDOW w AS (PARTITION BY region)",
         "SELECT COUNT(DISTINCT region) OVER () FROM sales",
         "SELECT SUM(amount) FILTER (WHERE id > 1) OVER () FROM sales",
-        "SELECT PERCENT_RANK() OVER (ORDER BY id) FROM sales",
+        "SELECT PERCENTILE_CONT() OVER (ORDER BY id) FROM sales",
         "SELECT ROW_NUMBER(id) OVER (ORDER BY id) FROM sales",
         "SELECT RANK() OVER (ORDER BY nope) FROM sales",
     ] {
         fails(sql);
     }
     assert!(matches!(
-        fails("SELECT PERCENT_RANK() OVER (ORDER BY id) FROM sales"),
+        fails("SELECT PERCENTILE_CONT() OVER (ORDER BY id) FROM sales"),
         Error::Unsupported(_)
     ));
     // Incomparable ordering keys fail, as they do in ORDER BY.
@@ -4570,7 +4570,8 @@ fn lag_lead_and_rows_frames_match_hand_computed_values() {
     };
     for window in [
         "SUM(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
-        "SUM(v) OVER (ORDER BY id GROUPS 1 PRECEDING)",
+        "SUM(v) OVER (PARTITION BY g GROUPS 1 PRECEDING)",
+        "SUM(v) OVER (ORDER BY id GROUPS BETWEEN $1 PRECEDING AND CURRENT ROW)",
         "SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING)",
         "SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED PRECEDING)",
         "SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)",
@@ -4962,14 +4963,53 @@ fn casts_convert_exactly_round_half_away_or_fail() {
         "CAST(t AS UUID)",
         "CAST(CAST(n AS TIMESTAMP) AS TEXT)",
         "CAST(t AS BYTEA)",
-        "CAST(n AS DECIMAL)",
         "CAST(n AS VARCHAR(5))",
-        "TRY_CAST(t AS INTEGER)",
-        "SAFE_CAST(t AS INTEGER)",
+        "TRY_CAST(t AS BYTEA)",
+        "TRY_CAST(t AS JSON)",
+        "TRY_CAST(nope AS INTEGER)",
         "CAST(t AS INTEGER FORMAT '999')",
     ] {
         fails(&format!("SELECT {expression} FROM c WHERE id = 1"));
     }
+    // TRY_CAST is CAST where the value converts and NULL where it does not; DECIMAL
+    // without precision keeps the digits written.
+    let dec = |coefficient: i128, scale| Value::Decimal { coefficient, scale };
+    for (expression, expected) in [
+        ("TRY_CAST('17' AS INTEGER)", Value::Int(17)),
+        ("TRY_CAST('-3.456' AS INTEGER)", Value::Null),
+        ("TRY_CAST('x' AS UUID)", Value::Null),
+        ("TRY_CAST(-0.05 AS DECIMAL(3, 2))", dec(-5, 2)),
+        ("TRY_CAST(12.50 AS DECIMAL(3, 2))", Value::Null),
+        ("SAFE_CAST(TRUE AS INTEGER)", Value::Int(1)),
+        ("TRY_CAST(CAST(NULL AS TEXT) AS INTEGER)", Value::Null),
+        ("CAST('-3.456' AS DECIMAL)", dec(-3456, 3)),
+        ("CAST('17' AS NUMERIC)", dec(17, 0)),
+        ("CAST(12.50 AS DECIMAL)", dec(1250, 2)),
+        ("'0.10'::DECIMAL", dec(10, 2)),
+        ("TRY_CAST(TRUE AS NUMERIC)", Value::Null),
+        ("TRY_CAST('1e3' AS DECIMAL)", Value::Null),
+    ] {
+        assert_eq!(one(expression, 1), expected, "{expression}");
+    }
+    // Where CAST succeeds the two agree, on stored values too.
+    for column in ["n", "d", "f", "b"] {
+        for id in [1, 2, 3] {
+            assert_eq!(
+                one(&format!("TRY_CAST({column} AS TEXT)"), id),
+                one(&format!("CAST({column} AS TEXT)"), id)
+            );
+        }
+    }
+    assert!(matches!(
+        fails("SELECT CAST(b AS DECIMAL) FROM c WHERE id = 1"),
+        Error::Validation(_)
+    ));
+    // An error in the operand is not a failed conversion.
+    assert!(matches!(
+        fails("SELECT TRY_CAST(n / 0 AS TEXT) FROM c WHERE id = 1"),
+        Error::Validation(_)
+    ));
+
     // A UUID converts through its canonical text and a timestamp through its integer.
     let uuid = "00112233-4455-6677-8899-aabbccddeeff";
     let bytes: [u8; 16] = std::array::from_fn(|index| (index as u8) * 17);
@@ -5263,8 +5303,44 @@ fn full_joins_keep_both_sides_and_using_merges_the_join_column() {
     ] {
         assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
     }
+    // NATURAL joins on every shared column name: here id and k.
+    assert_eq!(
+        rows("SELECT id, k, x, y FROM a NATURAL JOIN b"),
+        rows("SELECT id, k, x, y FROM a JOIN b USING (id, k)")
+    );
+    assert_eq!(
+        rows("SELECT id, k, x, y FROM a NATURAL LEFT JOIN b ORDER BY id"),
+        rows("SELECT id, k, x, y FROM a LEFT JOIN b USING (id, k) ORDER BY id")
+    );
+    assert_eq!(
+        rows("SELECT k, d.y FROM a NATURAL FULL JOIN (SELECT k, y FROM b) d ORDER BY k, d.y"),
+        rows("SELECT k, d.y FROM a FULL JOIN (SELECT k, y FROM b) d USING (k) ORDER BY k, d.y")
+    );
+    assert_eq!(
+        run(&db, "SELECT * FROM a NATURAL JOIN b", &[]).columns,
+        ["k", "id", "a.x", "b.y"]
+    );
+    // No shared name: every pair, like a cross join.
+    assert_eq!(
+        rows("SELECT COUNT(*) AS c FROM (SELECT x FROM a) p NATURAL JOIN (SELECT y FROM b) q"),
+        vec![vec![Some(16)]]
+    );
+    // A name the left side has twice is ambiguous.
+    assert!(matches!(
+        {
+            let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+            let result = execute(
+                &mut tx,
+                "SELECT 1 FROM a JOIN b ON a.k = b.k NATURAL JOIN c",
+                &[],
+            );
+            tx.rollback().unwrap();
+            result
+        },
+        Err(Error::Validation(_))
+    ));
+
     for sql in [
-        "SELECT 1 FROM a NATURAL JOIN b",
         "SELECT 1 FROM a FULL JOIN b",
         "SELECT 1 FROM a FULL JOIN UNNEST(JSON_EXPAND(JSON '[1]', '$')) AS item(value) ON a.k = 1",
         "SELECT 1 FROM a RIGHT JOIN UNNEST(JSON_EXPAND(JSON '[1]', '$')) AS item(value) ON a.k = 1",
@@ -5500,4 +5576,497 @@ fn value_and_ntile_window_functions_match_hand_computed_frames_and_buckets() {
         tx.rollback().unwrap();
         assert!(result.is_err(), "{sql}");
     }
+}
+
+#[test]
+fn case_like_and_scalar_functions_follow_sql_semantics() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, name TEXT, n INTEGER, d DECIMAL(10, 2), secret TEXT)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO w VALUES (1, 'Alpha', 0, 12.50, 's'), (2, 'beta_x', 4, -2.45, 's'), \
+         (3, '  gamma 50% ', -9, 0.05, 's'), (4, NULL, NULL, NULL, 's')",
+        &[],
+    );
+    let column = |expression: &str| -> Vec<Value> {
+        run(
+            &db,
+            &format!("SELECT {expression} AS c FROM w ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+    };
+    let text = |value: &str| Value::Text(value.into());
+    let dec = |coefficient: i128, scale| Value::Decimal { coefficient, scale };
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+
+    // CASE takes the first branch that holds and evaluates nothing else: dividing by n
+    // is harmless on the row where n is zero, and fails once that row can reach it.
+    assert_eq!(
+        column("CASE WHEN n = 0 THEN 0 WHEN n IS NULL THEN -1 ELSE 36 / n END"),
+        [Value::Int(0), Value::Int(9), Value::Int(-4), Value::Int(-1)]
+    );
+    assert!(matches!(
+        fails("SELECT CASE WHEN n IS NULL THEN -1 ELSE 36 / n END FROM w"),
+        Error::Validation(_)
+    ));
+    // Simple CASE compares with `=`, so a NULL operand matches no branch; no ELSE is NULL.
+    assert_eq!(
+        column("CASE n WHEN 0 THEN 'zero' WHEN 4 THEN 'four' END"),
+        [text("zero"), text("four"), Value::Null, Value::Null]
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT CASE WHEN n > 0 THEN 'pos' ELSE 'rest' END AS k, COUNT(*) AS c, \
+             SUM(CASE WHEN d > 0 THEN 1 ELSE 0 END) AS p FROM w \
+             WHERE CASE WHEN id = 4 THEN FALSE ELSE TRUE END \
+             GROUP BY CASE WHEN n > 0 THEN 'pos' ELSE 'rest' END ORDER BY k",
+            &[]
+        )
+        .rows,
+        [
+            [text("pos"), Value::Int(1), Value::Int(0)],
+            [text("rest"), Value::Int(2), Value::Int(2)]
+        ]
+    );
+    assert!(matches!(
+        fails("SELECT CASE WHEN n THEN 1 END FROM w"),
+        Error::Validation(_)
+    ));
+
+    // LIKE: `%` any run, `_` one character, case-sensitive; NULL stays NULL.
+    let ids = |predicate: &str| -> Vec<Value> {
+        run(
+            &db,
+            &format!("SELECT id FROM w WHERE {predicate} ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+    };
+    assert_eq!(ids("name LIKE '%a'"), [Value::Int(1)]);
+    assert_eq!(ids("name LIKE 'a%'"), Vec::<Value>::new());
+    assert_eq!(ids("name ILIKE 'a%'"), [Value::Int(1)]);
+    assert_eq!(ids("name NOT LIKE '%a'"), [Value::Int(2), Value::Int(3)]);
+    assert_eq!(ids("name LIKE 'beta_x'"), [Value::Int(2)]);
+    assert_eq!(ids("name LIKE 'beta!_x' ESCAPE '!'"), [Value::Int(2)]);
+    assert_eq!(ids("name LIKE '%50!%%' ESCAPE '!'"), [Value::Int(3)]);
+    assert_eq!(ids("name LIKE '%50!_%' ESCAPE '!'"), Vec::<Value>::new());
+
+    // Text functions in their SQL spellings.
+    assert_eq!(
+        column("name || '!'"),
+        [
+            text("Alpha!"),
+            text("beta_x!"),
+            text("  gamma 50% !"),
+            Value::Null
+        ]
+    );
+    assert_eq!(
+        column("CONCAT(name, '-', CAST(n AS TEXT))"),
+        [
+            text("Alpha-0"),
+            text("beta_x-4"),
+            text("  gamma 50% --9"),
+            text("-")
+        ]
+    );
+    assert_eq!(
+        column("SUBSTRING(name FROM 2 FOR 3)"),
+        [text("lph"), text("eta"), text(" ga"), Value::Null]
+    );
+    assert_eq!(column("SUBSTRING(name, 5)")[..2], [text("a"), text("_x")]);
+    assert_eq!(column("TRIM(name)")[2], text("gamma 50%"));
+    assert_eq!(column("TRIM(LEADING ' ' FROM name)")[2], text("gamma 50% "));
+    assert_eq!(
+        column("TRIM(TRAILING ' %' FROM name)")[2],
+        text("  gamma 50")
+    );
+    assert_eq!(column("TRIM(BOTH 'Aa' FROM name)")[0], text("lph"));
+    assert_eq!(column("REPLACE(name, 'a', 'A')")[1], text("betA_x"));
+    assert_eq!(
+        column("POSITION('a' IN name)"),
+        [Value::Int(5), Value::Int(4), Value::Int(4), Value::Null]
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT UPPER(SUBSTRING(name, 1, 1)) || LOWER(SUBSTRING(name, 2)) AS c FROM w WHERE id = 2",
+            &[]
+        )
+        .rows,
+        [[text("Beta_x")]]
+    );
+
+    // Numeric functions are exact; rounding is half away from zero.
+    assert_eq!(
+        column("ABS(n)"),
+        [Value::Int(0), Value::Int(4), Value::Int(9), Value::Null]
+    );
+    assert_eq!(
+        column("ROUND(d, 1)"),
+        [dec(125, 1), dec(-25, 1), dec(1, 1), Value::Null]
+    );
+    assert_eq!(column("ROUND(d)")[..3], [dec(13, 0), dec(-2, 0), dec(0, 0)]);
+    assert_eq!(column("FLOOR(d)")[..3], [dec(12, 0), dec(-3, 0), dec(0, 0)]);
+    assert_eq!(column("CEIL(d)")[..3], [dec(13, 0), dec(-2, 0), dec(1, 0)]);
+    assert_eq!(
+        column("SIGN(d)"),
+        [Value::Int(1), Value::Int(-1), Value::Int(1), Value::Null]
+    );
+    assert_eq!(
+        column("NULLIF(n, 0)"),
+        [Value::Null, Value::Int(4), Value::Int(-9), Value::Null]
+    );
+    // The usual guard against division by zero.
+    assert_eq!(
+        column("36 / NULLIF(n, 0)")[..2],
+        [Value::Null, Value::Int(9)]
+    );
+
+    for sql in [
+        "SELECT name || n FROM w",
+        "SELECT SUBSTRING(name, 1, -1) FROM w",
+        "SELECT name LIKE 'a' ESCAPE 'ab' FROM w",
+        "SELECT n LIKE '1' FROM w WHERE id = 1",
+        "SELECT ABS(name) FROM w WHERE id = 1",
+        "SELECT ROUND(d, 99) FROM w WHERE id = 3",
+    ] {
+        assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
+    }
+    for sql in [
+        "SELECT name LIKE ANY ('a') FROM w",
+        "SELECT name SIMILAR TO 'a' FROM w",
+        "SELECT FLOOR(d TO DAY) FROM w",
+        "SELECT REVERSE(name) FROM w",
+    ] {
+        fails(sql);
+    }
+
+    // A denied field stays denied inside CASE, LIKE and a function, taken or not.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "w",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("scalar-grant").unwrap();
+    for sql in [
+        "SELECT CASE WHEN FALSE THEN secret ELSE 'x' END FROM w",
+        "SELECT id FROM w WHERE secret LIKE 's%'",
+        "SELECT TRIM(secret) FROM w",
+    ] {
+        let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+        assert_eq!(
+            execute(&mut tx, sql, &[]).unwrap_err(),
+            Error::Denied,
+            "{sql}"
+        );
+    }
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT CASE WHEN n > 0 THEN name ELSE 'x' END AS c FROM w WHERE id = 2",
+            &[]
+        )
+        .unwrap()
+        .rows,
+        [[text("beta_x")]]
+    );
+}
+
+#[test]
+fn named_windows_distribution_ranks_and_peer_frames_match_hand_computed_values() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)",
+        &[],
+    );
+    // Group 1 ordered by v: 10, then the peers 20 and 20, then 50; group 2: 7 and 8.
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 1, 20), (4, 1, 50), (5, 2, 7), (6, 2, 8)",
+        &[],
+    );
+    let column = |expression: &str, tail: &str| -> Vec<Value> {
+        run(
+            &db,
+            &format!("SELECT {expression} AS c FROM t {tail} ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+    };
+    let ints = |values: &[i64]| -> Vec<Value> { values.iter().map(|n| Value::Int(*n)).collect() };
+    let floats =
+        |values: &[f64]| -> Vec<Value> { values.iter().map(|f| Value::Float(*f)).collect() };
+    let by_v = "OVER (PARTITION BY g ORDER BY v";
+
+    // A named window is the window written in place.
+    for function in ["SUM(v)", "RANK()", "LAST_VALUE(id)"] {
+        assert_eq!(
+            column(
+                &format!("{function} OVER w"),
+                "WINDOW w AS (PARTITION BY g ORDER BY v)"
+            ),
+            column(&format!("{function} {by_v})"), ""),
+            "{function}"
+        );
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT ROW_NUMBER() OVER a AS x, SUM(v) OVER b AS y FROM t \
+             WINDOW a AS (ORDER BY id DESC), b AS (PARTITION BY g) ORDER BY id",
+            &[]
+        )
+        .rows[0],
+        [Value::Int(6), Value::Int(100)]
+    );
+
+    // PERCENT_RANK is (rank - 1) / (rows - 1); CUME_DIST is rows through the last peer
+    // over rows. A one-row partition ranks 0 and distributes 1.
+    assert_eq!(
+        column(&format!("PERCENT_RANK() {by_v})"), ""),
+        floats(&[0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 0.0, 1.0])
+    );
+    assert_eq!(
+        column(&format!("CUME_DIST() {by_v})"), ""),
+        floats(&[0.25, 0.75, 0.75, 1.0, 0.5, 1.0])
+    );
+    assert_eq!(
+        column("PERCENT_RANK() OVER (PARTITION BY id ORDER BY v)", ""),
+        floats(&[0.0; 6])
+    );
+    assert_eq!(
+        column("CUME_DIST() OVER (PARTITION BY id ORDER BY v)", ""),
+        floats(&[1.0; 6])
+    );
+
+    // RANGE frames: CURRENT ROW is the whole peer group. The first is the default frame.
+    assert_eq!(
+        column(&format!("SUM(v) {by_v} RANGE UNBOUNDED PRECEDING)"), ""),
+        column(&format!("SUM(v) {by_v})"), "")
+    );
+    assert_eq!(
+        column(
+            &format!("SUM(v) {by_v} RANGE BETWEEN CURRENT ROW AND CURRENT ROW)"),
+            ""
+        ),
+        ints(&[10, 40, 40, 50, 7, 8])
+    );
+    assert_eq!(
+        column(
+            &format!("SUM(v) {by_v} RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"),
+            ""
+        ),
+        ints(&[100, 90, 90, 50, 15, 8])
+    );
+    // ROWS counts rows where RANGE and GROUPS count peers: ids 2 and 3 differ only here.
+    assert_eq!(
+        column(
+            &format!("SUM(v) {by_v}, id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)"),
+            ""
+        ),
+        ints(&[10, 20, 20, 50, 7, 8])
+    );
+    // GROUPS frames count peer groups and stop at the partition's edges.
+    assert_eq!(
+        column(
+            &format!("SUM(v) {by_v} GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
+            ""
+        ),
+        ints(&[10, 50, 50, 90, 7, 15])
+    );
+    assert_eq!(
+        column(
+            &format!("COUNT(*) {by_v} GROUPS BETWEEN 1 FOLLOWING AND 5 FOLLOWING)"),
+            ""
+        ),
+        ints(&[3, 1, 1, 0, 1, 0])
+    );
+    assert_eq!(
+        column(
+            &format!("FIRST_VALUE(id) {by_v} GROUPS BETWEEN 1 PRECEDING AND 1 PRECEDING)"),
+            ""
+        ),
+        [
+            Value::Null,
+            Value::Int(1),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Null,
+            Value::Int(5)
+        ]
+    );
+    assert_eq!(
+        column(
+            &format!("SUM(v) {by_v} GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"),
+            ""
+        ),
+        ints(&[100, 100, 100, 100, 15, 15])
+    );
+
+    for sql in [
+        "SELECT SUM(v) OVER nope FROM t",
+        "SELECT SUM(v) OVER w FROM t WINDOW w AS (ORDER BY id), w AS (ORDER BY v)",
+        "SELECT SUM(v) OVER (w ORDER BY id) FROM t WINDOW w AS (PARTITION BY g)",
+        "SELECT SUM(v) OVER w FROM t WINDOW w AS (ORDER BY nope)",
+        "SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+        "SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING) FROM t",
+        "SELECT SUM(v) OVER (PARTITION BY g GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+        "SELECT SUM(v) OVER (ORDER BY v GROUPS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM t",
+        "SELECT PERCENT_RANK(v) OVER (ORDER BY v) FROM t",
+        "SELECT CUME_DIST() OVER (ORDER BY v ROWS UNBOUNDED PRECEDING) FROM t",
+        "SELECT id FROM t WHERE SUM(v) OVER w > 1 WINDOW w AS (ORDER BY id)",
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        assert!(result.is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn rollup_cube_and_grouping_sets_equal_the_union_of_their_groupings() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v INTEGER)",
+        &[],
+    );
+    // b is NULL in one row, so a NULL key from the data sits beside NULLs from rollup.
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30), (4, 2, NULL, 40)",
+        &[],
+    );
+    let rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
+        let mut rows: Vec<Vec<Option<i64>>> = run(&db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Int(n) => Some(n),
+                        Value::Null => None,
+                        other => panic!("integer or NULL, got {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let by_ab = "SELECT a, b, SUM(v) AS s FROM t GROUP BY a, b";
+    let by_a = "SELECT a, NULL AS b, SUM(v) AS s FROM t GROUP BY a";
+    let by_b = "SELECT NULL AS a, b, SUM(v) AS s FROM t GROUP BY b";
+    let total = "SELECT NULL AS a, NULL AS b, SUM(v) AS s FROM t";
+    let union = |parts: &[&str]| rows(&parts.join(" UNION ALL "));
+    let n = None::<i64>;
+
+    let rollup = rows("SELECT a, b, SUM(v) AS s FROM t GROUP BY ROLLUP (a, b)");
+    assert_eq!(
+        rollup,
+        vec![
+            vec![n, n, Some(100)],
+            vec![Some(1), n, Some(30)],
+            vec![Some(1), Some(1), Some(10)],
+            vec![Some(1), Some(2), Some(20)],
+            vec![Some(2), n, Some(40)],
+            vec![Some(2), n, Some(70)],
+            vec![Some(2), Some(1), Some(30)],
+        ]
+    );
+    assert_eq!(rollup, union(&[by_ab, by_a, total]));
+    assert_eq!(
+        rows("SELECT a, b, SUM(v) AS s FROM t GROUP BY CUBE (a, b)"),
+        union(&[by_ab, by_a, by_b, total])
+    );
+    assert_eq!(
+        rows("SELECT a, b, SUM(v) AS s FROM t GROUP BY GROUPING SETS ((a), (b), ())"),
+        union(&[by_a, by_b, total])
+    );
+    assert_eq!(
+        rows("SELECT a, b, SUM(v) AS s FROM t GROUP BY GROUPING SETS ((a, b))"),
+        rows(by_ab)
+    );
+    // A plain key beside ROLLUP is in every set.
+    assert_eq!(
+        rows("SELECT a, b, SUM(v) AS s FROM t GROUP BY a, ROLLUP (b)"),
+        union(&[by_ab, by_a])
+    );
+    // HAVING and windows see the rows of every set.
+    assert_eq!(
+        rows("SELECT a, b, SUM(v) AS s FROM t GROUP BY ROLLUP (a, b) HAVING SUM(v) > 50"),
+        vec![vec![n, n, Some(100)], vec![Some(2), n, Some(70)]]
+    );
+    assert_eq!(
+        rows(
+            "SELECT SUM(v) AS s, RANK() OVER (ORDER BY SUM(v) DESC) AS r FROM t \
+             GROUP BY ROLLUP (a)"
+        ),
+        vec![
+            vec![Some(30), Some(3)],
+            vec![Some(70), Some(2)],
+            vec![Some(100), Some(1)]
+        ]
+    );
+    // The empty set yields its one row even when no row passes WHERE.
+    assert_eq!(
+        rows("SELECT a, COUNT(*) AS c FROM t WHERE id > 100 GROUP BY ROLLUP (a)"),
+        vec![vec![n, Some(0)]]
+    );
+    assert_eq!(
+        rows("SELECT COUNT(*) AS c FROM t GROUP BY GROUPING SETS (())"),
+        vec![vec![Some(4)]]
+    );
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    assert!(matches!(
+        fails("SELECT a, v FROM t GROUP BY ROLLUP (a)"),
+        Error::Validation(_)
+    ));
+    assert!(matches!(
+        fails("SELECT COUNT(*) FROM t GROUP BY CUBE (id, a, b, v, id + 1, a + 1, b + 1)"),
+        Error::ResourceLimit(_)
+    ));
+    assert!(matches!(
+        fails("SELECT COUNT(*) FROM t GROUP BY CUBE (id, a, b, v), CUBE (id + 1, a + 1, b + 1)"),
+        Error::ResourceLimit(_)
+    ));
+    fails("SELECT COUNT(*) FROM t GROUP BY ROLLUP (nope)");
+    fails("SELECT a, GROUPING(a) FROM t GROUP BY ROLLUP (a)");
 }
