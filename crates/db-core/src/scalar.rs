@@ -328,15 +328,18 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 let skip = if name == "LEFT" { 0 } else { total - keep };
                 Value::Text(text.chars().skip(skip).take(keep).collect())
             }
+            // The width counts characters; the result is bounded in bytes like any other.
             ("LPAD" | "RPAD", [text, width]) => {
-                Value::Text(pad(text.text()?, length(width)?, " ", name == "LPAD"))
+                bounded(pad(text.text()?, length(width)?, " ", name == "LPAD"))?
             }
-            ("LPAD" | "RPAD", [text, width, fill]) => Value::Text(pad(
-                text.text()?,
-                length(width)?,
-                fill.text()?,
-                name == "LPAD",
-            )),
+            ("LPAD" | "RPAD", [text, width, fill]) => {
+                let (width, fill) = (length(width)?, fill.text()?);
+                let widest = fill.chars().map(char::len_utf8).max().unwrap_or(1);
+                if width.saturating_mul(widest) > MAX_TEXT {
+                    return Err(Error::ResourceLimit("text function result".into()));
+                }
+                bounded(pad(text.text()?, width, fill, name == "LPAD"))?
+            }
             ("REVERSE", [text]) => Value::Text(text.text()?.chars().rev().collect()),
             // The piece at a 1-based position; empty when there are fewer pieces.
             ("SPLIT_PART", [text, delimiter, position]) => {
@@ -549,6 +552,21 @@ mod tests {
         assert!(run("SPLIT_PART", &[text("a"), text(","), int(0)]).is_err());
         assert!(run("LPAD", &[text("a"), int(-1)]).is_err());
         assert!(run("LPAD", &[text("a"), int(i64::MAX)]).is_err());
+        // The cap is in bytes: a width that fits in characters but not with this fill
+        // is refused before anything is built.
+        let wide = int((MAX_TEXT / 2 + 1) as i64);
+        assert!(matches!(
+            run("LPAD", &[text("a"), wide.clone(), text("é")]),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(matches!(
+            run("RPAD", &[text("a"), int(MAX_TEXT as i64), text("xé")]),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert!(matches!(
+            run("LPAD", &[text("a"), int(8), text("é")]),
+            Ok(Value::Text(_))
+        ));
         ok("POWER", &[int(2), int(10)], Value::Float(1024.0));
         ok("POW", &[dec(15, 1), int(2)], Value::Float(2.25));
         ok("SQRT", &[int(81)], Value::Float(9.0));

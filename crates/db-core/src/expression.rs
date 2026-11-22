@@ -200,6 +200,13 @@ impl Transaction {
             .collect();
         let work = match (n.as_str(), sizes.as_slice()) {
             ("LIKE" | "ILIKE", [text, pattern, ..]) => text.saturating_mul(pattern + 1),
+            // These build a result larger than their input: every match becomes the
+            // replacement, and padding fills to the requested width.
+            ("REPLACE", [text, _, to]) => text.saturating_mul(to + 1),
+            ("LPAD" | "RPAD", [text, ..]) => text.saturating_add(match plain.get(1) {
+                Some(Value::Int(width)) => u64::try_from(*width).unwrap_or(0).saturating_mul(4),
+                _ => 0,
+            }),
             _ => sizes.iter().sum(),
         };
         self.charge(work / 64)?;

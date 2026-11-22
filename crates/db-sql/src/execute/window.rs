@@ -187,7 +187,11 @@ pub(super) fn compute(
                 (Some(argument), true) => {
                     let mut present = Vec::with_capacity(sorted.len());
                     for row in &sorted {
-                        present.push(*tx.evaluate(argument, row, params)?.value() != Value::Null);
+                        let value = tx.evaluate(argument, row, params)?;
+                        // Which rows count decides every result of the partition, also a
+                        // NULL or a default, so their labels join the partition's.
+                        provenance = provenance.union(value.provenance());
+                        present.push(*value.value() != Value::Null);
                     }
                     Some(present)
                 }
@@ -290,14 +294,21 @@ pub(super) fn compute(
                 };
                 for position in start..end {
                     let (low, high) = match (&range_keys, window.frame) {
-                        (Some(keys), Some(bounds)) => range_frame(
-                            tx,
-                            keys,
-                            position,
-                            (start, end),
-                            bounds,
-                            specs[0].descending,
-                        )?,
+                        (Some(keys), Some(bounds)) => {
+                            let frame = range_frame(
+                                tx,
+                                keys,
+                                position,
+                                (start, end),
+                                bounds,
+                                specs[0].descending,
+                            );
+                            // Whether keys subtract and compare depends on their values.
+                            if frame.is_err() {
+                                tx.observe_control(provenance);
+                            }
+                            frame?
+                        }
                         _ => frame(position, group),
                     };
                     let value = match (window.kind.as_str(), &shared, window.frame) {

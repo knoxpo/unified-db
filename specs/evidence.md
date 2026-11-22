@@ -2,6 +2,29 @@
 
 Results below describe executed checks, not release certification.
 
+## Review fixes for padding, RANGE offsets and IGNORE NULLS: 23 November 2026
+
+A review of `b1c2223` found three defects, all fixed. `LPAD` and `RPAD` capped
+their width in characters, so a multi-byte fill could build four times the
+byte cap, and padding and `REPLACE` were charged for their input rather than
+the result they build; both are now bounded in bytes before building, and
+charged by width and by text times replacement. A failing key subtraction in a
+RANGE offset frame did not record the partition's label as a control input
+first; it now does. With IGNORE NULLS, which rows count was not part of the
+label of the results; the argument labels now join the partition's.
+
+The core scalar test checks multi-byte padding at and beyond the cap, and
+`text_function_work_is_charged_before_it_is_done` checks a REPLACE whose
+possible result exceeds the work budget. No test covers the two label fixes:
+a failed statement fails its transaction, and no case was constructed in which
+an argument's label differs from its row's.
+
+Not done: no timing; no fuzz campaign since `57380d4` has finished. Executed
+on a clean checkout of `b1c2223` plus only these fixes: `cargo fmt --all --
+--check`, strict all-target workspace Clippy, `cargo test --workspace --locked`
+(**424 passed, zero failed, three ignored** opt-in gates, no test binary
+aborted) and the `db-sql` catalog example.
+
 ## More scalars, GROUPING, window IGNORE NULLS and RANGE offsets: 23 November 2026
 
 Scalars: `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REVERSE`, `SPLIT_PART`, `GREATEST`,

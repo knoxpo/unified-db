@@ -6193,6 +6193,22 @@ fn text_function_work_is_charged_before_it_is_done() {
     };
     assert_eq!(attempt(2_000).unwrap().rows, [[Value::Bool(false)]]);
     assert!(matches!(attempt(2_000_000), Err(Error::ResourceLimit(_))));
+    // REPLACE is charged for the result it could build: text times replacement.
+    let replace = |length: usize| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(
+            &mut tx,
+            "SELECT LENGTH(REPLACE($1, 'a', $2)) AS m FROM t",
+            &[
+                Value::Text("b".repeat(length)),
+                Value::Text("c".repeat(1_000)),
+            ],
+        );
+        tx.rollback().unwrap();
+        result
+    };
+    assert_eq!(replace(700).unwrap().rows, [[Value::Int(700)]]);
+    assert!(matches!(replace(700_000), Err(Error::ResourceLimit(_))));
 }
 
 #[test]
