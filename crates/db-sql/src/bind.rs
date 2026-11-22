@@ -258,9 +258,15 @@ pub(crate) struct Aggregate {
 /// the value on the row under `column`.
 pub(crate) struct Window {
     pub column: String,
-    /// ROW_NUMBER, RANK, DENSE_RANK, or an aggregate name.
+    /// ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, or an aggregate name.
     pub kind: String,
     pub argument: Option<Expr>,
+    /// LAG and LEAD: how many rows away, and what to return when no row is there.
+    pub offset: usize,
+    pub default: Option<Expr>,
+    /// `ROWS` frame of an aggregate as row offsets from the current row, both inclusive;
+    /// `None` on a side is unbounded. Without a frame the SQL default applies.
+    pub frame: Option<(Option<i64>, Option<i64>)>,
     pub partition: Vec<Expr>,
     /// Expression, descending, NULLs first.
     pub order: Vec<(Expr, bool, bool)>,
@@ -569,18 +575,76 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// `function(...) OVER (PARTITION BY ... ORDER BY ...)` with the default frame.
+    /// A literal row count in a window frame or LAG/LEAD offset.
+    fn row_count(expression: &ast::Expr) -> Result<i64> {
+        if let ast::Expr::Value(value) = expression
+            && let ast::Value::Number(number, _) = &value.value
+            && let Ok(count) = number.parse::<i64>()
+            && (0..=1_000_000).contains(&count)
+        {
+            return Ok(count);
+        }
+        Err(unsupported(
+            "window row counts must be integer literals from 0 to 1000000",
+        ))
+    }
+
+    /// `function(...) OVER (PARTITION BY ... ORDER BY ... [ROWS ...])`.
     fn window(&mut self, function: &ast::Function) -> Result<Expr> {
         let Some(ast::WindowType::WindowSpec(ast::WindowSpec {
             window_name: None,
             partition_by,
             order_by,
-            window_frame: None,
+            window_frame,
         })) = &function.over
         else {
-            return Err(unsupported(
-                "named windows or explicit window frames; only the default frame is supported",
-            ));
+            return Err(unsupported("named windows"));
+        };
+        let frame = match window_frame {
+            None => None,
+            Some(ast::WindowFrame {
+                units: ast::WindowFrameUnits::Rows,
+                start_bound,
+                end_bound,
+            }) => {
+                let bound = |bound: &ast::WindowFrameBound| -> Result<Option<i64>> {
+                    Ok(match bound {
+                        ast::WindowFrameBound::CurrentRow => Some(0),
+                        ast::WindowFrameBound::Preceding(Some(rows)) => {
+                            Some(-Self::row_count(rows)?)
+                        }
+                        ast::WindowFrameBound::Following(Some(rows)) => {
+                            Some(Self::row_count(rows)?)
+                        }
+                        ast::WindowFrameBound::Preceding(None)
+                        | ast::WindowFrameBound::Following(None) => None,
+                    })
+                };
+                let end_bound = end_bound
+                    .as_ref()
+                    .unwrap_or(&ast::WindowFrameBound::CurrentRow);
+                if matches!(start_bound, ast::WindowFrameBound::Following(None))
+                    || matches!(end_bound, ast::WindowFrameBound::Preceding(None))
+                {
+                    return Err(Error::Validation(
+                        "window frame cannot start at UNBOUNDED FOLLOWING or end at UNBOUNDED PRECEDING".into(),
+                    ));
+                }
+                let (start, end) = (bound(start_bound)?, bound(end_bound)?);
+                if let (Some(start), Some(end)) = (start, end)
+                    && start > end
+                {
+                    return Err(Error::Validation(
+                        "window frame starts after it ends".into(),
+                    ));
+                }
+                Some((start, end))
+            }
+            Some(_) => {
+                return Err(unsupported(
+                    "RANGE and GROUPS window frames; ROWS frames are supported",
+                ));
+            }
         };
         if !self.allow_windows {
             return Err(unsupported(
@@ -599,8 +663,36 @@ impl<'a> Binder<'a> {
         // Nothing inside a window may itself be an aggregate or a window.
         let (aggregates, windows) = (self.allow_aggregates, self.allow_windows);
         (self.allow_aggregates, self.allow_windows) = (false, false);
+        let (mut offset, mut default) = (1, None);
+        let navigation = matches!(kind.as_str(), "LAG" | "LEAD");
+        if frame.is_some()
+            && matches!(
+                kind.as_str(),
+                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "LAG" | "LEAD"
+            )
+        {
+            return Err(unsupported(
+                "a window frame on a ranking or navigation function, which ignores it",
+            ));
+        }
         let argument = match (kind.as_str(), arguments.args.as_slice()) {
             ("ROW_NUMBER" | "RANK" | "DENSE_RANK", []) => None,
+            (_, [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)), rest @ ..])
+                if navigation && rest.len() <= 2 =>
+            {
+                if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(rows))) = rest.first() {
+                    offset = Self::row_count(rows)? as usize;
+                } else if !rest.is_empty() {
+                    return Err(unsupported("LAG/LEAD offset"));
+                }
+                if let Some(argument) = rest.get(1) {
+                    let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = argument else {
+                        return Err(unsupported("LAG/LEAD default"));
+                    };
+                    default = Some(self.bind(value)?);
+                }
+                Some(self.bind(expr)?)
+            }
             ("COUNT", [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) => None,
             (
                 "COUNT" | "SUM" | "AVG" | "MIN" | "MAX",
@@ -608,7 +700,7 @@ impl<'a> Binder<'a> {
             ) => Some(self.bind(expr)?),
             _ => {
                 return Err(unsupported(
-                    "window function; ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN and MAX are supported",
+                    "window function; ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, COUNT, SUM, AVG, MIN and MAX are supported",
                 ));
             }
         };
@@ -643,6 +735,9 @@ impl<'a> Binder<'a> {
             column: column.clone(),
             kind,
             argument,
+            offset,
+            default,
+            frame,
             partition,
             order,
         });

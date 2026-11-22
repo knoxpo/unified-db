@@ -2,6 +2,32 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL LAG, LEAD and ROWS frames: 22 November 2026
+
+`LAG` and `LEAD` (value, optional literal row offset, optional default) and
+`ROWS` frames on windowed aggregates were added to the window executor.
+
+`lag_lead_and_rows_frames_match_hand_computed_values` checks hand-computed
+columns over two partitions with a NULL value: LAG and LEAD with offsets 0 to 3,
+a default used only where no row exists (a row holding NULL stays NULL), a
+default evaluated on the current row, and thirteen frames including the
+`ROWS n PRECEDING` shorthand, both unbounded sides, frames clamped at partition
+edges and frames lying wholly outside the partition (NULL sum, zero count). It
+checks that tied rows share the default frame but not a ROWS frame, that both
+agree under a unique ordering key, nineteen rejected forms (RANGE, GROUPS,
+impossible or inverted bounds, parameter, fractional, negative and oversized
+row counts, a frame on a ranking or navigation function, wrong arity, IGNORE
+NULLS, an aggregate inside LEAD) and the volatile label on a LAG value. Three
+earlier rejection cases became valid (`LAG`, two ROWS frames) and were replaced
+by cases that are still rejected (`NTILE`, RANGE frames).
+
+Not done: RANGE and GROUPS frames, EXCLUDE, NTILE and the value functions, named
+windows; no timing; a framed aggregate is recomputed for every row.
+Executed on a clean checkout of `bbb49ed` plus only this change: `cargo fmt --all
+-- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**402 passed, zero failed, three ignored** opt-in gates) and the
+`db-sql` catalog example.
+
 ## SQL window functions: 22 November 2026
 
 ROW_NUMBER, RANK, DENSE_RANK and COUNT, SUM, AVG, MIN, MAX accept

@@ -14,12 +14,13 @@ fn same(a: &[Datum], b: &[Datum]) -> Result<bool> {
 /// Adds each window's value to every row under the window's hidden column. Rows keep their
 /// order; nothing is filtered.
 ///
-/// With ORDER BY the frame of a row is its partition from the first row through the row's
-/// last peer (the SQL default, `RANGE UNBOUNDED PRECEDING`); without it, the whole
-/// partition. Rows that tie on every ordering key are peers and receive the same value,
+/// Without a ROWS frame, and with ORDER BY, the frame of a row is its partition from the
+/// first row through the row's last peer (the SQL default, `RANGE UNBOUNDED PRECEDING`);
+/// without ORDER BY, the whole partition. A ROWS frame counts rows in sorted order.
+/// LAG and LEAD read the row a fixed number of positions away in the partition. Rows that tie on every ordering key are peers and receive the same value,
 /// except from ROW_NUMBER, which numbers them in input order.
-// ponytail: partitions are found by pairwise comparison and a running aggregate is
-// recomputed for every peer group, so a large partition costs quadratic charged work.
+// ponytail: partitions are found by pairwise comparison and an aggregate is
+// recomputed for every peer group or framed row, so a large partition costs quadratic charged work.
 // Hash partitions and keep accumulators if window queries over large inputs matter.
 pub(super) fn compute(
     tx: &mut Transaction,
@@ -81,9 +82,12 @@ pub(super) fn compute(
             for (row, _) in &members {
                 provenance = provenance.union(row.provenance);
             }
-            let frame: Vec<LabeledRow> = match window.kind.as_str() {
-                "ROW_NUMBER" | "RANK" | "DENSE_RANK" => Vec::new(),
-                _ => members.iter().map(|(row, _)| row.clone()).collect(),
+            let ranking = matches!(window.kind.as_str(), "ROW_NUMBER" | "RANK" | "DENSE_RANK");
+            let navigation = matches!(window.kind.as_str(), "LAG" | "LEAD");
+            let sorted: Vec<LabeledRow> = if ranking {
+                Vec::new()
+            } else {
+                members.iter().map(|(row, _)| row.clone()).collect()
             };
             let aggregate = Aggregate {
                 name: window.column.clone(),
@@ -100,39 +104,77 @@ pub(super) fn compute(
                 }
                 Ok(true)
             };
-            let ordered = specs.len();
+            let total = members.len();
             let (mut start, mut groups) = (0, 0i64);
-            while start < members.len() {
-                let mut end = start + 1;
-                while ordered > 0
-                    && end < members.len()
-                    && peers(&members[start].1, &members[end].1)?
-                {
+            while start < total {
+                // Without ORDER BY every row of the partition is a peer of every other.
+                let mut end = if specs.is_empty() { total } else { start + 1 };
+                while end < total && peers(&members[start].1, &members[end].1)? {
                     tx.charge(1)?;
                     end += 1;
                 }
-                // Without ORDER BY every row of the partition is a peer of every other.
-                if ordered == 0 {
-                    end = members.len();
-                }
                 groups += 1;
-                let shared = match window.kind.as_str() {
-                    "ROW_NUMBER" => None,
-                    "RANK" => Some(Datum::derived(Value::Int(start as i64 + 1), [provenance])),
-                    "DENSE_RANK" => Some(Datum::derived(Value::Int(groups), [provenance])),
-                    _ => Some(aggregate_value(
+                // The default frame ends at the last peer, so peers share one value.
+                let shared = if ranking || navigation || window.frame.is_some() {
+                    None
+                } else {
+                    Some(aggregate_value(
                         tx,
-                        &frame[..end],
+                        &sorted[..end],
                         &aggregate,
                         params,
                         provenance,
-                    )?),
+                    )?)
                 };
-                for (offset, (row, _)) in members[start..end].iter_mut().enumerate() {
-                    let value = shared.clone().unwrap_or_else(|| {
-                        Datum::derived(Value::Int((start + offset) as i64 + 1), [provenance])
-                    });
-                    row.fields.insert(window.column.clone(), value);
+                for position in start..end {
+                    let value = match (window.kind.as_str(), &shared, window.frame) {
+                        ("ROW_NUMBER", ..) => {
+                            Datum::derived(Value::Int(position as i64 + 1), [provenance])
+                        }
+                        ("RANK", ..) => Datum::derived(Value::Int(start as i64 + 1), [provenance]),
+                        ("DENSE_RANK", ..) => Datum::derived(Value::Int(groups), [provenance]),
+                        ("LAG" | "LEAD", ..) => {
+                            let target = if window.kind == "LAG" {
+                                position.checked_sub(window.offset)
+                            } else {
+                                position
+                                    .checked_add(window.offset)
+                                    .filter(|row| *row < total)
+                            };
+                            let found = match (target, &window.argument, &window.default) {
+                                (Some(row), Some(argument), _) => {
+                                    tx.evaluate(argument, &sorted[row], params)?
+                                }
+                                (None, _, Some(default)) => {
+                                    tx.evaluate(default, &sorted[position], params)?
+                                }
+                                _ => Datum::input(Value::Null),
+                            };
+                            Datum::derived(found.value().clone(), [found.provenance(), provenance])
+                        }
+                        (_, Some(shared), _) => shared.clone(),
+                        (_, None, Some((first, last))) => {
+                            // Row offsets from the current row, clamped to the partition.
+                            let edge = |offset: i64| {
+                                (position as i64 + offset).clamp(0, total as i64) as usize
+                            };
+                            let low = first.map_or(0, edge);
+                            let high = last.map_or(total, |offset| edge(offset + 1));
+                            aggregate_value(
+                                tx,
+                                &sorted[low..high.max(low)],
+                                &aggregate,
+                                params,
+                                provenance,
+                            )?
+                        }
+                        (_, None, None) => return Err(Error::Corruption),
+                    };
+                    tx.charge(1)?;
+                    members[position]
+                        .0
+                        .fields
+                        .insert(window.column.clone(), value);
                 }
                 start = end;
             }

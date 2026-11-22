@@ -760,7 +760,7 @@ fn unsupported_constructs_and_ambiguous_columns_never_succeed_silently() {
         "EXPLAIN SELECT id FROM (SELECT id FROM products) AS d",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT DO NOTHING",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT (name) DO NOTHING",
-        "SELECT SUM(price) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM products",
+        "SELECT SUM(price) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM products",
         "SELECT name FROM products GROUP BY supplier_id",
         "SELECT id FROM products p JOIN suppliers s ON p.supplier_id=s.id",
         "INSERT INTO products (id) VALUES ('bad') RETURNING UPPER(id)",
@@ -4247,20 +4247,19 @@ fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
         // Nested windows and aggregates inside a window.
         "SELECT SUM(ROW_NUMBER() OVER (ORDER BY id)) OVER () FROM sales",
         "SELECT RANK() OVER (ORDER BY SUM(amount)) FROM sales",
-        // Frames, named windows, DISTINCT, FILTER, unknown functions, wrong arity.
-        "SELECT SUM(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales",
+        // RANGE frames, named windows, DISTINCT, FILTER, unknown functions, wrong arity.
         "SELECT SUM(amount) OVER (ORDER BY id RANGE UNBOUNDED PRECEDING) FROM sales",
         "SELECT SUM(amount) OVER w FROM sales WINDOW w AS (ORDER BY id)",
         "SELECT COUNT(DISTINCT region) OVER () FROM sales",
         "SELECT SUM(amount) FILTER (WHERE id > 1) OVER () FROM sales",
-        "SELECT LAG(amount) OVER (ORDER BY id) FROM sales",
+        "SELECT NTILE(2) OVER (ORDER BY id) FROM sales",
         "SELECT ROW_NUMBER(id) OVER (ORDER BY id) FROM sales",
         "SELECT RANK() OVER (ORDER BY nope) FROM sales",
     ] {
         fails(sql);
     }
     assert!(matches!(
-        fails("SELECT LAG(amount) OVER (ORDER BY id) FROM sales"),
+        fails("SELECT NTILE(2) OVER (ORDER BY id) FROM sales"),
         Error::Unsupported(_)
     ));
     // Incomparable ordering keys fail, as they do in ORDER BY.
@@ -4320,5 +4319,195 @@ fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
     for row in &labeled.relation.rows {
         assert_eq!(row.fields["total"].value(), &Value::Int(10));
         assert_eq!(row.fields["total"].provenance(), Provenance::Volatile);
+    }
+}
+
+#[test]
+fn lag_lead_and_rows_frames_match_hand_computed_values() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT NOT NULL, v INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'a', NULL), (4, 'a', 40), (5, 'b', 5), (6, 'b', 7)",
+        &[],
+    );
+    // One window column per query, read back in id order; None is NULL.
+    let column = |window: &str| -> Vec<Option<i64>> {
+        run(
+            &db,
+            &format!("SELECT {window} AS w FROM t ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| match row.remove(0) {
+            Value::Int(n) => Some(n),
+            Value::Null => None,
+            other => panic!("integer or NULL, got {other:?}"),
+        })
+        .collect()
+    };
+    let by = "PARTITION BY g ORDER BY id";
+    let n = |values: [i64; 6]| values.map(Some).to_vec();
+
+    // LAG and LEAD read a row of the partition; a row holding NULL is still a row, so
+    // the default applies only when there is no row.
+    assert_eq!(
+        column(&format!("LAG(v) OVER ({by})")),
+        [None, Some(10), Some(20), None, None, Some(5)]
+    );
+    assert_eq!(
+        column(&format!("LEAD(v, 2, -1) OVER ({by})")),
+        [None, Some(40), Some(-1), Some(-1), Some(-1), Some(-1)]
+    );
+    assert_eq!(
+        column(&format!("LEAD(v) OVER ({by})")),
+        [Some(20), None, Some(40), None, Some(7), None]
+    );
+    assert_eq!(
+        column(&format!("LAG(v, 0) OVER ({by})")),
+        column("v + 0 * COUNT(*) OVER ()")
+    );
+    // The default is evaluated on the current row.
+    assert_eq!(
+        column(&format!("LAG(id, 1, id * 100) OVER ({by})")),
+        n([100, 1, 2, 3, 500, 5])
+    );
+    // Offsets count rows of the whole result when there is no PARTITION BY.
+    assert_eq!(
+        column("LAG(id, 3) OVER (ORDER BY id DESC)"),
+        [Some(4), Some(5), Some(6), None, None, None]
+    );
+
+    // ROWS frames count rows around the current one and stop at the partition's edges.
+    assert_eq!(
+        column(&format!(
+            "SUM(v) OVER ({by} ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"
+        )),
+        n([10, 30, 20, 40, 5, 12])
+    );
+    assert_eq!(
+        column(&format!("MAX(v) OVER ({by} ROWS 1 PRECEDING)")),
+        n([10, 20, 20, 40, 5, 7])
+    );
+    assert_eq!(
+        column(&format!(
+            "COUNT(*) OVER ({by} ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)"
+        )),
+        n([2, 3, 3, 2, 2, 2])
+    );
+    assert_eq!(
+        column(&format!(
+            "SUM(v) OVER ({by} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+        )),
+        n([70, 70, 70, 70, 12, 12])
+    );
+    assert_eq!(
+        column(&format!(
+            "SUM(v) OVER ({by} ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
+        )),
+        n([70, 60, 40, 40, 12, 7])
+    );
+    // A frame that lies beyond the partition is empty: no sum, zero rows.
+    assert_eq!(
+        column(&format!(
+            "SUM(v) OVER ({by} ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING)"
+        )),
+        [Some(40), Some(40), None, None, None, None]
+    );
+    assert_eq!(
+        column(&format!(
+            "COUNT(*) OVER ({by} ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING)"
+        )),
+        n([2, 1, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        column(&format!(
+            "COUNT(*) OVER ({by} ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING)"
+        )),
+        n([0, 0, 1, 2, 0, 0])
+    );
+    // Rows that tie on the ordering key share the default frame but not a ROWS frame.
+    assert_eq!(
+        column("SUM(v) OVER (ORDER BY g)"),
+        n([70, 70, 70, 70, 82, 82])
+    );
+    assert_eq!(
+        column("SUM(v) OVER (ORDER BY g ROWS UNBOUNDED PRECEDING)"),
+        n([10, 30, 30, 70, 75, 82])
+    );
+    // With a unique ordering key the two frames are the same running total.
+    assert_eq!(
+        column(&format!("SUM(v) OVER ({by} ROWS UNBOUNDED PRECEDING)")),
+        column(&format!("SUM(v) OVER ({by})"))
+    );
+    // A moving difference: the documented use of LAG beside the current value.
+    assert_eq!(
+        column(&format!("v - LAG(v) OVER ({by})")),
+        [None, Some(10), None, None, None, Some(2)]
+    );
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[Value::Int(1)]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    for window in [
+        "SUM(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
+        "SUM(v) OVER (ORDER BY id GROUPS 1 PRECEDING)",
+        "SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING)",
+        "SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED PRECEDING)",
+        "SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)",
+        "SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING)",
+        "SUM(v) OVER (ORDER BY id ROWS BETWEEN $1 PRECEDING AND CURRENT ROW)",
+        "SUM(v) OVER (ORDER BY id ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW)",
+        "SUM(v) OVER (ORDER BY id ROWS BETWEEN 1000001 PRECEDING AND CURRENT ROW)",
+        // Ranking and navigation functions ignore frames; one is refused, not ignored.
+        "ROW_NUMBER() OVER (ORDER BY id ROWS 1 PRECEDING)",
+        "LAG(v) OVER (ORDER BY id ROWS 1 PRECEDING)",
+        "LAG(v, $1) OVER (ORDER BY id)",
+        "LAG(v, -1) OVER (ORDER BY id)",
+        "LAG(v, id) OVER (ORDER BY id)",
+        "LAG(v, 1, 0, 0) OVER (ORDER BY id)",
+        "LAG() OVER (ORDER BY id)",
+        "LAG(*) OVER (ORDER BY id)",
+        "LAG(v) IGNORE NULLS OVER (ORDER BY id)",
+        "LEAD(SUM(v)) OVER (ORDER BY id)",
+    ] {
+        fails(&format!("SELECT {window} FROM t"));
+    }
+    assert!(matches!(
+        fails("SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t"),
+        Error::Validation(_)
+    ));
+
+    // LAG carries the label of the rows it reads.
+    run(
+        &db,
+        "CREATE TABLE live (id INTEGER PRIMARY KEY, n INTEGER) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(&db, "INSERT INTO live VALUES (1, 4), (2, 6)", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let labeled = execute_labeled(
+        &mut tx,
+        "SELECT LAG(n, 1, 0) OVER (ORDER BY id) AS previous FROM live ORDER BY id",
+        &[],
+    )
+    .unwrap();
+    let values: Vec<_> = labeled
+        .relation
+        .rows
+        .iter()
+        .map(|row| row.fields["previous"].value().clone())
+        .collect();
+    assert_eq!(values, [Value::Int(0), Value::Int(4)]);
+    for row in &labeled.relation.rows {
+        assert_eq!(row.fields["previous"].provenance(), Provenance::Volatile);
     }
 }
