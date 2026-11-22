@@ -637,6 +637,30 @@ impl<'a> Binder<'a> {
                     args: vec![self.bind(expr)?, Expr::Literal(Value::Text(target))],
                 })
             }
+            ast::Expr::Extract { field, expr, .. } => Ok(Expr::Call {
+                name: "EXTRACT".into(),
+                args: vec![
+                    Expr::Literal(Value::Text(field.to_string())),
+                    self.bind(expr)?,
+                ],
+            }),
+            // `TIMESTAMP '...'` is the cast of that text, checked when it is evaluated.
+            ast::Expr::TypedString(value)
+                if matches!(value.data_type, ast::DataType::Timestamp(None, _)) =>
+            {
+                let ast::Value::SingleQuotedString(text) = &value.value.value else {
+                    return Err(unsupported("TIMESTAMP typed literal"));
+                };
+                let target = serde_json::to_string(&db_core::DataType::Timestamp)
+                    .map_err(|_| Error::Validation("cast target".into()))?;
+                Ok(Expr::Call {
+                    name: "CAST".into(),
+                    args: vec![
+                        Expr::Literal(Value::Text(text.clone())),
+                        Expr::Literal(Value::Text(target)),
+                    ],
+                })
+            }
             ast::Expr::TypedString(value)
                 if matches!(value.data_type, ast::DataType::JSON | ast::DataType::JSONB) =>
             {

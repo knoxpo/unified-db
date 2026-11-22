@@ -690,7 +690,7 @@ export function RecordForm({
                             : kind === "Decimal"
                               ? "Exact coefficient and scale as a tagged Decimal value."
                               : kind === "Timestamp"
-                                ? "Enter the raw UTC timestamp value. No unit conversion is applied."
+                                ? "Enter the UTC timestamp as whole microseconds since 1970-01-01T00:00:00Z."
                                 : kind === "Int"
                                   ? "Exact signed 64-bit integer."
                                   : kind === "Float"

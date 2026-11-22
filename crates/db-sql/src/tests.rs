@@ -4961,7 +4961,11 @@ fn casts_convert_exactly_round_half_away_or_fail() {
         "CAST(t AS TIMESTAMP)",
         "CAST(n AS UUID)",
         "CAST(t AS UUID)",
-        "CAST(CAST(n AS TIMESTAMP) AS TEXT)",
+        "CAST('2026-02-30' AS TIMESTAMP)",
+        "TIMESTAMP '2026-11-23T25:00:00Z'",
+        "EXTRACT(CENTURY FROM CAST(n AS TIMESTAMP))",
+        "EXTRACT(YEAR FROM n)",
+        "DATE_TRUNC('decade', CAST(n AS TIMESTAMP))",
         "CAST(t AS BYTEA)",
         "CAST(n AS VARCHAR(5))",
         "TRY_CAST(t AS BYTEA)",
@@ -5044,6 +5048,50 @@ fn casts_convert_exactly_round_half_away_or_fail() {
     }
     assert_eq!(one("CAST(-7 AS TIMESTAMP)", 1), Value::Timestamp(-7));
     assert_eq!(one("CAST(n AS TIMESTAMP)", 3), Value::Null);
+    // A timestamp is microseconds since 1970 in UTC, written and read as RFC 3339.
+    let at = Value::Timestamp(1_795_428_930_250_000);
+    for (expression, expected) in [
+        ("CAST('2026-11-23T10:15:30.25Z' AS TIMESTAMP)", at.clone()),
+        ("TIMESTAMP '2026-11-23 12:15:30.250+02:00'", at.clone()),
+        ("CAST(1795428930250000 AS TIMESTAMP)", at.clone()),
+        (
+            "CAST(TIMESTAMP '2026-11-23T10:15:30.25Z' AS TEXT)",
+            Value::Text("2026-11-23T10:15:30.250000Z".into()),
+        ),
+        (
+            "CAST(CAST(0 AS TIMESTAMP) AS TEXT)",
+            Value::Text("1970-01-01T00:00:00Z".into()),
+        ),
+        (
+            "CAST(TIMESTAMP '2026-11-23' AS INTEGER)",
+            Value::Int(1_795_392_000_000_000),
+        ),
+        (
+            "EXTRACT(YEAR FROM TIMESTAMP '2026-11-23T10:15:30Z')",
+            Value::Int(2026),
+        ),
+        (
+            "EXTRACT(DOW FROM TIMESTAMP '2026-11-23T10:15:30Z')",
+            Value::Int(1),
+        ),
+        (
+            "EXTRACT(EPOCH FROM TIMESTAMP '2026-11-23T10:15:30.9Z')",
+            Value::Int(1_795_428_930),
+        ),
+        (
+            "CAST(DATE_TRUNC('month', TIMESTAMP '2026-11-23T10:15:30Z') AS TEXT)",
+            Value::Text("2026-11-01T00:00:00Z".into()),
+        ),
+        (
+            "DATE_TRUNC('hour', TIMESTAMP '2026-11-23T10:15:30Z') = TIMESTAMP '2026-11-23T10:00:00Z'",
+            Value::Bool(true),
+        ),
+        ("TRY_CAST('yesterday' AS TIMESTAMP)", Value::Null),
+        ("EXTRACT(YEAR FROM CAST(NULL AS TIMESTAMP))", Value::Null),
+    ] {
+        assert_eq!(one(expression, 1), expected, "{expression}");
+    }
+
     // Cast values have exactly the column types, so they store, compare and find by key.
     run(
         &db,
@@ -5074,6 +5122,22 @@ fn casts_convert_exactly_round_half_away_or_fail() {
         )
         .rows,
         [[Value::Int(5)], [Value::Int(1700)]]
+    );
+    // Timestamp text stores and filters like the value it names.
+    run(
+        &db,
+        "UPDATE stamped SET at = TIMESTAMP '2026-11-23T10:15:30Z' WHERE at = CAST(5 AS TIMESTAMP)",
+        &[],
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT CAST(at AS TEXT) AS at, EXTRACT(MONTH FROM at) AS m FROM stamped \
+             WHERE at >= TIMESTAMP '2026-01-01' AND DATE_TRUNC('year', at) = TIMESTAMP '2026-01-01'",
+            &[]
+        )
+        .rows,
+        [[Value::Text("2026-11-23T10:15:30Z".into()), Value::Int(11)]]
     );
     assert!(matches!(
         fails("SELECT CAST('00112233-4455-6677-8899-aabbccddeef' AS UUID) FROM c WHERE id = 1"),
@@ -6069,4 +6133,30 @@ fn rollup_cube_and_grouping_sets_equal_the_union_of_their_groupings() {
     ));
     fails("SELECT COUNT(*) FROM t GROUP BY ROLLUP (nope)");
     fails("SELECT a, GROUPING(a) FROM t GROUP BY ROLLUP (a)");
+}
+
+#[test]
+fn text_function_work_is_charged_before_it_is_done() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    );
+    run(&db, "INSERT INTO t VALUES (1, 0)", &[]);
+    // A pattern of 501 tokens over two million characters is about a billion steps;
+    // it is refused from the work budget before any matching, the small one is not.
+    let pattern = Value::Text(format!("{}b", "%a".repeat(250)));
+    let attempt = |length: usize| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(
+            &mut tx,
+            "SELECT $1 LIKE $2 AS m FROM t",
+            &[Value::Text("a".repeat(length)), pattern.clone()],
+        );
+        tx.rollback().unwrap();
+        result
+    };
+    assert_eq!(attempt(2_000).unwrap().rows, [[Value::Bool(false)]]);
+    assert!(matches!(attempt(2_000_000), Err(Error::ResourceLimit(_))));
 }

@@ -6,8 +6,11 @@
 //! exponents, no digit separators.
 //!
 //! A UUID converts to and from its canonical text, 8-4-4-4-12 hexadecimal digits, written
-//! in lower case and read in either. A timestamp converts to and from the integer it
-//! stores; the core defines no unit and no text form for it, so text is refused.
+//! in lower case and read in either. A timestamp is microseconds since
+//! 1970-01-01T00:00:00Z. It converts to and from that integer, and to and from RFC 3339
+//! text for years 0001 to 9999: written as `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`, read with a
+//! `T` or a space, an optional time, up to six fractional digits and an optional `Z` or
+//! `+HH:MM` offset; text without an offset is UTC.
 use crate::{DataType, Error, Result, Value, model::validate_value};
 
 fn refused(from: &Value, to: &str) -> Error {
@@ -114,6 +117,146 @@ pub(crate) fn numeric(value: &Value) -> Result<Value> {
     Ok(result)
 }
 
+pub(crate) const MICROS_PER_SECOND: i64 = 1_000_000;
+pub(crate) const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Year, month and day of a day count since 1970-01-01.
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+/// Exactly `width` ASCII digits as a number.
+fn digits(text: &str, width: usize) -> Option<i64> {
+    (text.len() == width && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+fn parse_timestamp(text: &str) -> Option<i64> {
+    if !text.is_ascii() || text.len() < 10 {
+        return None;
+    }
+    let (date, rest) = text.split_at(10);
+    let (year, month, day) = (
+        digits(&date[..4], 4)?,
+        digits(&date[5..7], 2)?,
+        digits(&date[8..], 2)?,
+    );
+    if &date[4..5] != "-"
+        || &date[7..8] != "-"
+        || !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+    {
+        return None;
+    }
+    let mut micros = days_from_civil(year, month, day) * MICROS_PER_DAY;
+    if rest.is_empty() {
+        return Some(micros);
+    }
+    let rest = rest.strip_prefix('T').or_else(|| rest.strip_prefix(' '))?;
+    if rest.len() < 8 {
+        return None;
+    }
+    let (time, mut rest) = rest.split_at(8);
+    let (hour, minute, second) = (
+        digits(&time[..2], 2)?,
+        digits(&time[3..5], 2)?,
+        digits(&time[6..], 2)?,
+    );
+    if &time[2..3] != ":" || &time[5..6] != ":" || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    micros += (hour * 3_600 + minute * 60 + second) * MICROS_PER_SECOND;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let length = fraction
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if !(1..=6).contains(&length) {
+            return None;
+        }
+        micros += digits(&fraction[..length], length)? * 10i64.pow(6 - length as u32);
+        rest = &fraction[length..];
+    }
+    match rest {
+        "" | "Z" => Some(micros),
+        _ => {
+            // `+HH:MM` is that far ahead of UTC.
+            let sign = match &rest[..1] {
+                "+" => 1,
+                "-" => -1,
+                _ => return None,
+            };
+            let offset = &rest[1..];
+            if offset.len() != 5 || &offset[2..3] != ":" {
+                return None;
+            }
+            let (hours, minutes) = (digits(&offset[..2], 2)?, digits(&offset[3..], 2)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            Some(micros - sign * (hours * 3_600 + minutes * 60) * MICROS_PER_SECOND)
+        }
+    }
+}
+
+fn timestamp_text(micros: i64) -> Result<String> {
+    let (days, of_day) = (
+        micros.div_euclid(MICROS_PER_DAY),
+        micros.rem_euclid(MICROS_PER_DAY),
+    );
+    let (year, month, day) = civil_from_days(days);
+    if !(1..=9999).contains(&year) {
+        return Err(overflow());
+    }
+    let (seconds, fraction) = (of_day / MICROS_PER_SECOND, of_day % MICROS_PER_SECOND);
+    let mut text = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    if fraction != 0 {
+        text.push_str(&format!(".{fraction:06}"));
+    }
+    text.push('Z');
+    Ok(text)
+}
+
 const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
 
 /// Canonical UUID text only: no braces, no `urn:` prefix, no missing hyphens.
@@ -163,6 +306,7 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
             Value::Decimal { coefficient, scale } => decimal_text(*coefficient, *scale),
             Value::Float(f) if f.is_finite() => f.to_string(),
             Value::Uuid(uuid) => uuid_text(uuid),
+            Value::Timestamp(micros) => timestamp_text(*micros)?,
             _ => return Err(refused(value, "TEXT")),
         }),
         DataType::Int => Value::Int(match value {
@@ -188,6 +332,8 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
         }),
         DataType::Timestamp => Value::Timestamp(match value {
             Value::Timestamp(raw) | Value::Int(raw) => *raw,
+            Value::Text(text) => parse_timestamp(text)
+                .ok_or_else(|| Error::Validation("text is not an RFC 3339 timestamp".into()))?,
             _ => return Err(refused(value, "TIMESTAMP")),
         }),
         DataType::Uuid => Value::Uuid(match value {
@@ -253,6 +399,98 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_are_microseconds_since_1970_and_round_trip_through_rfc3339() {
+        // Calendar arithmetic agrees with itself over every day of years 1 to 9999 and
+        // with fixed points.
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        let (first, last) = (days_from_civil(1, 1, 1), days_from_civil(9999, 12, 31));
+        let mut expected = (1, 1, 1);
+        for days in first..=last {
+            assert_eq!(civil_from_days(days), expected);
+            assert_eq!(days_from_civil(expected.0, expected.1, expected.2), days);
+            expected.2 += 1;
+            if expected.2 > days_in_month(expected.0, expected.1) {
+                expected = if expected.1 == 12 {
+                    (expected.0 + 1, 1, 1)
+                } else {
+                    (expected.0, expected.1 + 1, 1)
+                };
+            }
+        }
+        for (text, micros) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01T00:00:00.000001Z", 1),
+            ("1969-12-31T23:59:59.999999Z", -1),
+            ("2026-11-23T10:15:30Z", 1_795_428_930_000_000),
+            ("2000-02-29T12:00:00.500000Z", 951_825_600_500_000),
+            ("0001-01-01T00:00:00Z", -62_135_596_800_000_000),
+            ("9999-12-31T23:59:59.999999Z", 253_402_300_799_999_999),
+        ] {
+            assert_eq!(parse_timestamp(text), Some(micros), "{text}");
+            assert_eq!(timestamp_text(micros).unwrap(), text);
+        }
+        // Other accepted spellings of one instant.
+        for text in [
+            "2026-11-23 10:15:30",
+            "2026-11-23T10:15:30",
+            "2026-11-23T10:15:30.0Z",
+            "2026-11-23T12:15:30+02:00",
+            "2026-11-23T04:45:30-05:30",
+        ] {
+            assert_eq!(parse_timestamp(text), Some(1_795_428_930_000_000), "{text}");
+        }
+        assert_eq!(
+            parse_timestamp("2026-11-23"),
+            parse_timestamp("2026-11-23T00:00:00Z")
+        );
+        for bad in [
+            "",
+            "2026-11-23T",
+            "2026-11-23T10:15",
+            "2026-13-01",
+            "2026-02-29",
+            "2026-04-31",
+            "0000-01-01",
+            "2026-11-23T24:00:00",
+            "2026-11-23T10:60:00",
+            "2026-11-23T10:15:60",
+            "2026-11-23T10:15:30.",
+            "2026-11-23T10:15:30.1234567",
+            "2026-11-23T10:15:30z",
+            "2026-11-23T10:15:30+02",
+            "2026-11-23T10:15:30+0200",
+            "2026-11-23T10:15:30+24:00",
+            "2026-11-23T10:15:30 UTC",
+            " 2026-11-23",
+            "2026-11-23 ",
+            "2026/11/23",
+            "26-11-23",
+            "２０２６-11-23",
+        ] {
+            assert_eq!(parse_timestamp(bad), None, "{bad:?}");
+            assert!(matches!(
+                cast(&Value::Text(bad.into()), &DataType::Timestamp),
+                Err(Error::Validation(_))
+            ));
+        }
+        // Outside years 1 to 9999 there is no text form.
+        for micros in [
+            i64::MIN,
+            -62_135_596_800_000_001,
+            253_402_300_800_000_000,
+            i64::MAX,
+        ] {
+            assert!(cast(&Value::Timestamp(micros), &DataType::Text).is_err());
+        }
+        assert_eq!(
+            cast(&Value::Timestamp(1), &DataType::Text).unwrap(),
+            Value::Text("1970-01-01T00:00:00.000001Z".into())
+        );
+    }
 
     #[test]
     fn numeric_keeps_every_digit_of_the_value() {
@@ -341,15 +579,10 @@ mod tests {
             Value::Null
         );
         for (value, target) in [
-            (
-                Value::Text("2026-11-23T00:00:00Z".into()),
-                DataType::Timestamp,
-            ),
             (Value::Text("0".into()), DataType::Timestamp),
             (Value::Float(1.0), DataType::Timestamp),
             (Value::Bool(true), DataType::Timestamp),
             (Value::Uuid(bytes), DataType::Timestamp),
-            (Value::Timestamp(0), DataType::Text),
             (Value::Timestamp(0), DataType::Uuid),
             (Value::Timestamp(0), DataType::Float),
             (Value::Int(1), DataType::Uuid),
@@ -521,10 +754,7 @@ mod tests {
                 Value::Uuid([0; 16]),
                 vec![DataType::Int, DataType::Bool, DataType::Float],
             ),
-            (
-                Value::Timestamp(1),
-                vec![DataType::Text, DataType::Bool, DataType::Float],
-            ),
+            (Value::Timestamp(1), vec![DataType::Bool, DataType::Float]),
         ] {
             for target in targets {
                 fails(value.clone(), &target);

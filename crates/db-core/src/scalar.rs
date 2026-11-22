@@ -3,7 +3,10 @@
 //! Unless a function says otherwise, a NULL argument gives NULL. Positions and lengths
 //! count characters, starting at 1. Numeric functions are exact on INTEGER and DECIMAL
 //! and fail on overflow; rounding is half away from zero.
-use crate::{Error, Result, Value, cast::scale_down};
+use crate::{
+    Error, Result, Value,
+    cast::{MICROS_PER_DAY, MICROS_PER_SECOND, civil_from_days, days_from_civil, scale_down},
+};
 use std::cmp::Ordering;
 
 // ponytail: one fixed cap on text a function may build, not the transaction byte budget;
@@ -170,6 +173,52 @@ fn whole(value: &Value, up: bool) -> Result<Value> {
     })
 }
 
+/// A calendar field of a UTC timestamp in microseconds since 1970.
+fn extract(field: &str, micros: i64) -> Result<i64> {
+    let (days, of_day) = (
+        micros.div_euclid(MICROS_PER_DAY),
+        micros.rem_euclid(MICROS_PER_DAY),
+    );
+    let (year, month, day) = civil_from_days(days);
+    Ok(match field {
+        "YEAR" => year,
+        "QUARTER" => (month - 1) / 3 + 1,
+        "MONTH" => month,
+        "DAY" => day,
+        "HOUR" => of_day / (3_600 * MICROS_PER_SECOND),
+        "MINUTE" => of_day / (60 * MICROS_PER_SECOND) % 60,
+        "SECOND" => of_day / MICROS_PER_SECOND % 60,
+        // Within the second.
+        "MICROSECOND" | "MICROSECONDS" => of_day % MICROS_PER_SECOND,
+        // Whole seconds since 1970, rounded toward the past.
+        "EPOCH" => micros.div_euclid(MICROS_PER_SECOND),
+        // 0 is Sunday; 1970-01-01 was a Thursday.
+        "DOW" | "DAYOFWEEK" => (days + 4).rem_euclid(7),
+        "DOY" | "DAYOFYEAR" => days - days_from_civil(year, 1, 1) + 1,
+        _ => return Err(Error::Unsupported("EXTRACT field".into())),
+    })
+}
+
+/// The start of the calendar unit that contains a UTC timestamp. Weeks start on Monday.
+fn date_trunc(unit: &str, micros: i64) -> Result<i64> {
+    let days = micros.div_euclid(MICROS_PER_DAY);
+    let (year, month, _) = civil_from_days(days);
+    let size = match unit {
+        "YEAR" => return Ok(days_from_civil(year, 1, 1) * MICROS_PER_DAY),
+        "QUARTER" => {
+            return Ok(days_from_civil(year, (month - 1) / 3 * 3 + 1, 1) * MICROS_PER_DAY);
+        }
+        "MONTH" => return Ok(days_from_civil(year, month, 1) * MICROS_PER_DAY),
+        "WEEK" => return Ok((days - (days + 3).rem_euclid(7)) * MICROS_PER_DAY),
+        "DAY" => MICROS_PER_DAY,
+        "HOUR" => 3_600 * MICROS_PER_SECOND,
+        "MINUTE" => 60 * MICROS_PER_SECOND,
+        "SECOND" => MICROS_PER_SECOND,
+        _ => return Err(Error::Unsupported("DATE_TRUNC unit".into())),
+    };
+    Ok(micros - micros.rem_euclid(size))
+}
+
 /// The function's value, or `None` when `name` is not one of these functions with this
 /// number of arguments.
 pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
@@ -195,11 +244,20 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 Value::Text(text)
             }
             (
-                "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "POSITION"
-                | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING"
-                | "SIGN",
+                "EXTRACT" | "DATE_TRUNC" | "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM"
+                | "REPLACE" | "POSITION" | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND" | "FLOOR"
+                | "CEIL" | "CEILING" | "SIGN",
                 _,
             ) if null => Value::Null,
+            ("EXTRACT", [field, Value::Timestamp(micros)]) => {
+                Value::Int(extract(&field.text()?.to_ascii_uppercase(), *micros)?)
+            }
+            ("DATE_TRUNC", [unit, Value::Timestamp(micros)]) => {
+                Value::Timestamp(date_trunc(&unit.text()?.to_ascii_uppercase(), *micros)?)
+            }
+            ("EXTRACT" | "DATE_TRUNC", [_, _]) => {
+                return Err(invalid("timestamp operand required"));
+            }
             ("TEXT_CONCAT", [a, b]) => bounded(format!("{}{}", a.text()?, b.text()?))?,
             ("SUBSTRING", [text, start]) => {
                 Value::Text(substring(text.text()?, int(start)?, None)?)
@@ -342,6 +400,82 @@ mod tests {
         assert_eq!(run("LIKE", &[Value::Null, text("%")]).unwrap(), Value::Null);
         assert!(run("LIKE", &[text("a"), text("a"), text("ab")]).is_err());
         assert!(run("LIKE", &[Value::Int(1), text("1")]).is_err());
+    }
+
+    #[test]
+    fn extract_and_date_trunc_follow_the_utc_calendar() {
+        // 2026-11-23T10:15:30.250000Z, a Monday, day 327 of the year.
+        let at = Value::Timestamp(1_795_428_930_250_000);
+        for (field, expected) in [
+            ("year", 2026),
+            ("QUARTER", 4),
+            ("month", 11),
+            ("day", 23),
+            ("hour", 10),
+            ("minute", 15),
+            ("second", 30),
+            ("microseconds", 250_000),
+            ("epoch", 1_795_428_930),
+            ("dow", 1),
+            ("doy", 327),
+        ] {
+            assert_eq!(
+                run("EXTRACT", &[text(field), at.clone()]).unwrap(),
+                Value::Int(expected),
+                "{field}"
+            );
+        }
+        for (unit, expected) in [
+            ("second", 1_795_428_930_000_000),
+            ("minute", 1_795_428_900_000_000),
+            ("hour", 1_795_428_000_000_000),
+            ("day", 1_795_392_000_000_000),
+            ("week", 1_795_392_000_000_000),
+            ("month", 1_793_491_200_000_000),
+            ("quarter", 1_790_812_800_000_000),
+            ("year", 1_767_225_600_000_000),
+        ] {
+            assert_eq!(
+                run("DATE_TRUNC", &[text(unit), at.clone()]).unwrap(),
+                Value::Timestamp(expected),
+                "{unit}"
+            );
+        }
+        // Before 1970 units still start at or before the instant.
+        let before = Value::Timestamp(-1);
+        assert_eq!(
+            run("EXTRACT", &[text("year"), before.clone()]).unwrap(),
+            Value::Int(1969)
+        );
+        assert_eq!(
+            run("EXTRACT", &[text("second"), before.clone()]).unwrap(),
+            Value::Int(59)
+        );
+        assert_eq!(
+            run("EXTRACT", &[text("epoch"), before.clone()]).unwrap(),
+            Value::Int(-1)
+        );
+        assert_eq!(
+            run("EXTRACT", &[text("dow"), before.clone()]).unwrap(),
+            Value::Int(3)
+        );
+        assert_eq!(
+            run("DATE_TRUNC", &[text("day"), before.clone()]).unwrap(),
+            Value::Timestamp(-MICROS_PER_DAY)
+        );
+        // 1969-12-31 was a Wednesday; its week began Monday 1969-12-29.
+        assert_eq!(
+            run("DATE_TRUNC", &[text("week"), before]).unwrap(),
+            Value::Timestamp(-3 * MICROS_PER_DAY)
+        );
+        assert_eq!(
+            run("EXTRACT", &[text("year"), Value::Null]).unwrap(),
+            Value::Null
+        );
+        assert!(run("EXTRACT", &[text("century"), at.clone()]).is_err());
+        assert!(run("DATE_TRUNC", &[text("decade"), at.clone()]).is_err());
+        assert!(run("EXTRACT", &[text("year"), Value::Int(0)]).is_err());
+        assert!(run("DATE_TRUNC", &[text("day"), text("2026-11-23")]).is_err());
     }
 
     #[test]

@@ -82,9 +82,18 @@ as 0 or 1. Results outside the target's range or decimal precision, and
 non-finite doubles, are errors. NULL converts to NULL. A double converts to
 decimal through its shortest decimal text. A UUID converts to and from its
 canonical text (8-4-4-4-12 hexadecimal digits, written in lower case, read in
-either). A timestamp converts to and from the integer it stores: the core
-defines no unit and no text form for timestamps, so text to or from a
-timestamp is refused. `TRY_CAST` and `SAFE_CAST` return NULL where the value
+either). A timestamp is microseconds since 1970-01-01T00:00:00Z. It converts
+to and from that integer, and to and from RFC 3339 text for years 0001 to
+9999: written as `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`; read with `T` or a space, an
+optional time, up to six fractional digits and an optional `Z` or `+HH:MM`
+offset, UTC when none is given. `TIMESTAMP '...'` is that cast.
+`EXTRACT(field FROM ts)` returns an integer for YEAR, QUARTER, MONTH, DAY,
+HOUR, MINUTE, SECOND (whole), MICROSECONDS (within the second), EPOCH (whole
+seconds), DOW (0 is Sunday) and DOY; `DATE_TRUNC(unit, ts)` truncates to
+second, minute, hour, day, week (Monday), month, quarter or year, all in UTC.
+There is no `NOW()` or `CURRENT_TIMESTAMP`, no INTERVAL or timestamp
+arithmetic (cast to INTEGER), no DATE or TIME type, no time zones other than a
+numeric offset on input, and no leap seconds. `TRY_CAST` and `SAFE_CAST` return NULL where the value
 does not convert; an error in the operand or an unsupported target still
 fails. `DECIMAL` or `NUMERIC` without precision converts to a decimal that
 keeps the digits the value has. `FORMAT`, length-limited VARCHAR, and casts to
@@ -129,7 +138,7 @@ scan the inner table.
 | Decimals | Exact signed coefficient and explicit scale, at most 38 digits |
 | Floats | Finite 64-bit values; indexed keys normalize negative zero |
 | Text | Deterministic binary UTF-8 collation |
-| Other scalars | Boolean, bytes, UUID, UTC timestamp |
+| Other scalars | Boolean, bytes, UUID, UTC timestamp in microseconds since 1970 |
 | Object-storage files | `OBJECT_STORAGE` SQL fields; inline bytes or immutable S3 references; commit-time uploads and authorized five-minute download URLs | 2 MiB per file; no file keys/indexes/ordering or nested file types; no cross-system atomic commit; [setup and retention](object-storage.md) |
 | Composite values | Arrays, enum values, domain base types, untyped/schema-bound JSON |
 | KV | Get/versioned get, put, insert, delete, range, CAS and labeled variants |

@@ -112,7 +112,13 @@ impl Transaction {
                 for branch in args.chunks(2) {
                     let chosen = match branch {
                         [condition, result] => {
-                            let test = self.evaluate(condition, row, params)?;
+                            // Whether this condition runs, and so whether it can fail,
+                            // depends on the conditions before it.
+                            let test = self.evaluate(condition, row, params);
+                            if test.is_err() {
+                                self.observe_control(control);
+                            }
+                            let test = test?;
                             control = control.union(test.provenance());
                             let holds = match test.value() {
                                 Value::Null => Ok(false),
@@ -127,7 +133,13 @@ impl Transaction {
                         _ => None,
                     };
                     if let Some(result) = chosen {
-                        let value = self.evaluate(result, row, params)?;
+                        // Which result runs, and so whether it fails, depends on every
+                        // condition evaluated so far.
+                        let value = self.evaluate(result, row, params);
+                        if value.is_err() {
+                            self.observe_control(control);
+                        }
+                        let value = value?;
                         return Ok(Datum::derived(
                             value.value().clone(),
                             [control, value.provenance()],
@@ -161,6 +173,20 @@ impl Transaction {
             return Ok(Datum::derived(Value::Null, [p]));
         }
         let plain: Vec<&Value> = args.iter().map(Datum::value).collect();
+        // Text functions do work in proportion to their input, and LIKE in proportion to
+        // text times pattern; charge it before doing it.
+        let sizes: Vec<u64> = plain
+            .iter()
+            .map(|value| match value {
+                Value::Text(text) => text.len() as u64,
+                _ => 0,
+            })
+            .collect();
+        let work = match (n.as_str(), sizes.as_slice()) {
+            ("LIKE" | "ILIKE", [text, pattern, ..]) => text.saturating_mul(pattern + 1),
+            _ => sizes.iter().sum(),
+        };
+        self.charge(work / 64)?;
         if let Some(result) = crate::scalar::call(&n, &plain) {
             return Ok(Datum::derived(result?, [p]));
         }

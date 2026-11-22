@@ -2,6 +2,51 @@
 
 Results below describe executed checks, not release certification.
 
+## Timestamps in microseconds, RFC 3339 text, EXTRACT, DATE_TRUNC: 23 November 2026
+
+A timestamp is now defined as microseconds since 1970-01-01T00:00:00Z. Text
+casts to and from it in RFC 3339 form for years 0001 to 9999, `TIMESTAMP '...'`
+is that cast, `EXTRACT` returns integer calendar fields and `DATE_TRUNC`
+truncates to a calendar unit, all in UTC. Studio's record form states the unit.
+
+`timestamps_are_microseconds_since_1970_and_round_trip_through_rfc3339` (core)
+checks the day-count conversion in both directions for every day of years 1 to
+9999 against an independent month-length walk, seven instants in both
+directions including both ends of the range and one before 1970, five other
+spellings of one instant (space separator, no zone, short fraction, positive
+and negative offsets), twenty-two malformed texts, and values with no text
+form. `extract_and_date_trunc_follow_the_utc_calendar` checks eleven fields and
+eight units for one instant and the pre-1970 cases. The SQL cast test checks
+fifteen expressions, storing and filtering by timestamp literals, and five
+refused forms. Two earlier assertions that text to and from a timestamp is
+refused were removed with the restriction.
+
+Not done: `NOW()` and `CURRENT_TIMESTAMP`, INTERVAL and timestamp arithmetic,
+DATE and TIME types, named time zones, leap seconds; the Studio text change
+was not exercised in a browser. The gate is the one recorded in the next
+section.
+
+## Review fixes for SQL scalars: 23 November 2026
+
+A review of `5add4f6` found two defects, both fixed. Text functions did work
+in proportion to their input, and LIKE in proportion to text times pattern,
+for one unit of the transaction's work budget; each scalar call now charges
+its text bytes (LIKE: text times pattern) divided by 64 before running.
+`text_function_work_is_charged_before_it_is_done` checks that a 501-token
+pattern over two million characters is refused with `ResourceLimit` and the
+same pattern over two thousand is answered. An error raised inside CASE, in a
+later condition or the chosen result, did not record the earlier conditions as
+control inputs the way other failing operators do; it now does. No test covers
+that second fix: a failed statement fails its transaction, and no path was
+found on which the control label is observable afterwards.
+
+Not done: no timing; no fuzz campaign since `57380d4`. Executed on a clean checkout of `5add4f6` plus only the
+review fixes and the timestamp change above, as one tree: `cargo fmt --all --
+--check`, strict all-target workspace Clippy, `cargo test --workspace --locked`
+(**422 passed, zero failed, three ignored** opt-in gates, no test binary
+aborted) and the `db-sql` catalog example. A run of the review fixes alone
+failed the format check on one blank line and is not the run recorded here.
+
 ## SQL scalars, TRY_CAST, window and grouping extensions, NATURAL: 23 November 2026
 
 Five changes, developed together and gated once as one tree.
