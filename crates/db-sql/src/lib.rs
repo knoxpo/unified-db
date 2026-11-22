@@ -8,7 +8,9 @@
 //! correlated with the directly enclosing query),
 //! UNION [ALL]/INTERSECT/EXCEPT, DROP TABLE/INDEX/FUNCTION/PROCEDURE/TRIGGER,
 //! ALTER TABLE column and name changes, and table-level GRANT/REVOKE.
-//! Unsupported syntax is rejected explicitly, including windows, recursive
+//! Default-frame window functions (ROW_NUMBER, RANK, DENSE_RANK and the
+//! aggregates) are supported in ungrouped select lists.
+//! Unsupported syntax is rejected explicitly, including window frames, recursive
 //! CTEs, and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.
 

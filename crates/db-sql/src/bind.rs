@@ -254,6 +254,18 @@ pub(crate) struct Aggregate {
     pub distinct: bool,
 }
 
+/// One window function call. The executor computes it per row after filtering and stores
+/// the value on the row under `column`.
+pub(crate) struct Window {
+    pub column: String,
+    /// ROW_NUMBER, RANK, DENSE_RANK, or an aggregate name.
+    pub kind: String,
+    pub argument: Option<Expr>,
+    pub partition: Vec<Expr>,
+    /// Expression, descending, NULLs first.
+    pub order: Vec<(Expr, bool, bool)>,
+}
+
 pub(crate) struct Binder<'a> {
     pub scope: &'a Scope,
     pub tx: Option<&'a Transaction>,
@@ -261,6 +273,9 @@ pub(crate) struct Binder<'a> {
     pub aggregates: Vec<Aggregate>,
     pub next_parameter: usize,
     pub allow_aggregates: bool,
+    /// Window functions are accepted only in a select list and its ORDER BY.
+    pub allow_windows: bool,
+    pub windows: Vec<Window>,
     pub raw_columns: bool,
     /// Precomputed uncorrelated subqueries; `None` where subquery expressions are rejected.
     pub subqueries: Option<&'a Subqueries>,
@@ -282,6 +297,8 @@ impl<'a> Binder<'a> {
             aggregates: vec![],
             next_parameter: 0,
             allow_aggregates: false,
+            allow_windows: false,
+            windows: vec![],
             raw_columns: false,
             subqueries: None,
             missing: vec![],
@@ -552,7 +569,96 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// `function(...) OVER (PARTITION BY ... ORDER BY ...)` with the default frame.
+    fn window(&mut self, function: &ast::Function) -> Result<Expr> {
+        let Some(ast::WindowType::WindowSpec(ast::WindowSpec {
+            window_name: None,
+            partition_by,
+            order_by,
+            window_frame: None,
+        })) = &function.over
+        else {
+            return Err(unsupported(
+                "named windows or explicit window frames; only the default frame is supported",
+            ));
+        };
+        if !self.allow_windows {
+            return Err(unsupported(
+                "window function here; supported in the select list and ORDER BY of a query without GROUP BY or aggregates",
+            ));
+        }
+        let kind = object_name(&function.name)?.to_uppercase();
+        let FunctionArguments::List(arguments) = &function.args else {
+            return Err(unsupported("function argument form"));
+        };
+        if !arguments.clauses.is_empty() || arguments.duplicate_treatment.is_some() {
+            return Err(unsupported(
+                "DISTINCT or argument clauses in a window function",
+            ));
+        }
+        // Nothing inside a window may itself be an aggregate or a window.
+        let (aggregates, windows) = (self.allow_aggregates, self.allow_windows);
+        (self.allow_aggregates, self.allow_windows) = (false, false);
+        let argument = match (kind.as_str(), arguments.args.as_slice()) {
+            ("ROW_NUMBER" | "RANK" | "DENSE_RANK", []) => None,
+            ("COUNT", [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) => None,
+            (
+                "COUNT" | "SUM" | "AVG" | "MIN" | "MAX",
+                [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))],
+            ) => Some(self.bind(expr)?),
+            _ => {
+                return Err(unsupported(
+                    "window function; ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN and MAX are supported",
+                ));
+            }
+        };
+        let mut partition = Vec::with_capacity(partition_by.len());
+        for expression in partition_by {
+            partition.push(self.bind(expression)?);
+        }
+        let mut order = Vec::with_capacity(order_by.len());
+        for item in order_by {
+            if item.with_fill.is_some() {
+                return Err(unsupported("ORDER BY WITH FILL"));
+            }
+            let descending = match &item.options.sort {
+                None | Some(ast::OrderBySort::Asc) => false,
+                Some(ast::OrderBySort::Desc) => true,
+                _ => return Err(unsupported("ORDER BY USING")),
+            };
+            order.push((
+                self.bind(&item.expr)?,
+                descending,
+                item.options.nulls_first.unwrap_or(descending),
+            ));
+        }
+        (self.allow_aggregates, self.allow_windows) = (aggregates, windows);
+        if partition.len() > 16 || order.len() > 16 || self.windows.len() >= 16 {
+            return Err(Error::ResourceLimit(
+                "window functions, partition or ordering keys".into(),
+            ));
+        }
+        let column = format!("__window_{}", self.windows.len());
+        self.windows.push(Window {
+            column: column.clone(),
+            kind,
+            argument,
+            partition,
+            order,
+        });
+        Ok(Expr::Column(column))
+    }
+
     fn function(&mut self, function: &ast::Function) -> Result<Expr> {
+        if function.over.is_some()
+            && !function.uses_odbc_syntax
+            && function.filter.is_none()
+            && function.null_treatment.is_none()
+            && function.within_group.is_empty()
+            && matches!(function.parameters, FunctionArguments::None)
+        {
+            return self.window(function);
+        }
         if function.uses_odbc_syntax
             || function.over.is_some()
             || function.filter.is_some()

@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod join;
+mod window;
 use join::{Join, JoinKind};
 
 pub(crate) fn run(
@@ -1499,6 +1500,7 @@ fn select_body(
         _ => return Err(unsupported("GROUP BY ALL, ROLLUP, CUBE, or grouping sets")),
     };
     binder.allow_aggregates = true;
+    binder.allow_windows = true;
     let mut projections: Vec<Projection> = Vec::new();
     for item in &select.projection {
         match item {
@@ -1632,6 +1634,7 @@ fn select_body(
         }
     }
     binder.allow_aggregates = false;
+    binder.allow_windows = false;
     let (limit, offset) = match &query.limit_clause {
         None => (None, None),
         Some(LimitClause::LimitOffset {
@@ -1659,6 +1662,7 @@ fn select_body(
     let aggregates = std::mem::take(&mut binder.aggregates);
     let missing = std::mem::take(&mut binder.missing);
     let correlated = std::mem::take(&mut binder.correlated);
+    let windows = std::mem::take(&mut binder.windows);
     drop(binder);
     if ctes.outer.as_ref().is_some_and(|outer| outer.probe) {
         return Ok(LabeledResult {
@@ -1715,6 +1719,11 @@ fn select_body(
     let (before, after): (Vec<_>, Vec<_>) = correlated
         .iter()
         .partition(|item| early.contains(&item.column));
+    if !windows.is_empty() && (grouped || select.having.is_some()) {
+        return Err(unsupported(
+            "window functions with GROUP BY, HAVING or aggregates; compute the groups in a derived table",
+        ));
+    }
     if grouped && !after.is_empty() {
         return Err(unsupported(
             "correlated subquery outside WHERE in a grouped query",
@@ -1812,6 +1821,9 @@ fn select_body(
         if grouped {
             operators.push("Bounded aggregate".into());
         }
+        if !windows.is_empty() {
+            operators.push("Window: partition, sort and default frame in memory".into());
+        }
         operators.push("Authorized projection".into());
         if !order.is_empty() {
             operators.push("In-memory stable sort; no volatile spill".into());
@@ -1849,6 +1861,7 @@ fn select_body(
         relation.rows = retained;
     }
     correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
+    window::compute(tx, &mut relation, &windows, params)?;
     if grouped {
         relation = aggregate(tx, relation, &group, &aggregates, params)?;
     }

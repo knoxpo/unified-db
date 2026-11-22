@@ -2,6 +2,34 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL window functions: 22 November 2026
+
+ROW_NUMBER, RANK, DENSE_RANK and COUNT, SUM, AVG, MIN, MAX accept
+`OVER (PARTITION BY ... ORDER BY ...)` with the default frame, in the select list
+and ORDER BY of a query without grouping. Each is computed after WHERE, in
+memory, and stored on the row before projection.
+
+`window_functions_match_hand_computed_partitions_ranks_and_running_totals`
+checks hand-computed answers for the three ranking functions over ties, running
+totals that include peers, COUNT(*) against COUNT(column) with a NULL, whole
+partition and whole-result frames, a NULL partition key, an all-NULL sum, use in
+an expression and in ORDER BY with LIMIT, row order kept without ORDER BY, NULLS
+LAST, agreement with the equivalent correlated subquery, and filtering by rank
+through a derived table. It checks eighteen rejected forms (wrong clauses, DML,
+grouping, nesting, frames, named windows, DISTINCT, FILTER, LAG, wrong arity,
+unknown column), denial of a field used as argument, partition or ordering key,
+and the volatile label on a window value over a memory-only table. One earlier
+rejection case (`SUM(price) OVER ()`) became valid and was replaced by an
+explicit-frame case, which is still rejected.
+
+Not done: explicit frames, LAG/LEAD and other navigation functions, named
+windows, windows over grouped queries; no timing; partitions are found by
+pairwise comparison and running aggregates are recomputed per peer group; no
+fuzz campaign since this change. Executed on a clean checkout of `66990a8`
+plus only this change: `cargo fmt --all -- --check`, strict all-target
+workspace Clippy, `cargo test --workspace --locked` (**401 passed, zero failed,
+three ignored** opt-in gates) and the `db-sql` catalog example.
+
 ## Studio histogram and summary controls: 22 November 2026
 
 The Studio search screen gained a Summarize column list, a Histogram column and

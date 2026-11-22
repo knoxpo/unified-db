@@ -15,7 +15,8 @@ compatibility is claimed.
 | Joins | INNER, LEFT, RIGHT table joins and CROSS; ON predicates; correlated INNER/LEFT UNNEST | No FULL, RIGHT UNNEST, NATURAL, USING or general lateral subqueries |
 | Predicates | Comparisons, AND/OR/NOT, NULL tests, BETWEEN, IN lists; `IN (SELECT)`, `EXISTS (SELECT)` and scalar `(SELECT)` in SELECT, UPDATE and DELETE clauses, uncorrelated or referencing the directly enclosing query's row | No subqueries in JOIN ... ON, INSERT VALUES or EXPLAIN; no reference past the directly enclosing query, from the subquery's own JOIN ... ON, or from a grouped query outside WHERE; IN subqueries share the 1,024-value IN-list bound per evaluation |
 | Arithmetic | Checked integer/decimal arithmetic; finite floats | Overflow and division by zero are errors |
-| Aggregates | COUNT, SUM, AVG, MIN, MAX; scalar GROUP BY keys and HAVING | Selected nonaggregate subtrees must match group keys; no windows/ROLLUP/CUBE |
+| Aggregates | COUNT, SUM, AVG, MIN, MAX; scalar GROUP BY keys and HAVING | Selected nonaggregate subtrees must match group keys; no ROLLUP/CUBE |
+| Window functions | ROW_NUMBER, RANK, DENSE_RANK and COUNT, SUM, AVG, MIN, MAX with `OVER (PARTITION BY ... ORDER BY ...)`, in the select list and ORDER BY of a query without grouping; default frame only (with ORDER BY: partition start through the current row's last peer; without: the whole partition) | No explicit ROWS/RANGE/GROUPS frames, named windows, DISTINCT or FILTER, LAG/LEAD/NTILE/FIRST_VALUE and similar; none in WHERE, GROUP BY, HAVING, JOIN ... ON or DML, nor beside GROUP BY or aggregates (group in a derived table first); at most 16 windows per query and 16 keys each; computed in memory, quadratic charged work in the size of a partition |
 | Array expansion | UNNEST of one native/JSON-expanded array, alias, optional WITH ORDINALITY | No multi-array expansion or WITH OFFSET; row/byte/work budgets apply |
 | Ordering | ORDER BY, direction, null order, LIMIT/OFFSET | No dialect-specific order/limit modifiers |
 | INSERT | VALUES and supported query sources (SELECT, CTE, set operation); RETURNING `*` or column names; `ON CONFLICT (primary key) DO NOTHING` or `DO UPDATE SET` with `excluded` | No DEFAULT VALUES; no RETURNING expressions; no conflict target other than the primary key; no `DO UPDATE ... WHERE` |
@@ -53,7 +54,7 @@ rewrite into a join and no reuse across equal outer values: cost is one inner
 query per row, each free to use an index for `inner.column = outer.column`.
 Parameter numbers above the supplied count are rejected before execution.
 `WITH RECURSIVE`, CTE column lists, `INTERSECT ALL`,
-`EXCEPT ALL`, LATERAL, windows,
+`EXCEPT ALL`, LATERAL,
 broad SQL casts, and PostgreSQL/COPY compatibility are not implemented. Supply UUID, timestamp,
 bytes, arrays and other supported native types through typed parameters where
 the SQL literal/cast surface does not provide them.

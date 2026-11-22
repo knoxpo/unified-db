@@ -760,7 +760,7 @@ fn unsupported_constructs_and_ambiguous_columns_never_succeed_silently() {
         "EXPLAIN SELECT id FROM (SELECT id FROM products) AS d",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT DO NOTHING",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT (name) DO NOTHING",
-        "SELECT SUM(price) OVER () FROM products",
+        "SELECT SUM(price) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM products",
         "SELECT name FROM products GROUP BY supplier_id",
         "SELECT id FROM products p JOIN suppliers s ON p.supplier_id=s.id",
         "INSERT INTO products (id) VALUES ('bad') RETURNING UPPER(id)",
@@ -4082,4 +4082,243 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
     assert_eq!(ids("SELECT id FROM customers ORDER BY id", &[]), [[2], [4]]);
     assert_eq!(none, ids("SELECT id FROM nobody", &[]));
     db.check_integrity().unwrap();
+}
+
+#[test]
+fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, secret INTEGER)",
+        &[],
+    );
+    // Ties on amount inside a region, a NULL amount, and a NULL region.
+    run(
+        &db,
+        "INSERT INTO sales VALUES (1, 'east', 10, 1), (2, 'east', 30, 1), (3, 'east', 30, 1), \
+         (4, 'east', 50, 1), (5, 'west', 20, 1), (6, 'west', NULL, 1), (7, 'west', 5, 1), \
+         (8, NULL, 7, 1)",
+        &[],
+    );
+    let rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
+        run(&db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Int(n) => Some(n),
+                        Value::Null => None,
+                        other => panic!("integer or NULL, got {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let some = |rows: &[&[i64]]| -> Vec<Vec<Option<i64>>> {
+        rows.iter()
+            .map(|row| row.iter().map(|n| Some(*n)).collect())
+            .collect()
+    };
+
+    // ROW_NUMBER numbers peers apart, RANK leaves gaps after them, DENSE_RANK does not.
+    assert_eq!(
+        rows(
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC, id) AS rn, \
+             RANK() OVER (PARTITION BY region ORDER BY amount DESC) AS r, \
+             DENSE_RANK() OVER (PARTITION BY region ORDER BY amount DESC) AS d \
+             FROM sales WHERE region = 'east' ORDER BY id"
+        ),
+        some(&[&[1, 4, 4, 3], &[2, 2, 2, 2], &[3, 3, 2, 2], &[4, 1, 1, 1]])
+    );
+    // Running totals include every peer of the current row; COUNT(*) counts rows,
+    // COUNT(amount) and SUM skip NULL. Ascending order puts the NULL amount last.
+    assert_eq!(
+        rows(
+            "SELECT id, SUM(amount) OVER (PARTITION BY region ORDER BY amount) AS total, \
+             COUNT(*) OVER (PARTITION BY region ORDER BY amount) AS n, \
+             COUNT(amount) OVER (PARTITION BY region ORDER BY amount) AS present \
+             FROM sales ORDER BY id"
+        ),
+        some(&[
+            &[1, 10, 1, 1],
+            &[2, 70, 3, 3],
+            &[3, 70, 3, 3],
+            &[4, 120, 4, 4],
+            &[5, 25, 2, 2],
+            &[6, 25, 3, 2],
+            &[7, 5, 1, 1],
+            &[8, 7, 1, 1],
+        ])
+    );
+    // Without ORDER BY the frame is the whole partition; without PARTITION BY, every row.
+    // The NULL region is a partition of its own.
+    assert_eq!(
+        rows(
+            "SELECT id, MAX(amount) OVER (PARTITION BY region) AS top, \
+             MIN(amount) OVER (PARTITION BY region) AS low, COUNT(*) OVER () AS everything, \
+             SUM(amount) OVER () AS grand FROM sales ORDER BY id"
+        ),
+        some(&[
+            &[1, 50, 10, 8, 152],
+            &[2, 50, 10, 8, 152],
+            &[3, 50, 10, 8, 152],
+            &[4, 50, 10, 8, 152],
+            &[5, 20, 5, 8, 152],
+            &[6, 20, 5, 8, 152],
+            &[7, 20, 5, 8, 152],
+            &[8, 7, 7, 8, 152],
+        ])
+    );
+    // A partition whose only amount is NULL sums to NULL and counts zero values.
+    assert_eq!(
+        rows(
+            "SELECT id, SUM(amount) OVER (PARTITION BY id) AS s, COUNT(amount) OVER (PARTITION BY id) AS c \
+             FROM sales WHERE id = 6"
+        ),
+        vec![vec![Some(6), None, Some(0)]]
+    );
+    // Windows see the rows WHERE kept, are usable in expressions and ORDER BY, and LIMIT
+    // applies after them. Rows keep their order when the query has no ORDER BY.
+    assert_eq!(
+        rows(
+            "SELECT id, amount * 100 / SUM(amount) OVER () AS share FROM sales \
+             WHERE region = 'east' AND amount > 10 ORDER BY RANK() OVER (ORDER BY amount DESC), id LIMIT 2"
+        ),
+        some(&[&[4, 45], &[2, 27]])
+    );
+    assert_eq!(
+        rows("SELECT id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS LAST) AS rn FROM sales"),
+        some(&[
+            &[1, 5],
+            &[2, 2],
+            &[3, 3],
+            &[4, 1],
+            &[5, 4],
+            &[6, 8],
+            &[7, 7],
+            &[8, 6]
+        ])
+    );
+    // The same answers as the equivalent correlated subquery, for every row.
+    assert_eq!(
+        rows(
+            "SELECT id, COUNT(*) OVER (PARTITION BY region) AS n FROM sales WHERE region IS NOT NULL ORDER BY id"
+        ),
+        rows(
+            "SELECT s.id, (SELECT COUNT(*) FROM sales x WHERE x.region = s.region) AS n \
+             FROM sales s WHERE s.region IS NOT NULL ORDER BY s.id"
+        )
+    );
+    // Over a join and inside a derived table that an outer query filters by rank.
+    assert_eq!(
+        rows(
+            "SELECT t.id FROM (SELECT id, RANK() OVER (PARTITION BY region ORDER BY amount DESC) AS r \
+             FROM sales WHERE region IS NOT NULL AND amount IS NOT NULL) AS t WHERE t.r = 1 ORDER BY t.id"
+        ),
+        some(&[&[4], &[5]])
+    );
+    assert_eq!(
+        plan(
+            &db,
+            "SELECT id, RANK() OVER (ORDER BY amount) FROM sales",
+            &[]
+        )
+        .matches("Window: ")
+        .count(),
+        1
+    );
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    for sql in [
+        // Not in WHERE, GROUP BY, HAVING, JOIN ... ON, DML, or beside grouping.
+        "SELECT id FROM sales WHERE ROW_NUMBER() OVER (ORDER BY id) = 1",
+        "SELECT region, COUNT(*) FROM sales GROUP BY region, ROW_NUMBER() OVER (ORDER BY id)",
+        "SELECT region, SUM(amount), RANK() OVER (ORDER BY region) FROM sales GROUP BY region",
+        "SELECT SUM(amount), ROW_NUMBER() OVER (ORDER BY id) FROM sales",
+        "SELECT a.id FROM sales a JOIN sales b ON ROW_NUMBER() OVER (ORDER BY a.id) = b.id",
+        "UPDATE sales SET amount = ROW_NUMBER() OVER (ORDER BY id)",
+        "DELETE FROM sales WHERE RANK() OVER (ORDER BY id) > 1",
+        // Nested windows and aggregates inside a window.
+        "SELECT SUM(ROW_NUMBER() OVER (ORDER BY id)) OVER () FROM sales",
+        "SELECT RANK() OVER (ORDER BY SUM(amount)) FROM sales",
+        // Frames, named windows, DISTINCT, FILTER, unknown functions, wrong arity.
+        "SELECT SUM(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales",
+        "SELECT SUM(amount) OVER (ORDER BY id RANGE UNBOUNDED PRECEDING) FROM sales",
+        "SELECT SUM(amount) OVER w FROM sales WINDOW w AS (ORDER BY id)",
+        "SELECT COUNT(DISTINCT region) OVER () FROM sales",
+        "SELECT SUM(amount) FILTER (WHERE id > 1) OVER () FROM sales",
+        "SELECT LAG(amount) OVER (ORDER BY id) FROM sales",
+        "SELECT ROW_NUMBER(id) OVER (ORDER BY id) FROM sales",
+        "SELECT RANK() OVER (ORDER BY nope) FROM sales",
+    ] {
+        fails(sql);
+    }
+    assert!(matches!(
+        fails("SELECT LAG(amount) OVER (ORDER BY id) FROM sales"),
+        Error::Unsupported(_)
+    ));
+    // Incomparable ordering keys fail, as they do in ORDER BY.
+    fails("SELECT ROW_NUMBER() OVER (ORDER BY CASE WHEN id = 1 THEN 'a' ELSE 1 END) FROM sales");
+
+    // A denied field cannot partition, order or feed a window; other columns still can.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "sales",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("window-grant").unwrap();
+    for sql in [
+        "SELECT id, SUM(secret) OVER () FROM sales",
+        "SELECT id, RANK() OVER (PARTITION BY secret ORDER BY id) FROM sales",
+        "SELECT id, RANK() OVER (ORDER BY secret) FROM sales",
+    ] {
+        let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+        assert_eq!(
+            execute(&mut tx, sql, &[]).unwrap_err(),
+            Error::Denied,
+            "{sql}"
+        );
+    }
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT COUNT(*) OVER () FROM sales WHERE id = 1",
+            &[]
+        )
+        .unwrap()
+        .rows,
+        [[Value::Int(1)]]
+    );
+    drop(tx);
+
+    // A window value carries the label of every row in its partition.
+    run(
+        &db,
+        "CREATE TABLE live (id INTEGER PRIMARY KEY, n INTEGER) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(&db, "INSERT INTO live VALUES (1, 4), (2, 6)", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let labeled =
+        execute_labeled(&mut tx, "SELECT SUM(n) OVER () AS total FROM live", &[]).unwrap();
+    assert_eq!(labeled.relation.rows.len(), 2);
+    for row in &labeled.relation.rows {
+        assert_eq!(row.fields["total"].value(), &Value::Int(10));
+        assert_eq!(row.fields["total"].provenance(), Provenance::Volatile);
+    }
 }
