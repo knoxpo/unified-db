@@ -2,6 +2,43 @@
 
 Results below describe executed checks, not release certification.
 
+## More scalars, GROUPING, window IGNORE NULLS and RANGE offsets: 23 November 2026
+
+Scalars: `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REVERSE`, `SPLIT_PART`, `GREATEST`,
+`LEAST`, and `POWER`, `SQRT`, `LN`, `EXP` returning DOUBLE. `COALESCE` now
+stops at its first argument that is not NULL, so later arguments are neither
+evaluated nor able to fail. `GROUPING(key)` reports whether a grouping set
+leaves a key out. Windows: `IGNORE NULLS` on LAG, LEAD and the value
+functions, `RANGE` frames with value offsets over one ordering key, and
+`OVER (name ...)` extending a named window.
+
+A review of `5bfb906` found that `DATE_TRUNC` near the earliest representable
+instant overflowed (a panic in debug builds, a wrapped value otherwise). It now
+fails with a validation error; the calendar test checks every field and unit at
+both ends of the integer range.
+
+`more_text_and_math_functions_match_hand_computed_values` (core) checks each
+new scalar, character counting, limits and domain errors.
+`ignore_nulls_range_offsets_and_extended_windows_match_hand_computed_values`
+checks IGNORE NULLS against hand-computed values for all five functions and
+RESPECT NULLS against the default, four RANGE offset frames (ascending,
+descending, FOLLOWING only, a NULL key) and their equality with ROWS over
+consecutive keys, two extended windows against the inline form, ten refused
+forms, and lazy COALESCE including the case where the failing argument is
+reached. The rollup test checks GROUPING where a key is both NULL in the data
+and rolled up, in HAVING and ORDER BY, without grouping sets, and three refused
+forms. Seven earlier rejection cases these changes make valid were replaced
+with cases that are still refused.
+
+Not done: `NOW()`, INTERVAL, DATE and TIME types, bytes casts, VARCHAR(n),
+EXCLUDE, regular expressions, `LIKE ANY`, correlated subqueries outside WHERE
+in a grouped query, RIGHT/FULL onto UNNEST, LATERAL, `ROUND(double, digits)`.
+`LOWER`, `UPPER` and `LENGTH` still fail on NULL. No timing; no fuzz campaign
+since `57380d4`. Executed on a clean checkout of `5bfb906` plus only these
+changes: `cargo fmt --all -- --check`, strict all-target workspace Clippy,
+`cargo test --workspace --locked` (**424 passed, zero failed, three ignored**
+opt-in gates, no test binary aborted) and the `db-sql` catalog example.
+
 ## Timestamps in microseconds, RFC 3339 text, EXTRACT, DATE_TRUNC: 23 November 2026
 
 A timestamp is now defined as microseconds since 1970-01-01T00:00:00Z. Text

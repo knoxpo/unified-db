@@ -11,6 +11,79 @@ fn same(a: &[Datum], b: &[Datum]) -> Result<bool> {
     Ok(true)
 }
 
+/// The rows `[low, high)` of a sorted partition inside a RANGE frame with value offsets
+/// around the row at `position`: those whose ordering key lies within the offsets of
+/// the row's key, measured along the sort direction. `peers` is the row's peer group,
+/// which CURRENT ROW means and which is the whole frame of a row with a NULL key.
+// ponytail: one subtraction per row of the partition for each framed row, like the rest
+// of this module; binary search the sorted keys if large partitions matter.
+fn range_frame(
+    tx: &mut Transaction,
+    keys: &[Value],
+    position: usize,
+    peers: (usize, usize),
+    (first, last): (Option<i64>, Option<i64>),
+    descending: bool,
+) -> Result<(usize, usize)> {
+    let total = keys.len();
+    if keys[position] == Value::Null {
+        return Ok((
+            first.map_or(0, |_| peers.0),
+            last.map_or(total, |_| peers.1),
+        ));
+    }
+    // How row `other`'s distance from the current row, along the sort order, compares
+    // with `offset`; `None` for a NULL key, which is at no distance.
+    let side = |tx: &mut Transaction, other: usize, offset: i64| -> Result<Option<Ordering>> {
+        if keys[other] == Value::Null {
+            return Ok(None);
+        }
+        let difference = tx.evaluate(
+            &Expr::Binary {
+                left: Box::new(Expr::Literal(keys[other].clone())),
+                op: BinaryOp::Sub,
+                right: Box::new(Expr::Literal(keys[position].clone())),
+            },
+            &LabeledRow::default(),
+            &[],
+        )?;
+        Ok(Some(if descending {
+            Value::Int(-offset).compare(difference.value())?
+        } else {
+            difference.value().compare(&Value::Int(offset))?
+        }))
+    };
+    let low = match first {
+        None => 0,
+        Some(0) => peers.0,
+        Some(offset) => {
+            let mut low = total;
+            for other in 0..total {
+                if side(tx, other, offset)?.is_some_and(|order| order != Ordering::Less) {
+                    low = other;
+                    break;
+                }
+            }
+            low
+        }
+    };
+    let high = match last {
+        None => total,
+        Some(0) => peers.1,
+        Some(offset) => {
+            let mut high = 0;
+            for other in (0..total).rev() {
+                if side(tx, other, offset)?.is_some_and(|order| order != Ordering::Greater) {
+                    high = other + 1;
+                    break;
+                }
+            }
+            high
+        }
+    };
+    Ok((low, high.max(low)))
+}
+
 /// Every expression a window evaluates per row.
 pub(super) fn expressions_mut(window: &mut Window) -> impl Iterator<Item = &mut Expr> {
     window
@@ -109,6 +182,31 @@ pub(super) fn compute(
             } else {
                 members.iter().map(|(row, _)| row.clone()).collect()
             };
+            // With IGNORE NULLS: which sorted rows have an argument that is not NULL.
+            let present: Option<Vec<bool>> = match (&window.argument, window.ignore_nulls) {
+                (Some(argument), true) => {
+                    let mut present = Vec::with_capacity(sorted.len());
+                    for row in &sorted {
+                        present.push(*tx.evaluate(argument, row, params)?.value() != Value::Null);
+                    }
+                    Some(present)
+                }
+                _ => None,
+            };
+            let counted = |row: &usize| present.as_ref().is_none_or(|present| present[*row]);
+            // A RANGE frame with a value offset compares the single ordering key.
+            let range_keys: Option<Vec<Value>> = (window.units == ast::WindowFrameUnits::Range
+                && window.frame.is_some_and(|(first, last)| {
+                    [first, last]
+                        .iter()
+                        .any(|bound| bound.is_some_and(|n| n != 0))
+                }))
+            .then(|| {
+                members
+                    .iter()
+                    .map(|(_, keys)| keys[0].value().clone())
+                    .collect()
+            });
             let aggregate = Aggregate {
                 name: window.column.clone(),
                 kind: window.kind.clone(),
@@ -191,6 +289,17 @@ pub(super) fn compute(
                     )?)
                 };
                 for position in start..end {
+                    let (low, high) = match (&range_keys, window.frame) {
+                        (Some(keys), Some(bounds)) => range_frame(
+                            tx,
+                            keys,
+                            position,
+                            (start, end),
+                            bounds,
+                            specs[0].descending,
+                        )?,
+                        _ => frame(position, group),
+                    };
                     let value = match (window.kind.as_str(), &shared, window.frame) {
                         ("ROW_NUMBER", ..) => {
                             Datum::derived(Value::Int(position as i64 + 1), [provenance])
@@ -222,13 +331,11 @@ pub(super) fn compute(
                             Datum::derived(Value::Int(bucket as i64 + 1), [provenance])
                         }
                         ("FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE", ..) => {
-                            let (low, high) = frame(position, group);
                             let row = match window.kind.as_str() {
-                                "FIRST_VALUE" => Some(low),
-                                "LAST_VALUE" => high.checked_sub(1),
-                                _ => low.checked_add(window.offset - 1),
-                            }
-                            .filter(|row| (low..high).contains(row));
+                                "FIRST_VALUE" => (low..high).find(counted),
+                                "LAST_VALUE" => (low..high).rev().find(counted),
+                                _ => (low..high).filter(counted).nth(window.offset - 1),
+                            };
                             match (row, &window.argument) {
                                 (Some(row), Some(argument)) => {
                                     let found = tx.evaluate(argument, &sorted[row], params)?;
@@ -242,12 +349,14 @@ pub(super) fn compute(
                             }
                         }
                         ("LAG" | "LEAD", ..) => {
-                            let target = if window.kind == "LAG" {
-                                position.checked_sub(window.offset)
+                            // The offset counts rows, or with IGNORE NULLS only rows whose
+                            // argument is not NULL; offset 0 is the current row.
+                            let target = if window.offset == 0 {
+                                Some(position)
+                            } else if window.kind == "LAG" {
+                                (0..position).rev().filter(counted).nth(window.offset - 1)
                             } else {
-                                position
-                                    .checked_add(window.offset)
-                                    .filter(|row| *row < total)
+                                (position + 1..total).filter(counted).nth(window.offset - 1)
                             };
                             let found = match (target, &window.argument, &window.default) {
                                 (Some(row), Some(argument), _) => {
@@ -262,7 +371,6 @@ pub(super) fn compute(
                         }
                         (_, Some(shared), _) => shared.clone(),
                         (_, None, Some(_)) => {
-                            let (low, high) = frame(position, group);
                             aggregate_value(tx, &sorted[low..high], &aggregate, params, provenance)?
                         }
                         (_, None, None) => return Err(Error::Corruption),

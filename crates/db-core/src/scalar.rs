@@ -173,6 +173,48 @@ fn whole(value: &Value, up: bool) -> Result<Value> {
     })
 }
 
+/// An INTEGER, DECIMAL or DOUBLE as a double, for the functions whose results are doubles.
+fn float(value: &Value) -> Result<f64> {
+    match value {
+        Value::Int(n) => Ok(*n as f64),
+        Value::Float(f) => Ok(*f),
+        Value::Decimal { coefficient, scale } => {
+            Ok(*coefficient as f64 / 10f64.powi(*scale as i32))
+        }
+        _ => Err(invalid("numeric operand required")),
+    }
+}
+
+fn finite(value: f64) -> Result<Value> {
+    if value.is_finite() {
+        Ok(Value::Float(value))
+    } else {
+        Err(overflow())
+    }
+}
+
+/// A count of characters that must fit a text this module may build.
+fn length(value: &Value) -> Result<usize> {
+    usize::try_from(int(value)?)
+        .ok()
+        .filter(|length| *length <= MAX_TEXT)
+        .ok_or_else(|| Error::ResourceLimit("text function result".into()))
+}
+
+/// LPAD (`left`) or RPAD: `text` cut or filled to exactly `width` characters.
+fn pad(text: &str, width: usize, fill: &str, left: bool) -> String {
+    let count = text.chars().count();
+    if count >= width || fill.is_empty() {
+        return text.chars().take(width).collect();
+    }
+    let filling: String = fill.chars().cycle().take(width - count).collect();
+    if left {
+        filling + text
+    } else {
+        text.to_owned() + &filling
+    }
+}
+
 /// A calendar field of a UTC timestamp in microseconds since 1970.
 fn extract(field: &str, micros: i64) -> Result<i64> {
     let (days, of_day) = (
@@ -203,20 +245,22 @@ fn extract(field: &str, micros: i64) -> Result<i64> {
 fn date_trunc(unit: &str, micros: i64) -> Result<i64> {
     let days = micros.div_euclid(MICROS_PER_DAY);
     let (year, month, _) = civil_from_days(days);
+    // The start of a unit near the earliest representable instant can lie before it.
+    let start = |day: i64| day.checked_mul(MICROS_PER_DAY).ok_or_else(overflow);
     let size = match unit {
-        "YEAR" => return Ok(days_from_civil(year, 1, 1) * MICROS_PER_DAY),
-        "QUARTER" => {
-            return Ok(days_from_civil(year, (month - 1) / 3 * 3 + 1, 1) * MICROS_PER_DAY);
-        }
-        "MONTH" => return Ok(days_from_civil(year, month, 1) * MICROS_PER_DAY),
-        "WEEK" => return Ok((days - (days + 3).rem_euclid(7)) * MICROS_PER_DAY),
+        "YEAR" => return start(days_from_civil(year, 1, 1)),
+        "QUARTER" => return start(days_from_civil(year, (month - 1) / 3 * 3 + 1, 1)),
+        "MONTH" => return start(days_from_civil(year, month, 1)),
+        "WEEK" => return start(days - (days + 3).rem_euclid(7)),
         "DAY" => MICROS_PER_DAY,
         "HOUR" => 3_600 * MICROS_PER_SECOND,
         "MINUTE" => 60 * MICROS_PER_SECOND,
         "SECOND" => MICROS_PER_SECOND,
         _ => return Err(Error::Unsupported("DATE_TRUNC unit".into())),
     };
-    Ok(micros - micros.rem_euclid(size))
+    micros
+        .checked_sub(micros.rem_euclid(size))
+        .ok_or_else(overflow)
 }
 
 /// The function's value, or `None` when `name` is not one of these functions with this
@@ -233,6 +277,27 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                     (*a).clone()
                 }
             }
+            // GREATEST and LEAST skip NULL arguments and are NULL only when all are.
+            ("GREATEST" | "LEAST", [_, ..]) => {
+                let mut best: Option<&Value> = None;
+                for value in args.iter().filter(|value| ***value != Value::Null) {
+                    let better = match best {
+                        None => true,
+                        Some(best) => {
+                            let order = value.compare(best)?;
+                            if name == "GREATEST" {
+                                order == Ordering::Greater
+                            } else {
+                                order == Ordering::Less
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some(value);
+                    }
+                }
+                best.cloned().unwrap_or(Value::Null)
+            }
             ("CONCAT", _) => {
                 let mut text = String::new();
                 for value in args.iter().filter(|value| ***value != Value::Null) {
@@ -244,11 +309,63 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 Value::Text(text)
             }
             (
-                "EXTRACT" | "DATE_TRUNC" | "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM"
-                | "REPLACE" | "POSITION" | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND" | "FLOOR"
-                | "CEIL" | "CEILING" | "SIGN",
+                "LEFT" | "RIGHT" | "LPAD" | "RPAD" | "REVERSE" | "SPLIT_PART" | "POWER" | "POW"
+                | "SQRT" | "LN" | "EXP" | "EXTRACT" | "DATE_TRUNC" | "TEXT_CONCAT" | "SUBSTRING"
+                | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "POSITION" | "STRPOS" | "LIKE" | "ILIKE"
+                | "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING" | "SIGN",
                 _,
             ) if null => Value::Null,
+            // A negative count keeps all but that many characters from the other end.
+            ("LEFT" | "RIGHT", [text, count]) => {
+                let (text, count) = (text.text()?, int(count)?);
+                let total = text.chars().count();
+                let keep = if count >= 0 {
+                    usize::try_from(count).unwrap_or(usize::MAX).min(total)
+                } else {
+                    total
+                        .saturating_sub(usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX))
+                };
+                let skip = if name == "LEFT" { 0 } else { total - keep };
+                Value::Text(text.chars().skip(skip).take(keep).collect())
+            }
+            ("LPAD" | "RPAD", [text, width]) => {
+                Value::Text(pad(text.text()?, length(width)?, " ", name == "LPAD"))
+            }
+            ("LPAD" | "RPAD", [text, width, fill]) => Value::Text(pad(
+                text.text()?,
+                length(width)?,
+                fill.text()?,
+                name == "LPAD",
+            )),
+            ("REVERSE", [text]) => Value::Text(text.text()?.chars().rev().collect()),
+            // The piece at a 1-based position; empty when there are fewer pieces.
+            ("SPLIT_PART", [text, delimiter, position]) => {
+                let (delimiter, position) = (delimiter.text()?, int(position)?);
+                if delimiter.is_empty() || position < 1 {
+                    return Err(invalid(
+                        "SPLIT_PART needs a delimiter and a position from 1",
+                    ));
+                }
+                let index = usize::try_from(position - 1).unwrap_or(usize::MAX);
+                Value::Text(
+                    text.text()?
+                        .split(delimiter)
+                        .nth(index)
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            }
+            // Results are doubles; a result that is not a finite number is an error.
+            ("POWER" | "POW", [base, exponent]) => finite(float(base)?.powf(float(exponent)?))?,
+            ("SQRT", [value]) => finite(float(value)?.sqrt())?,
+            ("LN", [value]) => {
+                let value = float(value)?;
+                if value <= 0.0 {
+                    return Err(invalid("LN of a number that is not positive"));
+                }
+                finite(value.ln())?
+            }
+            ("EXP", [value]) => finite(float(value)?.exp())?,
             ("EXTRACT", [field, Value::Timestamp(micros)]) => {
                 Value::Int(extract(&field.text()?.to_ascii_uppercase(), *micros)?)
             }
@@ -403,6 +520,68 @@ mod tests {
     }
 
     #[test]
+    fn more_text_and_math_functions_match_hand_computed_values() {
+        let ok = |name: &str, args: &[Value], expected: Value| {
+            assert_eq!(run(name, args).unwrap(), expected, "{name} {args:?}");
+        };
+        let int = Value::Int;
+        ok("LEFT", &[text("héllo"), int(2)], text("hé"));
+        ok("LEFT", &[text("héllo"), int(-2)], text("hél"));
+        ok("LEFT", &[text("héllo"), int(99)], text("héllo"));
+        ok("RIGHT", &[text("héllo"), int(2)], text("lo"));
+        ok("RIGHT", &[text("héllo"), int(-1)], text("éllo"));
+        ok("RIGHT", &[text("héllo"), int(i64::MIN)], text(""));
+        ok("LPAD", &[text("7"), int(3), text("0")], text("007"));
+        ok("RPAD", &[text("ab"), int(5), text("xy")], text("abxyx"));
+        ok("LPAD", &[text("abc"), int(2)], text("ab"));
+        ok("LPAD", &[text("a"), int(3)], text("  a"));
+        ok("RPAD", &[text("a"), int(3), text("")], text("a"));
+        ok("REVERSE", &[text("héllo")], text("olléh"));
+        ok(
+            "SPLIT_PART",
+            &[text("a,b,,c"), text(","), int(2)],
+            text("b"),
+        );
+        ok("SPLIT_PART", &[text("a,b,,c"), text(","), int(3)], text(""));
+        ok("SPLIT_PART", &[text("a,b,,c"), text(","), int(9)], text(""));
+        ok("SPLIT_PART", &[text("a--b"), text("--"), int(2)], text("b"));
+        assert!(run("SPLIT_PART", &[text("a"), text(""), int(1)]).is_err());
+        assert!(run("SPLIT_PART", &[text("a"), text(","), int(0)]).is_err());
+        assert!(run("LPAD", &[text("a"), int(-1)]).is_err());
+        assert!(run("LPAD", &[text("a"), int(i64::MAX)]).is_err());
+        ok("POWER", &[int(2), int(10)], Value::Float(1024.0));
+        ok("POW", &[dec(15, 1), int(2)], Value::Float(2.25));
+        ok("SQRT", &[int(81)], Value::Float(9.0));
+        ok("EXP", &[int(0)], Value::Float(1.0));
+        ok("LN", &[Value::Float(1.0)], Value::Float(0.0));
+        ok("SQRT", &[Value::Null], Value::Null);
+        for (name, args) in [
+            ("SQRT", vec![int(-1)]),
+            ("LN", vec![int(0)]),
+            ("LN", vec![int(-3)]),
+            ("EXP", vec![int(100_000)]),
+            ("POWER", vec![int(10), int(100_000)]),
+            ("POWER", vec![int(-8), dec(5, 1)]),
+            ("POWER", vec![int(0), int(-1)]),
+            ("SQRT", vec![text("4")]),
+        ] {
+            assert!(run(name, &args).is_err(), "{name} {args:?}");
+        }
+        // GREATEST and LEAST skip NULL and compare across exact numeric types.
+        ok(
+            "GREATEST",
+            &[int(1), Value::Null, dec(25, 1), int(2)],
+            dec(25, 1),
+        );
+        ok("LEAST", &[int(3), Value::Null, dec(25, 1)], dec(25, 1));
+        ok("LEAST", &[text("b"), text("a")], text("a"));
+        ok("GREATEST", &[Value::Null, Value::Null], Value::Null);
+        ok("GREATEST", &[int(7)], int(7));
+        assert!(run("GREATEST", &[int(1), text("a")]).is_err());
+        assert!(call("GREATEST", &[]).is_none());
+    }
+
+    #[test]
     fn extract_and_date_trunc_follow_the_utc_calendar() {
         // 2026-11-23T10:15:30.250000Z, a Monday, day 327 of the year.
         let at = Value::Timestamp(1_795_428_930_250_000);
@@ -472,6 +651,42 @@ mod tests {
             run("EXTRACT", &[text("year"), Value::Null]).unwrap(),
             Value::Null
         );
+        // At the ends of the integer range every field and unit answers or fails; the
+        // start of a unit before the earliest instant is an error, never a wrapped value.
+        for extreme in [i64::MIN, i64::MIN + 1, i64::MAX] {
+            let at = Value::Timestamp(extreme);
+            for field in [
+                "year",
+                "quarter",
+                "month",
+                "day",
+                "hour",
+                "minute",
+                "second",
+                "microseconds",
+                "epoch",
+                "dow",
+                "doy",
+            ] {
+                assert!(matches!(
+                    run("EXTRACT", &[text(field), at.clone()]),
+                    Ok(Value::Int(_))
+                ));
+            }
+            for unit in [
+                "second", "minute", "hour", "day", "week", "month", "quarter", "year",
+            ] {
+                match run("DATE_TRUNC", &[text(unit), at.clone()]) {
+                    Ok(Value::Timestamp(start)) => {
+                        assert!(start <= extreme, "{unit} of {extreme}");
+                        assert!(extreme < i64::MAX || start > i64::MAX - 400 * MICROS_PER_DAY);
+                    }
+                    Err(Error::Validation(_)) => assert!(extreme < 0, "{unit} of {extreme}"),
+                    other => panic!("{unit} of {extreme}: {other:?}"),
+                }
+            }
+        }
+        assert!(run("DATE_TRUNC", &[text("day"), Value::Timestamp(i64::MIN)]).is_err());
         assert!(run("EXTRACT", &[text("century"), at.clone()]).is_err());
         assert!(run("DATE_TRUNC", &[text("decade"), at.clone()]).is_err());
         assert!(run("EXTRACT", &[text("year"), Value::Int(0)]).is_err());
@@ -567,7 +782,7 @@ mod tests {
             .is_err()
         );
         // An unknown name or arity is not handled here.
-        assert!(call("REVERSE", &[&text("a")]).is_none());
+        assert!(call("SOUNDEX", &[&text("a")]).is_none());
         assert!(call("REPLACE", &[&text("a")]).is_none());
     }
 

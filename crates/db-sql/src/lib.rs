@@ -12,13 +12,13 @@
 //! ALTER TABLE column and name changes, and table-level GRANT/REVOKE.
 //! Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD,
 //! FIRST_VALUE, LAST_VALUE, NTH_VALUE, PERCENT_RANK, CUME_DIST and the
-//! aggregates, with the default, a ROWS, GROUPS or offset-free RANGE frame,
+//! aggregates, with the default, a ROWS, GROUPS or RANGE frame, IGNORE NULLS,
 //! inline or named in a WINDOW clause) are supported in select
 //! lists and ORDER BY; in a grouped query they run over the groups.
 //! CAST and `::` convert between INTEGER, TEXT, BOOLEAN, DOUBLE and DECIMAL,
 //! between UUID and its canonical text, and between TIMESTAMP and INTEGER.
 //! CASE, LIKE/ILIKE, `||` and common text and numeric functions are supported.
-//! Unsupported syntax is rejected explicitly, including RANGE frames with offsets, LATERAL,
+//! Unsupported syntax is rejected explicitly, including LATERAL,
 //! and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.
 

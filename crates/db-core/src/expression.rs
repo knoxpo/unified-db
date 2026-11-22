@@ -148,6 +148,22 @@ impl Transaction {
                 }
                 Err(Error::Validation("CASE without an ELSE result".into()))
             }
+            // COALESCE stops at its first argument that is not NULL; later ones never run.
+            Expr::Call { name, args } if name.eq_ignore_ascii_case("COALESCE") => {
+                let mut control = row.provenance;
+                for argument in args {
+                    let value = self.evaluate(argument, row, params);
+                    if value.is_err() {
+                        self.observe_control(control);
+                    }
+                    let value = value?;
+                    control = control.union(value.provenance());
+                    if value.value() != &Value::Null {
+                        return Ok(Datum::derived(value.value().clone(), [control]));
+                    }
+                }
+                Ok(Datum::derived(Value::Null, [control]))
+            }
             Expr::Call { name, args } => {
                 let values = args
                     .iter()

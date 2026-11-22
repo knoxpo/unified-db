@@ -299,6 +299,8 @@ pub(crate) struct Window {
     pub frame: Option<(Option<i64>, Option<i64>)>,
     /// What the frame offsets count: rows, or peer groups; RANGE has no offsets.
     pub units: ast::WindowFrameUnits,
+    /// LAG, LEAD and the value functions: rows whose argument is NULL are not counted.
+    pub ignore_nulls: bool,
     pub partition: Vec<Expr>,
     /// Expression, descending, NULLs first.
     pub order: Vec<(Expr, bool, bool)>,
@@ -834,36 +836,57 @@ impl<'a> Binder<'a> {
 
     /// `function(...) OVER (PARTITION BY ... ORDER BY ... [ROWS ...])`.
     fn window(&mut self, function: &ast::Function) -> Result<Expr> {
+        let named = self.named;
+        let lookup = |name: &ast::Ident| -> Result<&'a ast::WindowSpec> {
+            let name = ident(name);
+            let mut found = named
+                .iter()
+                .filter(|definition| ident(&definition.0) == name);
+            match (found.next(), found.next()) {
+                (
+                    Some(ast::NamedWindowDefinition(_, ast::NamedWindowExpr::WindowSpec(spec))),
+                    None,
+                ) => Ok(spec),
+                (Some(_), None) => Err(unsupported("a named window defined as another window")),
+                (None, _) => Err(Error::Validation("unknown window name".into())),
+                _ => Err(Error::Validation("duplicate window name".into())),
+            }
+        };
         let spec = match &function.over {
             Some(ast::WindowType::WindowSpec(spec)) => spec,
-            Some(ast::WindowType::NamedWindow(name)) => {
-                let name = ident(name);
-                let mut found = self
-                    .named
-                    .iter()
-                    .filter(|definition| ident(&definition.0) == name);
-                match (found.next(), found.next()) {
-                    (
-                        Some(ast::NamedWindowDefinition(_, ast::NamedWindowExpr::WindowSpec(spec))),
-                        None,
-                    ) => spec,
-                    (Some(_), None) => {
-                        return Err(unsupported("a named window defined as another window"));
-                    }
-                    (None, _) => return Err(Error::Validation("unknown window name".into())),
-                    _ => return Err(Error::Validation("duplicate window name".into())),
-                }
-            }
+            Some(ast::WindowType::NamedWindow(name)) => lookup(name)?,
             None => return Err(Error::Corruption),
         };
         let ast::WindowSpec {
-            window_name: None,
+            window_name,
             partition_by,
             order_by,
             window_frame,
-        } = spec
-        else {
-            return Err(unsupported("a window that extends a named window"));
+        } = spec;
+        // `OVER (base ORDER BY ... frame)` takes the base's partitioning, and its ordering
+        // when it has one; the base may not carry a frame.
+        let (partition_by, order_by) = match window_name {
+            None => (partition_by, order_by),
+            Some(base) => {
+                let base = lookup(base)?;
+                if base.window_name.is_some()
+                    || base.window_frame.is_some()
+                    || !partition_by.is_empty()
+                    || (!base.order_by.is_empty() && !order_by.is_empty())
+                {
+                    return Err(Error::Validation(
+                        "a window extending a named one may add only an ordering the base lacks and a frame; the base may not have a frame or a base".into(),
+                    ));
+                }
+                (
+                    &base.partition_by,
+                    if base.order_by.is_empty() {
+                        order_by
+                    } else {
+                        &base.order_by
+                    },
+                )
+            }
         };
         let units = window_frame
             .as_ref()
@@ -913,9 +936,11 @@ impl<'a> Binder<'a> {
                         if [start, end]
                             .iter()
                             .any(|bound| bound.is_some_and(|n| n != 0))
+                            && order_by.len() != 1
                         {
-                            return Err(unsupported(
-                                "RANGE frames with a value offset; use UNBOUNDED, CURRENT ROW, ROWS or GROUPS",
+                            return Err(Error::Validation(
+                                "a RANGE frame with an offset requires exactly one ORDER BY key"
+                                    .into(),
                             ));
                         }
                     }
@@ -950,6 +975,20 @@ impl<'a> Binder<'a> {
         self.allow_windows = false;
         let (mut offset, mut default) = (1, None);
         let navigation = matches!(kind.as_str(), "LAG" | "LEAD");
+        let ignore_nulls = matches!(
+            function.null_treatment,
+            Some(ast::NullTreatment::IgnoreNulls)
+        );
+        if ignore_nulls
+            && !matches!(
+                kind.as_str(),
+                "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+            )
+        {
+            return Err(unsupported(
+                "IGNORE NULLS on a function other than LAG, LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE",
+            ));
+        }
         if frame.is_some()
             && matches!(
                 kind.as_str(),
@@ -1053,6 +1092,7 @@ impl<'a> Binder<'a> {
             default,
             frame,
             units,
+            ignore_nulls,
             partition,
             order,
         });
@@ -1063,7 +1103,6 @@ impl<'a> Binder<'a> {
         if function.over.is_some()
             && !function.uses_odbc_syntax
             && function.filter.is_none()
-            && function.null_treatment.is_none()
             && function.within_group.is_empty()
             && matches!(function.parameters, FunctionArguments::None)
         {

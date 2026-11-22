@@ -4250,8 +4250,8 @@ fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
         "SELECT SUM(RANK() OVER (ORDER BY id)) FROM sales",
         "SELECT SUM(SUM(amount) OVER ()) OVER () FROM sales",
         // RANGE frames, named windows, DISTINCT, FILTER, unknown functions, wrong arity.
-        "SELECT SUM(amount) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales",
-        "SELECT SUM(amount) OVER (w ORDER BY id) FROM sales WINDOW w AS (PARTITION BY region)",
+        "SELECT SUM(amount) OVER (ORDER BY id, amount RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales",
+        "SELECT SUM(amount) OVER (w PARTITION BY id) FROM sales WINDOW w AS (PARTITION BY region)",
         "SELECT COUNT(DISTINCT region) OVER () FROM sales",
         "SELECT SUM(amount) FILTER (WHERE id > 1) OVER () FROM sales",
         "SELECT PERCENTILE_CONT() OVER (ORDER BY id) FROM sales",
@@ -4569,7 +4569,7 @@ fn lag_lead_and_rows_frames_match_hand_computed_values() {
         result.unwrap_err()
     };
     for window in [
-        "SUM(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
+        "SUM(v) OVER (ORDER BY id, v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
         "SUM(v) OVER (PARTITION BY g GROUPS 1 PRECEDING)",
         "SUM(v) OVER (ORDER BY id GROUPS BETWEEN $1 PRECEDING AND CURRENT ROW)",
         "SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING)",
@@ -4588,7 +4588,7 @@ fn lag_lead_and_rows_frames_match_hand_computed_values() {
         "LAG(v, 1, 0, 0) OVER (ORDER BY id)",
         "LAG() OVER (ORDER BY id)",
         "LAG(*) OVER (ORDER BY id)",
-        "LAG(v) IGNORE NULLS OVER (ORDER BY id)",
+        "SUM(v) IGNORE NULLS OVER (ORDER BY id)",
         "LEAD(SUM(v)) OVER (ORDER BY id)",
     ] {
         fails(&format!("SELECT {window} FROM t"));
@@ -5632,7 +5632,7 @@ fn value_and_ntile_window_functions_match_hand_computed_frames_and_buckets() {
         "SELECT LAST_VALUE(v, 1) OVER (ORDER BY id) FROM t",
         "SELECT NTH_VALUE(v) OVER (ORDER BY id) FROM t",
         "SELECT NTILE(2) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM t",
-        "SELECT FIRST_VALUE(v) IGNORE NULLS OVER (ORDER BY id) FROM t",
+        "SELECT NTILE(2) IGNORE NULLS OVER (ORDER BY id) FROM t",
         "SELECT FIRST_VALUE(nope) OVER (ORDER BY id) FROM t",
     ] {
         let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
@@ -5818,7 +5818,7 @@ fn case_like_and_scalar_functions_follow_sql_semantics() {
         "SELECT name LIKE ANY ('a') FROM w",
         "SELECT name SIMILAR TO 'a' FROM w",
         "SELECT FLOOR(d TO DAY) FROM w",
-        "SELECT REVERSE(name) FROM w",
+        "SELECT SOUNDEX(name) FROM w",
     ] {
         fails(sql);
     }
@@ -6001,10 +6001,10 @@ fn named_windows_distribution_ranks_and_peer_frames_match_hand_computed_values()
     for sql in [
         "SELECT SUM(v) OVER nope FROM t",
         "SELECT SUM(v) OVER w FROM t WINDOW w AS (ORDER BY id), w AS (ORDER BY v)",
-        "SELECT SUM(v) OVER (w ORDER BY id) FROM t WINDOW w AS (PARTITION BY g)",
+        "SELECT SUM(v) OVER (w PARTITION BY id) FROM t WINDOW w AS (PARTITION BY g)",
         "SELECT SUM(v) OVER w FROM t WINDOW w AS (ORDER BY nope)",
-        "SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
-        "SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING) FROM t",
+        "SELECT SUM(v) OVER (ORDER BY v, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+        "SELECT SUM(v) OVER (PARTITION BY g RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING) FROM t",
         "SELECT SUM(v) OVER (PARTITION BY g GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
         "SELECT SUM(v) OVER (ORDER BY v GROUPS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM t",
         "SELECT PERCENT_RANK(v) OVER (ORDER BY v) FROM t",
@@ -6132,7 +6132,41 @@ fn rollup_cube_and_grouping_sets_equal_the_union_of_their_groupings() {
         Error::ResourceLimit(_)
     ));
     fails("SELECT COUNT(*) FROM t GROUP BY ROLLUP (nope)");
-    fails("SELECT a, GROUPING(a) FROM t GROUP BY ROLLUP (a)");
+    // GROUPING tells a rolled-up key from a NULL in the data: a = 2 has both.
+    assert_eq!(
+        rows(
+            "SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, SUM(v) AS s FROM t \
+             GROUP BY ROLLUP (a, b) HAVING a = 2 OR GROUPING(a) = 1"
+        ),
+        vec![
+            vec![n, n, Some(1), Some(1), Some(100)],
+            vec![Some(2), n, Some(0), Some(0), Some(40)],
+            vec![Some(2), n, Some(0), Some(1), Some(70)],
+            vec![Some(2), Some(1), Some(0), Some(0), Some(30)],
+        ]
+    );
+    assert_eq!(
+        rows(
+            "SELECT CASE WHEN GROUPING(a) = 1 THEN -1 ELSE a END AS k, COUNT(*) AS c FROM t \
+             GROUP BY CUBE (a) ORDER BY GROUPING(a), a"
+        ),
+        vec![
+            vec![Some(-1), Some(4)],
+            vec![Some(1), Some(2)],
+            vec![Some(2), Some(2)]
+        ]
+    );
+    // Without grouping sets no key is ever rolled up.
+    assert_eq!(
+        rows("SELECT a, GROUPING(a) AS g FROM t GROUP BY a"),
+        vec![vec![Some(1), Some(0)], vec![Some(2), Some(0)]]
+    );
+    assert!(matches!(
+        fails("SELECT GROUPING(v) FROM t GROUP BY ROLLUP (a)"),
+        Error::Validation(_)
+    ));
+    fails("SELECT GROUPING(a, b) FROM t GROUP BY ROLLUP (a, b)");
+    fails("SELECT GROUPING(a) FROM t");
 }
 
 #[test]
@@ -6159,4 +6193,209 @@ fn text_function_work_is_charged_before_it_is_done() {
     };
     assert_eq!(attempt(2_000).unwrap().rows, [[Value::Bool(false)]]);
     assert!(matches!(attempt(2_000_000), Err(Error::ResourceLimit(_))));
+}
+
+#[test]
+fn ignore_nulls_range_offsets_and_extended_windows_match_hand_computed_values() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, n INTEGER, label TEXT)",
+        &[],
+    );
+    // v is NULL on rows 2 and 4; n is the RANGE key with gaps and one NULL.
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 1, 10, 1, 'a'), (2, 1, NULL, 2, 'b'), (3, 1, 30, 4, 'c'), \
+         (4, 2, NULL, 7, 'd'), (5, 2, 50, NULL, 'e')",
+        &[],
+    );
+    let column = |expression: &str, tail: &str| -> Vec<Option<i64>> {
+        run(
+            &db,
+            &format!("SELECT {expression} AS c FROM t {tail} ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| match row.remove(0) {
+            Value::Int(n) => Some(n),
+            Value::Null => None,
+            other => panic!("integer or NULL, got {other:?}"),
+        })
+        .collect()
+    };
+    let n = None::<i64>;
+
+    // IGNORE NULLS counts only rows whose argument is not NULL.
+    assert_eq!(
+        column("LAG(v) IGNORE NULLS OVER (ORDER BY id)", ""),
+        [n, Some(10), Some(10), Some(30), Some(30)]
+    );
+    assert_eq!(
+        column("LEAD(v) IGNORE NULLS OVER (ORDER BY id)", ""),
+        [Some(30), Some(30), Some(50), Some(50), n]
+    );
+    assert_eq!(
+        column("LAG(v, 2) IGNORE NULLS OVER (ORDER BY id)", ""),
+        [n, n, n, Some(10), Some(10)]
+    );
+    assert_eq!(
+        column("LAG(v, 1, -1) IGNORE NULLS OVER (ORDER BY id)", "")[0],
+        Some(-1)
+    );
+    assert_eq!(
+        column("LAST_VALUE(v) IGNORE NULLS OVER (ORDER BY id)", ""),
+        [Some(10), Some(10), Some(30), Some(30), Some(50)]
+    );
+    assert_eq!(
+        column(
+            "FIRST_VALUE(v) IGNORE NULLS OVER (ORDER BY id \
+             ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)",
+            ""
+        ),
+        [Some(30), Some(30), Some(50), Some(50), n]
+    );
+    assert_eq!(
+        column(
+            "NTH_VALUE(v, 2) IGNORE NULLS OVER (ORDER BY id \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)",
+            ""
+        ),
+        [Some(30); 5]
+    );
+    // RESPECT NULLS is the default.
+    assert_eq!(
+        column("LAG(v) RESPECT NULLS OVER (ORDER BY id)", ""),
+        column("LAG(v) OVER (ORDER BY id)", "")
+    );
+    assert_eq!(
+        column("LAG(v) OVER (ORDER BY id)", ""),
+        [n, Some(10), n, Some(30), n]
+    );
+
+    // RANGE offsets are distances in the ordering key: keys 1, 2, 4, 7 and NULL.
+    assert_eq!(
+        column(
+            "SUM(id) OVER (ORDER BY n RANGE BETWEEN 2 PRECEDING AND CURRENT ROW)",
+            ""
+        ),
+        [Some(1), Some(3), Some(5), Some(4), Some(5)]
+    );
+    assert_eq!(
+        column(
+            "COUNT(*) OVER (ORDER BY n RANGE BETWEEN 1 FOLLOWING AND 3 FOLLOWING)",
+            ""
+        ),
+        [Some(2), Some(1), Some(1), Some(0), Some(1)]
+    );
+    // Descending, PRECEDING means larger keys.
+    assert_eq!(
+        column(
+            "SUM(id) OVER (ORDER BY n DESC RANGE BETWEEN 2 PRECEDING AND CURRENT ROW)",
+            ""
+        ),
+        [Some(3), Some(5), Some(3), Some(4), Some(5)]
+    );
+    // The NULL key is last ascending, so its frame from the partition start is everything.
+    assert_eq!(
+        column(
+            "SUM(id) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)",
+            ""
+        ),
+        [n, Some(1), Some(3), Some(6), Some(15)]
+    );
+    // With consecutive keys a RANGE offset frame is the ROWS frame.
+    assert_eq!(
+        column(
+            "SUM(id) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
+            ""
+        ),
+        column(
+            "SUM(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
+            ""
+        )
+    );
+
+    // A window may extend a named one with an ordering and a frame.
+    assert_eq!(
+        column(
+            "SUM(id) OVER (w ORDER BY id)",
+            "WINDOW w AS (PARTITION BY g)"
+        ),
+        column("SUM(id) OVER (PARTITION BY g ORDER BY id)", "")
+    );
+    assert_eq!(
+        column(
+            "SUM(id) OVER (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            "WINDOW w AS (PARTITION BY g ORDER BY id)"
+        ),
+        column(
+            "SUM(id) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            ""
+        )
+    );
+
+    for sql in [
+        "SELECT SUM(v) IGNORE NULLS OVER (ORDER BY id) FROM t",
+        "SELECT RANK() IGNORE NULLS OVER (ORDER BY id) FROM t",
+        "SELECT SUM(id) OVER (ORDER BY n, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+        "SELECT SUM(id) OVER (RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+        "SELECT SUM(id) OVER (ORDER BY label RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+        "SELECT SUM(id) OVER (w PARTITION BY id) FROM t WINDOW w AS (ORDER BY id)",
+        "SELECT SUM(id) OVER (w ORDER BY v) FROM t WINDOW w AS (ORDER BY id)",
+        "SELECT SUM(id) OVER (w ORDER BY id) FROM t WINDOW w AS (PARTITION BY g ROWS UNBOUNDED PRECEDING)",
+        "SELECT SUM(id) OVER (w ORDER BY id) FROM t WINDOW w AS (x), x AS (PARTITION BY g)",
+        "SELECT SUM(id) OVER (nope ORDER BY id) FROM t",
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        assert!(result.is_err(), "{sql}");
+    }
+
+    // More scalars through SQL; COALESCE stops at its first value that is not NULL.
+    let one = |expression: &str, id: i64| -> Value {
+        run(
+            &db,
+            &format!("SELECT {expression} AS c FROM t WHERE id = {id}"),
+            &[],
+        )
+        .rows
+        .remove(0)
+        .remove(0)
+    };
+    assert_eq!(one("COALESCE(v, 1 / 0)", 1), Value::Int(10));
+    assert_eq!(one("COALESCE(v, n, 1 / 0)", 2), Value::Int(2));
+    assert_eq!(one("COALESCE(v, CAST(NULL AS INTEGER))", 2), Value::Null);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(
+            &mut tx,
+            "SELECT COALESCE(v, 1 / 0) FROM t WHERE id = 2",
+            &[]
+        ),
+        Err(Error::Validation(_))
+    ));
+    tx.rollback().unwrap();
+    assert_eq!(one("GREATEST(v, n, 3)", 2), Value::Int(3));
+    assert_eq!(one("LEAST(v, n, 3)", 1), Value::Int(1));
+    assert_eq!(
+        one(
+            "LPAD(CAST(id AS TEXT), 3, '0') || '-' || RIGHT('label', 2)",
+            3
+        ),
+        Value::Text("003-el".into())
+    );
+    assert_eq!(
+        one("SPLIT_PART('a,b,c', ',', n)", 2),
+        Value::Text("b".into())
+    );
+    assert_eq!(
+        one("REVERSE(LEFT('abcdef', 3))", 1),
+        Value::Text("cba".into())
+    );
+    assert_eq!(one("POWER(n, 2)", 3), Value::Float(16.0));
+    assert_eq!(one("SQRT(n)", 3), Value::Float(2.0));
+    assert_eq!(one("SQRT(v)", 2), Value::Null);
 }

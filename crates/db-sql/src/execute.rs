@@ -1834,6 +1834,7 @@ fn select_body(
             .chain(order.iter_mut().map(|order| &mut order.expression))
             .chain(windows.iter_mut().flat_map(window::expressions_mut))
         {
+            replace_grouping(expression, &group, grouping_sets.is_some())?;
             replace_group_keys(expression, &group);
         }
         // Windows of a grouped query run over its groups, so they obey the same rule.
@@ -1842,6 +1843,7 @@ fn select_body(
             .collect::<BTreeSet<_>>();
         allowed.extend(aggregates.iter().map(|aggregate| aggregate.name.clone()));
         allowed.extend(windows.iter().map(|window| window.column.clone()));
+        allowed.extend((0..group.len()).map(|index| format!("__grouping_{index}")));
         for expression in projections
             .iter_mut()
             .map(|p| &mut p.expression)
@@ -1985,6 +1987,14 @@ fn select_body(
                     row.fields.insert(
                         format!("__group_{index}"),
                         Datum::derived(Value::Null, [part.provenance]),
+                    );
+                    // GROUPING(key): 1 where this set leaves the key out.
+                    row.fields.insert(
+                        format!("__grouping_{index}"),
+                        Datum::derived(
+                            Value::Int(i64::from(!set.contains(&index))),
+                            [part.provenance],
+                        ),
                     );
                 }
                 for (index, value) in set.iter().zip(values) {
@@ -2200,6 +2210,43 @@ fn grouping(
         return Err(Error::ResourceLimit("GROUP BY keys".into()));
     }
     Ok((group, special.then_some(sets)))
+}
+
+/// Rewrites `GROUPING(key)` to the per-row marker the grouping sets write, or to 0 in a
+/// query without grouping sets, where no key is ever left out.
+fn replace_grouping(expression: &mut Expr, group: &[Expr], sets: bool) -> Result<()> {
+    match expression {
+        Expr::Call { name, args } if name.eq_ignore_ascii_case("GROUPING") => {
+            let [argument] = args.as_slice() else {
+                return Err(unsupported("GROUPING with other than one argument"));
+            };
+            let index = group
+                .iter()
+                .position(|key| key == argument)
+                .ok_or_else(|| {
+                    Error::Validation("GROUPING argument must be a GROUP BY key".into())
+                })?;
+            *expression = if sets {
+                Expr::Column(format!("__grouping_{index}"))
+            } else {
+                Expr::Literal(Value::Int(0))
+            };
+        }
+        Expr::Binary { left, right, .. } => {
+            replace_grouping(left, group, sets)?;
+            replace_grouping(right, group, sets)?;
+        }
+        Expr::Not(expression) | Expr::IsNull(expression) => {
+            replace_grouping(expression, group, sets)?;
+        }
+        Expr::Call { args, .. } => {
+            for expression in args {
+                replace_grouping(expression, group, sets)?;
+            }
+        }
+        Expr::Literal(_) | Expr::Column(_) | Expr::Param(_) => {}
+    }
+    Ok(())
 }
 
 fn replace_group_keys(expression: &mut Expr, group: &[Expr]) {
