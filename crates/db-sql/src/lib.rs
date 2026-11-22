@@ -9,8 +9,8 @@
 //! UNION [ALL]/INTERSECT/EXCEPT, DROP TABLE/INDEX/FUNCTION/PROCEDURE/TRIGGER,
 //! ALTER TABLE column and name changes, and table-level GRANT/REVOKE.
 //! Window functions (ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD and the
-//! aggregates, with the default or a ROWS frame) are supported in ungrouped
-//! select lists.
+//! aggregates, with the default or a ROWS frame) are supported in select
+//! lists and ORDER BY; in a grouped query they run over the groups.
 //! CAST and `::` convert between INTEGER, TEXT, BOOLEAN, DOUBLE and DECIMAL.
 //! Unsupported syntax is rejected explicitly, including RANGE frames, LATERAL,
 //! and dialect-specific DML options.

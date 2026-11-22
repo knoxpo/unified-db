@@ -662,7 +662,7 @@ impl<'a> Binder<'a> {
         };
         if !self.allow_windows {
             return Err(unsupported(
-                "window function here; supported in the select list and ORDER BY of a query without GROUP BY or aggregates",
+                "window function here; supported in the select list and ORDER BY, outside aggregates and other windows",
             ));
         }
         let kind = object_name(&function.name)?.to_uppercase();
@@ -674,9 +674,10 @@ impl<'a> Binder<'a> {
                 "DISTINCT or argument clauses in a window function",
             ));
         }
-        // Nothing inside a window may itself be an aggregate or a window.
-        let (aggregates, windows) = (self.allow_aggregates, self.allow_windows);
-        (self.allow_aggregates, self.allow_windows) = (false, false);
+        // Nothing inside a window may itself be a window. An aggregate may: the query is
+        // then grouped and the window runs over its groups.
+        let windows = self.allow_windows;
+        self.allow_windows = false;
         let (mut offset, mut default) = (1, None);
         let navigation = matches!(kind.as_str(), "LAG" | "LEAD");
         if frame.is_some()
@@ -738,7 +739,7 @@ impl<'a> Binder<'a> {
                 item.options.nulls_first.unwrap_or(descending),
             ));
         }
-        (self.allow_aggregates, self.allow_windows) = (aggregates, windows);
+        self.allow_windows = windows;
         if partition.len() > 16 || order.len() > 16 || self.windows.len() >= 16 {
             return Err(Error::ResourceLimit(
                 "window functions, partition or ordering keys".into(),
@@ -809,14 +810,15 @@ impl<'a> Binder<'a> {
             if !self.allow_aggregates || arguments.args.len() != 1 {
                 return Err(unsupported("aggregate location or arity"));
             }
-            let prior = self.allow_aggregates;
-            self.allow_aggregates = false;
+            // Windows run after grouping, so an aggregate cannot read one.
+            let prior = (self.allow_aggregates, self.allow_windows);
+            (self.allow_aggregates, self.allow_windows) = (false, false);
             let argument = match &arguments.args[0] {
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if name == "COUNT" => None,
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(self.bind(expr)?),
                 _ => return Err(unsupported("aggregate argument")),
             };
-            self.allow_aggregates = prior;
+            (self.allow_aggregates, self.allow_windows) = prior;
             let distinct = matches!(
                 arguments.duplicate_treatment,
                 Some(ast::DuplicateTreatment::Distinct)

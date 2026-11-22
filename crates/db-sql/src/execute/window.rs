@@ -11,6 +11,16 @@ fn same(a: &[Datum], b: &[Datum]) -> Result<bool> {
     Ok(true)
 }
 
+/// Every expression a window evaluates per row.
+pub(super) fn expressions_mut(window: &mut Window) -> impl Iterator<Item = &mut Expr> {
+    window
+        .argument
+        .iter_mut()
+        .chain(window.default.iter_mut())
+        .chain(window.partition.iter_mut())
+        .chain(window.order.iter_mut().map(|(expression, ..)| expression))
+}
+
 /// Adds each window's value to every row under the window's hidden column. Rows keep their
 /// order; nothing is filtered.
 ///

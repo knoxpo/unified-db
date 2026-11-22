@@ -1578,11 +1578,14 @@ fn select_body(
     if output_names.len() != projections.len() {
         return Err(unsupported("duplicate output names; use unique aliases"));
     }
+    // HAVING filters groups before any window is computed.
+    binder.allow_windows = false;
     let mut having = select
         .having
         .as_ref()
         .map(|expr| binder.bind(expr))
         .transpose()?;
+    binder.allow_windows = true;
     let mut order = Vec::new();
     if let Some(order_by) = &query.order_by {
         if order_by.interpolate.is_some() {
@@ -1666,7 +1669,7 @@ fn select_body(
     let aggregates = std::mem::take(&mut binder.aggregates);
     let missing = std::mem::take(&mut binder.missing);
     let correlated = std::mem::take(&mut binder.correlated);
-    let windows = std::mem::take(&mut binder.windows);
+    let mut windows = std::mem::take(&mut binder.windows);
     drop(binder);
     if ctes.outer.as_ref().is_some_and(|outer| outer.probe) {
         return Ok(LabeledResult {
@@ -1723,11 +1726,6 @@ fn select_body(
     let (before, after): (Vec<_>, Vec<_>) = correlated
         .iter()
         .partition(|item| early.contains(&item.column));
-    if !windows.is_empty() && (grouped || select.having.is_some()) {
-        return Err(unsupported(
-            "window functions with GROUP BY, HAVING or aggregates; compute the groups in a derived table",
-        ));
-    }
     if grouped && !after.is_empty() {
         return Err(unsupported(
             "correlated subquery outside WHERE in a grouped query",
@@ -1739,18 +1737,22 @@ fn select_body(
             .map(|projection| &mut projection.expression)
             .chain(having.iter_mut())
             .chain(order.iter_mut().map(|order| &mut order.expression))
+            .chain(windows.iter_mut().flat_map(window::expressions_mut))
         {
             replace_group_keys(expression, &group);
         }
+        // Windows of a grouped query run over its groups, so they obey the same rule.
         let mut allowed = (0..group.len())
             .map(|index| format!("__group_{index}"))
             .collect::<BTreeSet<_>>();
         allowed.extend(aggregates.iter().map(|aggregate| aggregate.name.clone()));
+        allowed.extend(windows.iter().map(|window| window.column.clone()));
         for expression in projections
-            .iter()
-            .map(|p| &p.expression)
-            .chain(having.iter())
-            .chain(order.iter().map(|o| &o.expression))
+            .iter_mut()
+            .map(|p| &mut p.expression)
+            .chain(having.iter_mut())
+            .chain(order.iter_mut().map(|o| &mut o.expression))
+            .chain(windows.iter_mut().flat_map(window::expressions_mut))
         {
             let mut referenced = BTreeSet::new();
             columns(expression, &mut referenced);
@@ -1865,7 +1867,6 @@ fn select_body(
         relation.rows = retained;
     }
     correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
-    window::compute(tx, &mut relation, &windows, params)?;
     if grouped {
         relation = aggregate(tx, relation, &group, &aggregates, params)?;
     }
@@ -1884,6 +1885,7 @@ fn select_body(
         }
         relation.rows = retained;
     }
+    window::compute(tx, &mut relation, &windows, params)?;
     let mut evaluated = Vec::new();
     let mut output_bytes = 0usize;
     for source in relation.rows {

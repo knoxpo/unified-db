@@ -2,6 +2,35 @@
 
 Results below describe executed checks, not release certification.
 
+## Window functions over grouped queries: 22 November 2026
+
+A query with GROUP BY, HAVING or aggregates may now use window functions in its
+select list and ORDER BY. They run over the groups after HAVING and may read
+only group keys and aggregates; an aggregate inside a window makes the query
+grouped. Windows stay refused in HAVING, inside an aggregate and inside another
+window.
+
+`windows_over_grouped_queries_run_on_the_groups_after_having` checks
+hand-computed ranks and totals over three groups, equality with the same query
+written as a derived table plus an outer window, HAVING removing a group before
+the windows number the rest, an expression group key as partition key with a
+NULL sum ordered last, LAG over aggregates, a single group with and without
+matching rows, a window in ORDER BY, and three windows that read an ungrouped
+column, which fail validation. Two rejection cases in the earlier window test
+that this change makes valid were replaced with cases that are still refused.
+
+Not done: a correlated subquery inside a window of a grouped query; no timing;
+no fuzz campaign since this change. Executed on a clean checkout of `a08cbb3`
+plus only this change: `cargo fmt --all -- --check`, strict all-target
+workspace Clippy, `cargo test --workspace --locked` (**408 passed, zero failed,
+three ignored** opt-in gates) and the `db-sql` catalog example.
+
+`sql` fuzz target before this change, on a clean checkout of `a08cbb3` (LAG,
+LEAD, ROWS frames, recursive CTEs and CAST included; windows over grouped
+queries not): 1,801 s, seed 20261122, 5,683,517 inputs, no crash, timeout or
+out-of-memory. Five seeds for those features were added to the local corpus;
+whether the harness schema accepts them was not checked.
+
 ## SQL CAST: 23 November 2026
 
 `CAST(value AS type)` and `value::type` convert between INTEGER, TEXT, BOOLEAN,

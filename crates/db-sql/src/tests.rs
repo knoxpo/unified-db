@@ -4239,14 +4239,16 @@ fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
         // Not in WHERE, GROUP BY, HAVING, JOIN ... ON, DML, or beside grouping.
         "SELECT id FROM sales WHERE ROW_NUMBER() OVER (ORDER BY id) = 1",
         "SELECT region, COUNT(*) FROM sales GROUP BY region, ROW_NUMBER() OVER (ORDER BY id)",
-        "SELECT region, SUM(amount), RANK() OVER (ORDER BY region) FROM sales GROUP BY region",
+        "SELECT region, SUM(amount), RANK() OVER (ORDER BY id) FROM sales GROUP BY region",
+        "SELECT region FROM sales GROUP BY region HAVING RANK() OVER (ORDER BY region) = 1",
         "SELECT SUM(amount), ROW_NUMBER() OVER (ORDER BY id) FROM sales",
         "SELECT a.id FROM sales a JOIN sales b ON ROW_NUMBER() OVER (ORDER BY a.id) = b.id",
         "UPDATE sales SET amount = ROW_NUMBER() OVER (ORDER BY id)",
         "DELETE FROM sales WHERE RANK() OVER (ORDER BY id) > 1",
         // Nested windows and aggregates inside a window.
         "SELECT SUM(ROW_NUMBER() OVER (ORDER BY id)) OVER () FROM sales",
-        "SELECT RANK() OVER (ORDER BY SUM(amount)) FROM sales",
+        "SELECT SUM(RANK() OVER (ORDER BY id)) FROM sales",
+        "SELECT SUM(SUM(amount) OVER ()) OVER () FROM sales",
         // RANGE frames, named windows, DISTINCT, FILTER, unknown functions, wrong arity.
         "SELECT SUM(amount) OVER (ORDER BY id RANGE UNBOUNDED PRECEDING) FROM sales",
         "SELECT SUM(amount) OVER w FROM sales WINDOW w AS (ORDER BY id)",
@@ -4319,6 +4321,115 @@ fn window_functions_match_hand_computed_partitions_ranks_and_running_totals() {
     for row in &labeled.relation.rows {
         assert_eq!(row.fields["total"].value(), &Value::Int(10));
         assert_eq!(row.fields["total"].provenance(), Provenance::Volatile);
+    }
+}
+
+#[test]
+fn windows_over_grouped_queries_run_on_the_groups_after_having() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, p INTEGER)",
+        &[],
+    );
+    // Sums by region: east 120 over 4 rows, west 25 over 3, NULL region 7 over 1.
+    run(
+        &db,
+        "INSERT INTO sales VALUES (1, 'east', 10, 1), (2, 'east', 30, 0), (3, 'east', 30, 1), \
+         (4, 'east', 50, 0), (5, 'west', 20, 1), (6, 'west', NULL, 0), (7, 'west', 5, 1), (8, NULL, 7, 0)",
+        &[],
+    );
+    let rows = |sql: &str| -> Vec<Vec<Option<i64>>> {
+        run(&db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Int(n) => Some(n),
+                        Value::Null => None,
+                        other => panic!("integer or NULL, got {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let some = |rows: &[&[i64]]| -> Vec<Vec<Option<i64>>> {
+        rows.iter()
+            .map(|row| row.iter().map(|n| Some(*n)).collect())
+            .collect()
+    };
+
+    // One window row per group: ranks and totals are over the three sums.
+    let grouped = rows(
+        "SELECT SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS r, \
+         SUM(SUM(amount)) OVER () AS t, COUNT(*) AS c FROM sales GROUP BY region ORDER BY s",
+    );
+    assert_eq!(
+        grouped,
+        some(&[&[7, 3, 152, 1], &[25, 2, 152, 3], &[120, 1, 152, 4]])
+    );
+    // The same answer as grouping in a derived table and windowing outside it.
+    assert_eq!(
+        grouped,
+        rows(
+            "SELECT s, RANK() OVER (ORDER BY s DESC) AS r, SUM(s) OVER () AS t, c \
+             FROM (SELECT SUM(amount) AS s, COUNT(*) AS c FROM sales GROUP BY region) g ORDER BY s"
+        )
+    );
+    // HAVING removes the single-row group before the windows number and total the rest.
+    assert_eq!(
+        rows(
+            "SELECT SUM(amount) AS s, ROW_NUMBER() OVER (ORDER BY SUM(amount)) AS rn, \
+             SUM(COUNT(*)) OVER (ORDER BY SUM(amount)) AS c FROM sales GROUP BY region \
+             HAVING COUNT(*) > 1 ORDER BY s"
+        ),
+        some(&[&[25, 1, 3], &[120, 2, 7]])
+    );
+    // Group keys work as partition keys; a NULL sum orders last within its partition.
+    assert_eq!(
+        rows(
+            "SELECT p + 0 AS k, SUM(amount) AS s, \
+             RANK() OVER (PARTITION BY p + 0 ORDER BY SUM(amount)) AS r, \
+             LAG(SUM(amount)) OVER (PARTITION BY p + 0 ORDER BY SUM(amount)) AS prev \
+             FROM sales GROUP BY region, p + 0 ORDER BY k, r"
+        ),
+        vec![
+            vec![Some(0), Some(7), Some(1), None],
+            vec![Some(0), Some(80), Some(2), Some(7)],
+            vec![Some(0), None, Some(3), Some(80)],
+            vec![Some(1), Some(25), Some(1), None],
+            vec![Some(1), Some(40), Some(2), Some(25)],
+        ]
+    );
+    // An aggregate without GROUP BY is one group, also when no row passes WHERE.
+    assert_eq!(
+        rows("SELECT SUM(amount) AS s, ROW_NUMBER() OVER () AS rn FROM sales"),
+        some(&[&[152, 1]])
+    );
+    assert_eq!(
+        rows("SELECT SUM(amount) AS s, COUNT(*) OVER () AS n FROM sales WHERE id > 100"),
+        vec![vec![None, Some(1)]]
+    );
+    // A window orders the output of a grouped query.
+    assert_eq!(
+        rows(
+            "SELECT COUNT(*) AS c FROM sales GROUP BY region \
+             ORDER BY RANK() OVER (ORDER BY SUM(amount) DESC)"
+        ),
+        some(&[&[4], &[3], &[1]])
+    );
+
+    // A window in a grouped query reads only group keys and aggregates.
+    for sql in [
+        "SELECT region, RANK() OVER (ORDER BY amount) FROM sales GROUP BY region",
+        "SELECT COUNT(*), SUM(amount) OVER (PARTITION BY region) FROM sales",
+        "SELECT region, LAG(id) OVER (ORDER BY region) FROM sales GROUP BY region",
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        assert!(matches!(result, Err(Error::Validation(_))), "{sql}");
     }
 }
 
