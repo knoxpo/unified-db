@@ -23,6 +23,7 @@ fn refused(from: &Value, to: &str) -> Error {
         Value::Text(_) => "TEXT",
         Value::Uuid(_) => "UUID",
         Value::Timestamp(_) => "TIMESTAMP",
+        Value::Interval { .. } => "INTERVAL",
         _ => "this value",
     };
     Error::Validation(format!("cannot cast {kind} to {to}"))
@@ -257,6 +258,90 @@ fn timestamp_text(micros: i64) -> Result<String> {
     Ok(text)
 }
 
+/// Units of interval text: the name, then how many months or microseconds one is.
+const INTERVAL_UNITS: [(&str, i64, i64); 9] = [
+    ("year", 12, 0),
+    ("month", 1, 0),
+    ("week", 0, 7 * MICROS_PER_DAY),
+    ("day", 0, MICROS_PER_DAY),
+    ("hour", 0, 3_600 * MICROS_PER_SECOND),
+    ("minute", 0, 60 * MICROS_PER_SECOND),
+    ("second", 0, MICROS_PER_SECOND),
+    ("millisecond", 0, 1_000),
+    ("microsecond", 0, 1),
+];
+
+/// Interval text: one or more `<integer> <unit>` pairs separated by single spaces, units
+/// in the singular or with a final `s`, in any case. `1 year -2 days` is valid; fractions,
+/// `HH:MM:SS` and ISO 8601 `P...` forms are not.
+fn parse_interval(text: &str) -> Option<(i32, i64)> {
+    let (mut months, mut micros) = (0i64, 0i64);
+    let mut words = text.split(' ');
+    let mut any = false;
+    while let Some(count) = words.next() {
+        let unit = words.next()?.to_ascii_lowercase();
+        let unit = unit.strip_suffix('s').unwrap_or(&unit);
+        let (_, per_month, per_micro) = INTERVAL_UNITS.iter().find(|(name, ..)| *name == unit)?;
+        // The sign and digits only, as an integer.
+        let count = match parse_decimal(count)? {
+            (count, 0) => i64::try_from(count).ok()?,
+            _ => return None,
+        };
+        months = months.checked_add(count.checked_mul(*per_month)?)?;
+        micros = micros.checked_add(count.checked_mul(*per_micro)?)?;
+        any = true;
+    }
+    any.then_some((i32::try_from(months).ok()?, micros))
+}
+
+/// Interval text that reads back to the same value: the largest whole units first.
+fn interval_text(months: i32, micros: i64) -> String {
+    let mut parts = Vec::new();
+    let mut push = |count: i64, unit: &str| {
+        if count != 0 {
+            parts.push(format!(
+                "{count} {unit}{}",
+                if count.unsigned_abs() == 1 { "" } else { "s" }
+            ));
+        }
+    };
+    push(i64::from(months / 12), "year");
+    push(i64::from(months % 12), "month");
+    let mut rest = micros;
+    for (unit, _, size) in &INTERVAL_UNITS[3..] {
+        // Milliseconds are folded into microseconds so every part is exact and whole.
+        if *unit == "millisecond" {
+            continue;
+        }
+        push(rest / size, unit);
+        rest %= size;
+    }
+    if parts.is_empty() {
+        "0 seconds".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// `timestamp + months` on the UTC calendar, keeping the time of day; a day past the end
+/// of the target month becomes its last day.
+pub(crate) fn add_months(micros: i64, months: i32) -> Option<i64> {
+    let (days, of_day) = (
+        micros.div_euclid(MICROS_PER_DAY),
+        micros.rem_euclid(MICROS_PER_DAY),
+    );
+    let (year, month, day) = civil_from_days(days);
+    let index = year
+        .checked_mul(12)?
+        .checked_add(month - 1)?
+        .checked_add(i64::from(months))?;
+    let (year, month) = (index.div_euclid(12), index.rem_euclid(12) + 1);
+    let day = day.min(days_in_month(year, month));
+    days_from_civil(year, month, day)
+        .checked_mul(MICROS_PER_DAY)?
+        .checked_add(of_day)
+}
+
 const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
 
 /// Canonical UUID text only: no braces, no `urn:` prefix, no missing hyphens.
@@ -307,6 +392,7 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
             Value::Float(f) if f.is_finite() => f.to_string(),
             Value::Uuid(uuid) => uuid_text(uuid),
             Value::Timestamp(micros) => timestamp_text(*micros)?,
+            Value::Interval { months, micros } => interval_text(*months, *micros),
             _ => return Err(refused(value, "TEXT")),
         }),
         DataType::Int => Value::Int(match value {
@@ -336,6 +422,15 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
                 .ok_or_else(|| Error::Validation("text is not an RFC 3339 timestamp".into()))?,
             _ => return Err(refused(value, "TIMESTAMP")),
         }),
+        DataType::Interval => match value {
+            Value::Interval { .. } => value.clone(),
+            Value::Text(text) => {
+                let (months, micros) = parse_interval(text)
+                    .ok_or_else(|| Error::Validation("text is not an interval".into()))?;
+                Value::Interval { months, micros }
+            }
+            _ => return Err(refused(value, "INTERVAL")),
+        },
         DataType::Uuid => Value::Uuid(match value {
             Value::Uuid(uuid) => *uuid,
             Value::Text(text) => parse_uuid(text)
@@ -490,6 +585,85 @@ mod tests {
             cast(&Value::Timestamp(1), &DataType::Text).unwrap(),
             Value::Text("1970-01-01T00:00:00.000001Z".into())
         );
+    }
+
+    #[test]
+    fn intervals_round_trip_through_text_and_months_follow_the_calendar() {
+        for (text, months, micros) in [
+            ("0 seconds", 0, 0),
+            ("1 year", 12, 0),
+            ("1 year 2 months", 14, 0),
+            ("-1 year -2 months", -14, 0),
+            ("3 days", 0, 3 * MICROS_PER_DAY),
+            (
+                "1 day 2 hours 3 minutes 4 seconds 5 microseconds",
+                0,
+                93_784_000_005,
+            ),
+            ("-1 day", 0, -MICROS_PER_DAY),
+            ("2 months -1 day", 2, -MICROS_PER_DAY),
+            ("178956970 years 7 months", i32::MAX, 0),
+        ] {
+            assert_eq!(parse_interval(text), Some((months, micros)), "{text}");
+            assert_eq!(interval_text(months, micros), text);
+        }
+        // Other accepted spellings.
+        assert_eq!(parse_interval("2 WEEKS"), Some((0, 14 * MICROS_PER_DAY)));
+        assert_eq!(parse_interval("1500 milliseconds"), Some((0, 1_500_000)));
+        assert_eq!(parse_interval("+1 Day -24 hour"), Some((0, 0)));
+        assert_eq!(parse_interval("13 month"), Some((13, 0)));
+        for bad in [
+            "",
+            "1",
+            "day",
+            "1 fortnight",
+            "1.5 days",
+            "1  day",
+            " 1 day",
+            "1 day ",
+            "1 day 2",
+            "1day",
+            "P1D",
+            "01:00:00",
+            "178956971 years",
+            "9223372036854775807 days",
+        ] {
+            assert_eq!(parse_interval(bad), None, "{bad:?}");
+            assert!(matches!(
+                cast(&Value::Text(bad.into()), &DataType::Interval),
+                Err(Error::Validation(_))
+            ));
+        }
+        // Month arithmetic keeps the day where the month has it and clamps where not.
+        let at = |text: &str| parse_timestamp(text).unwrap();
+        for (from, months, to) in [
+            ("2026-01-31T10:00:00Z", 1, "2026-02-28T10:00:00Z"),
+            ("2024-01-31T10:00:00Z", 1, "2024-02-29T10:00:00Z"),
+            ("2026-03-31T00:00:00Z", -1, "2026-02-28T00:00:00Z"),
+            ("2026-11-23T10:15:30.5Z", 2, "2027-01-23T10:15:30.5Z"),
+            ("2026-01-15T00:00:00Z", -13, "2024-12-15T00:00:00Z"),
+            ("1970-01-01T00:00:00Z", 0, "1970-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(
+                add_months(at(from), months),
+                Some(at(to)),
+                "{from} + {months}"
+            );
+        }
+        assert_eq!(add_months(i64::MAX, i32::MAX), None);
+        assert_eq!(add_months(i64::MIN, i32::MIN), None);
+        assert_eq!(
+            cast(
+                &Value::Interval {
+                    months: 14,
+                    micros: 1
+                },
+                &DataType::Text
+            )
+            .unwrap(),
+            Value::Text("1 year 2 months 1 microsecond".into())
+        );
+        assert!(cast(&Value::Int(1), &DataType::Interval).is_err());
     }
 
     #[test]

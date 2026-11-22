@@ -353,6 +353,10 @@ pub(crate) fn data_type(kind: &ast::DataType) -> Result<DataType> {
         S::Bytea | S::Binary(None) => DataType::Bytes,
         S::Uuid => DataType::Uuid,
         S::Timestamp(None, _) => DataType::Timestamp,
+        S::Interval {
+            fields: None,
+            precision: None,
+        } => DataType::Interval,
         S::JSON | S::JSONB => DataType::Json { schema: None },
         S::Array(
             ast::ArrayElemTypeDef::AngleBracket(base)

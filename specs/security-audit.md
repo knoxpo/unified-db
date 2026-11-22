@@ -85,6 +85,7 @@ The generator's own locked installation warned that its build dependency `xml-rs
 
 ## Remaining release decisions
 
+- 23 November 2026: `regex 1.13.1` was added for SQL regular expressions, with `regex-automata 0.4.18`, `regex-syntax 0.8.11` and `aho-corasick 1.1.5` (`memchr` was already present). The packages came from the local cargo cache, not a fresh download. The resulting `Cargo.lock` is unaudited like the previous one; no advisory or license check was run for the additions.
 - 21 November 2026: `rust-stemmers 1.2.0` and `unicode-normalization 0.1.26` were added for search analyzers, with their transitive packages. The resulting `Cargo.lock` is unaudited like the previous one; no advisory or license check was run for the additions.
 - As of 20 November 2026 the checked-out `Cargo.lock` (SHA-256 `95820d8b98ef0d93ee183532d8a3b27eeee95e4a9f7143345bacdf2a08ea8c76`) matches none of the audited hashes above. The current dependency set is unaudited; dedicated security checks remain paused at the user's request.
 - Re-run the script whenever `Cargo.lock`, enabled features, target platforms, or release artifacts change. Do not carry the recorded clean result forward to another lock hash.

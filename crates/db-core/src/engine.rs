@@ -598,6 +598,7 @@ impl Database {
             active_triggers: vec![],
             call_depth: 0,
             evaluation_depth: 0,
+            clock: None,
             routine_steps: 0,
             request_digest: None,
             audit_operation: None,
@@ -972,6 +973,8 @@ pub struct Transaction {
     active_triggers: Vec<String>,
     pub(crate) call_depth: usize,
     pub(crate) evaluation_depth: usize,
+    /// The instant NOW() reports, read once so a transaction sees one time.
+    pub(crate) clock: Option<i64>,
     pub(crate) routine_steps: u64,
     request_digest: Option<[u8; 32]>,
     audit_operation: Option<String>,
@@ -1121,6 +1124,7 @@ impl Transaction {
                             DataType::Enum(_) => "Enum".into(),
                             DataType::Json { .. } => "Json".into(),
                             DataType::Domain { .. } => "Domain".into(),
+                            DataType::Interval => "Interval".into(),
                         },
                         nullable: column.nullable,
                     })

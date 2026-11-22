@@ -2,6 +2,75 @@
 
 Results below describe executed checks, not release certification.
 
+## INTERVAL type and timestamp arithmetic: 23 November 2026
+
+A new core value and column type, INTERVAL: whole months plus microseconds.
+It adds a `Value` variant and a `DataType` variant, so data and wire messages
+that contain one are not readable by earlier builds; nothing else in the
+formats changed and no format version was bumped. Timestamps move by intervals
+on the UTC calendar; intervals add, subtract and scale; two intervals are equal
+when both parts are and order only when one part decides.
+
+`intervals_round_trip_through_text_and_months_follow_the_calendar` (core)
+checks nine values through text both ways, four other spellings, fourteen
+malformed or overflowing texts, month arithmetic with clamping and a leap
+year, and overflow at both ends. `intervals_store_compare_and_move_timestamps_
+on_the_calendar` checks storing and reading intervals written three ways,
+timestamp plus and minus interval, the difference of timestamps, scaling,
+comparisons, nine failing expressions including the two orderings that have no
+answer, three refused declarations, and that a table keyed by an interval
+accepts no row.
+
+Not done: fractional and `HH:MM:SS` interval text, `YEAR TO MONTH`, EXTRACT
+from an interval, DATE and TIME types, key encoding for intervals, a capability
+flag for older clients, Studio forms for the type (how Studio renders an
+interval value was not checked). No timing; no fuzz campaign since this change.
+The gate is the one recorded in the next section, run on both changes as one
+tree: on a clean checkout of `1fb6c96` plus both changes, the format check,
+strict all-target workspace Clippy (a first run failed on a function placed
+after a test module, moved before the run recorded here), `cargo test
+--workspace --locked` (**429 passed, zero failed, three ignored** opt-in gates,
+no test binary aborted) and the `db-sql` catalog example, all offline.
+
+## Regular expressions, the clock, NULL text: 23 November 2026
+
+`text ~ pattern` with `~*`, `!~`, `!~*`, `REGEXP_LIKE` and `SIMILAR TO` use the
+`regex` crate, added as a dependency with three transitive packages; the
+lockfile note is in `specs/security-audit.md`. Patterns are limited to 1,024
+bytes and a bounded compiled size, and each call charges text times pattern.
+`NOW()` and `CURRENT_TIMESTAMP` return the wall clock, read once per
+transaction, and are accepted in CHECK constraints. `LOWER`, `UPPER` and
+`LENGTH` of NULL are now NULL instead of an error, so a CHECK on them accepts
+NULL.
+
+`regular_expressions_match_and_stay_bounded` (core) checks matching, case
+flags, SIMILAR TO including bracket classes whose members would be operators
+in the crate's own syntax, malformed and oversized patterns, and two patterns
+that are exponential for a backtracking matcher over 100,000 characters.
+`regular_expressions_the_clock_and_null_text_follow_sql` checks the operators
+through SQL, the NULL results and the CHECK that now accepts NULL, that NOW()
+is one instant within a transaction and later in the next, the clock inside a
+CHECK constraint, and five refused forms. Two earlier rejection cases were
+replaced with malformed patterns.
+
+Not done: `REGEXP_REPLACE`, backreferences and lookaround (the crate has
+none), a per-statement cache of compiled patterns; the new packages were not
+audited. Executed on a clean checkout of `1fb6c96` plus only this change:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy, `cargo test
+--workspace --locked` (**427 passed, zero failed, three ignored** opt-in gates,
+no test binary aborted) and the `db-sql` catalog example, all offline.
+
+## `sql` fuzz campaign: 23 November 2026 (second)
+
+On a clean checkout of `b1c2223` (casts, CASE, LIKE and the scalar functions,
+timestamps, grouping sets and GROUPING, named windows, RANGE offsets and IGNORE
+NULLS included; the later review fixes, grouped correlated subqueries, regular
+expressions, the clock and INTERVAL not): 1,801 s, seed 20261125, 5,250,383
+inputs, no crash, timeout or out-of-memory. Peak memory was 2,030 MB against
+the 2,048 MB limit of the run, higher than earlier campaigns (1.3 to 1.8 GB)
+and steady rather than growing through the second half; the cause was not
+investigated. Six seeds for those features were added to the local corpus.
+
 ## Correlated subqueries in grouped queries: 23 November 2026
 
 Outside WHERE, a correlated subquery of a grouped query (select list, HAVING,

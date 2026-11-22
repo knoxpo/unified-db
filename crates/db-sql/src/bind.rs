@@ -552,6 +552,15 @@ impl<'a> Binder<'a> {
             }
             ast::Expr::Subquery(subquery) => self.subquery(subquery, SubqueryKind::Scalar),
             ast::Expr::Function(function) => self.function(function),
+            // Regular expression operators are bound with the other pattern forms.
+            ast::Expr::BinaryOp {
+                op:
+                    BinaryOperator::PGRegexMatch
+                    | BinaryOperator::PGRegexIMatch
+                    | BinaryOperator::PGRegexNotMatch
+                    | BinaryOperator::PGRegexNotIMatch,
+                ..
+            } => self.bind_form(expression),
             ast::Expr::BinaryOp { left, op, right } => Ok(Expr::Binary {
                 left: Box::new(self.bind(left)?),
                 op: binary(op)?,
@@ -633,6 +642,7 @@ impl<'a> Binder<'a> {
                         | db_core::DataType::Decimal { .. }
                         | db_core::DataType::Uuid
                         | db_core::DataType::Timestamp
+                        | db_core::DataType::Interval
                 ) {
                     return Err(unsupported(
                         "CAST to this type; INTEGER, TEXT, BOOLEAN, DOUBLE, DECIMAL, UUID, TIMESTAMP and JSON are supported",
@@ -643,6 +653,86 @@ impl<'a> Binder<'a> {
                 Ok(Expr::Call {
                     name: name.into(),
                     args: vec![self.bind(expr)?, Expr::Literal(Value::Text(target))],
+                })
+            }
+            ast::Expr::SimilarTo {
+                negated,
+                expr,
+                pattern,
+                escape_char,
+            } => {
+                let mut args = vec![self.bind(expr)?, self.bind(pattern)?];
+                if let Some(escape) = escape_char {
+                    args.push(self.bind(escape)?);
+                }
+                let call = Expr::Call {
+                    name: "SIMILAR".into(),
+                    args,
+                };
+                Ok(if *negated {
+                    Expr::Not(Box::new(call))
+                } else {
+                    call
+                })
+            }
+            // `text ~ pattern` and its case-insensitive and negated forms.
+            ast::Expr::BinaryOp {
+                left,
+                op:
+                    op @ (BinaryOperator::PGRegexMatch
+                    | BinaryOperator::PGRegexIMatch
+                    | BinaryOperator::PGRegexNotMatch
+                    | BinaryOperator::PGRegexNotIMatch),
+                right,
+            } => {
+                let mut args = vec![self.bind(left)?, self.bind(right)?];
+                if matches!(
+                    op,
+                    BinaryOperator::PGRegexIMatch | BinaryOperator::PGRegexNotIMatch
+                ) {
+                    args.push(Expr::Literal(Value::Text("i".into())));
+                }
+                let call = Expr::Call {
+                    name: "REGEXP_LIKE".into(),
+                    args,
+                };
+                Ok(
+                    if matches!(
+                        op,
+                        BinaryOperator::PGRegexNotMatch | BinaryOperator::PGRegexNotIMatch
+                    ) {
+                        Expr::Not(Box::new(call))
+                    } else {
+                        call
+                    },
+                )
+            }
+            // `INTERVAL '2 days'` and `INTERVAL '2' DAY` are the cast of that text.
+            ast::Expr::Interval(ast::Interval {
+                value,
+                leading_field,
+                leading_precision: None,
+                last_field: None,
+                fractional_seconds_precision: None,
+            }) => {
+                let ast::Expr::Value(literal) = value.as_ref() else {
+                    return Err(unsupported("INTERVAL of an expression; cast text instead"));
+                };
+                let ast::Value::SingleQuotedString(text) = &literal.value else {
+                    return Err(unsupported("INTERVAL literal form"));
+                };
+                let text = match leading_field {
+                    Some(field) => format!("{text} {field}"),
+                    None => text.clone(),
+                };
+                let target = serde_json::to_string(&db_core::DataType::Interval)
+                    .map_err(|_| Error::Validation("cast target".into()))?;
+                Ok(Expr::Call {
+                    name: "CAST".into(),
+                    args: vec![
+                        Expr::Literal(Value::Text(text)),
+                        Expr::Literal(Value::Text(target)),
+                    ],
                 })
             }
             ast::Expr::Extract { field, expr, .. } => Ok(Expr::Call {
@@ -1126,6 +1216,13 @@ impl<'a> Binder<'a> {
         }
         let function_name = object_name(&function.name)?;
         let name = function_name.to_uppercase();
+        // CURRENT_TIMESTAMP is written without parentheses.
+        if name == "CURRENT_TIMESTAMP" && matches!(function.args, FunctionArguments::None) {
+            return Ok(Expr::Call {
+                name: "NOW".into(),
+                args: vec![],
+            });
+        }
         let FunctionArguments::List(arguments) = &function.args else {
             return Err(unsupported("function argument form"));
         };

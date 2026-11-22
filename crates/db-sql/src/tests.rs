@@ -5816,7 +5816,8 @@ fn case_like_and_scalar_functions_follow_sql_semantics() {
     }
     for sql in [
         "SELECT name LIKE ANY ('a') FROM w",
-        "SELECT name SIMILAR TO 'a' FROM w",
+        "SELECT name SIMILAR TO '(' FROM w",
+        "SELECT name ~ '[' FROM w",
         "SELECT FLOOR(d TO DAY) FROM w",
         "SELECT SOUNDEX(name) FROM w",
     ] {
@@ -6500,5 +6501,291 @@ fn correlated_subqueries_of_grouped_queries_run_once_per_group_on_group_keys() {
     assert!(matches!(
         fails("SELECT g, (SELECT MAX(w) FROM u WHERE u.k = t.g) FROM t GROUP BY ROLLUP (g)"),
         Error::Unsupported(_)
+    ));
+}
+
+#[test]
+fn regular_expressions_the_clock_and_null_text_follow_sql() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, name TEXT)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO w VALUES (1, 'order-123'), (2, 'Order-9'), (3, 'misc'), (4, NULL)",
+        &[],
+    );
+    let ids = |predicate: &str| -> Vec<Value> {
+        run(
+            &db,
+            &format!("SELECT id FROM w WHERE {predicate} ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+    };
+    let int = Value::Int;
+    // `~` finds a match anywhere, `~*` ignores case, `!~` negates; NULL matches nothing.
+    assert_eq!(ids(r"name ~ '^order-\d+$'"), [int(1)]);
+    assert_eq!(ids(r"name ~* '^order-\d+$'"), [int(1), int(2)]);
+    assert_eq!(ids("name !~ 'order'"), [int(2), int(3)]);
+    assert_eq!(ids("name !~* 'order'"), [int(3)]);
+    assert_eq!(ids("REGEXP_LIKE(name, 'ORDER', 'i')"), [int(1), int(2)]);
+    // SIMILAR TO matches the whole text.
+    assert_eq!(ids("name SIMILAR TO '(o|O)rder-[0-9]+'"), [int(1), int(2)]);
+    assert_eq!(ids("name SIMILAR TO 'order'"), Vec::<Value>::new());
+    assert_eq!(ids("name NOT SIMILAR TO '%-%'"), [int(3)]);
+    assert_eq!(ids("name SIMILAR TO 'order!-1__' ESCAPE '!'"), [int(1)]);
+
+    // LOWER, UPPER and LENGTH of NULL are NULL.
+    assert_eq!(
+        run(
+            &db,
+            "SELECT LOWER(name), UPPER(name), LENGTH(name) FROM w WHERE id = 4",
+            &[]
+        )
+        .rows,
+        [[Value::Null, Value::Null, Value::Null]]
+    );
+    assert_eq!(ids("LENGTH(name) > 4"), [int(1), int(2)]);
+    // So a CHECK on them accepts NULL, like any CHECK whose result is unknown.
+    run(
+        &db,
+        "CREATE TABLE named (id INTEGER PRIMARY KEY, name TEXT CHECK (LENGTH(name) > 0))",
+        &[],
+    );
+    run(&db, "INSERT INTO named VALUES (1, 'a'), (2, NULL)", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, "INSERT INTO named VALUES (3, '')", &[]).is_err());
+    tx.rollback().unwrap();
+
+    // NOW() is one instant for the whole transaction, after this test was written.
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let first = execute(
+        &mut tx,
+        "SELECT NOW() AS a, CURRENT_TIMESTAMP AS b, NOW() > TIMESTAMP '2026-01-01' AS later, \
+         EXTRACT(YEAR FROM NOW()) >= 2026 AS year FROM w",
+        &[],
+    )
+    .unwrap()
+    .rows;
+    let Value::Timestamp(at) = first[0][0] else {
+        panic!("NOW() is a timestamp, got {:?}", first[0][0]);
+    };
+    for row in &first {
+        assert_eq!(
+            row,
+            &[
+                Value::Timestamp(at),
+                Value::Timestamp(at),
+                Value::Bool(true),
+                Value::Bool(true)
+            ]
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(
+        execute(&mut tx, "SELECT NOW() AS a FROM w WHERE id = 1", &[])
+            .unwrap()
+            .rows,
+        [[Value::Timestamp(at)]]
+    );
+    tx.rollback().unwrap();
+    // A later transaction sees a later clock.
+    let later = run(&db, "SELECT NOW() AS a FROM w WHERE id = 1", &[]).rows;
+    assert!(matches!(later[0][0], Value::Timestamp(next) if next > at));
+
+    // The clock is usable in a CHECK constraint and in stored values.
+    run(
+        &db,
+        "CREATE TABLE seen (id INTEGER PRIMARY KEY, at TIMESTAMP CHECK (at <= NOW()))",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO seen VALUES (1, NOW()), (2, TIMESTAMP '2020-01-01')",
+        &[],
+    );
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(
+        execute(
+            &mut tx,
+            "INSERT INTO seen VALUES (3, TIMESTAMP '9000-01-01')",
+            &[]
+        )
+        .is_err()
+    );
+    tx.rollback().unwrap();
+    assert_eq!(
+        run(&db, "SELECT COUNT(*) AS c FROM seen WHERE at <= NOW()", &[]).rows,
+        [[int(2)]]
+    );
+
+    for sql in [
+        "SELECT name ~ '(' FROM w",
+        "SELECT name SIMILAR TO 'a!' ESCAPE '!' FROM w",
+        "SELECT REGEXP_LIKE(name, 'a', 'x') FROM w",
+        "SELECT id ~ '1' FROM w",
+        "SELECT NOW(1) FROM w",
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        assert!(result.is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn intervals_store_compare_and_move_timestamps_on_the_calendar() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE plan (id INTEGER PRIMARY KEY, starts TIMESTAMP, every INTERVAL)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO plan VALUES (1, TIMESTAMP '2026-01-31T10:00:00Z', INTERVAL '1 month'), \
+         (2, TIMESTAMP '2026-11-23T00:00:00Z', INTERVAL '2' DAY), \
+         (3, TIMESTAMP '2026-11-23T00:00:00Z', CAST('1 year -1 day' AS INTERVAL)), (4, NULL, NULL)",
+        &[],
+    );
+    let column = |expression: &str| -> Vec<Value> {
+        run(
+            &db,
+            &format!("SELECT {expression} AS c FROM plan ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+    };
+    let text = |value: &str| Value::Text(value.into());
+    // The stored value comes back as an interval and reads as text.
+    assert_eq!(
+        column("every")[..3],
+        [
+            Value::Interval {
+                months: 1,
+                micros: 0
+            },
+            Value::Interval {
+                months: 0,
+                micros: 172_800_000_000
+            },
+            Value::Interval {
+                months: 12,
+                micros: -86_400_000_000
+            },
+        ]
+    );
+    assert_eq!(
+        column("CAST(every AS TEXT)"),
+        [
+            text("1 month"),
+            text("2 days"),
+            text("1 year -1 day"),
+            Value::Null
+        ]
+    );
+    // Months move on the calendar and clamp to the month's end; days are exact.
+    assert_eq!(
+        column("CAST(starts + every AS TEXT)"),
+        [
+            text("2026-02-28T10:00:00Z"),
+            text("2026-11-25T00:00:00Z"),
+            text("2027-11-22T00:00:00Z"),
+            Value::Null
+        ]
+    );
+    assert_eq!(
+        column("CAST(starts - every AS TEXT)")[..2],
+        [text("2025-12-31T10:00:00Z"), text("2026-11-21T00:00:00Z")]
+    );
+    // Adding then subtracting days returns; the difference of timestamps is an interval.
+    assert_eq!(
+        column("(starts + INTERVAL '36 hours') - starts")[1],
+        Value::Interval {
+            months: 0,
+            micros: 129_600_000_000
+        }
+    );
+    assert_eq!(
+        column("CAST(every * 3 AS TEXT)")[..3],
+        [text("3 months"), text("6 days"), text("3 years -3 days")]
+    );
+    assert_eq!(
+        column("CAST(every + INTERVAL '1 hour' - INTERVAL '2 hours' AS TEXT)")[1],
+        text("1 day 23 hours")
+    );
+    // Intervals compare when one part decides, in filters, ordering and equality.
+    let ids = |predicate: &str| -> Vec<Value> {
+        run(
+            &db,
+            &format!("SELECT id FROM plan WHERE {predicate} ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+    };
+    assert_eq!(ids("every = INTERVAL '48 hours'"), [Value::Int(2)]);
+    assert_eq!(
+        run(
+            &db,
+            "SELECT d.id FROM (SELECT id, every FROM plan WHERE id = 2) d WHERE d.every > INTERVAL '1 day'",
+            &[]
+        )
+        .rows,
+        [[Value::Int(2)]]
+    );
+    assert_eq!(
+        ids("starts + every > TIMESTAMP '2027-01-01'"),
+        [Value::Int(3)]
+    );
+    assert_eq!(
+        ids("starts > NOW() - INTERVAL '100 years'"),
+        [Value::Int(1), Value::Int(2), Value::Int(3)]
+    );
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    for sql in [
+        // A month against days has no fixed order.
+        "SELECT id FROM plan WHERE every > INTERVAL '29 days'",
+        "SELECT id FROM plan ORDER BY every",
+        "SELECT INTERVAL '1 fortnight'",
+        "SELECT INTERVAL '1.5 days'",
+        "SELECT starts + 1 FROM plan",
+        "SELECT every * every FROM plan",
+        "SELECT starts + starts FROM plan WHERE id = 1",
+        "SELECT TIMESTAMP '9999-12-31' + INTERVAL '300000 years'",
+        "SELECT CAST(5 AS INTERVAL)",
+    ] {
+        assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
+    }
+    for sql in [
+        "SELECT INTERVAL '1-2' YEAR TO MONTH",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, d INTERVAL DAY)",
+        "CREATE INDEX plan_every ON plan (every)",
+    ] {
+        fails(sql);
+    }
+    // An interval has no key encoding. As for the other types without one, the table can
+    // be declared but no row can be written to it.
+    run(&db, "CREATE TABLE keyed (d INTERVAL PRIMARY KEY)", &[]);
+    assert!(matches!(
+        fails("INSERT INTO keyed VALUES (INTERVAL '1 day')"),
+        Error::Validation(_)
     ));
 }

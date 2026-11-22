@@ -10,7 +10,10 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
-    Decimal { coefficient: i128, scale: u32 },
+    Decimal {
+        coefficient: i128,
+        scale: u32,
+    },
     Float(f64),
     Text(String),
     Bytes(Vec<u8>),
@@ -19,6 +22,12 @@ pub enum Value {
     Timestamp(i64),
     Array(Vec<Value>),
     Json(#[serde(deserialize_with = "crate::json::deserialize_json")] serde_json::Value),
+    /// A span of time: whole calendar months, which vary in length, and microseconds,
+    /// which do not (a day is always 86,400 seconds; timestamps are UTC).
+    Interval {
+        months: i32,
+        micros: i64,
+    },
 }
 impl Serialize for Value {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -46,6 +55,12 @@ impl Serialize for Value {
             Self::Timestamp(v) => s.serialize_newtype_variant("Value", 8, "Timestamp", v),
             Self::Array(v) => s.serialize_newtype_variant("Value", 9, "Array", v),
             Self::Json(v) => s.serialize_newtype_variant("Value", 10, "Json", v),
+            Self::Interval { months, micros } => {
+                let mut v = s.serialize_struct_variant("Value", 12, "Interval", 2)?;
+                v.serialize_field("months", months)?;
+                v.serialize_field("micros", micros)?;
+                v.end()
+            }
         }
     }
 }
@@ -105,6 +120,18 @@ impl Value {
             (Self::Bytes(a), Self::Bytes(b)) => Ok(a.cmp(b)),
             (Self::Uuid(a), Self::Uuid(b)) => Ok(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
+            // A month has no fixed length, so two intervals order only when one part
+            // decides: equal months, or equal time parts.
+            (
+                Self::Interval {
+                    months: a,
+                    micros: x,
+                },
+                Self::Interval {
+                    months: b,
+                    micros: y,
+                },
+            ) if a == b || x == y => Ok(a.cmp(b).then(x.cmp(y))),
             (Self::Json(a), Self::Json(b)) if a == b => Ok(Ordering::Equal),
             (Self::Array(a), Self::Array(b)) if a == b => Ok(Ordering::Equal),
             _ => Err(Error::Validation("incompatible comparison".into())),
@@ -252,6 +279,7 @@ pub enum DataType {
         base: Box<DataType>,
         check: Option<Box<Expr>>,
     },
+    Interval,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Column {
@@ -452,7 +480,8 @@ pub fn validate_value(t: &DataType, v: &Value) -> Result<()> {
         | (DataType::Text, Value::Text(_))
         | (DataType::Bytes, Value::Bytes(_))
         | (DataType::Uuid, Value::Uuid(_))
-        | (DataType::Timestamp, Value::Timestamp(_)) => Ok(()),
+        | (DataType::Timestamp, Value::Timestamp(_))
+        | (DataType::Interval, Value::Interval { .. }) => Ok(()),
         (DataType::Float, Value::Float(v)) if v.is_finite() => Ok(()),
         (
             DataType::Decimal { precision, scale },

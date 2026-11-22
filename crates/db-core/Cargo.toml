@@ -19,6 +19,7 @@ fs2.workspace = true
 unicode-segmentation.workspace = true
 unicode-normalization.workspace = true
 rust-stemmers.workspace = true
+regex.workspace = true
 imbl.workspace = true
 
 [dev-dependencies]

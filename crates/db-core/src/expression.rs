@@ -185,8 +185,21 @@ impl Transaction {
         let p = args
             .iter()
             .fold(row.provenance, |p, a| p.union(a.provenance()));
-        if n.starts_with("JSON_") && args.first().is_some_and(|v| v.value() == &Value::Null) {
+        if (n.starts_with("JSON_") || matches!(n.as_str(), "LOWER" | "UPPER" | "LENGTH"))
+            && args.first().is_some_and(|v| v.value() == &Value::Null)
+        {
             return Ok(Datum::derived(Value::Null, [p]));
+        }
+        // The wall clock in microseconds since 1970, read once per transaction.
+        if matches!(n.as_str(), "NOW" | "CURRENT_TIMESTAMP") && args.is_empty() {
+            let micros = *self.clock.get_or_insert_with(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|elapsed| i64::try_from(elapsed.as_micros()).ok())
+                    .unwrap_or(0)
+            });
+            return Ok(Datum::derived(Value::Timestamp(micros), [p]));
         }
         let plain: Vec<&Value> = args.iter().map(Datum::value).collect();
         // Text functions do work in proportion to their input, and LIKE in proportion to
@@ -199,7 +212,9 @@ impl Transaction {
             })
             .collect();
         let work = match (n.as_str(), sizes.as_slice()) {
-            ("LIKE" | "ILIKE", [text, pattern, ..]) => text.saturating_mul(pattern + 1),
+            ("LIKE" | "ILIKE" | "REGEXP_LIKE" | "SIMILAR", [text, pattern, ..]) => {
+                text.saturating_mul(pattern + 1)
+            }
             // These build a result larger than their input: every match becomes the
             // replacement, and padding fills to the requested width.
             ("REPLACE", [text, _, to]) => text.saturating_mul(to + 1),
@@ -455,6 +470,12 @@ pub fn binary(op: BinaryOp, a: &Value, b: &Value) -> Result<Value> {
         let equal = crate::json::json_equal(a, b);
         return Ok(Value::Bool(if op == Eq { equal } else { !equal }));
     }
+    // Two intervals are equal exactly when both parts are, even where they do not order.
+    if matches!(op, Eq | Ne)
+        && let (Value::Interval { .. }, Value::Interval { .. }) = (a, b)
+    {
+        return Ok(Value::Bool((a == b) == (op == Eq)));
+    }
     if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
         let c = a.compare(b)?;
         return Ok(Value::Bool(match op {
@@ -468,6 +489,9 @@ pub fn binary(op: BinaryOp, a: &Value, b: &Value) -> Result<Value> {
         }));
     }
     let fail = || Error::Validation("numeric overflow or division by zero".into());
+    if let Some(result) = temporal(op, a, b) {
+        return result.ok_or_else(fail);
+    }
     match (a, b) {
         (Value::Int(a), Value::Int(b)) => Ok(Value::Int(
             match op {
@@ -584,6 +608,65 @@ fn modulo(a: &Value, b: &Value) -> Result<Value> {
             coefficient: remainder,
             scale,
         }
+    })
+}
+
+/// Timestamp and interval arithmetic; `None` when the operands are not of that kind, and
+/// `Some(None)` when the result does not fit.
+///
+/// A timestamp plus an interval moves by the months on the UTC calendar first, then by
+/// the microseconds. The difference of two timestamps is an interval of microseconds
+/// only. Intervals add, subtract and scale by an integer part by part.
+fn temporal(op: BinaryOp, a: &Value, b: &Value) -> Option<Option<Value>> {
+    use BinaryOp::{Add, Mul, Sub};
+    let interval = |months: Option<i32>, micros: Option<i64>| {
+        Some(Value::Interval {
+            months: months?,
+            micros: micros?,
+        })
+    };
+    let shift = |at: i64, months: Option<i32>, micros: Option<i64>| {
+        crate::cast::add_months(at, months?)?
+            .checked_add(micros?)
+            .map(Value::Timestamp)
+    };
+    Some(match (op, a, b) {
+        (Add, Value::Timestamp(at), Value::Interval { months, micros })
+        | (Add, Value::Interval { months, micros }, Value::Timestamp(at)) => {
+            shift(*at, Some(*months), Some(*micros))
+        }
+        (Sub, Value::Timestamp(at), Value::Interval { months, micros }) => {
+            shift(*at, months.checked_neg(), micros.checked_neg())
+        }
+        (Sub, Value::Timestamp(a), Value::Timestamp(b)) => interval(Some(0), a.checked_sub(*b)),
+        (
+            Add,
+            Value::Interval {
+                months: a,
+                micros: x,
+            },
+            Value::Interval {
+                months: b,
+                micros: y,
+            },
+        ) => interval(a.checked_add(*b), x.checked_add(*y)),
+        (
+            Sub,
+            Value::Interval {
+                months: a,
+                micros: x,
+            },
+            Value::Interval {
+                months: b,
+                micros: y,
+            },
+        ) => interval(a.checked_sub(*b), x.checked_sub(*y)),
+        (Mul, Value::Interval { months, micros }, Value::Int(n))
+        | (Mul, Value::Int(n), Value::Interval { months, micros }) => interval(
+            i32::try_from(*n).ok().and_then(|n| months.checked_mul(n)),
+            micros.checked_mul(*n),
+        ),
+        _ => return None,
     })
 }
 

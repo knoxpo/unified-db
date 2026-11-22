@@ -88,6 +88,74 @@ fn like(text: &str, pattern: &str, escape: Option<char>) -> Result<bool> {
     Ok(tokens[p..].iter().all(|token| matches!(token, Token::Any)))
 }
 
+/// Compiles a pattern for one use. The regex crate matches in time linear in the text
+/// and bounds the compiled program, so neither a pattern nor a text can blow up.
+// ponytail: compiled on every call; cache per statement if regular expressions over many
+// rows matter.
+fn regex(pattern: &str, insensitive: bool) -> Result<regex::Regex> {
+    if pattern.len() > MAX_PATTERN {
+        return Err(Error::ResourceLimit("regular expression length".into()));
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(insensitive)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .nest_limit(32)
+        .build()
+        .map_err(|_| invalid("invalid or too large regular expression"))
+}
+
+/// A SQL `SIMILAR TO` pattern as an anchored regular expression: `%` is any run and `_`
+/// any one character, `|`, `*`, `+`, `?`, `{}`, `()` and `[]` keep their meaning, and
+/// everything else, or anything after the escape character, is literal.
+fn similar(pattern: &str, escape: Option<char>) -> Result<String> {
+    let mut out = String::from("^(?s:");
+    let mut characters = pattern.chars();
+    // Inside `[...]` characters are members, `-` a range and a leading `^` a negation;
+    // the regex crate's own set operators (`&&`, `--`, `~~`) and nested classes are not
+    // SQL, so their characters are escaped.
+    let mut class = false;
+    while let Some(character) = characters.next() {
+        if class && Some(character) != escape {
+            match character {
+                ']' => {
+                    class = false;
+                    out.push(']');
+                }
+                '-' if out.ends_with('-') => out.push_str("\\-"),
+                '-' | '^' => out.push(character),
+                other => out.push_str(
+                    &regex::escape(&other.to_string())
+                        .replace('&', "\\&")
+                        .replace('~', "\\~"),
+                ),
+            }
+            continue;
+        }
+        if Some(character) == escape {
+            let literal = characters
+                .next()
+                .ok_or_else(|| invalid("SIMILAR TO pattern ends with its escape character"))?;
+            out.push_str(&regex::escape(&literal.to_string()));
+        } else {
+            match character {
+                '%' => out.push_str(".*"),
+                '_' => out.push('.'),
+                '[' => {
+                    class = true;
+                    out.push('[');
+                }
+                '|' | '*' | '+' | '?' | '{' | '}' | '(' | ')' | ']' => {
+                    out.push(character);
+                }
+                other => out.push_str(&regex::escape(&other.to_string())),
+            }
+        }
+    }
+    out.push_str(")$");
+    Ok(out)
+}
+
 fn trim(name: &str, text: &str, set: Option<&str>) -> String {
     let strip = |character: char| set.map_or(character == ' ', |set| set.contains(character));
     match name {
@@ -309,12 +377,36 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 Value::Text(text)
             }
             (
-                "LEFT" | "RIGHT" | "LPAD" | "RPAD" | "REVERSE" | "SPLIT_PART" | "POWER" | "POW"
-                | "SQRT" | "LN" | "EXP" | "EXTRACT" | "DATE_TRUNC" | "TEXT_CONCAT" | "SUBSTRING"
-                | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "POSITION" | "STRPOS" | "LIKE" | "ILIKE"
-                | "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING" | "SIGN",
+                "REGEXP_LIKE" | "SIMILAR" | "LEFT" | "RIGHT" | "LPAD" | "RPAD" | "REVERSE"
+                | "SPLIT_PART" | "POWER" | "POW" | "SQRT" | "LN" | "EXP" | "EXTRACT" | "DATE_TRUNC"
+                | "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "POSITION"
+                | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING"
+                | "SIGN",
                 _,
             ) if null => Value::Null,
+            // A match anywhere in the text; flags: `i` ignores case.
+            ("REGEXP_LIKE", [text, pattern, ..]) if args.len() <= 3 => {
+                let insensitive = match args.get(2).map(|flags| flags.text()).transpose()? {
+                    None | Some("") | Some("c") => false,
+                    Some("i") => true,
+                    Some(_) => return Err(invalid("regular expression flags are `i` or `c`")),
+                };
+                Value::Bool(regex(pattern.text()?, insensitive)?.is_match(text.text()?))
+            }
+            ("SIMILAR", [text, pattern, ..]) if args.len() <= 3 => {
+                let escape = match args.get(2) {
+                    None => None,
+                    Some(escape) => {
+                        let mut characters = escape.text()?.chars();
+                        match (characters.next(), characters.next()) {
+                            (Some(character), None) => Some(character),
+                            _ => return Err(invalid("SIMILAR TO escape must be one character")),
+                        }
+                    }
+                };
+                let pattern = similar(pattern.text()?, escape)?;
+                Value::Bool(regex(&pattern, false)?.is_match(text.text()?))
+            }
             // A negative count keeps all but that many characters from the other end.
             ("LEFT" | "RIGHT", [text, count]) => {
                 let (text, count) = (text.text()?, int(count)?);
@@ -520,6 +612,75 @@ mod tests {
         assert_eq!(run("LIKE", &[Value::Null, text("%")]).unwrap(), Value::Null);
         assert!(run("LIKE", &[text("a"), text("a"), text("ab")]).is_err());
         assert!(run("LIKE", &[Value::Int(1), text("1")]).is_err());
+    }
+
+    #[test]
+    fn regular_expressions_match_and_stay_bounded() {
+        let like = |text_value: &str, pattern: &str| {
+            run("REGEXP_LIKE", &[text(text_value), text(pattern)]).unwrap()
+        };
+        assert_eq!(like("order-123", r"^order-\d+$"), Value::Bool(true));
+        assert_eq!(like("an order-123 here", r"order-\d+"), Value::Bool(true));
+        assert_eq!(like("order-x", r"^order-\d+$"), Value::Bool(false));
+        assert_eq!(like("Order", "order"), Value::Bool(false));
+        assert_eq!(
+            run("REGEXP_LIKE", &[text("Order"), text("order"), text("i")]).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run("REGEXP_LIKE", &[Value::Null, text("a")]).unwrap(),
+            Value::Null
+        );
+        // SIMILAR TO matches the whole text; `.` and `^` are literal there.
+        let similar_to = |text_value: &str, pattern: &str| {
+            run("SIMILAR", &[text(text_value), text(pattern)]).unwrap()
+        };
+        assert_eq!(similar_to("abc", "a%"), Value::Bool(true));
+        assert_eq!(similar_to("abc", "a_"), Value::Bool(false));
+        assert_eq!(similar_to("abc", "(ab|xy)c"), Value::Bool(true));
+        assert_eq!(similar_to("xyc", "(ab|xy)c"), Value::Bool(true));
+        assert_eq!(similar_to("aXc", "a.c"), Value::Bool(false));
+        assert_eq!(similar_to("a.c", "a.c"), Value::Bool(true));
+        assert_eq!(similar_to("aaa", "a+"), Value::Bool(true));
+        assert_eq!(similar_to("b1", "[a-c][0-9]"), Value::Bool(true));
+        assert_eq!(similar_to("a\nb", "a_b"), Value::Bool(true));
+        assert_eq!(similar_to("d1", "[a-c][0-9]"), Value::Bool(false));
+        assert_eq!(similar_to("x", "[^a-c]"), Value::Bool(true));
+        assert_eq!(similar_to("b", "[^a-c]"), Value::Bool(false));
+        // Inside a class `.`, `%`, `&` and `~` are plain members.
+        assert_eq!(similar_to("%", "[.%]"), Value::Bool(true));
+        assert_eq!(similar_to("&", "[a&&b]"), Value::Bool(true));
+        assert_eq!(similar_to("b", "[a&&b]"), Value::Bool(true));
+        assert_eq!(similar_to("~", "[a~~b]"), Value::Bool(true));
+        assert_eq!(
+            run("SIMILAR", &[text("50%"), text("50!%"), text("!")]).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run("SIMILAR", &[text("500"), text("50!%"), text("!")]).unwrap(),
+            Value::Bool(false)
+        );
+        // Malformed, oversized and pathological patterns fail or answer; none hangs.
+        for pattern in [
+            "(",
+            "[a-",
+            r"\p{Nope}",
+            "a{2,1}",
+            &"a".repeat(MAX_PATTERN + 1),
+        ] {
+            assert!(
+                run("REGEXP_LIKE", &[text("a"), text(pattern)]).is_err(),
+                "{pattern}"
+            );
+        }
+        assert!(run("REGEXP_LIKE", &[text("a"), text("(a{1000}){1000}")]).is_err());
+        assert!(run("REGEXP_LIKE", &[text("a"), text("a"), text("x")]).is_err());
+        assert!(run("SIMILAR", &[text("a"), text("a!"), text("!")]).is_err());
+        assert_eq!(like(&"a".repeat(100_000), "^(a+)+$"), Value::Bool(true));
+        assert_eq!(
+            like(&format!("{}b", "a".repeat(100_000)), "^(a|aa)+$"),
+            Value::Bool(false)
+        );
     }
 
     #[test]
