@@ -3949,7 +3949,7 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
             false,
         ),
         (
-            "SELECT c.tier, (SELECT COUNT(*) FROM orders o WHERE o.cid = c.tier) FROM customers c GROUP BY c.tier",
+            "SELECT c.tier, (SELECT COUNT(*) FROM orders o WHERE o.cid = c.tier) FROM customers c GROUP BY ROLLUP (c.tier)",
             true,
         ),
         (
@@ -6414,4 +6414,91 @@ fn ignore_nulls_range_offsets_and_extended_windows_match_hand_computed_values() 
     assert_eq!(one("POWER(n, 2)", 3), Value::Float(16.0));
     assert_eq!(one("SQRT(n)", 3), Value::Float(2.0));
     assert_eq!(one("SQRT(v)", 2), Value::Null);
+}
+
+#[test]
+fn correlated_subqueries_of_grouped_queries_run_once_per_group_on_group_keys() {
+    let (_directory, db) = database();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, w INTEGER)",
+        "INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)",
+        "INSERT INTO u VALUES (1, 1, 100), (2, 1, 5), (3, 2, 7), (4, 3, 9)",
+    ] {
+        run(&db, sql, &[]);
+    }
+    let rows = |sql: &str| run(&db, sql, &[]).rows;
+    let int = Value::Int;
+
+    let grouped = rows(
+        "SELECT g, SUM(v) AS s, (SELECT MAX(w) FROM u WHERE u.k = t.g) AS m FROM t \
+         GROUP BY g ORDER BY g",
+    );
+    assert_eq!(
+        grouped,
+        [[int(1), int(30), int(100)], [int(2), int(30), int(7)]]
+    );
+    // The same answer as grouping first and correlating on the grouped rows.
+    assert_eq!(
+        grouped,
+        rows(
+            "SELECT d.g, d.s, (SELECT MAX(w) FROM u WHERE u.k = d.g) AS m \
+             FROM (SELECT g, SUM(v) AS s FROM t GROUP BY g) d ORDER BY d.g"
+        )
+    );
+    assert_eq!(
+        rows(
+            "SELECT g, EXISTS (SELECT 1 FROM u WHERE u.k = t.g AND w > 50) AS e FROM t \
+             GROUP BY g ORDER BY g"
+        ),
+        [[int(1), Value::Bool(true)], [int(2), Value::Bool(false)]]
+    );
+    // In HAVING and ORDER BY, and with an aggregate as the IN operand.
+    assert_eq!(
+        rows("SELECT g FROM t GROUP BY g HAVING (SELECT COUNT(*) FROM u WHERE u.k = t.g) > 1"),
+        [[int(1)]]
+    );
+    assert_eq!(
+        rows(
+            "SELECT g FROM t GROUP BY g \
+             ORDER BY (SELECT MIN(w) FROM u WHERE u.k = t.g) DESC"
+        ),
+        [[int(2)], [int(1)]]
+    );
+    assert_eq!(
+        rows(
+            "SELECT g, SUM(v) IN (SELECT w + 23 FROM u WHERE u.k = t.g) AS hit FROM t \
+             GROUP BY g ORDER BY g"
+        ),
+        [[int(1), Value::Bool(false)], [int(2), Value::Bool(true)]]
+    );
+    // A correlated subquery in WHERE still runs per row, before grouping.
+    assert_eq!(
+        rows(
+            "SELECT g, COUNT(*) AS c FROM t WHERE v > (SELECT MIN(w) FROM u WHERE u.k = t.g) \
+             GROUP BY g ORDER BY g"
+        ),
+        [[int(1), int(2)], [int(2), int(1)]]
+    );
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    // Per group there is no single value of a column that is not a GROUP BY key.
+    for sql in [
+        "SELECT g, (SELECT MAX(w) FROM u WHERE u.k = t.v) FROM t GROUP BY g",
+        "SELECT g, (SELECT MAX(w) FROM u WHERE u.k = t.g AND u.w > t.id) FROM t GROUP BY g",
+        "SELECT g, v IN (SELECT w FROM u WHERE u.k = t.g) FROM t GROUP BY g",
+        "SELECT SUM(v), (SELECT MAX(w) FROM u WHERE u.k = t.g) FROM t",
+        "SELECT g + 1, (SELECT MAX(w) FROM u WHERE u.k = t.g) FROM t GROUP BY g + 1",
+    ] {
+        assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
+    }
+    assert!(matches!(
+        fails("SELECT g, (SELECT MAX(w) FROM u WHERE u.k = t.g) FROM t GROUP BY ROLLUP (g)"),
+        Error::Unsupported(_)
+    ));
 }

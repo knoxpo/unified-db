@@ -2,6 +2,30 @@
 
 Results below describe executed checks, not release certification.
 
+## Correlated subqueries in grouped queries: 23 November 2026
+
+Outside WHERE, a correlated subquery of a grouped query (select list, HAVING,
+ORDER BY) now runs once per group, after aggregation. It may read only plain
+GROUP BY columns of the enclosing query, the values every row of a group
+shares; the operand of `x IN (subquery)` may also be an aggregate. The outer
+fields a subquery reads are recorded when it is first bound.
+
+`correlated_subqueries_of_grouped_queries_run_once_per_group_on_group_keys`
+checks scalar, EXISTS and IN forms against hand-computed values, the scalar
+form against grouping in a derived table first, HAVING and ORDER BY uses, that
+a WHERE subquery still runs per row, five queries refused because they read a
+column that is not a GROUP BY key (in the subquery, in the IN operand, with no
+GROUP BY, or with an expression key), and ROLLUP as unsupported. One earlier
+rejection case this makes valid was replaced with the ROLLUP form.
+
+Not done: with grouping sets; expression keys as outer references; `LIKE
+ANY`, window EXCLUDE (the parser does not read it), regular expressions,
+`ROUND(double, digits)`, RIGHT/FULL onto UNNEST, LATERAL, named time zones. No
+timing. Executed on a clean checkout of `a3b8ec7` plus only this change:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy, `cargo test
+--workspace --locked` (**425 passed, zero failed, three ignored** opt-in gates,
+no test binary aborted) and the `db-sql` catalog example.
+
 ## Review fixes for padding, RANGE offsets and IGNORE NULLS: 23 November 2026
 
 A review of `b1c2223` found three defects, all fixed. `LPAD` and `RPAD` capped

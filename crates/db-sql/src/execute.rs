@@ -1455,13 +1455,20 @@ fn resolve_subqueries(
                 base: params.len(),
                 probe: true,
                 used: Cell::new(false),
+                fields: Default::default(),
             });
             let mut probing = ctes.clone();
             probing.outer = Some(probe.clone());
             let shape = select_with(tx, &query, params, false, &probing)?;
             if probe.used.get() {
                 let columns = shape.columns.len();
-                subqueries.insert(text, Resolved::PerRow { columns });
+                let outer = probe
+                    .fields
+                    .borrow()
+                    .iter()
+                    .map(|index| scope.fields[*index].clone())
+                    .collect();
+                subqueries.insert(text, Resolved::PerRow { columns, outer });
                 continue;
             }
         }
@@ -1542,6 +1549,7 @@ fn correlate(
         base: params.len(),
         probe: false,
         used: Cell::new(false),
+        fields: Default::default(),
     }));
     for row in rows {
         let mut extended = params.to_vec();
@@ -1821,10 +1829,37 @@ fn select_body(
     let (before, after): (Vec<_>, Vec<_>) = correlated
         .iter()
         .partition(|item| early.contains(&item.column));
+    // Outside WHERE, a correlated subquery of a grouped query runs once per group, so
+    // the only outer values it may read are the ones every row of a group shares.
     if grouped && !after.is_empty() {
-        return Err(unsupported(
-            "correlated subquery outside WHERE in a grouped query",
-        ));
+        if grouping_sets.is_some() {
+            return Err(unsupported(
+                "correlated subquery outside WHERE with ROLLUP, CUBE or GROUPING SETS",
+            ));
+        }
+        for item in &after {
+            for field in &item.outer {
+                if !group.contains(&Expr::Column(field.clone())) {
+                    return Err(Error::Validation(
+                        "a correlated subquery in a grouped query may reference only GROUP BY columns outside WHERE".into(),
+                    ));
+                }
+            }
+            // The operand of `x IN (subquery)` is evaluated per group as well.
+            if let SubqueryKind::In { value, .. } = &item.kind {
+                let mut referenced = BTreeSet::new();
+                columns(value, &mut referenced);
+                for name in referenced {
+                    if !aggregates.iter().any(|aggregate| aggregate.name == name)
+                        && !group.contains(&Expr::Column(name))
+                    {
+                        return Err(Error::Validation(
+                            "nonaggregate column must occur in GROUP BY".into(),
+                        ));
+                    }
+                }
+            }
+        }
     }
     if grouped {
         for expression in projections
@@ -1843,6 +1878,7 @@ fn select_body(
             .collect::<BTreeSet<_>>();
         allowed.extend(aggregates.iter().map(|aggregate| aggregate.name.clone()));
         allowed.extend(windows.iter().map(|window| window.column.clone()));
+        allowed.extend(after.iter().map(|item| item.column.clone()));
         allowed.extend((0..group.len()).map(|index| format!("__grouping_{index}")));
         for expression in projections
             .iter_mut()
@@ -1963,7 +1999,9 @@ fn select_body(
         }
         relation.rows = retained;
     }
-    correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
+    if !grouped {
+        correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
+    }
     if let Some(sets) = &grouping_sets {
         // One aggregation per grouping set over the same filtered rows; keys a set
         // leaves out are NULL in its rows.
@@ -2009,6 +2047,9 @@ fn select_body(
         relation.rows = rows;
     } else if grouped {
         relation = aggregate(tx, relation, &group, &aggregates, params)?;
+        // Each group row still carries the fields of its first row; the checks above
+        // let a subquery read only those every row of the group shares.
+        correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
     }
     if let Some(having) = having {
         tx.observe_control(relation.provenance);

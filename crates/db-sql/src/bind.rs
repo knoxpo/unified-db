@@ -26,7 +26,8 @@ pub(crate) enum Resolved {
     /// Uncorrelated: executed once for the statement.
     Constant(Precomputed),
     /// Correlated: references the enclosing query's row, so it runs once per row.
-    PerRow { columns: usize },
+    /// `outer` names the enclosing fields it reads.
+    PerRow { columns: usize, outer: Vec<String> },
 }
 
 /// Resolved subqueries keyed by their SQL text: within one statement and snapshot,
@@ -45,6 +46,8 @@ pub(crate) struct Correlated {
     pub column: String,
     pub query: ast::Query,
     pub kind: SubqueryKind,
+    /// The enclosing query's fields the subquery reads.
+    pub outer: Vec<String>,
 }
 
 /// The enclosing query's row as seen from a correlated subquery: its readable field
@@ -55,6 +58,8 @@ pub(crate) struct Outer {
     /// Bind only, to learn the subquery's shape and whether it is correlated.
     pub probe: bool,
     pub used: Cell<bool>,
+    /// Positions in `scope.fields` the subquery referenced while binding.
+    pub fields: std::cell::RefCell<BTreeSet<usize>>,
 }
 
 /// The expression a subquery use stands for, given its executed result.
@@ -363,7 +368,7 @@ impl<'a> Binder<'a> {
                 return Ok(Expr::Literal(Value::Null));
             }
             Some(Resolved::Constant(result)) => result.columns,
-            Some(Resolved::PerRow { columns }) => *columns,
+            Some(Resolved::PerRow { columns, .. }) => *columns,
         };
         match kind {
             SubqueryKind::In { .. } if columns != 1 => {
@@ -380,12 +385,13 @@ impl<'a> Binder<'a> {
         }
         match &subqueries[&query.to_string()] {
             Resolved::Constant(result) => subquery_value(&kind, result),
-            Resolved::PerRow { .. } => {
+            Resolved::PerRow { outer, .. } => {
                 let column = format!("__subquery_{}", self.correlated.len());
                 self.correlated.push(Correlated {
                     column: column.clone(),
                     query: query.clone(),
                     kind,
+                    outer: outer.clone(),
                 });
                 Ok(Expr::Column(column))
             }
@@ -814,6 +820,7 @@ impl<'a> Binder<'a> {
                     .position(|candidate| *candidate == field)
                     .ok_or_else(|| Error::Validation("unknown column".into()))?;
                 outer.used.set(true);
+                outer.fields.borrow_mut().insert(index);
                 Ok(Expr::Param(outer.base + index))
             }
             (resolved, _) => Ok(Expr::Column(resolved?)),
