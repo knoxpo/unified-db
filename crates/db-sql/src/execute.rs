@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod join;
+mod recursive;
 mod window;
 use join::{Join, JoinKind};
 
@@ -430,6 +431,8 @@ struct Ctes {
     held: usize,
     /// Row of the enclosing query while one of its correlated subqueries is bound or run.
     outer: Option<Rc<Outer>>,
+    /// A recursive CTE's working table and whether the running step has read it.
+    watch: Option<(Rc<LabeledResult>, Rc<Cell<bool>>)>,
 }
 
 impl Ctes {
@@ -549,6 +552,11 @@ fn cte_reference(factor: &TableFactor, ctes: &Ctes) -> Option<(String, Rc<Labele
     }
     let name = ident(name);
     let result = ctes.results.get(&name)?.clone();
+    if let Some((watched, used)) = &ctes.watch
+        && Rc::ptr_eq(watched, &result)
+    {
+        used.set(true);
+    }
     Some((
         alias.as_ref().map_or(name, |alias| ident(&alias.name)),
         result,
@@ -1292,25 +1300,21 @@ fn select_with(
     tx.charge(1)?;
     let mut local;
     let ctes = if let Some(with) = &query.with {
-        if explain || with.recursive {
-            return Err(unsupported("EXPLAIN of CTEs, or WITH RECURSIVE"));
+        if explain {
+            return Err(unsupported("EXPLAIN of CTEs"));
         }
         local = outer.clone();
         let mut declared = BTreeSet::new();
         for cte in &with.cte_tables {
-            if cte.from.is_some()
-                || cte.materialized.is_some()
-                || !cte.alias.columns.is_empty()
-                || cte.alias.at.is_some()
-            {
-                return Err(unsupported("CTE column aliases or materialization hints"));
+            if cte.from.is_some() || cte.materialized.is_some() || cte.alias.at.is_some() {
+                return Err(unsupported("CTE materialization hints"));
             }
             let name = ident(&cte.alias.name);
             if !declared.insert(name.clone()) {
                 return Err(Error::Validation("duplicate CTE name".into()));
             }
-            // A CTE sees outer and earlier CTEs, never itself.
-            let result = select_with(tx, &cte.query, params, false, &local)?;
+            // A CTE sees outer and earlier CTEs, and itself only as a recursive step.
+            let result = recursive::cte(tx, cte, &name, params, &local, with.recursive)?;
             local.hold(tx, &result)?;
             local.results.insert(name, Rc::new(result));
         }

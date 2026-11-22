@@ -2,6 +2,32 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL WITH RECURSIVE and CTE column lists: 22 November 2026
+
+A CTE under `WITH RECURSIVE` written as `anchor UNION [ALL] step` is iterated to
+a fixpoint when its step reads the CTE; CTEs may declare a column list.
+
+`recursive_ctes_iterate_to_a_fixpoint_within_limits_and_authorization` checks
+hand-computed results for a counter, a running total, a hierarchy walked down
+with depth and up to the root, the result used under a join with grouping, a
+cyclic graph under `UNION`, a non-recursive CTE and a dependent CTE under
+`RECURSIVE`, column lists, an empty anchor, and a recursive query feeding an
+INSERT. It checks that `UNION ALL` over a cycle and an unbounded counter fail
+with `ResourceLimit` at a row limit of 200, eight rejected forms (self-reading
+anchor, recursion without RECURSIVE, arity mismatches, duplicate column names,
+INTERSECT, LIMIT in the body, EXPLAIN), that a caller under a row condition
+recurses only through rows it may read, that a denied field is refused at
+depth, and that rows reached through a memory-only table are labelled volatile.
+Two earlier rejection cases became valid (a non-recursive CTE under RECURSIVE, a
+column list) and were replaced by cases that are still rejected.
+
+Not done: SEARCH and CYCLE clauses; no enforcement of the step restrictions some
+databases apply; `UNION` de-duplication is pairwise; no timing; no fuzz campaign
+since this change. Executed on a clean checkout of `c1e8f50` plus only this
+change: `cargo fmt --all -- --check`, strict all-target workspace Clippy, `cargo
+test --workspace --locked` (**403 passed, zero failed, three ignored** opt-in
+gates) and the `db-sql` catalog example.
+
 ## SQL LAG, LEAD and ROWS frames: 22 November 2026
 
 `LAG` and `LEAD` (value, optional literal row offset, optional default) and

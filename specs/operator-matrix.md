@@ -31,7 +31,7 @@ compatibility is claimed.
 | EXPLAIN | Supported SELECT description, including primary-key lookup and bounded join strategy rules | EXPLAIN ANALYZE and runtime cardinalities are not exposed as unrestricted diagnostics |
 | Procedural SQL | Typed routines, CALL, and row-trigger definitions | Narrow CORE_SQL grammar (legacy KERNEL_SQL spelling accepted); no dynamic SQL, arbitrary I/O, definer rights or autonomous transactions |
 
-Non-recursive CTEs, uncorrelated derived tables (`FROM (SELECT ...) AS alias`),
+CTEs with optional column lists, uncorrelated derived tables (`FROM (SELECT ...) AS alias`),
 and `UNION [ALL]`, `INTERSECT`, `EXCEPT` are materialized once under the ordinary
 row, byte and work budgets and compared by column position; NULLs are one value
 in set operations. ORDER BY or LIMIT directly on a set operation is rejected:
@@ -53,7 +53,19 @@ a row WHERE excludes, and none observes the statement's own writes. There is no
 rewrite into a join and no reuse across equal outer values: cost is one inner
 query per row, each free to use an index for `inner.column = outer.column`.
 Parameter numbers above the supplied count are rejected before execution.
-`WITH RECURSIVE`, CTE column lists, `INTERSECT ALL`,
+Under `WITH RECURSIVE`, a CTE written as `anchor UNION [ALL] step` whose step
+reads the CTE is iterated: the anchor runs once without seeing the CTE, then the
+step runs against the rows the previous round added until a round adds none.
+`UNION` keeps each row once, so cyclic data terminates; `UNION ALL` keeps every
+row, so cyclic data or an unbounded step ends at the row limit as a
+`ResourceLimit` error, never as a truncated result. Every round is an ordinary
+query under the caller's authorization, labels and budgets; work and rows are
+charged, and `UNION` compares each new row with every kept row. A CTE under
+`RECURSIVE` that never reads itself is evaluated once. The recursive body takes
+no ORDER BY, LIMIT or nested WITH, and other set operators do not recurse;
+restrictions some databases place on the step (one self-reference, no
+aggregates) are not enforced: the step always reads the previous round's rows.
+`SEARCH`, `CYCLE`, `INTERSECT ALL`,
 `EXCEPT ALL`, LATERAL,
 broad SQL casts, and PostgreSQL/COPY compatibility are not implemented. Supply UUID, timestamp,
 bytes, arrays and other supported native types through typed parameters where

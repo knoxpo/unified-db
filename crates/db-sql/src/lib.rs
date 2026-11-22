@@ -3,7 +3,7 @@
 //! Supported: CREATE TABLE/INDEX, parameterized INSERT/UPDATE/DELETE, SELECT,
 //! inner/left/right/cross joins, predicates, grouping, COUNT/SUM/AVG/MIN/MAX,
 //! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
-//! column-only RETURNING, primary-key ON CONFLICT, non-recursive CTEs,
+//! column-only RETURNING, primary-key ON CONFLICT, CTEs including WITH RECURSIVE,
 //! uncorrelated derived tables, IN/EXISTS/scalar subqueries (uncorrelated or
 //! correlated with the directly enclosing query),
 //! UNION [ALL]/INTERSECT/EXCEPT, DROP TABLE/INDEX/FUNCTION/PROCEDURE/TRIGGER,
@@ -11,8 +11,8 @@
 //! Window functions (ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD and the
 //! aggregates, with the default or a ROWS frame) are supported in ungrouped
 //! select lists.
-//! Unsupported syntax is rejected explicitly, including RANGE frames, recursive
-//! CTEs, and dialect-specific DML options.
+//! Unsupported syntax is rejected explicitly, including RANGE frames, LATERAL,
+//! and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.
 
 mod bind;

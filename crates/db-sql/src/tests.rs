@@ -754,8 +754,8 @@ fn unsupported_constructs_and_ambiguous_columns_never_succeed_silently() {
         "SELECT id FROM products INTERSECT ALL SELECT id FROM products",
         "SELECT id FROM products UNION SELECT id, name FROM products",
         "SELECT id FROM products UNION SELECT id FROM products ORDER BY id",
-        "WITH RECURSIVE r AS (SELECT id FROM products) SELECT id FROM r",
-        "WITH r (x) AS (SELECT id FROM products) SELECT x FROM r",
+        "WITH RECURSIVE r AS (SELECT id FROM r) SELECT id FROM r",
+        "WITH r (x, y) AS (SELECT id FROM products) SELECT x FROM r",
         "SELECT id FROM products, LATERAL (SELECT 1 AS one) AS l",
         "EXPLAIN SELECT id FROM (SELECT id FROM products) AS d",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT DO NOTHING",
@@ -4510,4 +4510,212 @@ fn lag_lead_and_rows_frames_match_hand_computed_values() {
     for row in &labeled.relation.rows {
         assert_eq!(row.fields["previous"].provenance(), Provenance::Volatile);
     }
+}
+
+#[test]
+fn recursive_ctes_iterate_to_a_fixpoint_within_limits_and_authorization() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE emp (id INTEGER PRIMARY KEY, boss INTEGER, secret INTEGER)",
+        &[],
+    );
+    // Two trees: 1 -> {2 -> 4 -> 5, 3} and the lone root 6.
+    run(
+        &db,
+        "INSERT INTO emp VALUES (1, NULL, 0), (2, 1, 0), (3, 1, 0), (4, 2, 0), (5, 4, 0), (6, NULL, 0)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE edge (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL)",
+        &[],
+    );
+    // A cycle 1 -> 2 -> 3 -> 1 and a tail 3 -> 4.
+    run(
+        &db,
+        "INSERT INTO edge VALUES (1, 1, 2), (2, 2, 3), (3, 3, 1), (4, 3, 4)",
+        &[],
+    );
+    let ids = |sql: &str| ints(run(&db, sql, &[]));
+
+    // Counting: the step sees only the rows the previous round added.
+    assert_eq!(
+        ids(
+            "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r ORDER BY n"
+        ),
+        [[1], [2], [3], [4], [5]]
+    );
+    assert_eq!(
+        ids(
+            "WITH RECURSIVE r (n, total) AS (SELECT 1 AS a, 1 AS b UNION ALL SELECT n + 1, total + n + 1 FROM r WHERE n < 4) \
+             SELECT MAX(total), COUNT(*) FROM r"
+        ),
+        [[10, 4]]
+    );
+    // A hierarchy with its depth, joined back to the table each round.
+    let tree = "WITH RECURSIVE sub AS (SELECT id, 0 AS depth FROM emp WHERE id = 1 \
+                UNION ALL SELECT e.id, s.depth + 1 FROM emp e JOIN sub s ON e.boss = s.id)";
+    assert_eq!(
+        ids(&format!("{tree} SELECT id, depth FROM sub ORDER BY id")),
+        [[1, 0], [2, 1], [3, 1], [4, 2], [5, 3]]
+    );
+    // The result is an ordinary relation: joins, filters, aggregates and windows apply.
+    assert_eq!(
+        ids(&format!(
+            "{tree} SELECT s.depth, COUNT(*) FROM sub s JOIN emp e ON e.id = s.id GROUP BY s.depth ORDER BY s.depth"
+        )),
+        [[0, 1], [1, 2], [2, 1], [3, 1]]
+    );
+    // Upwards: the chain of bosses of 5.
+    assert_eq!(
+        ids(
+            "WITH RECURSIVE up (id, boss) AS (SELECT id, boss FROM emp WHERE id = 5 \
+             UNION ALL SELECT e.id, e.boss FROM emp e JOIN up u ON e.id = u.boss) SELECT id FROM up ORDER BY id"
+        ),
+        [[1], [2], [4], [5]]
+    );
+    // UNION keeps each row once, so a cycle ends when a round adds nothing new.
+    assert_eq!(
+        ids(
+            "WITH RECURSIVE reach (n) AS (SELECT 1 UNION SELECT e.b FROM edge e JOIN reach r ON e.a = r.n) \
+             SELECT n FROM reach ORDER BY n"
+        ),
+        [[1], [2], [3], [4]]
+    );
+    // Under RECURSIVE, a CTE that never reads itself is evaluated once, and a later CTE
+    // may read an earlier one.
+    assert_eq!(
+        ids(
+            "WITH RECURSIVE low AS (SELECT id FROM emp WHERE id < 3 UNION ALL SELECT id FROM emp WHERE id > 5), \
+             r (n) AS (SELECT id FROM low WHERE id = 6 UNION ALL SELECT n + 1 FROM r WHERE n < 8) \
+             SELECT (SELECT COUNT(*) FROM low), n FROM r ORDER BY n"
+        ),
+        [[3, 6], [3, 7], [3, 8]]
+    );
+    // Column lists rename by position, with or without recursion.
+    assert_eq!(
+        ids("WITH r (x, y) AS (SELECT id, boss FROM emp WHERE id = 2) SELECT y, x FROM r"),
+        [[1, 2]]
+    );
+    // An anchor that yields nothing yields nothing.
+    assert_eq!(
+        ids(
+            "WITH RECURSIVE r (n) AS (SELECT id FROM emp WHERE id > 99 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r"
+        ),
+        Vec::<Vec<i64>>::new()
+    );
+    // The recursion runs inside one statement of a write as well.
+    run(&db, "CREATE TABLE nums (n INTEGER PRIMARY KEY)", &[]);
+    assert_eq!(
+        run(
+            &db,
+            "INSERT INTO nums WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20) SELECT n FROM r",
+            &[]
+        )
+        .affected,
+        20
+    );
+    assert_eq!(ids("SELECT COUNT(*), MAX(n) FROM nums"), [[20, 20]]);
+
+    let fails_with = |db: &Database, sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    // UNION ALL over a cycle never reaches a fixpoint: it stops at the row limit, as an
+    // error and never as a truncated answer. So does an unbounded counter.
+    let limited = db.clone().with_limits(db_core::Limits {
+        rows: 200,
+        ..db_core::Limits::default()
+    });
+    for sql in [
+        "WITH RECURSIVE reach (n) AS (SELECT 1 UNION ALL SELECT e.b FROM edge e JOIN reach r ON e.a = r.n) SELECT COUNT(*) FROM reach",
+        "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT COUNT(*) FROM r",
+    ] {
+        assert!(
+            matches!(fails_with(&limited, sql), Error::ResourceLimit(_)),
+            "{sql}"
+        );
+    }
+    for sql in [
+        // The anchor cannot read the CTE; without RECURSIVE nothing can.
+        "WITH RECURSIVE r (n) AS (SELECT n FROM r UNION ALL SELECT 1) SELECT n FROM r",
+        "WITH r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+        // Arity: column list against the anchor, and the step against the anchor.
+        "WITH RECURSIVE r (n, m) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+        "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1, n FROM r WHERE n < 3) SELECT n FROM r",
+        "WITH r (x, x) AS (SELECT id, boss FROM emp) SELECT x FROM r",
+        // Only UNION [ALL] recurses, and the body takes no ORDER BY or LIMIT.
+        "WITH RECURSIVE r (n) AS (SELECT 1 INTERSECT SELECT n + 1 FROM r) SELECT n FROM r",
+        "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 LIMIT 2) SELECT n FROM r",
+        "EXPLAIN WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+    ] {
+        fails_with(&db, sql);
+    }
+
+    // A caller under a row condition recurses only through rows it may read, and a denied
+    // field cannot be read at any depth.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "catalog",
+            "emp",
+            AccessPolicy {
+                read: true,
+                using: Some(db_core::Expr::Binary {
+                    left: Box::new(db_core::Expr::column("id")),
+                    op: db_core::BinaryOp::Ne,
+                    right: Box::new(db_core::Expr::Literal(Value::Int(4))),
+                }),
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("recursive-grant").unwrap();
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        ints(
+            execute(
+                &mut tx,
+                &format!("{tree} SELECT id FROM sub ORDER BY id"),
+                &[]
+            )
+            .unwrap()
+        ),
+        [[1], [2], [3]]
+    );
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "WITH RECURSIVE sub AS (SELECT id, secret FROM emp WHERE id = 1 \
+             UNION ALL SELECT e.id, e.secret FROM emp e JOIN sub s ON e.boss = s.id) SELECT id FROM sub",
+            &[]
+        )
+        .unwrap_err(),
+        Error::Denied
+    );
+    drop(tx);
+
+    // Rows reached through a memory-only table are labelled volatile.
+    run(
+        &db,
+        "CREATE TABLE live (a INTEGER PRIMARY KEY, b INTEGER) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(&db, "INSERT INTO live VALUES (1, 2), (2, 3)", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let labeled = execute_labeled(
+        &mut tx,
+        "WITH RECURSIVE r (n) AS (SELECT id FROM emp WHERE id = 1 UNION ALL SELECT l.b FROM live l JOIN r ON l.a = r.n) \
+         SELECT n FROM r ORDER BY n",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(labeled.relation.rows.len(), 3);
+    assert_eq!(labeled.relation.provenance, Provenance::Volatile);
 }
