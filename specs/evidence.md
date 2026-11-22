@@ -2,6 +2,38 @@
 
 Results below describe executed checks, not release certification.
 
+## SQL CAST: 23 November 2026
+
+`CAST(value AS type)` and `value::type` convert between INTEGER, TEXT, BOOLEAN,
+DOUBLE and DECIMAL(p, s) through a new core scalar; the JSON cast is unchanged.
+
+Core tests (`cast::tests`) check decimal text against the strict parser both
+ways including the largest coefficients, rounding half away from zero with
+no wrap at the extremes, and every supported source and target pair with its
+failures (malformed text, out-of-range integers and doubles, decimal precision,
+undefined pairs, unsupported targets). `casts_convert_exactly_round_half_away_or_fail`
+checks 26 conversions through SQL from stored columns, literals and a parameter,
+casts in WHERE and ORDER BY, values stored through a cast having the column's
+exact type, eleven failing conversions, eight rejected forms (timestamp, UUID
+and bytes targets, bare DECIMAL, VARCHAR(n), TRY_CAST, SAFE_CAST, FORMAT) and
+the volatile label on a cast value.
+
+Not done: TRY_CAST; timestamp, UUID, bytes and array casts; no timing; no fuzz
+campaign since this change. Executed on a clean checkout of `dc597aa` plus only
+this change and the recursive-CTE budget fix below: `cargo fmt --all --
+--check`, strict all-target workspace Clippy, `cargo test --workspace --locked`
+(**407 passed, zero failed, three ignored** opt-in gates) and the `db-sql`
+catalog example.
+
+A review of the recursive-CTE commit found that kept rows were counted against
+the byte budget only after the recursion ended; during it only the row count
+and each round's working table were bounded. Kept rows are now charged as they
+are kept, on top of what enclosing scopes hold, and each round runs with the
+kept rows and its working copy both held. The recursion test gained a case
+with 4 KiB rows under a 256 KiB budget, which must fail with `ResourceLimit`
+while the same query for 20 rows succeeds under default limits. The test cannot
+show how early the failure occurs; that follows from the code.
+
 ## SQL WITH RECURSIVE and CTE column lists: 22 November 2026
 
 A CTE under `WITH RECURSIVE` written as `anchor UNION [ALL] step` is iterated to
@@ -76,8 +108,11 @@ explicit-frame case, which is still rejected.
 
 Not done: explicit frames, LAG/LEAD and other navigation functions, named
 windows, windows over grouped queries; no timing; partitions are found by
-pairwise comparison and running aggregates are recomputed per peer group; no
-fuzz campaign since this change. Executed on a clean checkout of `66990a8`
+pairwise comparison and running aggregates are recomputed per peer group. A
+`sql` fuzz campaign afterwards, built from a clean checkout of `bbb49ed` with
+three window-function seeds added (seed 20261124), ran 4,359,983 inputs in
+1,801 s with no crash, hang or memory-limit stop; peak RSS 1,547 MB. It predates
+LAG, LEAD, ROWS frames, recursive CTEs and CAST. Executed on a clean checkout of `66990a8`
 plus only this change: `cargo fmt --all -- --check`, strict all-target
 workspace Clippy, `cargo test --workspace --locked` (**401 passed, zero failed,
 three ignored** opt-in gates) and the `db-sql` catalog example.

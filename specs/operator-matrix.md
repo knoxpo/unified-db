@@ -67,9 +67,22 @@ restrictions some databases place on the step (one self-reference, no
 aggregates) are not enforced: the step always reads the previous round's rows.
 `SEARCH`, `CYCLE`, `INTERSECT ALL`,
 `EXCEPT ALL`, LATERAL,
-broad SQL casts, and PostgreSQL/COPY compatibility are not implemented. Supply UUID, timestamp,
-bytes, arrays and other supported native types through typed parameters where
-the SQL literal/cast surface does not provide them.
+and PostgreSQL/COPY compatibility are not implemented.
+
+`CAST(value AS type)` and `value::type` convert between INTEGER, TEXT, BOOLEAN,
+DOUBLE and DECIMAL(p, s), and from text to JSON. A conversion is exact or the
+statement fails, with one documented exception: a value with more fractional
+digits than the target keeps is rounded half away from zero (decimal or double
+to integer, decimal to a smaller scale). Text is parsed strictly: an optional
+sign, digits and an optional fraction for numbers, `true` or `false` in any
+case for booleans; surrounding whitespace, exponents and other spellings are
+errors. Integers convert to boolean as zero or non-zero and booleans to integer
+as 0 or 1. Results outside the target's range or decimal precision, and
+non-finite doubles, are errors. NULL converts to NULL. A double converts to
+decimal through its shortest decimal text. `TRY_CAST`, `SAFE_CAST`, `FORMAT`,
+unparameterized DECIMAL, length-limited VARCHAR, and casts to or from UUID,
+timestamp, bytes, arrays and files are not provided: supply those native types
+through typed parameters.
 
 Single-table SELECT chooses an exact lookup when its WHERE clause is a
 conjunction of column comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=` against a

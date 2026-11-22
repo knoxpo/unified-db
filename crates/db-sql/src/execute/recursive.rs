@@ -100,10 +100,22 @@ pub(super) fn cte(
     let anchor = rename(set_body(tx, left, params, ctes)?, &names)?;
     let columns = anchor.columns;
     let mut provenance = anchor.relation.provenance;
+    // Every kept row counts against the statement's materialization budget as it is
+    // kept, on top of what enclosing scopes already hold; a recursion fails when it would
+    // exceed the budget, not after it has.
+    let mut held = ctes.held;
+    let mut keep = |tx: &Transaction, row: &LabeledRow| -> Result<()> {
+        held = held.saturating_add(row_bytes(row));
+        if held > tx.limits().transaction_bytes {
+            return Err(Error::ResourceLimit("SQL materialized relations".into()));
+        }
+        Ok(())
+    };
     let mut rows: Vec<LabeledRow> = Vec::new();
     for row in anchor.relation.rows {
         provenance = provenance.union(row.provenance());
         if all || !contains(tx, &rows, &row, &columns)? {
+            keep(tx, &row)?;
             rows.push(row);
         }
     }
@@ -120,7 +132,11 @@ pub(super) fn cte(
             affected: 0,
         });
         let used = Rc::new(Cell::new(false));
+        // The step runs with the kept rows and this round's working copy both held.
         let mut scope = ctes.clone();
+        scope.held = rows
+            .iter()
+            .fold(ctes.held, |bytes, row| bytes.saturating_add(row_bytes(row)));
         scope.hold(tx, &table)?;
         scope.results.insert(name.to_owned(), table.clone());
         scope.watch = Some((table, used.clone()));
@@ -139,6 +155,7 @@ pub(super) fn cte(
             if all
                 || (!contains(tx, &rows, &row, &columns)? && !contains(tx, &fresh, &row, &columns)?)
             {
+                keep(tx, &row)?;
                 fresh.push(row);
             }
         }

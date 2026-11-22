@@ -11,6 +11,7 @@
 //! Window functions (ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD and the
 //! aggregates, with the default or a ROWS frame) are supported in ungrouped
 //! select lists.
+//! CAST and `::` convert between INTEGER, TEXT, BOOLEAN, DOUBLE and DECIMAL.
 //! Unsupported syntax is rejected explicitly, including RANGE frames, LATERAL,
 //! and dialect-specific DML options.
 //! AVG uses six additional decimal places and truncates toward zero.

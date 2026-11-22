@@ -1,5 +1,6 @@
 //! Experimental single-node database. All adapters use the same transaction pipeline.
 mod admin;
+mod cast;
 mod engine;
 mod error;
 mod expression;

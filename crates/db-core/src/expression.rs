@@ -141,6 +141,12 @@ impl Transaction {
                 .find(|a| a.value() != &Value::Null)
                 .map_or(Value::Null, |a| a.value().clone()),
             ("JSON_PARSE", [v]) => Value::Json(crate::parse_json(v.value().text()?)?),
+            // The target is the serialized data type the SQL adapter bound.
+            ("CAST", [v, target]) => crate::cast::cast(
+                v.value(),
+                &serde_json::from_str(target.value().text()?)
+                    .map_err(|_| Error::Validation("cast target".into()))?,
+            )?,
             ("JSON_EXISTS", [v, path]) => Value::Bool(
                 crate::json_path(json_value(v.value())?, path.value().text()?)?.is_some(),
             ),

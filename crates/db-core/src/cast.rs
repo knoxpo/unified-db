@@ -1,0 +1,347 @@
+//! Explicit scalar conversions for SQL `CAST`.
+//!
+//! Every conversion is exact or fails, with one documented exception: a value with more
+//! fractional digits than the target keeps is rounded half away from zero (to an integer,
+//! or to the target decimal scale). Text is parsed strictly: no surrounding whitespace, no
+//! exponents, no digit separators.
+use crate::{DataType, Error, Result, Value, model::validate_value};
+
+fn refused(from: &Value, to: &str) -> Error {
+    let kind = match from {
+        Value::Null => "NULL",
+        Value::Bool(_) => "BOOLEAN",
+        Value::Int(_) => "INTEGER",
+        Value::Decimal { .. } => "DECIMAL",
+        Value::Float(_) => "DOUBLE",
+        Value::Text(_) => "TEXT",
+        _ => "this value",
+    };
+    Error::Validation(format!("cannot cast {kind} to {to}"))
+}
+
+fn overflow() -> Error {
+    Error::Validation("cast result out of range".into())
+}
+
+/// `coefficient / 10^digits`, rounded half away from zero.
+fn scale_down(coefficient: i128, digits: u32) -> Result<i128> {
+    if digits == 0 {
+        return Ok(coefficient);
+    }
+    // More digits than any coefficient holds: the value rounds to zero.
+    let Some(divisor) = 10i128.checked_pow(digits) else {
+        return Ok(0);
+    };
+    let (quotient, remainder) = (coefficient / divisor, coefficient % divisor);
+    Ok(if remainder.unsigned_abs() * 2 >= divisor.unsigned_abs() {
+        quotient + coefficient.signum()
+    } else {
+        quotient
+    })
+}
+
+/// `coefficient * 10^digits`, or an error when it does not fit.
+fn scale_up(coefficient: i128, digits: u32) -> Result<i128> {
+    10i128
+        .checked_pow(digits)
+        .and_then(|factor| coefficient.checked_mul(factor))
+        .ok_or_else(overflow)
+}
+
+/// A plain decimal numeral: optional sign, digits, optional fraction.
+fn parse_decimal(text: &str) -> Option<(i128, u32)> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut coefficient: i128 = 0;
+    for digit in whole.bytes().chain(fraction.bytes()) {
+        coefficient = coefficient
+            .checked_mul(10)?
+            .checked_add(i128::from(digit - b'0'))?;
+    }
+    Some((
+        if negative { -coefficient } else { coefficient },
+        u32::try_from(fraction.len()).ok()?,
+    ))
+}
+
+fn decimal_text(coefficient: i128, scale: u32) -> String {
+    let digits = coefficient.unsigned_abs().to_string();
+    let scale = scale as usize;
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    let sign = if coefficient < 0 { "-" } else { "" };
+    if scale == 0 {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{fraction}")
+    }
+}
+
+/// Converts `value` to `target`. NULL converts to NULL of any type.
+pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
+    if value == &Value::Null {
+        return Ok(Value::Null);
+    }
+    let result = match target {
+        DataType::Text => Value::Text(match value {
+            Value::Text(text) => text.clone(),
+            Value::Int(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Decimal { coefficient, scale } => decimal_text(*coefficient, *scale),
+            Value::Float(f) if f.is_finite() => f.to_string(),
+            _ => return Err(refused(value, "TEXT")),
+        }),
+        DataType::Int => Value::Int(match value {
+            Value::Int(n) => *n,
+            Value::Bool(b) => i64::from(*b),
+            Value::Decimal { coefficient, scale } => {
+                i64::try_from(scale_down(*coefficient, *scale)?).map_err(|_| overflow())?
+            }
+            Value::Float(f) if f.is_finite() => {
+                let rounded = f.round();
+                // Both bounds are exact in f64; the upper one is 2^63, which does not fit.
+                if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
+                    return Err(overflow());
+                }
+                rounded as i64
+            }
+            Value::Text(text) => match parse_decimal(text) {
+                Some((n, 0)) => i64::try_from(n).map_err(|_| overflow())?,
+                _ => return Err(Error::Validation("text is not an integer".into())),
+            },
+            _ => return Err(refused(value, "INTEGER")),
+        }),
+        DataType::Bool => Value::Bool(match value {
+            Value::Bool(b) => *b,
+            Value::Int(n) => *n != 0,
+            Value::Text(text) if text.eq_ignore_ascii_case("true") => true,
+            Value::Text(text) if text.eq_ignore_ascii_case("false") => false,
+            Value::Text(_) => return Err(Error::Validation("text is not a boolean".into())),
+            _ => return Err(refused(value, "BOOLEAN")),
+        }),
+        DataType::Float => {
+            let float = match value {
+                Value::Float(f) => *f,
+                Value::Int(n) => *n as f64,
+                Value::Decimal { coefficient, scale } => decimal_text(*coefficient, *scale)
+                    .parse::<f64>()
+                    .map_err(|_| overflow())?,
+                Value::Text(text) => match parse_decimal(text) {
+                    Some(_) => text.parse::<f64>().map_err(|_| overflow())?,
+                    None => return Err(Error::Validation("text is not a number".into())),
+                },
+                _ => return Err(refused(value, "DOUBLE")),
+            };
+            if !float.is_finite() {
+                return Err(overflow());
+            }
+            Value::Float(float)
+        }
+        DataType::Decimal { scale: target, .. } => {
+            let target = u32::from(*target);
+            let (coefficient, scale) = match value {
+                Value::Decimal { coefficient, scale } => (*coefficient, *scale),
+                Value::Int(n) => (i128::from(*n), 0),
+                Value::Float(f) if f.is_finite() => {
+                    parse_decimal(&f.to_string()).ok_or_else(overflow)?
+                }
+                Value::Text(text) => parse_decimal(text)
+                    .ok_or_else(|| Error::Validation("text is not a decimal number".into()))?,
+                _ => return Err(refused(value, "DECIMAL")),
+            };
+            Value::Decimal {
+                coefficient: if scale > target {
+                    scale_down(coefficient, scale - target)?
+                } else {
+                    scale_up(coefficient, target - scale)?
+                },
+                scale: target,
+            }
+        }
+        _ => return Err(Error::Unsupported("CAST to this type".into())),
+    };
+    // Precision of a decimal target, like any stored value of the type.
+    validate_value(target, &result).map_err(|_| overflow())?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decimal(coefficient: i128, scale: u32) -> Value {
+        Value::Decimal { coefficient, scale }
+    }
+
+    #[test]
+    fn decimal_text_round_trips_through_the_parser() {
+        for (coefficient, scale, text) in [
+            (0, 0, "0"),
+            (0, 2, "0.00"),
+            (5, 2, "0.05"),
+            (-5, 2, "-0.05"),
+            (12345, 2, "123.45"),
+            (-12345, 0, "-12345"),
+            (1, 5, "0.00001"),
+            (i128::MAX, 38, "1.70141183460469231731687303715884105727"),
+            (i128::MIN + 1, 0, "-170141183460469231731687303715884105727"),
+        ] {
+            assert_eq!(decimal_text(coefficient, scale), text);
+            assert_eq!(parse_decimal(text), Some((coefficient, scale)));
+        }
+        assert_eq!(parse_decimal("+7.50"), Some((750, 2)));
+        assert_eq!(parse_decimal(".5"), Some((5, 1)));
+        assert_eq!(parse_decimal("5."), Some((5, 0)));
+        for bad in [
+            "", "-", "+", ".", "1e3", " 1", "1 ", "1,000", "0x10", "--1", "1.2.3", "NaN", "inf",
+            "٣",
+        ] {
+            assert_eq!(parse_decimal(bad), None, "{bad:?}");
+        }
+        // One digit more than an i128 holds.
+        assert_eq!(
+            parse_decimal("1701411834604692317316873037158841057280"),
+            None
+        );
+    }
+
+    #[test]
+    fn rounding_is_half_away_from_zero_and_never_wraps() {
+        for (coefficient, digits, expected) in [
+            (149, 2, 1),
+            (150, 2, 2),
+            (-150, 2, -2),
+            (-149, 2, -1),
+            (250, 2, 3),
+            (49, 2, 0),
+            (-50, 2, -1),
+            (7, 0, 7),
+            (i128::MAX, 39, 0),
+            (i128::MAX, 38, 2),
+        ] {
+            assert_eq!(scale_down(coefficient, digits).unwrap(), expected);
+        }
+        assert!(scale_up(i128::MAX, 1).is_err());
+        assert_eq!(scale_up(-12, 3).unwrap(), -12_000);
+    }
+
+    #[test]
+    fn every_supported_pair_converts_exactly_or_fails() {
+        let text = |s: &str| Value::Text(s.into());
+        let dec = |precision, scale| DataType::Decimal { precision, scale };
+        let ok = |value: Value, target: &DataType, expected: Value| {
+            assert_eq!(
+                cast(&value, target).unwrap(),
+                expected,
+                "{value:?} -> {target:?}"
+            );
+        };
+        let fails = |value: Value, target: &DataType| {
+            assert!(cast(&value, target).is_err(), "{value:?} -> {target:?}");
+        };
+        for target in [
+            DataType::Int,
+            DataType::Text,
+            DataType::Bool,
+            DataType::Float,
+            dec(10, 2),
+        ] {
+            ok(Value::Null, &target, Value::Null);
+        }
+        ok(Value::Int(-42), &DataType::Text, text("-42"));
+        ok(Value::Bool(true), &DataType::Text, text("true"));
+        ok(decimal(-5, 2), &DataType::Text, text("-0.05"));
+        ok(Value::Float(1.5), &DataType::Text, text("1.5"));
+        ok(
+            Value::Float(1e21),
+            &DataType::Text,
+            text("1000000000000000000000"),
+        );
+
+        ok(text("-17"), &DataType::Int, Value::Int(-17));
+        ok(text("+17"), &DataType::Int, Value::Int(17));
+        ok(
+            text("9223372036854775807"),
+            &DataType::Int,
+            Value::Int(i64::MAX),
+        );
+        ok(Value::Bool(true), &DataType::Int, Value::Int(1));
+        ok(decimal(250, 2), &DataType::Int, Value::Int(3));
+        ok(decimal(-250, 2), &DataType::Int, Value::Int(-3));
+        ok(decimal(249, 2), &DataType::Int, Value::Int(2));
+        ok(Value::Float(2.5), &DataType::Int, Value::Int(3));
+        ok(Value::Float(-2.5), &DataType::Int, Value::Int(-3));
+        ok(
+            Value::Float(-9_223_372_036_854_775_808.0),
+            &DataType::Int,
+            Value::Int(i64::MIN),
+        );
+        for bad in ["", " 1", "1.0", "1e2", "abc", "9223372036854775808"] {
+            fails(text(bad), &DataType::Int);
+        }
+        fails(Value::Float(9_223_372_036_854_775_808.0), &DataType::Int);
+        fails(Value::Float(f64::NAN), &DataType::Int);
+        fails(decimal(i128::MAX, 0), &DataType::Int);
+
+        ok(text("TRUE"), &DataType::Bool, Value::Bool(true));
+        ok(text("false"), &DataType::Bool, Value::Bool(false));
+        ok(Value::Int(0), &DataType::Bool, Value::Bool(false));
+        ok(Value::Int(-3), &DataType::Bool, Value::Bool(true));
+        for bad in ["t", "yes", "1", ""] {
+            fails(text(bad), &DataType::Bool);
+        }
+        fails(Value::Float(1.0), &DataType::Bool);
+
+        ok(Value::Int(3), &DataType::Float, Value::Float(3.0));
+        ok(decimal(-125, 2), &DataType::Float, Value::Float(-1.25));
+        ok(text("0.5"), &DataType::Float, Value::Float(0.5));
+        for bad in ["NaN", "inf", "1e3", "abc", ""] {
+            fails(text(bad), &DataType::Float);
+        }
+
+        ok(Value::Int(7), &dec(10, 2), decimal(700, 2));
+        ok(text("12.345"), &dec(10, 2), decimal(1235, 2));
+        ok(text("-12.345"), &dec(10, 2), decimal(-1235, 2));
+        ok(decimal(5, 1), &dec(10, 3), decimal(500, 3));
+        ok(decimal(12344, 3), &dec(10, 2), decimal(1234, 2));
+        ok(Value::Float(0.1), &dec(10, 2), decimal(10, 2));
+        // Precision is enforced after scaling: 123.45 needs five digits.
+        ok(text("123.45"), &dec(5, 2), decimal(12345, 2));
+        fails(text("1234.5"), &dec(5, 2));
+        fails(Value::Int(i64::MAX), &dec(38, 30));
+        fails(text("1e2"), &dec(10, 2));
+        fails(Value::Bool(true), &dec(10, 2));
+
+        for value in [
+            Value::Bytes(vec![1]),
+            Value::Uuid([0; 16]),
+            Value::Timestamp(1),
+        ] {
+            for target in [
+                DataType::Int,
+                DataType::Text,
+                DataType::Bool,
+                DataType::Float,
+            ] {
+                fails(value.clone(), &target);
+            }
+        }
+        for target in [DataType::Bytes, DataType::Uuid, DataType::Timestamp] {
+            assert!(matches!(
+                cast(&Value::Int(1), &target),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+}

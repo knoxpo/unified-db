@@ -525,22 +525,36 @@ impl<'a> Binder<'a> {
             ast::Expr::Subquery(subquery) => self.subquery(subquery, SubqueryKind::Scalar),
             ast::Expr::Function(function) => self.function(function),
             ast::Expr::Cast {
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
                 expr,
                 data_type,
                 format: None,
                 ..
             } => {
-                let name = match data_type {
-                    ast::DataType::JSON | ast::DataType::JSONB => "JSON_PARSE",
-                    _ => {
-                        return Err(unsupported(
-                            "only CAST(... AS JSON) is supported; supply other typed parameters directly",
-                        ));
-                    }
-                };
+                if matches!(data_type, ast::DataType::JSON | ast::DataType::JSONB) {
+                    return Ok(Expr::Call {
+                        name: "JSON_PARSE".into(),
+                        args: vec![self.bind(expr)?],
+                    });
+                }
+                let target = crate::ddl::data_type(data_type)?;
+                if !matches!(
+                    target,
+                    db_core::DataType::Int
+                        | db_core::DataType::Text
+                        | db_core::DataType::Bool
+                        | db_core::DataType::Float
+                        | db_core::DataType::Decimal { .. }
+                ) {
+                    return Err(unsupported(
+                        "CAST to this type; INTEGER, TEXT, BOOLEAN, DOUBLE, DECIMAL(p, s) and JSON are supported",
+                    ));
+                }
+                let target = serde_json::to_string(&target)
+                    .map_err(|_| Error::Validation("cast target".into()))?;
                 Ok(Expr::Call {
-                    name: name.into(),
-                    args: vec![self.bind(expr)?],
+                    name: "CAST".into(),
+                    args: vec![self.bind(expr)?, Expr::Literal(Value::Text(target))],
                 })
             }
             ast::Expr::TypedString(value)

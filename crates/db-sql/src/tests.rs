@@ -4639,6 +4639,24 @@ fn recursive_ctes_iterate_to_a_fixpoint_within_limits_and_authorization() {
             "{sql}"
         );
     }
+    // Wide rows meet the byte budget long before the row limit, and fail there.
+    let narrow = db.clone().with_limits(db_core::Limits {
+        transaction_bytes: 256 * 1024,
+        ..db_core::Limits::default()
+    });
+    let wide = format!(
+        "WITH RECURSIVE r (n, pad) AS (SELECT 1 AS a, '{}' AS b UNION ALL SELECT n + 1, pad FROM r WHERE n < 5000) \
+         SELECT COUNT(*) FROM r",
+        "x".repeat(4_096)
+    );
+    assert!(matches!(
+        fails_with(&narrow, &wide),
+        Error::ResourceLimit(_)
+    ));
+    assert_eq!(
+        ints(run(&db, &wide.replace("n < 5000", "n < 20"), &[])),
+        [[20]]
+    );
     for sql in [
         // The anchor cannot read the CTE; without RECURSIVE nothing can.
         "WITH RECURSIVE r (n) AS (SELECT n FROM r UNION ALL SELECT 1) SELECT n FROM r",
@@ -4718,4 +4736,146 @@ fn recursive_ctes_iterate_to_a_fixpoint_within_limits_and_authorization() {
     .unwrap();
     assert_eq!(labeled.relation.rows.len(), 3);
     assert_eq!(labeled.relation.provenance, Provenance::Volatile);
+}
+
+#[test]
+fn casts_convert_exactly_round_half_away_or_fail() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, n INTEGER, t TEXT, d DECIMAL(10, 2), f DOUBLE, b BOOLEAN)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO c VALUES (1, 42, '17', 12.50, CAST(2.5 AS DOUBLE), TRUE), (2, -7, '-3.456', -0.05, CAST(-2.5 AS DOUBLE), FALSE), \
+         (3, NULL, NULL, NULL, NULL, NULL)",
+        &[],
+    );
+    let one = |expression: &str, id: i64| -> Value {
+        run(
+            &db,
+            &format!("SELECT {expression} AS v FROM c WHERE id = {id}"),
+            &[],
+        )
+        .rows
+        .remove(0)
+        .remove(0)
+    };
+    let text = |s: &str| Value::Text(s.into());
+    let decimal = |coefficient: i128, scale: u32| Value::Decimal { coefficient, scale };
+
+    for (expression, id, expected) in [
+        ("CAST(n AS TEXT)", 1, text("42")),
+        ("CAST(d AS TEXT)", 2, text("-0.05")),
+        ("CAST(b AS TEXT)", 1, text("true")),
+        ("CAST(f AS TEXT)", 2, text("-2.5")),
+        ("CAST(t AS INTEGER)", 1, Value::Int(17)),
+        ("t::INTEGER + 1", 1, Value::Int(18)),
+        // More fractional digits than the target keeps: half away from zero.
+        ("CAST(d AS INTEGER)", 1, Value::Int(13)),
+        ("CAST(d AS INTEGER)", 2, Value::Int(0)),
+        ("CAST(f AS INTEGER)", 1, Value::Int(3)),
+        ("CAST(f AS INTEGER)", 2, Value::Int(-3)),
+        ("CAST(b AS INTEGER)", 1, Value::Int(1)),
+        ("CAST(n AS BOOLEAN)", 2, Value::Bool(true)),
+        ("CAST('false' AS BOOLEAN)", 1, Value::Bool(false)),
+        ("CAST(n AS DOUBLE)", 1, Value::Float(42.0)),
+        ("CAST(d AS DOUBLE)", 1, Value::Float(12.5)),
+        ("CAST(t AS DOUBLE)", 2, Value::Float(-3.456)),
+        ("CAST(n AS DECIMAL(10, 2))", 2, decimal(-700, 2)),
+        ("CAST(t AS DECIMAL(10, 2))", 2, decimal(-346, 2)),
+        ("CAST(d AS DECIMAL(10, 1))", 2, decimal(-1, 1)),
+        ("CAST(d AS DECIMAL(10, 4))", 1, decimal(125_000, 4)),
+        ("CAST(f AS DECIMAL(6, 3))", 1, decimal(2_500, 3)),
+        // NULL converts to NULL of every type; a cast composes with other expressions.
+        ("CAST(n AS TEXT)", 3, Value::Null),
+        ("CAST(t AS DECIMAL(10, 2))", 3, Value::Null),
+        ("CAST(NULL AS INTEGER)", 1, Value::Null),
+        ("CAST(CAST(n AS TEXT) AS INTEGER) * 2", 1, Value::Int(84)),
+        ("UPPER(CAST(b AS TEXT))", 2, text("FALSE")),
+    ] {
+        assert_eq!(one(expression, id), expected, "{expression} for id {id}");
+    }
+    // In predicates, ordering and with parameters.
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT id FROM c WHERE CAST(t AS DECIMAL(10, 1)) < CAST($1 AS DECIMAL(10, 1)) ORDER BY CAST(d AS INTEGER) DESC",
+            &[Value::Text("20".into())]
+        )),
+        [[1], [2]]
+    );
+    // Stored through a cast, the value has the column's exact type.
+    run(
+        &db,
+        "UPDATE c SET d = CAST(t AS DECIMAL(10, 2)), n = CAST(f AS INTEGER) WHERE id = 2",
+        &[],
+    );
+    assert_eq!(one("d", 2), decimal(-346, 2));
+    assert_eq!(one("n", 2), Value::Int(-3));
+
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    for expression in [
+        // Text that is not exactly a numeral or boolean.
+        "CAST('12abc' AS INTEGER)",
+        "CAST(' 12' AS INTEGER)",
+        "CAST('1.0' AS INTEGER)",
+        "CAST('1e3' AS DOUBLE)",
+        "CAST('yes' AS BOOLEAN)",
+        "CAST('' AS DECIMAL(10, 2))",
+        // Out of range for the target, including decimal precision.
+        "CAST('9223372036854775808' AS INTEGER)",
+        "CAST(1e19 AS INTEGER)",
+        "CAST(12345 AS DECIMAL(5, 2))",
+        // Pairs with no defined conversion.
+        "CAST(f AS BOOLEAN)",
+        "CAST(b AS DECIMAL(10, 2))",
+    ] {
+        assert!(
+            matches!(
+                fails(&format!("SELECT {expression} FROM c WHERE id = 1")),
+                Error::Validation(_)
+            ),
+            "{expression}"
+        );
+    }
+    for expression in [
+        "CAST(n AS TIMESTAMP)",
+        "CAST(t AS UUID)",
+        "CAST(t AS BYTEA)",
+        "CAST(n AS DECIMAL)",
+        "CAST(n AS VARCHAR(5))",
+        "TRY_CAST(t AS INTEGER)",
+        "SAFE_CAST(t AS INTEGER)",
+        "CAST(t AS INTEGER FORMAT '999')",
+    ] {
+        fails(&format!("SELECT {expression} FROM c WHERE id = 1"));
+    }
+    // A failing cast fails the statement for the row it meets; nothing is skipped.
+    assert!(matches!(
+        fails("SELECT CAST(t AS INTEGER) FROM c ORDER BY id"),
+        Error::Validation(_)
+    ));
+
+    // A cast keeps the label of its operand.
+    run(
+        &db,
+        "CREATE TABLE live (id INTEGER PRIMARY KEY, t TEXT) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(&db, "INSERT INTO live VALUES (1, '5')", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let labeled =
+        execute_labeled(&mut tx, "SELECT CAST(t AS INTEGER) AS v FROM live", &[]).unwrap();
+    assert_eq!(labeled.relation.rows[0].fields["v"].value(), &Value::Int(5));
+    assert_eq!(
+        labeled.relation.rows[0].fields["v"].provenance(),
+        Provenance::Volatile
+    );
 }
