@@ -2802,3 +2802,51 @@ fn request_fields_override_stored_defaults() {
     explicit.limit = Some(0);
     assert!(tx.search_request(&explicit).unwrap().hits.is_empty());
 }
+
+#[test]
+fn proximity_is_the_smallest_gap_and_its_work_is_linear_in_the_row() {
+    let index = SearchIndex::new("text", [("title".into(), 1.0)]);
+    let term = |word: &str, slot| SearchTerm {
+        slot,
+        ..SearchTerm::exact(None, word.into())
+    };
+    let terms = [term("a", 0), term("b", 1)];
+    let row = |a: Vec<usize>, b: Vec<usize>| {
+        let mut derived = Derived::default();
+        derived.terms.insert(
+            "text:title".into(),
+            [("a".to_string(), a), ("b".to_string(), b)].into(),
+        );
+        derived
+    };
+    let priority = ["title".to_string()];
+    // The merged answer equals the gap over every pair of positions, in any order.
+    let cases: [(Vec<usize>, Vec<usize>); 4] = [
+        (vec![0, 40, 90], vec![43, 7, 200]),
+        (vec![5], vec![5]),
+        (vec![100], vec![0, 1, 2]),
+        (vec![3, 30], vec![20]),
+    ];
+    for (a, b) in cases {
+        let brute = a
+            .iter()
+            .flat_map(|x| b.iter().map(move |y| x.abs_diff(*y)))
+            .min()
+            .unwrap()
+            .min(8);
+        let (signals, _) =
+            search::rank_signals(&index, &priority, &terms, &row(a.clone(), b.clone()));
+        assert_eq!(signals.proximity as usize, brute, "{a:?} {b:?}");
+    }
+    // Two words repeated 10,000 times each cost about their count, not its square.
+    let (_, work) = search::rank_signals(
+        &index,
+        &priority,
+        &terms,
+        &row(
+            (0..20_000).step_by(2).collect(),
+            (1..20_000).step_by(2).collect(),
+        ),
+    );
+    assert!(work < 100_000, "{work}");
+}

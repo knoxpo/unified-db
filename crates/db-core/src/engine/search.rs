@@ -1049,18 +1049,28 @@ pub(super) fn rank_signals(
         attribute: attribute.unwrap_or(0),
         ..RankSignals::default()
     };
-    let matched: Vec<&Slot> = slots.values().collect();
-    for slot in &matched {
+    // Several words can match one slot, so its positions are sorted before pairing.
+    for slot in slots.values_mut() {
         signals.typos += slot.typos;
         signals.exact += u32::from(slot.exact);
+        slot.positions
+            .iter_mut()
+            .for_each(|field| field.sort_unstable());
     }
+    let matched: Vec<&Slot> = slots.values().collect();
     for pair in matched.windows(2) {
         let mut gap = PROXIMITY_CAP;
         for (a, b) in pair[0].positions.iter().zip(&pair[1].positions) {
-            work += (a.len() * b.len()) as u64;
-            for x in a {
-                for y in b {
-                    gap = gap.min(x.abs_diff(*y));
+            // One pass over both sorted lists: the work is linear in the row, never the
+            // product of two long position lists.
+            work += (a.len() + b.len()) as u64;
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && j < b.len() && gap > 0 {
+                gap = gap.min(a[i].abs_diff(b[j]));
+                if a[i] < b[j] {
+                    i += 1;
+                } else {
+                    j += 1;
                 }
             }
         }
