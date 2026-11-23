@@ -2201,6 +2201,53 @@ impl Transaction {
         }
         result
     }
+    /// `lookup_primary` for several keys: the table, its key fields and the policy are
+    /// resolved once, then every key is read, fenced and authorized as a point read is.
+    /// Rows come back in the order of `keys`; an absent or hidden key adds none.
+    pub fn lookup_primary_any(&mut self, table: &str, keys: &[Key]) -> Result<Relation> {
+        let t = self.table(table)?;
+        let provenance = t.storage.provenance().union(self.control);
+        let result = (|| {
+            for column in &t.primary_key {
+                self.check_field(table, column)?;
+            }
+            self.policy(table, false)?;
+            let mut relation = Relation {
+                rows: Vec::new(),
+                provenance: provenance.union(self.control),
+            };
+            for key in keys {
+                self.charge(1)?;
+                if key.len() != t.primary_key.len() {
+                    return Err(Error::Validation("primary key arity".into()));
+                }
+                let k = record_key(&t, &self.session.tenant, key)?;
+                self.read_record(table, &k);
+                let Some(stored) = self.working.records.get(&k).cloned() else {
+                    continue;
+                };
+                let Some(row) = self.authorized(&t, &stored, false)? else {
+                    continue;
+                };
+                let bytes = row.fields.iter().fold(0usize, |n, (name, datum)| {
+                    n.saturating_add(name.len())
+                        .saturating_add(crate::model::estimate_value(datum.value()))
+                });
+                if bytes > self.database.limits.transaction_bytes
+                    || relation.rows.len() >= self.database.limits.rows
+                {
+                    return Err(Error::ResourceLimit("primary lookup memory/rows".into()));
+                }
+                relation.provenance = relation.provenance.union(row.provenance);
+                relation.rows.push(row);
+            }
+            Ok(relation)
+        })();
+        if result.is_err() {
+            self.observe_control(provenance);
+        }
+        result
+    }
     pub fn get_versioned(&mut self, table: &str, key: &Key) -> Result<Option<VersionedRow>> {
         self.charge(1)?;
         let t = self.table(table)?;
