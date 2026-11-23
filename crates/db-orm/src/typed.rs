@@ -777,3 +777,93 @@ impl<M: Model, E: Executor> Delegate<'_, M, E> {
             .patch_json(M::NAME, &key.into_key(), field.name, path, replacement)
     }
 }
+
+/// A member inside a `Json` field that holds a declared type. Generated code builds these:
+/// `Contact::phone(profile::contact())`.
+#[derive(Debug, Clone)]
+pub struct JsonCol<M, T> {
+    field: &'static str,
+    path: Vec<&'static str>,
+    types: PhantomData<fn() -> (M, T)>,
+}
+impl<M, T> From<Col<M, JsonOf<T>>> for JsonCol<M, T> {
+    fn from(col: Col<M, JsonOf<T>>) -> Self {
+        Self {
+            field: col.name,
+            path: Vec::new(),
+            types: PhantomData,
+        }
+    }
+}
+impl<M, T> From<Col<M, Option<JsonOf<T>>>> for JsonCol<M, T> {
+    fn from(col: Col<M, Option<JsonOf<T>>>) -> Self {
+        Self {
+            field: col.name,
+            path: Vec::new(),
+            types: PhantomData,
+        }
+    }
+}
+impl<M, T> JsonCol<M, T> {
+    /// For generated code: one member further in.
+    pub fn member<U>(mut self, name: &'static str) -> JsonCol<M, U> {
+        self.path.push(name);
+        JsonCol {
+            field: self.field,
+            path: self.path,
+            types: PhantomData,
+        }
+    }
+    fn test(self, kind: crate::JsonKind, op: Op, value: Value) -> Where<M> {
+        Where::new(Filter::Json {
+            field: self.field.into(),
+            path: self.path.into_iter().map(str::to_string).collect(),
+            kind,
+            op,
+            value,
+        })
+    }
+}
+/// A JSON member that can be compared: Bool, Int, Float, Text and enums.
+pub trait JsonScalar: IntoValue {
+    const KIND: crate::JsonKind;
+}
+impl JsonScalar for bool {
+    const KIND: crate::JsonKind = crate::JsonKind::Bool;
+}
+impl JsonScalar for i64 {
+    const KIND: crate::JsonKind = crate::JsonKind::Int;
+}
+impl JsonScalar for f64 {
+    const KIND: crate::JsonKind = crate::JsonKind::Number;
+}
+impl JsonScalar for String {
+    const KIND: crate::JsonKind = crate::JsonKind::Text;
+}
+impl<M, T: JsonScalar> JsonCol<M, T> {
+    pub fn eq(self, value: T) -> Where<M> {
+        self.test(T::KIND, Op::Eq, value.into_value())
+    }
+    pub fn ne(self, value: T) -> Where<M> {
+        self.test(T::KIND, Op::Ne, value.into_value())
+    }
+    pub fn lt(self, value: T) -> Where<M> {
+        self.test(T::KIND, Op::Lt, value.into_value())
+    }
+    pub fn lte(self, value: T) -> Where<M> {
+        self.test(T::KIND, Op::Le, value.into_value())
+    }
+    pub fn gt(self, value: T) -> Where<M> {
+        self.test(T::KIND, Op::Gt, value.into_value())
+    }
+    pub fn gte(self, value: T) -> Where<M> {
+        self.test(T::KIND, Op::Ge, value.into_value())
+    }
+    /// The member is absent or JSON `null`.
+    pub fn is_null(self) -> Where<M> {
+        self.test(T::KIND, Op::Eq, Value::Null)
+    }
+    pub fn is_not_null(self) -> Where<M> {
+        self.test(T::KIND, Op::Ne, Value::Null)
+    }
+}

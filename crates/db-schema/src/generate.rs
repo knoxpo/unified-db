@@ -242,7 +242,7 @@ pub fn rust(schema: &Schema) -> Result<String> {
         );
         let _ = writeln!(
             w,
-            "impl ::db_orm::typed::JsonMember for {name} {{\n    fn to_json(self) -> ::db_orm::serde_json::Value {{\n        match ::db_orm::typed::IntoValue::into_value(self) {{\n            ::db_orm::Value::Text(text) => ::db_orm::serde_json::Value::String(text),\n            _ => ::db_orm::serde_json::Value::Null,\n        }}\n    }}\n    fn from_json(value: ::db_orm::serde_json::Value) -> ::db_orm::Result<Self> {{\n        match value {{\n            ::db_orm::serde_json::Value::String(text) => {{\n                ::db_orm::typed::FromValue::from_value(::db_orm::Value::Text(text))\n            }}\n            other => Err(::db_orm::OrmError::Decode(format!(\"{name}: {{other}}\"))),\n        }}\n    }}\n}}\n"
+            "impl ::db_orm::typed::JsonMember for {name} {{\n    fn to_json(self) -> ::db_orm::serde_json::Value {{\n        match ::db_orm::typed::IntoValue::into_value(self) {{\n            ::db_orm::Value::Text(text) => ::db_orm::serde_json::Value::String(text),\n            _ => ::db_orm::serde_json::Value::Null,\n        }}\n    }}\n    fn from_json(value: ::db_orm::serde_json::Value) -> ::db_orm::Result<Self> {{\n        match value {{\n            ::db_orm::serde_json::Value::String(text) => {{\n                ::db_orm::typed::FromValue::from_value(::db_orm::Value::Text(text))\n            }}\n            other => Err(::db_orm::OrmError::Decode(format!(\"{name}: {{other}}\"))),\n        }}\n    }}\n}}\nimpl ::db_orm::typed::JsonScalar for {name} {{\n    const KIND: ::db_orm::JsonKind = ::db_orm::JsonKind::Text;\n}}\n"
         );
     }
 
@@ -293,7 +293,21 @@ pub fn rust(schema: &Schema) -> Result<String> {
                 f.name
             );
         }
-        let _ = writeln!(w, "        }})\n    }}\n}}\n");
+        let _ = writeln!(w, "        }})\n    }}\n}}");
+        // Filters on a member: `Type::member(model::field())`.
+        let _ = writeln!(w, "impl {name} {{");
+        for (member, f) in &members {
+            if matches!(f.ty, Type::Array(_) | Type::Json) {
+                continue;
+            }
+            let _ = writeln!(
+                w,
+                "    pub fn {member}<M>(\n        base: impl Into<::db_orm::typed::JsonCol<M, {name}>>,\n    ) -> ::db_orm::typed::JsonCol<M, {}> {{\n        base.into().member(\"{}\")\n    }}",
+                rust_json_type(&f.ty),
+                f.name
+            );
+        }
+        let _ = writeln!(w, "}}\n");
     }
 
     let mut modules = Names::new(

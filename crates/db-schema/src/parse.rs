@@ -864,14 +864,34 @@ pub fn parse(source: &str) -> Result<Schema> {
         }
         let mut fields = Vec::new();
         for field in raw.fields {
-            if let Some(attr) = field.attrs.first() {
-                return at(attr.pos, "a field of a type takes no attributes");
-            }
-            fields.push(TypeField {
+            let mut member = TypeField {
                 ty: scalar_type(&field.ty, &enum_names, &type_names, field.pos)?,
                 nullable: field.ty.optional,
                 name: field.name,
-            });
+                min: None,
+                max: None,
+                min_items: None,
+                max_items: None,
+            };
+            for attr in field.attrs {
+                let (pos, kind) = (attr.pos, attr.name.clone());
+                if !matches!(kind.as_str(), "min" | "max" | "minItems" | "maxItems") {
+                    return at(
+                        pos,
+                        "a field of a type takes only @min, @max, @minItems and @maxItems",
+                    );
+                }
+                let mut args = Args::new(attr);
+                let value = args.need("value")?;
+                match kind.as_str() {
+                    "min" => member.min = Some(number(&value)?),
+                    "max" => member.max = Some(number(&value)?),
+                    "minItems" => member.min_items = Some(number(&value)?),
+                    _ => member.max_items = Some(number(&value)?),
+                }
+                args.finish()?;
+            }
+            fields.push(member);
         }
         types.push(TypeDef {
             name: raw.name,

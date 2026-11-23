@@ -1,5 +1,5 @@
 //! Query descriptions to parameterized SQL. Values only ever travel as parameters.
-use crate::{Filter, Op, OrmError, Quantifier, Result, TextMode};
+use crate::{Filter, JsonKind, Op, OrmError, Quantifier, Result, TextMode};
 use db_core::Value;
 use db_schema::{Model, Relation, Schema};
 
@@ -118,6 +118,65 @@ impl<'a> Builder<'a> {
                 format!("({})", parts.join(joiner))
             }
             Filter::Not(inner) => format!("NOT ({})", self.filter(model, alias, inner, depth)?),
+            Filter::Json {
+                field,
+                path,
+                kind,
+                op,
+                value,
+            } => {
+                let column = column(model, alias, field)?;
+                // The path is written into the statement, so every name must be a member the
+                // schema declares.
+                let mut at = model.scalar(field).map(|s| &s.ty);
+                for name in path {
+                    let member = match at {
+                        Some(db_schema::Type::Composite(ty)) => self
+                            .schema
+                            .type_def(ty)
+                            .and_then(|t| t.fields.iter().find(|f| &f.name == name)),
+                        _ => None,
+                    };
+                    let Some(member) = member else {
+                        return invalid(format!("`{field}` has no member `{}`", path.join(".")));
+                    };
+                    at = Some(&member.ty);
+                }
+                if path.is_empty() {
+                    return invalid(format!("`{field}`: a member filter needs a path"));
+                }
+                let returning = match kind {
+                    JsonKind::Bool => " RETURNING BOOLEAN",
+                    JsonKind::Int => " RETURNING INTEGER",
+                    JsonKind::Text => " RETURNING TEXT",
+                    JsonKind::Number => "",
+                };
+                let column = format!("JSON_VALUE({column}, '$.{}'{returning})", path.join("."));
+                // A JSON number is read as an integer or an exact decimal; a float compares
+                // with neither, so the member is cast.
+                let column = match kind {
+                    JsonKind::Number => format!("CAST({column} AS DOUBLE)"),
+                    _ => column,
+                };
+                match (op, value) {
+                    (Op::Eq, Value::Null) => format!("{column} IS NULL"),
+                    (Op::Ne, Value::Null) => format!("{column} IS NOT NULL"),
+                    (_, Value::Null) => {
+                        return invalid(format!("`{field}`: only equality compares with NULL"));
+                    }
+                    _ => {
+                        let sign = match op {
+                            Op::Eq => "=",
+                            Op::Ne => "<>",
+                            Op::Lt => "<",
+                            Op::Le => "<=",
+                            Op::Gt => ">",
+                            Op::Ge => ">=",
+                        };
+                        format!("{column} {sign} {}", self.bind(value.clone()))
+                    }
+                }
+            }
             Filter::Compare { field, op, value } => {
                 let column = column(model, alias, field)?;
                 match (op, value) {

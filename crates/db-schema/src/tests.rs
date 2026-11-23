@@ -217,8 +217,10 @@ type Address {
   street Text
   kind Kind?
   geo Geo?
-  lines Text[]
+  lines Text[] @minItems(1) @maxItems(4)
   extra Json
+  floor Int? @min(-2) @max(40)
+  score Float @min(0.5)
 }
 
 model Person {
@@ -262,7 +264,7 @@ fn types_and_search_settings_print_and_parse_back() {
         serde_json::json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["street", "lines", "extra"],
+            "required": ["extra", "lines", "score", "street"],
             "properties": {
                 "street": { "type": "string" },
                 "kind": { "enum": ["HOME", "WORK", null] },
@@ -272,7 +274,9 @@ fn types_and_search_settings_print_and_parse_back() {
                     "required": ["lat", "lon"],
                     "properties": { "lat": { "type": "number" }, "lon": { "type": "number" } },
                 },
-                "lines": { "type": "array", "items": { "type": "string" } },
+                "lines": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 4 },
+                "floor": { "type": ["integer", "null"], "minimum": -2, "maximum": 40 },
+                "score": { "type": "number", "minimum": 0.5 },
                 "extra": true,
             },
         })
@@ -292,13 +296,33 @@ fn types_and_search_settings_print_and_parse_back() {
         ("type A { } model M { id Int @id }", "at least one field"),
         (
             "type A { a Int @id } model M { id Int @id }",
-            "takes no attributes",
+            "takes only @min",
         ),
         (
             "type A { a Int @@map(\"x\") } model M { id Int @id }",
             "fields only",
         ),
         ("type A { a Int a Int } model M { id Int @id }", "repeated"),
+        (
+            "type A { a Text @min(1) } model M { id Int @id }",
+            "bound an Int or Float",
+        ),
+        (
+            "type A { a Int @min(1.5) } model M { id Int @id }",
+            "whole for Int",
+        ),
+        (
+            "type A { a Int @min(3) @max(2) } model M { id Int @id }",
+            "min <= max",
+        ),
+        (
+            "type A { a Int @maxItems(2) } model M { id Int @id }",
+            "bound a list member",
+        ),
+        (
+            "type A { a Int @min() } model M { id Int @id }",
+            "needs `value`",
+        ),
         ("type A { a Int } model A { id Int @id }", "declared twice"),
         (
             "type A { a Int } model M { id Int @id a A @default(1) }",
@@ -559,7 +583,43 @@ mod planning {
         let abroad = r#"{"street":"3 Far","tags":[],"country":"NZ"}"#;
         tx.insert("Customer", customer(3, abroad, "[]")).unwrap();
         let wrong = r#"{"street":"3 Far","tags":[],"country":7}"#;
+        tx.commit("abroad").unwrap();
+        let mut tx = db.begin(&session).unwrap();
         assert!(tx.insert("Customer", customer(4, wrong, "[]")).is_err());
+        drop(tx);
+
+        // Bounds are part of the shape.
+        let bounded = wider.replace(
+            "tags   Text[]",
+            "tags   Text[] @maxItems(2)\n lat Float? @min(-90) @max(90)",
+        );
+        push(&db, &bounded, Options::default());
+        for (address, fits) in [
+            (r#"{"street":"x","tags":["a","b"],"lat":90}"#, true),
+            (r#"{"street":"x","tags":["a","b","c"]}"#, false),
+            (r#"{"street":"x","tags":[],"lat":90.5}"#, false),
+        ] {
+            let mut tx = db.begin(&session).unwrap();
+            let outcome = tx.insert("Customer", customer(5, address, "[]"));
+            assert_eq!(outcome.is_ok(), fits, "{address} {outcome:?}");
+        }
+
+        // The catalog reads back as type blocks that describe the same database.
+        let tx = db.begin(&session).unwrap();
+        let catalog = tx.admin_catalog().unwrap();
+        let (pulled, _) = crate::introspect(&catalog).unwrap();
+        let text = crate::print(&pulled);
+        assert!(
+            text.contains("type CustomerAddress {")
+                && text.contains("tags Text[] @maxItems(2)")
+                && text.contains("lat Float? @min(-90.0) @max(90.0)")
+                && text.contains("geo CustomerAddressGeo?")
+                && text.contains("previous CustomerAddress[]")
+                && !text.contains("Unsupported"),
+            "{text}"
+        );
+        let again = plan(&parse(&text).unwrap(), &catalog, Options::default()).unwrap();
+        assert!(again.is_empty(), "{:#?}", again.summary);
     }
 
     /// Search settings change in place, and what the language does not state is kept.

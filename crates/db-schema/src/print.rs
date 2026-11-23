@@ -116,7 +116,23 @@ pub fn print(schema: &Schema) -> String {
         let _ = writeln!(out, "type {} {{", t.name);
         for f in &t.fields {
             let optional = if f.nullable { "?" } else { "" };
-            let _ = writeln!(out, "  {} {}{optional}", f.name, type_name(&f.ty));
+            let mut line = format!("  {} {}{optional}", f.name, type_name(&f.ty));
+            // An Int bound is whole, so it prints without a fraction.
+            let bound = |v: f64| match f.ty {
+                Type::Int => format!("{}", v as i64),
+                _ => format!("{v:?}"),
+            };
+            for (name, value) in [("min", f.min), ("max", f.max)] {
+                if let Some(value) = value {
+                    let _ = write!(line, " @{name}({})", bound(value));
+                }
+            }
+            for (name, value) in [("minItems", f.min_items), ("maxItems", f.max_items)] {
+                if let Some(value) = value {
+                    let _ = write!(line, " @{name}({value})");
+                }
+            }
+            let _ = writeln!(out, "{line}");
         }
         out.push_str("}\n\n");
     }

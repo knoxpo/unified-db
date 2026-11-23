@@ -144,6 +144,23 @@ pub enum Filter {
         quantifier: Quantifier,
         filter: Option<Box<Filter>>,
     },
+    /// A member inside a field of a declared JSON type, by its path of member names.
+    /// A missing member and a JSON `null` both compare as NULL.
+    Json {
+        field: String,
+        path: Vec<String>,
+        kind: JsonKind,
+        op: Op,
+        value: Value,
+    },
+}
+/// What a JSON member is read as before it is compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonKind {
+    Bool,
+    Int,
+    Text,
+    Number,
 }
 impl Filter {
     pub fn eq(field: impl Into<String>, value: Value) -> Self {

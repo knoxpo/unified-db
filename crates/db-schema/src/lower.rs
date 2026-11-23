@@ -74,14 +74,33 @@ pub fn json_schema(schema: &Schema, ty: &Type, nullable: bool) -> Result<serde_j
                 .ok_or_else(|| SchemaError::new(format!("unknown type `{name}`")))?;
             let mut properties = serde_json::Map::new();
             for f in &def.fields {
-                properties.insert(f.name.clone(), json_schema(schema, &f.ty, f.nullable)?);
+                let mut member = json_schema(schema, &f.ty, f.nullable)?;
+                if let Some(object) = member.as_object_mut() {
+                    let number = |v: f64| match f.ty {
+                        Type::Int => json!(v as i64),
+                        _ => json!(v),
+                    };
+                    for (key, value) in [("minimum", f.min), ("maximum", f.max)] {
+                        if let Some(value) = value {
+                            object.insert(key.into(), number(value));
+                        }
+                    }
+                    for (key, value) in [("minItems", f.min_items), ("maxItems", f.max_items)] {
+                        if let Some(value) = value {
+                            object.insert(key.into(), json!(value));
+                        }
+                    }
+                }
+                properties.insert(f.name.clone(), member);
             }
-            let required: Vec<&str> = def
+            // Sorted, so a schema read back from the catalog lowers to the same value.
+            let mut required: Vec<&str> = def
                 .fields
                 .iter()
                 .filter(|f| !f.nullable)
                 .map(|f| f.name.as_str())
                 .collect();
+            required.sort_unstable();
             json!({
                 "type": named("object"),
                 "properties": properties,
@@ -285,9 +304,112 @@ fn fresh(base: &str, taken: &mut BTreeSet<String>) -> String {
 struct Enums<'a> {
     catalog: &'a AdminCatalog,
     defs: Vec<EnumDef>,
+    types: Vec<TypeDef>,
     taken: BTreeSet<String>,
 }
 impl Enums<'_> {
+    /// The declared type, or lists of one, whose JSON schema is exactly `schema`. Types and
+    /// enums are declared as needed. `None` when the language cannot say this schema.
+    fn json_type(&mut self, schema: &serde_json::Value, hint: &str) -> Option<Type> {
+        let before = (self.defs.len(), self.types.len(), self.taken.clone());
+        let found = self
+            .shape(schema, hint, 0)
+            .filter(|(ty, nullable)| !nullable && ty.is_composite())
+            .map(|(ty, _)| ty);
+        // Reading is only trusted when writing it back gives the same schema.
+        let exact = found.as_ref().is_some_and(|ty| {
+            let probe = Schema {
+                enums: self.defs.clone(),
+                types: self.types.clone(),
+                models: Vec::new(),
+            };
+            json_schema(&probe, ty, false).ok().as_ref() == Some(schema)
+        });
+        if !exact {
+            self.defs.truncate(before.0);
+            self.types.truncate(before.1);
+            self.taken = before.2;
+            return None;
+        }
+        found
+    }
+    fn shape(
+        &mut self,
+        schema: &serde_json::Value,
+        hint: &str,
+        depth: usize,
+    ) -> Option<(Type, bool)> {
+        use serde_json::Value as J;
+        let object = match schema {
+            J::Bool(true) => return Some((Type::Json, false)),
+            J::Object(object) => object,
+            _ => return None,
+        };
+        if let Some(values) = object.get("enum").and_then(J::as_array) {
+            let names: Vec<String> = values
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            if names.is_empty() || !names.iter().all(|v| valid_name(v)) {
+                return None;
+            }
+            let nullable = values.iter().any(J::is_null);
+            return Some((Type::Enum(self.name(&names, hint)), nullable));
+        }
+        let (kind, nullable) = match object.get("type")? {
+            J::String(kind) => (kind.as_str(), false),
+            J::Array(kinds) => match kinds.as_slice() {
+                [J::String(kind), J::String(null)] if null == "null" => (kind.as_str(), true),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let ty = match kind {
+            "boolean" => Type::Bool,
+            "integer" => Type::Int,
+            "number" => Type::Float,
+            "string" => Type::Text,
+            "array" => Type::Array(Box::new(self.shape(object.get("items")?, hint, depth)?.0)),
+            "object" if depth < 8 => {
+                let required: BTreeSet<&str> = object
+                    .get("required")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(J::as_str)
+                    .collect();
+                let mut fields = Vec::new();
+                for (name, member) in object.get("properties")?.as_object()? {
+                    let (ty, _) = self.shape(member, &format!("{hint}_{name}"), depth + 1)?;
+                    fields.push(TypeField {
+                        name: name.clone(),
+                        ty,
+                        nullable: !required.contains(name.as_str()),
+                        min: member.get("minimum").and_then(J::as_f64),
+                        max: member.get("maximum").and_then(J::as_f64),
+                        min_items: member.get("minItems").and_then(J::as_u64),
+                        max_items: member.get("maxItems").and_then(J::as_u64),
+                    });
+                }
+                match self.types.iter().find(|t| t.fields == fields) {
+                    Some(same) => Type::Composite(same.name.clone()),
+                    None => {
+                        let base = pascal(hint);
+                        let name = fresh(
+                            if base.is_empty() { "Type" } else { &base },
+                            &mut self.taken,
+                        );
+                        self.types.push(TypeDef {
+                            name: name.clone(),
+                            fields,
+                        });
+                        Type::Composite(name)
+                    }
+                }
+            }
+            _ => return None,
+        };
+        Some((ty, nullable))
+    }
     fn name(&mut self, values: &[String], hint: &str) -> String {
         if let Some(e) = self.defs.iter().find(|e| e.values == values) {
             return e.name.clone();
@@ -326,6 +448,11 @@ impl Enums<'_> {
             DataType::Time => Type::Time,
             DataType::Interval => Type::Interval,
             DataType::Json { schema: None } => Type::Json,
+            DataType::Json {
+                schema: Some(schema),
+            } => self
+                .json_type(schema, hint)
+                .unwrap_or_else(|| Type::Unsupported(data_type.clone())),
             DataType::Array(inner) => Type::Array(Box::new(self.ty(inner, hint))),
             DataType::Enum(values)
                 if values.iter().all(|v| valid_name(v)) && !values.is_empty() =>
@@ -374,6 +501,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
     let mut enums = Enums {
         catalog,
         defs: Vec::new(),
+        types: Vec::new(),
         taken,
     };
     let mut models = Vec::new();
@@ -563,7 +691,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
     }
     let schema = Schema {
         enums: enums.defs,
-        types: Vec::new(),
+        types: enums.types,
         models,
     };
     schema.validate()?;

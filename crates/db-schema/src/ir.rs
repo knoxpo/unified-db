@@ -92,6 +92,16 @@ pub struct TypeField {
     pub name: String,
     pub ty: Type,
     pub nullable: bool,
+    /// Inclusive bounds on an `Int` or `Float` member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// Bounds on the length of a list member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Model {
@@ -334,6 +344,26 @@ impl Schema {
                 self.validate_type(&f.ty, 0)
                     .and_then(|()| self.validate_json_member(&f.ty, 0))
                     .map_err(|e| at(format!("`{}`: {}", f.name, e.message)))?;
+                let whole = |v: f64| f.ty != Type::Int || (v.fract() == 0.0 && v.abs() < 9.0e15);
+                let number = [f.min, f.max].into_iter().flatten().collect::<Vec<_>>();
+                if (!number.is_empty() && !matches!(f.ty, Type::Int | Type::Float))
+                    || number.iter().any(|v| !v.is_finite() || !whole(*v))
+                    || matches!((f.min, f.max), (Some(min), Some(max)) if min > max)
+                {
+                    return Err(at(format!(
+                        "`{}`: @min and @max bound an Int or Float member, whole for Int, with min <= max",
+                        f.name
+                    )));
+                }
+                if ((f.min_items.is_some() || f.max_items.is_some())
+                    && !matches!(f.ty, Type::Array(_)))
+                    || matches!((f.min_items, f.max_items), (Some(min), Some(max)) if min > max)
+                {
+                    return Err(at(format!(
+                        "`{}`: @minItems and @maxItems bound a list member, with min <= max",
+                        f.name
+                    )));
+                }
             }
         }
         let mut tables = BTreeSet::new();

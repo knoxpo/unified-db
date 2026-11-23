@@ -10,6 +10,8 @@ type Contact {
   spots Geo[]
   visits Int
   extra Json?
+  home  Geo?
+  vip   Bool?
 }
 model User {
   id        Uuid      @id @default(uuid())

@@ -120,7 +120,14 @@ fn completion_follows_the_position_in_the_file() {
             "Bool", "Int", "Float", "Text", "Json", "Geo", "Address", "Role"
         ]
     );
-    assert!(labels(&format!("{shapes}type Address {{\n  geo Geo |\n}}")).is_empty());
+    assert_eq!(
+        labels(&format!("{shapes}type Address {{\n  geo Geo |\n}}")),
+        ["@min", "@max", "@minItems", "@maxItems"]
+    );
+    assert_eq!(
+        labels(&format!("{shapes}type Address {{\n  n Int @|\n}}")),
+        ["min", "max", "minItems", "maxItems"]
+    );
     assert!(labels(&format!("{shapes}type Address {{\n  |\n}}")).is_empty());
     has(
         &labels(&format!("{shapes}model N {{\n  id Int @id\n  at |\n}}")),

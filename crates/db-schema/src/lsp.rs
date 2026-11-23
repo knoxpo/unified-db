@@ -660,6 +660,19 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
                     types.extend(declared(false, ENUM));
                     types
                 }
+                // After the type: the bounds a member may carry.
+                [first, _, ..] if first.kind == Kind::Ident => {
+                    let prefix = if last == "@" { "" } else { "@" };
+                    ["min", "max", "minItems", "maxItems"]
+                        .iter()
+                        .map(|name| Entry {
+                            label: format!("{prefix}{name}"),
+                            kind: PROPERTY,
+                            insert: Some(format!("{prefix}{name}($1)")),
+                            doc: "Bound checked by the database: `@min`/`@max` on Int and Float, `@minItems`/`@maxItems` on lists.",
+                        })
+                        .collect()
+                }
                 _ => Vec::new(),
             };
         }

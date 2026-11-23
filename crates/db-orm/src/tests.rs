@@ -1157,6 +1157,11 @@ fn declared_types_are_structs_in_the_generated_client() {
         }],
         visits: 9_007_199_254_740_993,
         extra: Some(Json(serde_json::json!({"any": [1, "x"]}))),
+        home: Some(Geo {
+            lat: 48.5,
+            lon: 2.25,
+        }),
+        vip: Some(true),
     };
     let places = vec![Geo { lat: 0.0, lon: 3.0 }];
     db.user()
@@ -1229,4 +1234,77 @@ fn declared_types_are_structs_in_the_generated_client() {
         (sparse.phone, sparse.role, sparse.extra),
         (None, None, None)
     );
+}
+
+/// Members of a declared type are filtered in the database, typed by the schema, and a path
+/// the schema does not declare never reaches the statement.
+#[test]
+fn members_of_a_declared_type_are_filterable() {
+    use crate::generated_shop::{Contact, Geo, Role, UnifiedDb, profile, user};
+    use crate::typed::find;
+    let (_directory, orm) = shop();
+    let mut db = UnifiedDb { orm };
+    let contact = |phone: Option<&str>, role, visits, home, vip| Contact {
+        phone: phone.map(str::to_string),
+        tags: Vec::new(),
+        role: Some(role),
+        spots: Vec::new(),
+        visits,
+        extra: None,
+        home,
+        vip,
+    };
+    let home = Geo {
+        lat: 48.5,
+        lon: 2.25,
+    };
+    let rows = [
+        (
+            1,
+            Some(contact(Some("555"), Role::Admin, 9, Some(home), Some(true))),
+        ),
+        (2, Some(contact(None, Role::Member, 2, None, Some(false)))),
+        (3, None),
+    ];
+    for (id, value) in rows {
+        let email = format!("u{id}@x");
+        db.user()
+            .create(user::Create::new(email, "U".into()).create_profile(vec![
+                profile::Create::new(id, "bio".into()).contact(value.map(Into::into)),
+            ]))
+            .unwrap();
+    }
+    let mut ids = |filter| -> Vec<i64> {
+        let found = db
+            .profile()
+            .find_many(find().filter(filter).order_by(profile::id().asc()))
+            .unwrap();
+        found.into_iter().map(|p| p.id).collect()
+    };
+    let c = profile::contact;
+    assert_eq!(ids(Contact::phone(c()).eq("555".into())), [1]);
+    assert_eq!(ids(Contact::phone(c()).is_null()), [2, 3]);
+    assert_eq!(ids(Contact::role(c()).eq(Role::Member)), [2]);
+    assert_eq!(ids(Contact::visits(c()).gt(2)), [1]);
+    assert_eq!(ids(Contact::vip(c()).eq(false)), [2]);
+    let lat = || Geo::lat(Contact::home(c()));
+    assert_eq!(ids(lat().gte(48.5)), [1]);
+    assert_eq!(ids(lat().lt(48.5)), Vec::<i64>::new());
+    assert_eq!(ids(lat().is_null().and(Contact::visits(c()).lte(2))), [2]);
+
+    let bogus = Filter::Json {
+        field: "contact".into(),
+        path: vec!["nope' OR 1=1 --".into()],
+        kind: crate::JsonKind::Text,
+        op: Op::Eq,
+        value: text("x"),
+    };
+    let query = Query {
+        filter: Some(bogus),
+        ..Query::default()
+    };
+    assert!(matches!(
+        db.orm.find_many("Profile", &query),
+        Err(OrmError::Invalid(_))
+    ));
 }

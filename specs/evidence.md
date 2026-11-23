@@ -339,6 +339,50 @@ save without rebuild, delete through the dialog, no page scroll at any width.
 Limits: switching index is blocked while a draft is unsaved rather than
 offering to keep it; the preview still runs against saved settings only.
 
+## Type bounds, pulled type blocks and JSON member filters: 23 November 2026
+
+Three additions on `main`, in `db-schema` and `db-orm` only; no core, SQL or
+server code changed.
+
+- Members of a `type` take `@min`, `@max`, `@minItems` and `@maxItems`, lowered
+  to the JSON schema keywords the core already checks. The `required` list of a
+  lowered schema is now sorted, so a database pushed before this plans one
+  column alter on its next push.
+- `schema pull` turns a bound JSON schema back into `type` blocks. A reading is
+  accepted only when lowering it again gives the stored schema exactly;
+  otherwise the field stays `Unsupported`.
+- The Rust client filters on members of a declared type through
+  `JSON_VALUE(... RETURNING ...)`, with the path checked against the schema
+  before it is written into the statement. Float members are cast to DOUBLE,
+  because the core reads a JSON number as an integer or an exact decimal.
+
+Tests added or extended:
+
+- `db-schema`: bounds printed, parsed and lowered to an exact schema; five
+  refused bound declarations; against the real engine, values inside and
+  outside list and number bounds; the catalog introspected to `type` blocks
+  that plan nothing against the same database; editor completion of the bound
+  attributes.
+- `db-orm` (1): through the generated client against the real engine, eight
+  member filters over Text, enum, Int, Bool and a nested Float member,
+  including absent members and a conjunction; a path the schema does not
+  declare refused before any statement is built.
+
+Executed on a clean checkout of `main` (aab806d) holding only this change:
+`cargo test --workspace --locked --no-fail-fast` (**533 passed, zero failed,
+four ignored**). On the shared working tree: `cargo fmt --all -- --check` and
+strict workspace Clippy (clean), `node --test` in `clients/typescript` (5
+passed, 1 skipped) and the opt-in TypeScript end-to-end test (passed). The
+shared tree also holds another session's uncommitted `db-core` changes; with
+those present `db-server`'s
+`ingestion_honors_exact_row_budget_and_splits_before_combined_buffer_overflow`
+failed twice with a transport timeout and then passed in a later full run
+(533 passed, zero failed), after that session's files had changed. It passes on
+`main` and on `main` plus this change.
+
+Not done: member filters in the TypeScript client and on list members; `tsc`
+was not run.
+
 ## Generated structs for declared JSON types: 23 November 2026
 
 Generated Rust clients emit a struct per `type` block and TypeScript clients an

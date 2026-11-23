@@ -124,7 +124,9 @@ a list of it (`Address[]`), is one `Json` column bound to the JSON schema the ty
 denotes, and the core checks every write and every stored row against it.
 
 - A type holds fields only: `Bool`, `Int`, `Float`, `Text`, `Json`, enums, other types,
-  and lists of those. No attributes. Anything else (`Uuid`, `Timestamp`, `Decimal`, …)
+  and lists of those. A member may carry bounds the database checks: `@min(n)` and
+  `@max(n)` on `Int` and `Float` (inclusive), `@minItems(n)` and `@maxItems(n)` on a
+  list. No other attributes. Anything else (`Uuid`, `Timestamp`, `Decimal`, …)
   is refused, because the core's JSON schema subset cannot check it.
 - A member marked `?` may be absent or `null`. Every other member is required.
 - Members the type does not declare are rejected (`additionalProperties: false`).
@@ -181,12 +183,15 @@ switches have no syntax; a push keeps whatever the database holds for them.
   rounds the stored values and fails the push if two rows round onto one key.
 - **Kept but not shown.** Check constraints, hidden fields and search-index synonyms
   and related fields have no syntax. A push preserves them; a pull notes them.
-- **Types are not pulled.** `schema pull` shows a bound JSON schema as
-  `Unsupported("…")`, which pushes back unchanged, not as a `type` block.
+- **Pulled types are renamed.** `schema pull` turns a bound JSON schema back into
+  `type` blocks named after the collection and field (`CustomerAddress`), with members
+  in name order; the original type names are not stored. A schema the language cannot
+  say exactly stays `Unsupported("…")` and pushes back unchanged.
 - **Types are checked by the database, not the client.** Generated clients give a
   declared type a struct or interface, but only the database refuses a value of the
-  wrong shape. A filter on such a field compares the whole value; there is no typed
-  filter on a member.
+  wrong shape. The Rust client filters on Bool, Int, Float, Text and enum members,
+  also through nested types (`Geo::lat(Contact::home(profile::contact())).gte(48.5)`);
+  list members and the TypeScript client have no member filter.
 - **Storage.** A collection is durable unless it says `@@storage(MemoryOnly)`. The
   policy of an existing collection cannot change.
 - **No migration history.** A push compares the file with the live catalog. There is
