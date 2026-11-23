@@ -7636,4 +7636,14 @@ fn fractional_second_precision_rounds_on_every_assignment_and_cast() {
         texts(&db, raw),
         [["2026-11-23T10:00:00Z"], ["2026-11-23T10:00:00.500000Z"]]
     );
+    // The value an added column backfills is rounded like any assignment.
+    alter(
+        &db,
+        "ALTER TABLE raw ADD COLUMN seen TIMESTAMP(0) NOT NULL DEFAULT TIMESTAMP '2026-11-23T10:00:00.6Z'",
+    )
+    .unwrap();
+    assert_eq!(
+        texts(&db, "SELECT DISTINCT CAST(seen AS TEXT) AS s FROM raw"),
+        [["2026-11-23T10:00:01Z"]]
+    );
 }

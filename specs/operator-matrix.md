@@ -140,7 +140,7 @@ error. Changing a column between `TIME`/`TIMESTAMP` precisions of the same
 base type (`ALTER COLUMN ... SET DATA TYPE`, or a native AlterColumn with no
 conversion) rounds the stored values to the new precision; rows that round
 onto one primary key or unique value fail the whole change. An `ADD COLUMN`
-backfill value is not rounded: one that is not already rounded fails. Such a column is a
+backfill value is rounded like any assignment. Such a column is a
 domain over its base type and a server that has them lists the feature
 `time_precision`; an earlier build would not round. Precisions above 6 and
 TIME WITH TIME ZONE are refused. There are no

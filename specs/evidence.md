@@ -2,6 +2,31 @@
 
 Results below describe executed checks, not release certification.
 
+## Backfill rounding and Studio forms for precision columns: 23 November 2026
+
+The value an `ADD COLUMN` backfills into a `TIME(p)` or `TIMESTAMP(p)` column
+is rounded like any assignment (one more case in
+`fractional_second_precision_rounds_on_every_assignment_and_cast`). Studio's
+record form edits such a column as its base type (microseconds for a
+timestamp, `HH:MM:SS` for a time) instead of a tagged JSON value; the server
+does the rounding. One Studio unit test covers encode, decode and that other
+domains keep the tagged input.
+
+Checked in a browser against a throwaway profile built from this tree: the
+insert form for a table with `TIMESTAMP(0)`, `TIME(1)`, `DATE` and `INTERVAL`
+columns showed the timestamp, time, date and interval inputs; a record saved
+with `...00.4` seconds and `08:00:00.26` was listed as the rounded
+`1795428000000000` and `28800300000`. Not checked in the browser: editing an
+existing record, the interval input with a value, light theme. The grid still
+shows these types as raw integers.
+
+Executed on a clean checkout of `d4795d5` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted), the `db-sql` catalog example, all offline; Studio `tsc
+--noEmit`, `bun test` (144 passed) and Prettier on the two changed files.
+Not fuzzed.
+
 ## Precision change of a stored column, USING onto UNNEST and LATERAL: 23 November 2026
 
 A column may change between `TIME`/`TIMESTAMP` precisions of one base type

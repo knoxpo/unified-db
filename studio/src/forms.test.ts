@@ -489,6 +489,22 @@ describe("date, time and interval fields", () => {
       );
     }
   });
+  test("a fractional-second precision column is edited as its base type", () => {
+    const precise = (base: string, check: unknown = null, round?: number) =>
+      column("at", { Domain: { name: "d", base, check, round } });
+    const slot1 = precise("Time", null, 1);
+    expect(stringify(encodeRecordField(slot1, draft("10:15")))).toBe(
+      '{"Time":36900000000}',
+    );
+    expect(decodeRecordField(slot1, parse('{"Time":36900000000}')).text).toBe(
+      "10:15:00",
+    );
+    expect(
+      stringify(encodeRecordField(precise("Timestamp", null, 0), draft("5"))),
+    ).toBe('{"Timestamp":5}');
+    // Any other domain keeps the tagged-value input.
+    expect(() => encodeRecordField(precise("Time"), draft("10:15"))).toThrow();
+  });
   test("impossible dates and times are refused, never rolled over", () => {
     for (const text of ["2026-02-30", "2025-02-29", "26-1-1", ""])
       expect(() => encodeRecordField(day, draft(text))).toThrow("YYYY-MM-DD");

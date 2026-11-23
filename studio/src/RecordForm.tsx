@@ -42,6 +42,10 @@ function parseValue(text: string, limit = 1024 * 1024): unknown {
   });
 }
 export function recordFieldKind(column: RecordColumn): string {
+  // TIME(p) and TIMESTAMP(p) are edited as their base type; the server rounds.
+  const domain = (column.data_type as any)?.Domain;
+  if (domain && domain.round != null)
+    return recordFieldKind({ ...column, data_type: domain.base });
   return typeof column.data_type === "string"
     ? column.data_type
     : column.data_type && typeof column.data_type === "object"

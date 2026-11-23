@@ -225,7 +225,15 @@ impl Transaction {
                         return Err(Error::Validation("new column name".into()));
                     }
                     validate_type_definition(&column.data_type, 0)?;
-                    let value = default.clone().unwrap_or(Value::Null);
+                    let mut value = default.clone().unwrap_or(Value::Null);
+                    // The backfill is an assignment like any other: it rounds.
+                    if let DataType::Domain {
+                        round: Some(digits),
+                        ..
+                    } = &column.data_type
+                    {
+                        value = crate::model::round_time(&value, *digits)?;
+                    }
                     if value == Value::Null && !column.nullable {
                         return Err(Error::Validation(
                             "non-nullable added column requires a typed backfill value".into(),
