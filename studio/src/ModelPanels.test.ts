@@ -189,17 +189,20 @@ describe("workspace permission boundaries and usable forms", () => {
     expect(render("json", true)).toContain("Register version");
     expect(render("json", true)).toContain("Create path index");
     for (const control of [
+      "Indices",
       "New index",
+      "Duplicate text_search",
+      "Delete text_search",
       "Searchable attributes",
       "Facets",
       "Ranking",
-      "Typo tolerance",
+      "Typos",
       "Language",
       "Synonyms",
       "Typeahead",
       "Display",
       "Maintenance",
-      "Live preview",
+      "Index default",
       'aria-label="Search query"',
     ])
       expect(render("full-text", true)).toContain(control);

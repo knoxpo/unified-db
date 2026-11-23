@@ -60,8 +60,9 @@ pub struct SearchRequest {
     pub filters: Vec<SearchFilter>,
     #[serde(default)]
     pub facets: Vec<SearchFacet>,
+    /// Order of the hits; without it the index's stored default applies, else the score.
     #[serde(default)]
-    pub sort: SearchSort,
+    pub sort: Option<SearchSort>,
     #[serde(default)]
     pub offset: usize,
     /// Page size; without it the index's stored default applies.
@@ -283,7 +284,20 @@ impl Transaction {
                 })?),
                 None => settings.distinct.clone(),
             };
-        let ranked = request.sort == SearchSort::Score
+        let sort = request
+            .sort
+            .clone()
+            .or_else(|| {
+                settings
+                    .default_sort
+                    .as_ref()
+                    .map(|rank| SearchSort::Field {
+                        field: rank.field.clone(),
+                        descending: rank.descending,
+                    })
+            })
+            .unwrap_or_default();
+        let ranked = sort == SearchSort::Score
             && (!settings.ranking.is_empty() || !settings.custom_ranking.is_empty());
         let mut facets: Vec<(SearchFacet, FacetOrder)> = Vec::new();
         for facet in &request.facets {
@@ -384,7 +398,7 @@ impl Transaction {
             }
         }
         used.extend(request.stats.iter().map(String::as_str));
-        if let SearchSort::Field { field, .. } = &request.sort {
+        if let SearchSort::Field { field, .. } = &sort {
             used.push(field);
         }
         for field in highlight.iter().chain(snippets.keys()) {
@@ -610,7 +624,7 @@ impl Transaction {
             stats.push(summary);
         }
 
-        if let SearchSort::Field { field, descending } = &request.sort {
+        if let SearchSort::Field { field, descending } = &sort {
             let mut keyed = Vec::with_capacity(hits.len());
             for hit in hits {
                 self.charge(1)?;
@@ -1285,6 +1299,13 @@ pub(super) fn validate_settings(columns: &[Column], index: &mut SearchIndex) -> 
         .is_some_and(|field| !rankable(field))
     {
         return bad("distinct column of an ordered type");
+    }
+    if settings
+        .default_sort
+        .as_ref()
+        .is_some_and(|rank| !rankable(&rank.field))
+    {
+        return bad("default sort column of an ordered type");
     }
     if settings.snippets.len() > MAX_SNIPPETS
         || !settings.snippets.keys().all(indexed)

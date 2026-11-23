@@ -660,7 +660,9 @@ export function ModelPanels({
       )}
       <div
         className={
-          workspace === "logic" ? "mp-scroll mp-scroll--flush" : "mp-scroll"
+          workspace === "logic" || workspace === "full-text"
+            ? "mp-scroll mp-scroll--flush"
+            : "mp-scroll"
         }
       >
         {error && (
@@ -715,7 +717,10 @@ export function ModelPanels({
         {workspace !== "transactions" &&
           workspace !== "logic" &&
           (table ? (
-            <div key={`${workspace}:${table.name}`}>
+            <div
+              key={`${workspace}:${table.name}`}
+              className={workspace === "full-text" ? "mp-fill" : undefined}
+            >
               {workspace === "key-value" && (
                 <KeyValuePanel table={table} execute={execute} busy={locked} />
               )}
@@ -764,19 +769,20 @@ export function ModelPanels({
             busy={locked}
           />
         </div>
-        {(workspace !== "key-value" || !!table) && (
-          <section className="mp-result" aria-label="Operation result">
-            <div>
-              <strong>Result</strong>
-              <span>Exact native output · no query replay</span>
-            </div>
-            {result === undefined ? (
-              <p>Run an operation to inspect its result.</p>
-            ) : (
-              <ModelResult value={result} />
-            )}
-          </section>
-        )}
+        {workspace !== "full-text" &&
+          (workspace !== "key-value" || !!table) && (
+            <section className="mp-result" aria-label="Operation result">
+              <div>
+                <strong>Result</strong>
+                <span>Exact native output · no query replay</span>
+              </div>
+              {result === undefined ? (
+                <p>Run an operation to inspect its result.</p>
+              ) : (
+                <ModelResult value={result} />
+              )}
+            </section>
+          )}
       </div>
     </div>
   );

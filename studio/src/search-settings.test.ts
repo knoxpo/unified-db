@@ -3,6 +3,7 @@ import { parse, stringify } from "lossless-json";
 import {
   addSynonym,
   draftFromIndex,
+  freshDraft,
   indexFromDraft,
   move,
   removeField,
@@ -32,7 +33,8 @@ const stored = parse(`{
     "distinct": "brand",
     "snippets": {"body": 30},
     "default_limit": 20,
-    "default_highlight": ["title"]
+    "default_highlight": ["title"],
+    "default_sort": {"field": "sales", "descending": true}
   }
 }`);
 const json = (value: unknown) => parse(stringify(value) ?? "null");
@@ -176,5 +178,24 @@ describe("search settings draft", () => {
     expect(move(["a", "b", "c"], 0, 1)).toEqual(["b", "a", "c"]);
     expect(move(["a", "b", "c"], 2, 1)).toEqual(["a", "b", "c"]);
     expect(move(["a", "b", "c"], 0, -1)).toEqual(["a", "b", "c"]);
+  });
+  test("a duplicate keeps every setting under a free name and saves as a new index", () => {
+    const copy = freshDraft("notes", ["text", "text_copy"], ["title"], stored);
+    expect(copy.name).toBe("text_copy_2");
+    expect({ ...copy, name: "text" }).toEqual(draftFromIndex(stored));
+    expect(saveOperation("notes", undefined, copy)?.kind).toBe("create");
+    // Changing only the order of an existing index rewrites no index data.
+    const resorted = {
+      ...draftFromIndex(stored),
+      defaultSort: { field: "", descending: false },
+    };
+    const saved = saveOperation("notes", stored, resorted);
+    expect(saved?.kind).toBe("settings");
+    expect(indexFromDraft(resorted).settings.default_sort).toBeNull();
+  });
+  test("a new index starts over the text columns under a valid free name", () => {
+    const draft = freshDraft("shop.notes", [], ["title", "body"]);
+    expect(draft.name).toBe("shop_notes_search");
+    expect(draft.fields.map((field) => field.name)).toEqual(["title", "body"]);
   });
 });

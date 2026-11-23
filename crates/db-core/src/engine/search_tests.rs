@@ -347,7 +347,7 @@ fn request(query: &str) -> SearchRequest {
         query: query.into(),
         filters: vec![],
         facets: vec![],
-        sort: SearchSort::Score,
+        sort: None,
         offset: 0,
         limit: Some(1_000),
         after: None,
@@ -505,10 +505,10 @@ fn structured_search_counts_filters_sorts_and_pages_exactly() {
     // Sorting by a column, both directions, with the key as tie-break.
     for descending in [false, true] {
         let mut sorted = request("cotton OR linen");
-        sorted.sort = SearchSort::Field {
+        sorted.sort = Some(SearchSort::Field {
             field: "kind".into(),
             descending,
-        };
+        });
         let sorted = tx.search_request(&sorted).unwrap();
         let mut expected: Vec<_> = all.iter().map(|h| (kind(h), id(h))).collect();
         expected.sort_by(|a, b| {
@@ -673,10 +673,10 @@ fn structured_search_never_counts_or_reads_what_the_caller_cannot() {
             }]
         },
         &|r| {
-            r.sort = SearchSort::Field {
+            r.sort = Some(SearchSort::Field {
                 field: "kind".into(),
                 descending: false,
-            }
+            })
         },
     ] {
         let mut masked = db.begin(&db.session("masked", "t")).unwrap();
@@ -2510,10 +2510,10 @@ fn each_ranking_rule_orders_a_constructed_corpus() {
     // A field sort still overrides the rules.
     let mut tx = db.begin(&db.admin_session("t")).unwrap();
     let mut sorted = request("cotton");
-    sorted.sort = SearchSort::Field {
+    sorted.sort = Some(SearchSort::Field {
         field: "id".into(),
         descending: true,
-    };
+    });
     assert_eq!(keys(&tx.search_request(&sorted).unwrap()), [2, 1, 0]);
 }
 
@@ -2697,10 +2697,10 @@ fn hidden_custom_ranking_or_distinct_field_is_denied() {
     );
     // An explicit field sort does not use the custom ranking, so nothing hidden orders it.
     let mut sorted = request("cotton");
-    sorted.sort = SearchSort::Field {
+    sorted.sort = Some(SearchSort::Field {
         field: "id".into(),
         descending: false,
-    };
+    });
     assert!(masked.search_request(&sorted).unwrap().total > 0);
     drop(masked);
 
@@ -2801,6 +2801,49 @@ fn request_fields_override_stored_defaults() {
     assert!(overridden.hits[0].snippets.is_empty());
     explicit.limit = Some(0);
     assert!(tx.search_request(&explicit).unwrap().hits.is_empty());
+}
+
+#[test]
+fn default_sort_applies_and_request_overrides() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let by_score = keys(&tx.search_request(&request("cotton OR linen")).unwrap());
+    let mut explicit = request("cotton OR linen");
+    explicit.sort = Some(SearchSort::Field {
+        field: "kind".into(),
+        descending: true,
+    });
+    let by_kind = keys(&tx.search_request(&explicit).unwrap());
+    assert_ne!(by_score, by_kind);
+
+    configure(&mut tx, |settings| {
+        settings.default_sort = Some(CustomRank {
+            field: "kind".into(),
+            descending: true,
+        });
+    });
+    // A request that names no order follows the index; one that names the score gets it.
+    assert_eq!(
+        keys(&tx.search_request(&request("cotton OR linen")).unwrap()),
+        by_kind
+    );
+    let mut scored = request("cotton OR linen");
+    scored.sort = Some(SearchSort::Score);
+    assert_eq!(keys(&tx.search_request(&scored).unwrap()), by_score);
+
+    // The default must name an orderable column of the table.
+    let unknown = SearchSettings {
+        default_sort: Some(CustomRank {
+            field: "missing".into(),
+            descending: false,
+        }),
+        ..SearchSettings::default()
+    };
+    assert!(matches!(
+        tx.update_search_settings("docs", "text", unknown),
+        Err(Error::Validation(_))
+    ));
 }
 
 #[test]

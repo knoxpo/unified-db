@@ -2,6 +2,43 @@
 
 Results below describe executed checks, not release certification.
 
+## Search indices workspace and per-index default sort: 23 November 2026
+
+`SearchSettings` gained `default_sort` (a column and a direction).
+`SearchRequest.sort` became optional: a request that names no order follows the
+stored default, else the score; one that names the score gets the score. The
+JSON shape of existing requests is unchanged, so `wire::VERSION` stays 3; an
+older server ignores the new setting rather than rejecting it. Studio's Search
+tab now fills the viewport with a list of the collection's indices (create,
+duplicate, delete behind a dialog), the selected index's settings as a tab
+strip, and a preview of that index, each scrolling on its own; the generic
+result card is not shown on this tab.
+
+Core test added: `default_sort_applies_and_request_overrides` (a stored default
+orders a request that names none exactly as the same explicit field sort; an
+explicit score order still wins; a default naming a missing column is refused).
+Four existing request literals moved to the optional field. Studio tests added:
+a duplicate keeps every setting under a free name and saves as a create, a
+default-sort change saves as a settings update, a new index starts over the
+text columns under a valid name, and leaving the order to the index sends no
+sort.
+
+Gates run on this tree: `cargo fmt --all -- --check`; `cargo clippy --workspace
+--all-targets --locked -- -D warnings`; `cargo test --workspace --locked`
+(every suite passed, none failed); `cargo check` of the fuzz crate (compiled,
+not run); Studio `tsc --noEmit`, `bun test` (152 passed) and `bun run build`.
+After the workspace run, one unused test import and one formatting difference
+were fixed; fmt, Clippy and the `search_request` server test were rerun, the
+full workspace suite was not.
+
+Browser check against a throwaway profile at 1440, 1000 and 600 pixels wide:
+empty state, create, duplicate with `stars` ascending as default sort (the
+preview order changed from 3, 1, 2 to 2, 1, 3 for the same query), settings
+save without rebuild, delete through the dialog, no page scroll at any width.
+
+Limits: switching index is blocked while a draft is unsaved rather than
+offering to keep it; the preview still runs against saved settings only.
+
 ## Schema language server, formatter and editor packages: 23 November 2026
 
 `unified-db schema lsp` (`crates/db-schema/src/lsp.rs`), a comment-preserving

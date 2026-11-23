@@ -4,7 +4,7 @@ mod support;
 
 use db_client::ClientError;
 use db_core::{
-    Error, SearchFacet, SearchFilter, SearchIndex, SearchRequest, SearchSort, StoragePolicy, Value,
+    Error, SearchFacet, SearchFilter, SearchIndex, SearchRequest, StoragePolicy, Value,
     wire::Operation,
 };
 use support::{Running, receipt, row, table};
@@ -60,7 +60,7 @@ fn search_request_returns_hits_totals_and_facets_and_respects_grants() {
             field: "id".into(),
             size: 2,
         }],
-        sort: SearchSort::Score,
+        sort: None,
         offset: 0,
         limit: Some(2),
         after: None,

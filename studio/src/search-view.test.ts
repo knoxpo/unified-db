@@ -113,6 +113,19 @@ test("requests carry filters, facets, sort and page in the native shape", () => 
       highlight: [],
     }).SearchRequest.sort,
   ).toBe("Score");
+  // Leaving the order to the index sends none, so its stored default sort applies.
+  expect(
+    searchRequest({
+      table: "docs",
+      index: "text",
+      query: "x",
+      filters: [],
+      facetFields: [],
+      sort: "default",
+      offset: 0,
+      highlight: [],
+    }).SearchRequest.sort,
+  ).toBeNull();
 });
 
 test("counts from the database must be small non-negative integers", () => {

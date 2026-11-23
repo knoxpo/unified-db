@@ -64,6 +64,8 @@ export type SearchDraft = {
   snippets: { field: string; words: string }[];
   defaultLimit: string;
   defaultHighlight: string[];
+  /** Order of the hits when a request names none; an empty field means relevance. */
+  defaultSort: { field: string; descending: boolean };
 };
 
 type Loose = Record<string, any>;
@@ -138,6 +140,10 @@ export function draftFromIndex(index?: unknown): SearchDraft {
     ),
     defaultLimit: text(settings.default_limit, ""),
     defaultHighlight: [...(settings.default_highlight ?? [])],
+    defaultSort: {
+      field: text(settings.default_sort?.field, ""),
+      descending: settings.default_sort?.descending === true,
+    },
   };
 }
 
@@ -274,6 +280,7 @@ export function indexFromDraft(draft: SearchDraft) {
         ? whole(draft.defaultLimit, 1, 1000, "Default page size")
         : null,
       default_highlight: draft.defaultHighlight,
+      default_sort: draft.defaultSort.field ? draft.defaultSort : null,
     },
   };
 }
@@ -378,5 +385,30 @@ export function removeField(draft: SearchDraft, name: string): SearchDraft {
     },
     snippets: draft.snippets.filter((snippet) => snippet.field !== name),
     defaultHighlight: draft.defaultHighlight.filter((field) => field !== name),
+  };
+}
+
+/**
+ * The draft of an index that does not exist yet: a copy of `from` under a free name, or
+ * a new one over the collection's text columns.
+ */
+export function freshDraft(
+  table: string,
+  taken: string[],
+  textColumns: string[],
+  from?: unknown,
+): SearchDraft {
+  const draft = draftFromIndex(from);
+  const base = from
+    ? `${draft.name}_copy`
+    : `${table.replace(/\W/g, "_")}_search`;
+  let name = base;
+  for (let n = 2; taken.includes(name); n++) name = `${base}_${n}`;
+  return {
+    ...draft,
+    name,
+    fields: from
+      ? draft.fields
+      : textColumns.map((column) => ({ name: column, weight: "1" })),
   };
 }

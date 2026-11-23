@@ -71,7 +71,7 @@ export function SearchView({
   const [statFields, setStatFields] = useState<string[]>([]);
   const [histogramField, setHistogramField] = useState("");
   const [histogramWidth, setHistogramWidth] = useState("10");
-  const [sort, setSort] = useState<SearchSortChoice>("score");
+  const [sort, setSort] = useState<SearchSortChoice>("default");
   const [offset, setOffset] = useState(0);
   const [response, setResponse] = useState<Response | null>(null);
   const [error, setError] = useState("");
@@ -170,8 +170,8 @@ export function SearchView({
       : cell(item.value);
   const total = response ? smallInteger(response.total) : 0;
   const sortValue =
-    sort === "score"
-      ? "score"
+    typeof sort === "string"
+      ? sort
       : `${sort.field}:${sort.descending ? "desc" : "asc"}`;
   return (
     <div className="sv">
@@ -216,12 +216,14 @@ export function SearchView({
               const [field, direction] = event.target.value.split(":");
               void run({
                 sort:
+                  event.target.value === "default" ||
                   event.target.value === "score"
-                    ? "score"
+                    ? event.target.value
                     : { field, descending: direction === "desc" },
               });
             }}
           >
+            <option value="default">Index default</option>
             <option value="score">Best match</option>
             {columns.flatMap((column) => [
               <option key={`${column}:asc`} value={`${column}:asc`}>

@@ -620,3 +620,8 @@
   border-top: 1px solid var(--line);
   background: var(--surface-2);
 }
+.mp-fill {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}

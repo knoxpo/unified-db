@@ -18,7 +18,11 @@ export function histogramInterval(text: string): number | null {
     ? interval
     : null;
 }
-export type SearchSortChoice = "score" | { field: string; descending: boolean };
+/** `default` leaves the order to the index's stored default sort. */
+export type SearchSortChoice =
+  | "default"
+  | "score"
+  | { field: string; descending: boolean };
 
 export const SEARCH_PAGE = 20;
 export const SEARCH_ANALYZERS = [
@@ -113,14 +117,16 @@ export function searchRequest(options: {
         ...(options.histogram ? [{ Histogram: options.histogram }] : []),
       ],
       sort:
-        options.sort === "score"
-          ? "Score"
-          : {
-              Field: {
-                field: options.sort.field,
-                descending: options.sort.descending,
+        options.sort === "default"
+          ? null
+          : options.sort === "score"
+            ? "Score"
+            : {
+                Field: {
+                  field: options.sort.field,
+                  descending: options.sort.descending,
+                },
               },
-            },
       offset: options.offset,
       limit: SEARCH_PAGE,
       after: null,

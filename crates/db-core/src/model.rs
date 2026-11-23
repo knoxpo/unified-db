@@ -382,6 +382,8 @@ pub struct SearchSettings {
     pub snippets: BTreeMap<String, u16>,
     pub default_limit: Option<usize>,
     pub default_highlight: Vec<String>,
+    /// Order of the hits when a request names none; without it, the score.
+    pub default_sort: Option<CustomRank>,
 }
 impl SearchSettings {
     /// Whether any setting names `column`; with a replacement, renames it everywhere.
@@ -401,6 +403,9 @@ impl SearchSettings {
             .iter_mut()
             .for_each(|rank| name(&mut rank.field));
         self.distinct.iter_mut().for_each(&mut name);
+        self.default_sort
+            .iter_mut()
+            .for_each(|rank| name(&mut rank.field));
         self.default_highlight.iter_mut().for_each(&mut name);
         if self.typo.disabled_fields.remove(column) {
             named = true;

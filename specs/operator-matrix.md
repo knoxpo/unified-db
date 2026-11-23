@@ -272,8 +272,10 @@ claimed.
   edits, most important matching field, proximity, whole-word matches, BM25
   score) followed by custom ranking columns and the primary key; one hit per
   value of a distinct column; snippets (the run of N words of a field holding
-  the most matches, with the matches inside it); and a default page size and
-  highlight fields. Explicit request fields override stored defaults. Tolerance
+  the most matches, with the matches inside it); and a default page size,
+  highlight fields and sort column. A request that names no order follows the
+  stored default sort, else the score; one that names the score gets the score.
+  Explicit request fields override stored defaults. Tolerance
   and prefixes never apply to phrases, negated terms or words written with `*`,
   `?` or `~`; `word~0` keeps one word exact. A tolerant word reads the whole
   term dictionary of each field, charged and not capped by a count, exactly as

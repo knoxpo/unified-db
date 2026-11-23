@@ -1,12 +1,22 @@
 import { useState, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Copy,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
 import { stringify } from "lossless-json";
 import type { NativeTable } from "./CollectionForm";
 import { SearchView } from "./SearchView";
+import { Dialog } from "./WorkspaceSwitcher";
 import { SEARCH_ANALYZERS, suggestRequest } from "./search-view";
 import {
   addSynonym,
   draftFromIndex,
+  freshDraft,
   indexFromDraft,
   move,
   RANKING_RULES,
@@ -24,10 +34,10 @@ type Execute = (
 ) => Promise<any>;
 
 const SECTIONS = [
-  ["searchable", "Searchable attributes"],
+  ["searchable", "Attributes"],
   ["facets", "Facets"],
   ["ranking", "Ranking"],
-  ["typos", "Typo tolerance"],
+  ["typos", "Typos"],
   ["language", "Language"],
   ["synonyms", "Synonyms"],
   ["typeahead", "Typeahead"],
@@ -183,10 +193,10 @@ export function SearchSettingsPanel({
     Record<string, any> & { name: string }
   >;
   const [selected, setSelected] = useState(indexes[0]?.name ?? "");
-  const [creating, setCreating] = useState(indexes.length === 0);
+  const [creating, setCreating] = useState(false);
   const [section, setSection] = useState<Section>("searchable");
   const [error, setError] = useState("");
-  const [confirmed, setConfirmed] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const [synonym, setSynonym] = useState({
     word: "",
     alternatives: "",
@@ -198,7 +208,7 @@ export function SearchSettingsPanel({
   >([]);
   const original = creating
     ? undefined
-    : indexes.find((index) => index.name === selected);
+    : (indexes.find((index) => index.name === selected) ?? indexes[0]);
   // The draft restarts whenever the stored definition it was made from changes.
   const source = stringify(original) ?? "new";
   const [edited, setEdited] = useState<{
@@ -269,9 +279,9 @@ export function SearchSettingsPanel({
 
   const preview = original && (
     <section className="ss-preview" aria-label="Live preview">
-      <h3>Live preview</h3>
+      <h3>Preview</h3>
       <p className="ss-note">
-        Runs against the saved settings of <code>{original.name}</code>.
+        Searches <code>{original.name}</code> with its saved settings.
       </p>
       <SearchView
         key={`${table.name}:${source}`}
@@ -288,37 +298,6 @@ export function SearchSettingsPanel({
       />
     </section>
   );
-  const picker = indexes.length > 0 && (
-    <label className="ss-picker">
-      Index
-      <select
-        aria-label="Search index"
-        value={creating ? "" : selected}
-        onChange={(event) => {
-          setSelected(event.target.value);
-          setCreating(false);
-          setConfirmed(false);
-        }}
-      >
-        {creating && <option value="">New index</option>}
-        {indexes.map((index) => (
-          <option key={index.name} value={index.name}>
-            {index.name}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
-  if (!canManage)
-    return (
-      <div className="ss">
-        <header className="ss-bar">{picker}</header>
-        {preview ?? (
-          <p className="mp-empty">This collection has no search index.</p>
-        )}
-      </div>
-    );
-
   const editor: Record<Section, ReactNode> = {
     searchable: (
       <>
@@ -582,6 +561,39 @@ export function SearchSettingsPanel({
             })
           }
         />
+        <h4>Default sort</h4>
+        <Labeled
+          label="Order results by"
+          hint="Used when a request names no order. A request can still ask for relevance or another column."
+        >
+          <select
+            aria-label="Default sort"
+            value={
+              draft.defaultSort.field
+                ? `${draft.defaultSort.field}:${draft.defaultSort.descending ? "desc" : "asc"}`
+                : ""
+            }
+            onChange={(event) => {
+              const [field, direction] = event.target.value.split(":");
+              change({
+                defaultSort: {
+                  field: field ?? "",
+                  descending: direction === "desc",
+                },
+              });
+            }}
+          >
+            <option value="">Relevance and the rules above</option>
+            {columns.flatMap((column) => [
+              <option key={`${column}:asc`} value={`${column}:asc`}>
+                {column} ascending
+              </option>,
+              <option key={`${column}:desc`} value={`${column}:desc`}>
+                {column} descending
+              </option>,
+            ])}
+          </select>
+        </Labeled>
         <h4>Distinct</h4>
         <Labeled
           label="Keep one result per value of"
@@ -954,7 +966,6 @@ export function SearchSettingsPanel({
       <>
         <p className="ss-note">
           Rebuilding re-derives every index of this collection from its rows.
-          Dropping removes the index and its settings.
         </p>
         <div className="mp-actions">
           <button
@@ -970,118 +981,194 @@ export function SearchSettingsPanel({
             Rebuild all collection indexes
           </button>
         </div>
-        {original && (
-          <>
-            <label className="ss-switch">
-              <input
-                type="checkbox"
-                checked={confirmed}
-                onChange={(event) => setConfirmed(event.target.checked)}
-              />
-              Confirm removal of {original.name}
-            </label>
-            <div className="mp-actions">
-              <button
-                type="button"
-                className="button compact mp-danger"
-                disabled={busy || !confirmed}
-                onClick={() =>
-                  void attempt(async () => {
-                    await execute({
-                      DropIndex: { table: table.name, name: original.name },
-                    });
-                    setConfirmed(false);
-                    const next = indexes.find(
-                      (index) => index.name !== original.name,
-                    );
-                    setSelected(next?.name ?? "");
-                    setCreating(!next);
-                  })
-                }
-              >
-                Drop selected index
-              </button>
-            </div>
-          </>
-        )}
       </>
     ),
   };
 
+  const names = indexes.map((index) => index.name);
+  const start = (from?: unknown) => {
+    setCreating(true);
+    setEdited({
+      source: "new",
+      draft: freshDraft(table.name, names, textColumns, from),
+    });
+    setSection("searchable");
+    setError("");
+  };
+  const list = (
+    <aside className="ss-indices" aria-label="Search indices">
+      <header>
+        <strong>Indices</strong>
+        <span>{indexes.length}</span>
+        {canManage && (
+          <button
+            type="button"
+            className="icon bordered"
+            aria-label="New index"
+            title="New index"
+            disabled={busy || !!edited}
+            onClick={() => start()}
+          >
+            <Plus size={14} />
+          </button>
+        )}
+      </header>
+      <ul>
+        {creating && (
+          <li>
+            <button type="button" className="active" aria-current="true">
+              <strong>{draft.name || "New index"}</strong>
+              <small>Not saved yet</small>
+            </button>
+          </li>
+        )}
+        {indexes.map((index) => {
+          const stored = draftFromIndex(index);
+          const active = !creating && index.name === original?.name;
+          return (
+            <li key={index.name}>
+              <button
+                type="button"
+                className={active ? "active" : ""}
+                aria-current={active}
+                disabled={!active && !!edited}
+                title={!active && edited ? "Save or discard changes first" : ""}
+                onClick={() => {
+                  setSelected(index.name);
+                  setCreating(false);
+                  setError("");
+                }}
+              >
+                <strong>{index.name}</strong>
+                <small>
+                  {stored.fields.length} attribute
+                  {stored.fields.length === 1 ? "" : "s"} ·{" "}
+                  {stored.defaultSort.field
+                    ? `${stored.defaultSort.field} ${stored.defaultSort.descending ? "↓" : "↑"}`
+                    : "relevance"}
+                </small>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </aside>
+  );
+  if (!original && !creating)
+    return (
+      <div className="ss">
+        {list}
+        <section className="ss-empty">
+          <Search size={30} aria-hidden="true" />
+          <h3>No search indices yet</h3>
+          <p>
+            An index makes this collection&apos;s text searchable, with its own
+            attributes, ranking, facets and typo tolerance. A collection can
+            hold several, each ordered differently.
+          </p>
+          {canManage && (
+            <button
+              type="button"
+              className="button primary compact"
+              disabled={busy}
+              onClick={() => start()}
+            >
+              <Plus size={14} aria-hidden="true" />
+              Create index
+            </button>
+          )}
+        </section>
+      </div>
+    );
+  if (!canManage)
+    return (
+      <div className="ss">
+        {list}
+        <div className="ss-work">
+          <div className="ss-panes">{preview}</div>
+        </div>
+      </div>
+    );
+
   const title = SECTIONS.find(([id]) => id === section)?.[1];
   return (
     <div className="ss">
-      <header className="ss-bar">
-        {picker}
-        {creating ? (
-          <label className="ss-picker">
-            Name
+      {list}
+      <div className="ss-work">
+        <header className="ss-bar">
+          {creating ? (
             <input
+              className="ss-name"
               aria-label="Index name"
               placeholder="products_search"
               value={draft.name}
               onChange={(event) => change({ name: event.target.value })}
             />
-          </label>
-        ) : (
+          ) : (
+            <strong className="ss-name">{original?.name}</strong>
+          )}
+          <span className="ss-status" role="status">
+            {pending?.kind === "rebuild" &&
+              "Unsaved · saving rebuilds this index"}
+            {pending?.kind === "settings" && "Unsaved · applies instantly"}
+            {pending?.kind === "create" && "New index"}
+            {!pending && !invalid && "Saved"}
+            {invalid && !pending && edited ? invalid : ""}
+          </span>
+          {original && (
+            <>
+              <button
+                type="button"
+                className="icon bordered"
+                aria-label={`Duplicate ${original.name}`}
+                title="Duplicate, to order the same data differently"
+                disabled={busy || !!edited}
+                onClick={() => start(original)}
+              >
+                <Copy size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon bordered"
+                aria-label={`Delete ${original.name}`}
+                title="Delete index"
+                disabled={busy}
+                onClick={() => setRemoving(true)}
+              >
+                <Trash2 size={14} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="button compact"
-            disabled={busy}
+            disabled={busy || !edited}
             onClick={() => {
-              setCreating(true);
               setEdited(null);
-              setSection("searchable");
+              setCreating(false);
             }}
           >
-            <Plus size={14} aria-hidden="true" />
-            New index
+            Discard
           </button>
+          <button
+            type="button"
+            className="button primary compact"
+            disabled={busy || !pending}
+            onClick={() => void save()}
+          >
+            {pending?.kind === "create"
+              ? "Create index"
+              : pending?.kind === "rebuild"
+                ? "Save and rebuild"
+                : "Save"}
+          </button>
+        </header>
+        {error && (
+          <p className="mp-error" role="alert">
+            {error}
+          </p>
         )}
-        <span className="ss-status" role="status">
-          {pending?.kind === "rebuild" &&
-            "Unsaved · saving rebuilds this index"}
-          {pending?.kind === "settings" && "Unsaved · applies instantly"}
-          {pending?.kind === "create" && "New index"}
-          {!pending && !invalid && "Saved"}
-          {invalid && !pending && edited ? invalid : ""}
-        </span>
-        <button
-          type="button"
-          className="button compact"
-          disabled={busy || !edited}
-          onClick={() => {
-            setEdited(null);
-            if (creating && indexes.length) setCreating(false);
-          }}
-        >
-          Discard
-        </button>
-        <button
-          type="button"
-          className="button primary compact"
-          disabled={busy || !pending}
-          onClick={() => void save()}
-        >
-          {pending?.kind === "create"
-            ? "Create index"
-            : pending?.kind === "rebuild"
-              ? "Save and rebuild"
-              : "Save"}
-        </button>
-      </header>
-      {error && (
-        <p className="mp-error" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="ss-body">
-        <nav
-          className="ss-rail"
-          role="tablist"
-          aria-orientation="vertical"
-          aria-label="Search settings"
-        >
+        <nav className="ss-tabs" role="tablist" aria-label="Search settings">
           {SECTIONS.map(([id, label]) => (
             <button
               type="button"
@@ -1089,21 +1176,74 @@ export function SearchSettingsPanel({
               role="tab"
               aria-selected={section === id}
               className={section === id ? "active" : ""}
+              title={
+                REBUILDS.includes(id) ? "Changes here rebuild the index" : ""
+              }
               onClick={() => setSection(id)}
             >
               {label}
-              {REBUILDS.includes(id) && (
-                <small title="Changes here rebuild the index">rebuild</small>
-              )}
             </button>
           ))}
         </nav>
-        <section className="ss-editor" role="tabpanel" aria-label={title}>
-          <h3>{title}</h3>
-          {editor[section]}
-        </section>
-        {preview}
+        <div className="ss-panes">
+          <section className="ss-editor" role="tabpanel" aria-label={title}>
+            <h3>{title}</h3>
+            {editor[section]}
+          </section>
+          {preview || (
+            <section className="ss-preview" aria-label="Preview">
+              <h3>Preview</h3>
+              <p className="ss-note">Create the index to search it here.</p>
+            </section>
+          )}
+        </div>
       </div>
+      {removing && original && (
+        <Dialog
+          title={`Delete ${original.name}?`}
+          busy={busy}
+          onClose={() => setRemoving(false)}
+          className="im-dialog"
+          closeLabel="Close delete dialog"
+        >
+          <div className="im-create">
+            <fieldset>
+              <p>
+                Removes the index with its settings and synonyms. Rows of{" "}
+                {table.name} are not changed.
+              </p>
+            </fieldset>
+            <footer>
+              <span />
+              <span className="im-actions">
+                <button
+                  type="button"
+                  className="button compact"
+                  onClick={() => setRemoving(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="button compact danger"
+                  disabled={busy}
+                  onClick={() =>
+                    void attempt(async () => {
+                      setRemoving(false);
+                      setEdited(null);
+                      await execute({
+                        DropIndex: { table: table.name, name: original.name },
+                      });
+                    })
+                  }
+                >
+                  Delete index
+                </button>
+              </span>
+            </footer>
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }

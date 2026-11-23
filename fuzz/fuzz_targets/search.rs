@@ -118,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
             field: "id".into(),
             interval: 1 + i64::from(*selector >> 5),
         }],
-        sort: db_core::SearchSort::Score,
+        sort: None,
         offset: 0,
         limit: Some(10),
         after: None,
