@@ -11,7 +11,7 @@ use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -25,6 +25,14 @@ const TAG_BYTES: usize = 16;
 const CHUNK_BYTES: usize = 1024 * 1024;
 pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The log is zero-filled ahead of its records in extents of this size, doubling up to the
+/// maximum, so a commit syncs data into existing space instead of growing the file.
+const LOG_EXTENT_MIN: u64 = 1024 * 1024;
+const LOG_EXTENT_MAX: u64 = 16 * 1024 * 1024;
+/// Device sectors are written whole; one that never reached the disk reads as zeros here.
+const SECTOR: u64 = 512;
+/// The longest stretch one unsynced record can leave after the last complete one.
+const MAX_LOG_TAIL: u64 = MAX_BATCH_BYTES as u64 + 1024 * 1024;
 const BEGIN: u8 = 1;
 const CHUNK: u8 = 2;
 const COMMIT: u8 = 3;
@@ -76,6 +84,10 @@ pub struct Store {
     _lock: File,
     manifest: Manifest,
     wal: File,
+    /// Offset after the last record written; the file cursor rests here.
+    wal_end: u64,
+    /// Zero-filled length of the log file.
+    wal_len: u64,
     sequence: u64,
     poisoned: bool,
     fault: Option<FaultPoint>,
@@ -180,6 +192,8 @@ impl Store {
         for batch in &recovery.batches {
             write_record(&mut wal, WAL_MAGIC, wal_id, &key, &mut sequence, batch)?;
         }
+        let wal_end = wal.stream_position().map_err(unavailable)?;
+        let wal_len = extend_log(&mut wal, wal_end, wal_end, 1).map_err(unavailable)?;
         wal.sync_all().map_err(unavailable)?;
         sync_directory(&directory.join("wal"))?;
         let manifest = Manifest {
@@ -193,6 +207,8 @@ impl Store {
             _lock: lock,
             manifest,
             wal,
+            wal_end,
+            wal_len,
             sequence,
             poisoned: false,
             fault: None,
@@ -233,6 +249,7 @@ impl Store {
             return self.unknown();
         }
         // The record's frames leave in one write; a failure anywhere is an unknown outcome.
+        let first_sequence = self.sequence;
         let mut record = Vec::with_capacity(payload.len() + 512);
         if write_record(
             &mut record,
@@ -243,8 +260,25 @@ impl Store {
             payload,
         )
         .is_err()
-            || self.wal.write_all(&record).is_err()
         {
+            return self.unknown();
+        }
+        let length = record.len() as u64;
+        if self.wal_end + length > self.wal_len {
+            // No byte of this record has been written: running out of space here is a
+            // refused commit, not an unknown one.
+            match extend_log(&mut self.wal, self.wal_end, self.wal_len, length) {
+                Ok(extended) => self.wal_len = extended,
+                Err(error) => {
+                    self.sequence = first_sequence;
+                    if self.wal.seek(SeekFrom::Start(self.wal_end)).is_err() {
+                        return self.unknown();
+                    }
+                    return Err(unavailable(error));
+                }
+            }
+        }
+        if self.wal.write_all(&record).is_err() {
             return self.unknown();
         }
         if self.take_fault(FaultPoint::BeforeSync) {
@@ -254,6 +288,7 @@ impl Store {
         if self.wal.sync_data().is_err() {
             return self.unknown();
         }
+        self.wal_end += length;
         if self.take_fault(FaultPoint::AfterSync) {
             return self.unknown();
         }
@@ -360,7 +395,9 @@ impl Store {
         )?;
         snapshot.sync_all().map_err(unavailable)?;
         sync_directory(&self.directory.join("runs"))?;
-        let (wal_id, wal) = create_data_file(&self.directory.join("wal"), "log", WAL_MAGIC)?;
+        let (wal_id, mut wal) = create_data_file(&self.directory.join("wal"), "log", WAL_MAGIC)?;
+        let wal_end = FILE_HEADER as u64;
+        let wal_len = extend_log(&mut wal, wal_end, wal_end, 1).map_err(unavailable)?;
         wal.sync_all().map_err(unavailable)?;
         sync_directory(&self.directory.join("wal"))?;
         let manifest = Manifest {
@@ -377,6 +414,8 @@ impl Store {
             return self.unknown();
         }
         self.wal = wal;
+        self.wal_end = wal_end;
+        self.wal_len = wal_len;
         self.sequence = 0;
         self.manifest = manifest;
         self.key = key;
@@ -851,8 +890,28 @@ fn read_records(
     let mut sequence = 0;
     let mut records = Vec::new();
     let mut pending: Option<([u8; 40], Vec<u8>)> = None;
+    // Sequence of the pending record's COMMIT frame, known once its BEGIN is read.
+    let mut record_last = None;
     loop {
-        let (kind, plaintext) = match read_frame(&mut file, magic, id, key, sequence)? {
+        let offset = file.stream_position().map_err(unavailable)?;
+        let frame = match read_frame(&mut file, magic, id, key, sequence) {
+            // A log ends in preallocated zeros, and its one unsynced record may be only
+            // partly on disk. Anything else that fails here is damage.
+            Err(StorageError::Corruption(_)) if allow_incomplete => {
+                let tail = LogTail {
+                    magic,
+                    id,
+                    key,
+                    offset,
+                    expected: sequence,
+                    record_last,
+                };
+                tail.classify(&mut file)?;
+                break;
+            }
+            frame => frame?,
+        };
+        let (kind, plaintext) = match frame {
             FrameRead::End => {
                 if pending.is_some() && !allow_incomplete {
                     return Err(corruption("incomplete snapshot record"));
@@ -889,6 +948,8 @@ fn read_records(
                     .try_reserve_exact(capacity)
                     .map_err(|_| unavailable_message("insufficient memory for recovery"))?;
                 pending = Some((metadata, payload));
+                // `sequence` already counts this BEGIN; its chunks and COMMIT follow.
+                record_last = Some(sequence + len.div_ceil(CHUNK_BYTES as u64));
             }
             CHUNK => {
                 let Some((metadata, payload)) = pending.as_mut() else {
@@ -914,11 +975,193 @@ fn read_records(
                     .try_reserve(1)
                     .map_err(|_| unavailable_message("insufficient memory for recovery"))?;
                 records.push(payload);
+                record_last = None;
             }
             _ => return Err(corruption("unknown required frame kind")),
         }
     }
     Ok(records)
+}
+
+/// Zero-fills the log from `len` until `need` more bytes fit after `end`, syncs the new
+/// length, and returns the cursor to `end`. Returns the new length.
+fn extend_log(file: &mut File, end: u64, len: u64, need: u64) -> io::Result<u64> {
+    let mut target = len;
+    while end + need > target {
+        target += target.clamp(LOG_EXTENT_MIN, LOG_EXTENT_MAX);
+    }
+    if target > len {
+        file.seek(SeekFrom::Start(len))?;
+        let zeros = vec![0; LOG_EXTENT_MIN as usize];
+        let mut remaining = target - len;
+        while remaining > 0 {
+            let step = remaining.min(zeros.len() as u64) as usize;
+            file.write_all(&zeros[..step])?;
+            remaining -= step as u64;
+        }
+        // The one sync that changes the file's length; record syncs then carry data only.
+        file.sync_all()?;
+        file.seek(SeekFrom::Start(end))?;
+    }
+    Ok(target)
+}
+
+/// The bytes after the last complete frame of a log, where a frame failed to read.
+///
+/// Commits are serialized and a failed sync stops the writer, so at most one record was
+/// ever written without being synced, and it is the last. What remains of it differs from
+/// what was written only by absence: a sector that did not reach the disk, or a write that
+/// stopped, reads as the zeros the log was filled with. A frame that fails without such a
+/// gap was written whole and then changed, and so is anything followed by a later record.
+struct LogTail<'a> {
+    magic: &'a [u8; 8],
+    id: FileId,
+    key: &'a [u8; 32],
+    offset: u64,
+    /// Sequence the failed frame should carry.
+    expected: u64,
+    /// Sequence of the COMMIT of the record the failed frame belongs to, when its BEGIN
+    /// was read.
+    record_last: Option<u64>,
+}
+impl LogTail<'_> {
+    /// `Ok` when the log ends here: only zeros follow, or one torn record does.
+    fn classify(&self, file: &mut File) -> Result<(), StorageError> {
+        let Some(tail) = self.read(file)? else {
+            return Ok(());
+        };
+        let at = |index: usize| tail.get(index).copied().unwrap_or(0);
+        let zero = |from: usize, to: usize| (from..to).all(|index| at(index) == 0);
+        // A whole sector at or after the failed frame's start, overlapping `0..to`. The
+        // sector that holds the start also holds earlier, acknowledged bytes.
+        let missing_sector = |to: usize| {
+            let mut sector = self.offset.div_ceil(SECTOR) * SECTOR;
+            while sector < self.offset + to as u64 {
+                let start = (sector - self.offset) as usize;
+                if zero(start, start + SECTOR as usize) {
+                    return true;
+                }
+                sector += SECTOR;
+            }
+            false
+        };
+        let mut header = [0; FRAME_HEADER];
+        for (index, byte) in header.iter_mut().enumerate() {
+            *byte = at(index);
+        }
+        let torn = if Sha256::digest(&header[..17])[..4] == header[17..] {
+            // The header was written whole, so its claims are the writer's.
+            let cipher_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+            let sequence = u64::from_le_bytes(header[4..12].try_into().unwrap());
+            let plain_len = u32::from_le_bytes(header[13..17].try_into().unwrap()) as usize;
+            if sequence != self.expected
+                || plain_len > CHUNK_BYTES
+                || cipher_len != plain_len + TAG_BYTES
+            {
+                return Err(corruption("invalid frame bounds or sequence"));
+            }
+            let extent = FRAME_HEADER + cipher_len;
+            // An authentication tag of zeros was never written.
+            zero(extent - TAG_BYTES, extent) || missing_sector(extent)
+        } else {
+            zero(17, FRAME_HEADER) || missing_sector(FRAME_HEADER)
+        };
+        if !torn {
+            return Err(corruption("log frame changed after it was written"));
+        }
+        // Frames of the torn record itself may have reached the disk. A later record, or a
+        // frame out of order, means acknowledged data follows the gap.
+        // ponytail: tries every byte offset of the tail, which is at most one record long;
+        // add a resynchronization marker to frames if recovery of a large torn record matters.
+        let mut frames = Vec::new();
+        let mut position = 1;
+        while position + FRAME_HEADER <= tail.len() {
+            match self.frame_at(&tail, position) {
+                Some((kind, sequence, extent)) => {
+                    frames.push((kind, sequence));
+                    position += extent;
+                }
+                None => position += 1,
+            }
+        }
+        let last = self.record_last.or_else(|| {
+            frames
+                .iter()
+                .find(|(kind, _)| *kind == COMMIT)
+                .map(|(_, sequence)| *sequence)
+        });
+        if frames.iter().any(|(kind, sequence)| {
+            *kind == BEGIN
+                || *sequence <= self.expected
+                || last.is_some_and(|last| *sequence > last)
+        }) {
+            return Err(corruption(
+                "acknowledged log records follow a damaged frame",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The tail up to its last nonzero byte; `None` when it is all zeros.
+    fn read(&self, file: &mut File) -> Result<Option<Vec<u8>>, StorageError> {
+        file.seek(SeekFrom::Start(self.offset))
+            .map_err(unavailable)?;
+        let mut buffer = vec![0; 64 * 1024];
+        let (mut position, mut end) = (self.offset, None);
+        loop {
+            let read = file.read(&mut buffer).map_err(unavailable)?;
+            if read == 0 {
+                break;
+            }
+            if let Some(index) = buffer[..read].iter().rposition(|byte| *byte != 0) {
+                end = Some(position + index as u64 + 1);
+            }
+            position += read as u64;
+        }
+        let Some(end) = end else {
+            return Ok(None);
+        };
+        if end - self.offset > MAX_LOG_TAIL {
+            return Err(corruption("log tail is longer than one record"));
+        }
+        let mut tail = vec![0; (end - self.offset) as usize];
+        file.seek(SeekFrom::Start(self.offset))
+            .map_err(unavailable)?;
+        file.read_exact(&mut tail).map_err(unavailable)?;
+        Ok(Some(tail))
+    }
+
+    /// Kind, sequence and length of an authentic frame starting at `position`.
+    fn frame_at(&self, tail: &[u8], position: usize) -> Option<(u8, u64, usize)> {
+        let header: [u8; FRAME_HEADER] = tail[position..position + FRAME_HEADER].try_into().ok()?;
+        let cipher_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let plain_len = u32::from_le_bytes(header[13..17].try_into().unwrap()) as usize;
+        let extent = FRAME_HEADER + cipher_len;
+        if plain_len > CHUNK_BYTES
+            || cipher_len != plain_len + TAG_BYTES
+            || position + extent > tail.len()
+            || Sha256::digest(&header[..17])[..4] != header[17..]
+        {
+            return None;
+        }
+        let sequence = u64::from_le_bytes(header[4..12].try_into().unwrap());
+        let mut nonce = [0; 24];
+        nonce[..16].copy_from_slice(&self.id);
+        nonce[16..].copy_from_slice(&sequence.to_be_bytes());
+        let mut aad = Vec::with_capacity(FILE_HEADER + FRAME_HEADER);
+        aad.extend_from_slice(&file_header(self.magic, self.id));
+        aad.extend_from_slice(&header);
+        XChaCha20Poly1305::new(self.key.into())
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &tail[position + FRAME_HEADER..position + extent],
+                    aad: &aad,
+                },
+            )
+            .ok()
+            .map(|_| (header[12], sequence, extent))
+    }
 }
 
 fn install_manifest(
@@ -1037,6 +1280,173 @@ mod tests {
 
     fn open(directory: &TempDir) -> (Store, Recovery) {
         Store::open(directory.path().join("db"), KEY).unwrap()
+    }
+
+    fn payload(seed: u8) -> Vec<u8> {
+        (0..3000u32)
+            .map(|n| seed.wrapping_add((n % 251) as u8))
+            .collect()
+    }
+
+    /// A closed log holding `records` payloads, its path, and each record's byte range.
+    fn log(records: u8) -> (TempDir, PathBuf, Vec<(u64, u64)>) {
+        let directory = TempDir::new().unwrap();
+        let (mut store, _) = open(&directory);
+        let mut ranges = Vec::new();
+        for seed in 0..records {
+            let start = store.wal_end;
+            store.append(&payload(seed)).unwrap();
+            ranges.push((start, store.wal_end));
+        }
+        let path = wal_path(&store.directory, store.manifest.wal);
+        (directory, path, ranges)
+    }
+
+    fn edit(path: &Path, change: impl FnOnce(&mut Vec<u8>)) {
+        let mut bytes = fs::read(path).unwrap();
+        change(&mut bytes);
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn reopen(directory: &TempDir) -> Result<Vec<Vec<u8>>, StorageError> {
+        Store::open(directory.path().join("db"), KEY).map(|(_, recovery)| recovery.batches)
+    }
+
+    /// Aligned sectors that start inside `range`.
+    fn sectors((start, end): (u64, u64)) -> impl Iterator<Item = usize> {
+        (start.div_ceil(SECTOR)..end.div_ceil(SECTOR)).map(|sector| (sector * SECTOR) as usize)
+    }
+
+    #[test]
+    fn the_log_is_preallocated_and_grows_in_zero_filled_extents() {
+        let directory = TempDir::new().unwrap();
+        let (mut store, _) = open(&directory);
+        let path = wal_path(&store.directory, store.manifest.wal);
+        let length = |path: &Path| fs::metadata(path).unwrap().len();
+        assert_eq!(length(&path), store.wal_len);
+        assert!(store.wal_len >= LOG_EXTENT_MIN);
+        let first = store.wal_len;
+        let block = vec![9; 8192];
+        for _ in 0..300 {
+            store.append(&block).unwrap();
+            assert_eq!(
+                length(&path),
+                store.wal_len,
+                "a commit never changes the length itself"
+            );
+            assert!(store.wal_end <= store.wal_len);
+        }
+        assert!(store.wal_len > first);
+        let large = vec![3; 3 * LOG_EXTENT_MIN as usize + 17];
+        store.append(&large).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            bytes[store.wal_end as usize..]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        drop(store);
+        let batches = reopen(&directory).unwrap();
+        assert_eq!(batches.len(), 301);
+        assert!(batches[..300].iter().all(|batch| *batch == block));
+        assert_eq!(batches[300], large);
+    }
+
+    #[test]
+    fn a_final_record_missing_sectors_or_cut_short_is_dropped_alone() {
+        // Recovery cannot tell these states from an unsynced write that only partly reached
+        // the disk, so the record is treated as never acknowledged. Earlier records stay.
+        let (_, _, ranges) = log(2);
+        let final_record = ranges[1];
+        for sector in sectors(final_record) {
+            let (directory, path, _) = log(2);
+            edit(&path, |bytes| {
+                bytes[sector..sector + SECTOR as usize].fill(0)
+            });
+            assert_eq!(reopen(&directory).unwrap(), [payload(0)], "sector {sector}");
+        }
+        let (start, end) = (final_record.0 as usize, final_record.1 as usize);
+        let cuts = sectors(final_record).chain([
+            start,
+            start + 30,       // inside BEGIN
+            start + 77,       // exactly after BEGIN
+            start + 77 + 100, // inside the CHUNK frame
+            end - 77 + 10,    // inside COMMIT
+            end - 17,         // all of COMMIT but its tag
+        ]);
+        for cut in cuts {
+            let (directory, path, _) = log(2);
+            edit(&path, |bytes| bytes[cut..end].fill(0));
+            assert_eq!(reopen(&directory).unwrap(), [payload(0)], "cut {cut}");
+        }
+        // Two sectors missing out of order: the first is on disk, a later one is not.
+        let (directory, path, _) = log(2);
+        let missing: Vec<_> = sectors(final_record).collect();
+        edit(&path, |bytes| {
+            for sector in [missing[0], missing[2]] {
+                bytes[sector..sector + SECTOR as usize].fill(0);
+            }
+        });
+        assert_eq!(reopen(&directory).unwrap(), [payload(0)]);
+    }
+
+    #[test]
+    fn a_changed_byte_in_any_record_refuses_to_open() {
+        let (_, _, ranges) = log(2);
+        for (start, end) in ranges {
+            let offsets = (start..end)
+                .step_by(97)
+                .chain([end - 17, end - 16, end - 1]);
+            for offset in offsets {
+                let (directory, path, _) = log(2);
+                edit(&path, |bytes| bytes[offset as usize] ^= 0x40);
+                assert!(
+                    matches!(reopen(&directory), Err(StorageError::Corruption(_))),
+                    "offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_sector_followed_by_a_later_record_refuses_to_open() {
+        let (_, _, ranges) = log(3);
+        // Every sector that starts in the first or second record; the last of each may run
+        // into the record after it.
+        for record in &ranges[..2] {
+            for sector in sectors(*record) {
+                let (directory, path, _) = log(3);
+                edit(&path, |bytes| {
+                    bytes[sector..sector + SECTOR as usize].fill(0)
+                });
+                assert!(
+                    matches!(reopen(&directory), Err(StorageError::Corruption(_))),
+                    "sector {sector}"
+                );
+            }
+        }
+        // A frame of an acknowledged record copied over the padding is not a torn tail.
+        let (directory, path, ranges) = log(2);
+        edit(&path, |bytes| {
+            let (start, end) = (ranges[0].0 as usize, ranges[0].1 as usize);
+            let copy = bytes[start..end].to_vec();
+            let target = ranges[1].1 as usize + 4096;
+            bytes[target..target + copy.len()].copy_from_slice(&copy);
+        });
+        assert!(matches!(
+            reopen(&directory),
+            Err(StorageError::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn a_log_without_padding_from_before_preallocation_still_recovers() {
+        let (directory, path, ranges) = log(2);
+        edit(&path, |bytes| bytes.truncate(ranges[1].1 as usize));
+        assert_eq!(reopen(&directory).unwrap(), [payload(0), payload(1)]);
+        let (directory, path, ranges) = log(2);
+        edit(&path, |bytes| bytes.truncate(ranges[1].1 as usize - 5));
+        assert_eq!(reopen(&directory).unwrap(), [payload(0)]);
     }
 
     #[test]
@@ -1262,17 +1672,19 @@ mod tests {
             let (mut store, _) = open(&directory);
             store.append(b"canonical payload").unwrap();
             let path = wal_path(&store.directory, store.manifest.wal);
+            // The record ends where the preallocated zeros begin, not at the end of the file.
+            let position = store.wal_end - offset_from_end;
             drop(store);
             let mut file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(path)
                 .unwrap();
-            file.seek(SeekFrom::End(-offset_from_end)).unwrap();
+            file.seek(SeekFrom::Start(position)).unwrap();
             let mut byte = [0];
             file.read_exact(&mut byte).unwrap();
             byte[0] ^= 1;
-            file.seek(SeekFrom::End(-offset_from_end)).unwrap();
+            file.seek(SeekFrom::Start(position)).unwrap();
             file.write_all(&byte).unwrap();
             file.sync_all().unwrap();
             assert!(matches!(

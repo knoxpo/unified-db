@@ -307,3 +307,39 @@ into a preallocated file. Preallocating the log changes how recovery tells a zer
 tail and a torn final record from corruption, so it needs its own design and crash tests.
 Every memory-only commit also still writes an audit event, and the default limit of 100,000
 retained events stops a key-value workload after 100,000 commits in a day.
+
+### Preallocated log (2026-11-23)
+
+The log file is now zero-filled ahead of its records in extents of 1 MiB doubling to
+16 MiB, and a record is written at a tracked offset, so a commit's `sync_data` no longer
+carries a change of file length. Recovery reads a log as ending where only zeros follow.
+The one record that may have been written without being synced is dropped when a frame of
+it fails and that frame has a whole 512-byte aligned sector of zeros or an all-zero
+authentication tag; a frame that fails without such a gap, or any authentic frame of a
+later record after a gap, refuses to open as corruption. A sector lost from the last
+acknowledged record cannot be told from an unsynced write and is dropped with it; the
+previous format had the equivalent blind spot when a final append and its length update
+were both lost. New binaries read logs written before this change; older binaries reject
+preallocated logs.
+
+Same VM, 2 CPUs and 6 GiB, through the server, three alternating paired runs while the host
+was busy with unrelated work (load average 5 to 13), durable single-row update, mean µs:
+
+| Run | Before | Preallocated |
+|---|---|---|
+| 1 | 632 | 271 |
+| 2 | 591 | 172 |
+| 3 | 1,331 | 192 |
+
+PostgreSQL measured 118 µs for the same statement earlier on a quieter host, so the two are
+not yet compared under equal load. Other rows of the probe did not move beyond run-to-run
+noise. Raw output: `same-vm-before-preallocation-*.json` and
+`same-vm-preallocated-log-*.json` in
+[scale-probe-2026-11-23](evidence/scale-probe-2026-11-23/).
+
+Tested: every missing sector and sector-aligned cut of a final record, an out-of-order
+pair of missing sectors, sampled single-bit changes in a middle and a final record, every
+missing sector that precedes a later record, a replayed record in the padding, unpadded
+logs from before the change, extent growth, and the existing fault points and
+crash/reopen cycles. Not tested: a full disk during extension, and a crash between
+extension and the first write into it, which have no fault hook yet.
