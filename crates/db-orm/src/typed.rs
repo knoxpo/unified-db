@@ -132,6 +132,123 @@ impl<T: FromValue> FromValue for Vec<T> {
     }
 }
 
+/// A value held inside a JSON document: a member of a declared schema `type`.
+pub trait JsonMember: Sized {
+    fn to_json(self) -> serde_json::Value;
+    fn from_json(value: serde_json::Value) -> Result<Self>;
+}
+fn decode_json<T>(expected: &str, value: &serde_json::Value) -> Result<T> {
+    Err(OrmError::Decode(format!(
+        "expected JSON {expected}, found {value}"
+    )))
+}
+macro_rules! json_member {
+    ($ty:ty, $name:literal, $value:ident => $into:expr, $json:ident => $from:expr) => {
+        impl JsonMember for $ty {
+            fn to_json(self) -> serde_json::Value {
+                let $value = self;
+                $into
+            }
+            fn from_json($json: serde_json::Value) -> Result<Self> {
+                match $from {
+                    Some(value) => Ok(value),
+                    None => decode_json($name, &$json),
+                }
+            }
+        }
+    };
+}
+json_member!(bool, "boolean", v => v.into(), json => json.as_bool());
+json_member!(i64, "integer", v => v.into(), json => json.as_i64());
+// A non-finite float has no JSON form; it becomes null, which a required member refuses.
+json_member!(f64, "number", v => v.into(), json => json.as_f64());
+json_member!(String, "string", v => v.into(), json => json.as_str().map(str::to_string));
+impl JsonMember for Json {
+    fn to_json(self) -> serde_json::Value {
+        self.0
+    }
+    fn from_json(value: serde_json::Value) -> Result<Self> {
+        Ok(Json(value))
+    }
+}
+impl<T: JsonMember> JsonMember for Option<T> {
+    fn to_json(self) -> serde_json::Value {
+        self.map_or(serde_json::Value::Null, JsonMember::to_json)
+    }
+    fn from_json(value: serde_json::Value) -> Result<Self> {
+        match value {
+            serde_json::Value::Null => Ok(None),
+            other => T::from_json(other).map(Some),
+        }
+    }
+}
+impl<T: JsonMember> JsonMember for Vec<T> {
+    fn to_json(self) -> serde_json::Value {
+        serde_json::Value::Array(self.into_iter().map(JsonMember::to_json).collect())
+    }
+    fn from_json(value: serde_json::Value) -> Result<Self> {
+        match value {
+            serde_json::Value::Array(items) => items.into_iter().map(T::from_json).collect(),
+            other => decode_json("array", &other),
+        }
+    }
+}
+
+/// A `Json` column whose content is a declared type, or lists of one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonOf<T>(pub T);
+impl<T> std::ops::Deref for JsonOf<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> From<T> for JsonOf<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+impl<T: JsonMember> IntoValue for JsonOf<T> {
+    fn into_value(self) -> Value {
+        Value::Json(self.0.to_json())
+    }
+}
+impl<T: JsonMember> FromValue for JsonOf<T> {
+    fn from_value(value: Value) -> Result<Self> {
+        match value {
+            Value::Json(json) => T::from_json(json).map(JsonOf),
+            other => decode("Json", &other),
+        }
+    }
+}
+
+/// For generated code: the members of the JSON object a declared type is stored as.
+pub fn json_object(
+    value: serde_json::Value,
+    name: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    match value {
+        serde_json::Value::Object(object) => Ok(object),
+        other => decode_json(name, &other),
+    }
+}
+/// For generated code: one member, absent read as `null`.
+pub fn take_member<T: JsonMember>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<T> {
+    T::from_json(object.remove(name).unwrap_or(serde_json::Value::Null))
+        .map_err(|error| OrmError::Decode(format!("member `{name}`: {error}")))
+}
+/// For generated code: writes one member.
+pub fn put_member<T: JsonMember>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    value: T,
+) {
+    object.insert(name.into(), value.to_json());
+}
+
 /// A unique key of a model: its primary key or a declared unique set.
 pub trait UniqueKey {
     fn into_key(self) -> Key;

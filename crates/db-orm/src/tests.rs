@@ -1138,3 +1138,95 @@ fn the_other_data_models_are_reachable_from_the_same_client() {
         Some(Json(serde_json::json!({"theme": "light", "tags": ["a"]})))
     );
 }
+
+/// A field of a declared type is a struct in the generated client. The database, not the
+/// client, is what refuses a value of the wrong shape.
+#[test]
+fn declared_types_are_structs_in_the_generated_client() {
+    use crate::generated_shop::{Contact, Geo, Role, UnifiedDb, profile, user};
+    use crate::typed::{Json, JsonMember, JsonOf, find};
+    let (_directory, orm) = shop();
+    let mut db = UnifiedDb { orm };
+    let contact = Contact {
+        phone: None,
+        tags: vec!["home".into()],
+        role: Some(Role::Admin),
+        spots: vec![Geo {
+            lat: 1.5,
+            lon: -2.0,
+        }],
+        visits: 9_007_199_254_740_993,
+        extra: Some(Json(serde_json::json!({"any": [1, "x"]}))),
+    };
+    let places = vec![Geo { lat: 0.0, lon: 3.0 }];
+    db.user()
+        .create(
+            user::Create::new("ann@x".into(), "Ann".into()).create_profile(vec![
+                profile::Create::new(1, "bio".into())
+                    .contact(Some(contact.clone().into()))
+                    .places(Some(places.clone().into())),
+            ]),
+        )
+        .unwrap();
+    let read = db
+        .profile()
+        .find_unique(profile::Unique::Id(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.contact, Some(JsonOf(contact.clone())));
+    assert_eq!(read.places, Some(JsonOf(places)));
+    // Through the wrapper the struct reads as itself.
+    assert_eq!(read.contact.as_ref().unwrap().spots[0].lat, 1.5);
+
+    // An update replaces the whole value; null clears a nullable field.
+    let moved = Contact {
+        phone: Some("555".into()),
+        role: None,
+        spots: Vec::new(),
+        ..contact.clone()
+    };
+    let updated = db
+        .profile()
+        .update(
+            profile::Unique::Id(1),
+            profile::Update::new()
+                .contact(Some(moved.clone().into()))
+                .places(None),
+        )
+        .unwrap();
+    assert_eq!(
+        (updated.contact, updated.places),
+        (Some(JsonOf(moved)), None)
+    );
+    assert_eq!(
+        db.profile()
+            .find_many(find().filter(profile::places().is_null()))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // What the struct cannot express, the database still refuses: a member missing from a
+    // value written by other means, and a wrong member read back as a decode error.
+    let raw = |json: serde_json::Value| write(&[("contact", Value::Json(json))]);
+    let key = values(&[("id", Value::Int(1))]);
+    let missing = serde_json::json!({"tags": [], "spots": []});
+    assert!(matches!(
+        db.orm
+            .update("Profile", &key, raw(missing), &Query::default()),
+        Err(OrmError::Client(ClientError::Database(Error::Validation(
+            _
+        ))))
+    ));
+    assert!(
+        Contact::from_json(serde_json::json!({"tags": [], "spots": [], "visits": "9"})).is_err()
+    );
+    assert!(Contact::from_json(serde_json::json!([])).is_err());
+    // Absent and null both read as `None`.
+    let sparse = serde_json::json!({"tags": [], "spots": [], "visits": 1, "phone": null});
+    let sparse = Contact::from_json(sparse).unwrap();
+    assert_eq!(
+        (sparse.phone, sparse.role, sparse.extra),
+        (None, None, None)
+    );
+}

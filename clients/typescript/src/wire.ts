@@ -90,6 +90,7 @@ export type Type =
   | { Decimal: unknown }
   | { Varchar: unknown }
   | { Enum: string }
+  | { Composite: string }
   | { Array: Type }
   | { Unsupported: unknown };
 
@@ -113,6 +114,10 @@ function uuidText(bytes: number[]): string {
 /** A JavaScript value to its wire form, as the schema type of the field demands. */
 export function encode(type: Type, value: unknown, what = "value"): Value {
   if (value === null || value === undefined) return "Null";
+  // A declared type, or lists of one, is a single JSON column whose shape the database checks.
+  let base = type;
+  while (typeof base === "object" && "Array" in base) base = base.Array;
+  if (typeof base === "object" && "Composite" in base) return { Json: value };
   const fail = (expected: string) => invalid(`${what}: expected ${expected}`);
   if (typeof type === "object") {
     if ("Array" in type) {

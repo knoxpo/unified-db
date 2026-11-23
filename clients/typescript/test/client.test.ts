@@ -58,6 +58,9 @@ test("values round trip through their wire form, and mismatches are rejected", (
     ["Interval", { months: 1, micros: 2n }, { Interval: { months: 1, micros: 2n } }],
     [{ Decimal: {} }, { coefficient: 12345n, scale: 2 }, { Decimal: { coefficient: 12345n, scale: 2 } }],
     ["Json", { a: [1, null] }, { Json: { a: [1, null] } }],
+    // A declared type, or a list of one, is one JSON column.
+    [{ Composite: "Geo" }, { lat: 1, lon: 2 }, { Json: { lat: 1, lon: 2 } }],
+    [{ Array: { Composite: "Geo" } }, [{ lat: 1, lon: 2 }], { Json: [{ lat: 1, lon: 2 }] }],
     [{ Array: "Int" }, [1n, 2n], { Array: [{ Int: 1n }, { Int: 2n }] }],
   ];
   for (const [type, value, wire] of cases) {
@@ -267,6 +270,13 @@ test("the generated client works over the native protocol", { skip: !config && "
     assert.ok(hits[0].score > 0);
     await db.user.patchJson({ email: "ann@x" }, "meta", "$.theme", "light");
     assert.deepEqual((await db.user.findUnique({ where: { id: ann.id } }))?.meta, { theme: "light", n: 1 });
+
+    // A declared type is an interface here; the database checks the shape.
+    const contact = { tags: ["home"], spots: [{ lat: 1.5, lon: -2 }], visits: 3, role: "ADMIN" as const };
+    const profile = await db.profile.update({ where: { id: 1 }, data: { contact, places: [{ lat: 0, lon: 3 }] } });
+    assert.deepEqual(profile.contact, contact);
+    assert.deepEqual(profile.places, [{ lat: 0, lon: 3 }]);
+    await assert.rejects(db.profile.update({ where: { id: 1 }, data: { contact: { tags: [] } as any } }));
 
     // A failed transaction leaves no rows, the database's error is reported by name,
     // and the connection stays usable.

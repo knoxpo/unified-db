@@ -10,6 +10,8 @@ pub mod typed;
 pub use db_client::{Client, ClientConfig, ClientError};
 pub use db_core::Value;
 pub use db_schema::Schema;
+/// Generated clients build JSON through this, so they depend on no other crate.
+pub use serde_json;
 
 use db_client::request_id;
 use db_core::{

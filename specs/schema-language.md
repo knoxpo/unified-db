@@ -180,8 +180,10 @@ switches have no syntax; a push keeps whatever the database holds for them.
   and related fields have no syntax. A push preserves them; a pull notes them.
 - **Types are not pulled.** `schema pull` shows a bound JSON schema as
   `Unsupported("…")`, which pushes back unchanged, not as a `type` block.
-- **Types are not generated.** Generated Rust and TypeScript clients read and write a
-  field of a declared type as a plain JSON value; the database checks its shape.
+- **Types are checked by the database, not the client.** Generated clients give a
+  declared type a struct or interface, but only the database refuses a value of the
+  wrong shape. A filter on such a field compares the whole value; there is no typed
+  filter on a member.
 - **Storage.** A collection is durable unless it says `@@storage(MemoryOnly)`. The
   policy of an existing collection cannot change.
 - **No migration history.** A push compares the file with the live catalog. There is
@@ -255,6 +257,10 @@ db.transaction(|db| {
     Ok(())
 })?;
 ```
+
+Per declared `type`: a plain struct, with `Option` for a `?` member. A model field of
+that type is `JsonOf<Address>`, or `JsonOf<Vec<Address>>` for a list, which derefs to
+the struct and is built with `.into()`. A JSON integer outside `i64` fails to decode.
 
 Per model: a struct, typed field and relation handles, a `Unique` key enum, `Create`
 and `Update` builders, and a delegate with `find_many`, `find_first`, `find_unique`,
@@ -338,6 +344,7 @@ the schema model JSON and model names.
 | `Decimal` | `{ coefficient: bigint, scale: number }` | the same |
 | `Interval` | `{ months: number, micros: bigint }` | the same |
 | `Json` | JSON value; integers beyond 2^53 as `bigint` | JSON value |
+| a `type` name | an interface with the type's members; `?` members optional or `null`; `Int` members `number`, or `bigint` beyond 2^53 | the same |
 | `File`, `Unsupported` | the wire value | the wire value |
 
 Differences from the Rust client and limits:

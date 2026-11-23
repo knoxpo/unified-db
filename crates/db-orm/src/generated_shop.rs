@@ -2,7 +2,7 @@
 #![allow(dead_code, clippy::all)]
 
 /// The schema model this client was generated from.
-pub const SCHEMA: &str = r#"{"enums":[{"name":"Role","values":["ADMIN","MEMBER"]}],"types":[],"models":[{"name":"User","table":"User","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"id","kind":{"Scalar":{"column":"id","ty":"Uuid","nullable":false,"default":"Uuid","was":null}}},{"name":"email","kind":{"Scalar":{"column":"email","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"name","kind":{"Scalar":{"column":"name","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"role","kind":{"Scalar":{"column":"role","ty":{"Enum":"Role"},"nullable":false,"default":{"Literal":{"Text":"MEMBER"}},"was":null}}},{"name":"age","kind":{"Scalar":{"column":"age","ty":"Int","nullable":true,"default":null,"was":null}}},{"name":"createdAt","kind":{"Scalar":{"column":"createdAt","ty":"Timestamp","nullable":false,"default":"Now","was":null}}},{"name":"managerId","kind":{"Scalar":{"column":"managerId","ty":"Uuid","nullable":true,"default":null,"was":null}}},{"name":"manager","kind":{"Relation":{"model":"User","arity":"Optional","name":"management","fields":["managerId"],"references":["id"],"on_delete":"SetNull"}}},{"name":"reports","kind":{"Relation":{"model":"User","arity":"Many","name":"management","fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"posts","kind":{"Relation":{"model":"Post","arity":"Many","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"profile","kind":{"Relation":{"model":"Profile","arity":"Optional","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"likes","kind":{"Relation":{"model":"Like","arity":"Many","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"meta","kind":{"Scalar":{"column":"meta","ty":"Json","nullable":true,"default":null,"was":null}}}],"primary_key":["id"],"unique":[["email"]],"indexes":[],"json_indexes":[],"search":[],"edge":null},{"name":"Profile","table":"Profile","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"id","kind":{"Scalar":{"column":"id","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"userId","kind":{"Scalar":{"column":"userId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"bio","kind":{"Scalar":{"column":"bio","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"user","kind":{"Relation":{"model":"User","arity":"One","name":null,"fields":["userId"],"references":["id"],"on_delete":"Cascade"}}}],"primary_key":["id"],"unique":[["userId"]],"indexes":[],"json_indexes":[],"search":[],"edge":null},{"name":"Post","table":"Post","namespace":"blog","storage":"Durable","was":null,"fields":[{"name":"id","kind":{"Scalar":{"column":"id","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"authorId","kind":{"Scalar":{"column":"authorId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"editorId","kind":{"Scalar":{"column":"editorId","ty":"Uuid","nullable":true,"default":null,"was":null}}},{"name":"title","kind":{"Scalar":{"column":"title","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"views","kind":{"Scalar":{"column":"views","ty":"Int","nullable":false,"default":{"Literal":{"Int":0}},"was":null}}},{"name":"published","kind":{"Scalar":{"column":"published","ty":"Bool","nullable":false,"default":{"Literal":{"Bool":false}},"was":null}}},{"name":"author","kind":{"Relation":{"model":"User","arity":"One","name":null,"fields":["authorId"],"references":["id"],"on_delete":"Cascade"}}},{"name":"likes","kind":{"Relation":{"model":"Like","arity":"Many","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}}],"primary_key":["id"],"unique":[],"indexes":[{"name":"Post_title_idx","fields":["title"],"unique":false}],"json_indexes":[],"search":[{"name":"post_text","fields":[["title",1.0]],"k1":1.2,"b":0.75,"analyzer":"unicode_v1","stop_words":[],"settings":{"facets":[],"typo":{"enabled":false,"min_len_one":4,"min_len_two":8,"disabled_fields":[],"exempt_words":[]},"prefix":"None","ranking":[],"attribute_order":[],"custom_ranking":[],"distinct":null,"snippets":{},"default_limit":null,"default_highlight":[],"default_sort":null}}],"edge":null},{"name":"Follows","table":"Follows","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"followerId","kind":{"Scalar":{"column":"followerId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"followeeId","kind":{"Scalar":{"column":"followeeId","ty":"Uuid","nullable":false,"default":null,"was":null}}}],"primary_key":["followerId","followeeId"],"unique":[],"indexes":[],"json_indexes":[],"search":[],"edge":{"from_model":"User","from_fields":["followerId"],"to_model":"User","to_fields":["followeeId"],"on_delete":"Cascade"}},{"name":"Like","table":"Like","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"userId","kind":{"Scalar":{"column":"userId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"postId","kind":{"Scalar":{"column":"postId","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"stars","kind":{"Scalar":{"column":"stars","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"user","kind":{"Relation":{"model":"User","arity":"One","name":null,"fields":["userId"],"references":["id"],"on_delete":"Cascade"}}},{"name":"post","kind":{"Relation":{"model":"Post","arity":"One","name":null,"fields":["postId"],"references":["id"],"on_delete":"Cascade"}}}],"primary_key":["userId","postId"],"unique":[],"indexes":[],"json_indexes":[],"search":[],"edge":null}]}"#;
+pub const SCHEMA: &str = r#"{"enums":[{"name":"Role","values":["ADMIN","MEMBER"]}],"types":[{"name":"Geo","fields":[{"name":"lat","ty":"Float","nullable":false},{"name":"lon","ty":"Float","nullable":false}]},{"name":"Contact","fields":[{"name":"phone","ty":"Text","nullable":true},{"name":"tags","ty":{"Array":"Text"},"nullable":false},{"name":"role","ty":{"Enum":"Role"},"nullable":true},{"name":"spots","ty":{"Array":{"Composite":"Geo"}},"nullable":false},{"name":"visits","ty":"Int","nullable":false},{"name":"extra","ty":"Json","nullable":true}]}],"models":[{"name":"User","table":"User","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"id","kind":{"Scalar":{"column":"id","ty":"Uuid","nullable":false,"default":"Uuid","was":null}}},{"name":"email","kind":{"Scalar":{"column":"email","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"name","kind":{"Scalar":{"column":"name","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"role","kind":{"Scalar":{"column":"role","ty":{"Enum":"Role"},"nullable":false,"default":{"Literal":{"Text":"MEMBER"}},"was":null}}},{"name":"age","kind":{"Scalar":{"column":"age","ty":"Int","nullable":true,"default":null,"was":null}}},{"name":"createdAt","kind":{"Scalar":{"column":"createdAt","ty":"Timestamp","nullable":false,"default":"Now","was":null}}},{"name":"managerId","kind":{"Scalar":{"column":"managerId","ty":"Uuid","nullable":true,"default":null,"was":null}}},{"name":"manager","kind":{"Relation":{"model":"User","arity":"Optional","name":"management","fields":["managerId"],"references":["id"],"on_delete":"SetNull"}}},{"name":"reports","kind":{"Relation":{"model":"User","arity":"Many","name":"management","fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"posts","kind":{"Relation":{"model":"Post","arity":"Many","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"profile","kind":{"Relation":{"model":"Profile","arity":"Optional","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"likes","kind":{"Relation":{"model":"Like","arity":"Many","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}},{"name":"meta","kind":{"Scalar":{"column":"meta","ty":"Json","nullable":true,"default":null,"was":null}}}],"primary_key":["id"],"unique":[["email"]],"indexes":[],"json_indexes":[],"search":[],"edge":null},{"name":"Profile","table":"Profile","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"id","kind":{"Scalar":{"column":"id","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"userId","kind":{"Scalar":{"column":"userId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"bio","kind":{"Scalar":{"column":"bio","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"contact","kind":{"Scalar":{"column":"contact","ty":{"Composite":"Contact"},"nullable":true,"default":null,"was":null}}},{"name":"places","kind":{"Scalar":{"column":"places","ty":{"Array":{"Composite":"Geo"}},"nullable":true,"default":null,"was":null}}},{"name":"user","kind":{"Relation":{"model":"User","arity":"One","name":null,"fields":["userId"],"references":["id"],"on_delete":"Cascade"}}}],"primary_key":["id"],"unique":[["userId"]],"indexes":[],"json_indexes":[],"search":[],"edge":null},{"name":"Post","table":"Post","namespace":"blog","storage":"Durable","was":null,"fields":[{"name":"id","kind":{"Scalar":{"column":"id","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"authorId","kind":{"Scalar":{"column":"authorId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"editorId","kind":{"Scalar":{"column":"editorId","ty":"Uuid","nullable":true,"default":null,"was":null}}},{"name":"title","kind":{"Scalar":{"column":"title","ty":"Text","nullable":false,"default":null,"was":null}}},{"name":"views","kind":{"Scalar":{"column":"views","ty":"Int","nullable":false,"default":{"Literal":{"Int":0}},"was":null}}},{"name":"published","kind":{"Scalar":{"column":"published","ty":"Bool","nullable":false,"default":{"Literal":{"Bool":false}},"was":null}}},{"name":"author","kind":{"Relation":{"model":"User","arity":"One","name":null,"fields":["authorId"],"references":["id"],"on_delete":"Cascade"}}},{"name":"likes","kind":{"Relation":{"model":"Like","arity":"Many","name":null,"fields":[],"references":[],"on_delete":"Restrict"}}}],"primary_key":["id"],"unique":[],"indexes":[{"name":"Post_title_idx","fields":["title"],"unique":false}],"json_indexes":[],"search":[{"name":"post_text","fields":[["title",1.0]],"k1":1.2,"b":0.75,"analyzer":"unicode_v1","stop_words":[],"settings":{"facets":[],"typo":{"enabled":false,"min_len_one":4,"min_len_two":8,"disabled_fields":[],"exempt_words":[]},"prefix":"None","ranking":[],"attribute_order":[],"custom_ranking":[],"distinct":null,"snippets":{},"default_limit":null,"default_highlight":[],"default_sort":null}}],"edge":null},{"name":"Follows","table":"Follows","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"followerId","kind":{"Scalar":{"column":"followerId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"followeeId","kind":{"Scalar":{"column":"followeeId","ty":"Uuid","nullable":false,"default":null,"was":null}}}],"primary_key":["followerId","followeeId"],"unique":[],"indexes":[],"json_indexes":[],"search":[],"edge":{"from_model":"User","from_fields":["followerId"],"to_model":"User","to_fields":["followeeId"],"on_delete":"Cascade"}},{"name":"Like","table":"Like","namespace":"public","storage":"Durable","was":null,"fields":[{"name":"userId","kind":{"Scalar":{"column":"userId","ty":"Uuid","nullable":false,"default":null,"was":null}}},{"name":"postId","kind":{"Scalar":{"column":"postId","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"stars","kind":{"Scalar":{"column":"stars","ty":"Int","nullable":false,"default":null,"was":null}}},{"name":"user","kind":{"Relation":{"model":"User","arity":"One","name":null,"fields":["userId"],"references":["id"],"on_delete":"Cascade"}}},{"name":"post","kind":{"Relation":{"model":"Post","arity":"One","name":null,"fields":["postId"],"references":["id"],"on_delete":"Cascade"}}}],"primary_key":["userId","postId"],"unique":[],"indexes":[],"json_indexes":[],"search":[],"edge":null}]}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -27,6 +27,79 @@ impl ::db_orm::typed::FromValue for Role {
             ::db_orm::Value::Text(text) if text == "MEMBER" => Ok(Self::Member),
             other => Err(::db_orm::OrmError::Decode(format!("Role: {other:?}"))),
         }
+    }
+}
+impl ::db_orm::typed::JsonMember for Role {
+    fn to_json(self) -> ::db_orm::serde_json::Value {
+        match ::db_orm::typed::IntoValue::into_value(self) {
+            ::db_orm::Value::Text(text) => ::db_orm::serde_json::Value::String(text),
+            _ => ::db_orm::serde_json::Value::Null,
+        }
+    }
+    fn from_json(value: ::db_orm::serde_json::Value) -> ::db_orm::Result<Self> {
+        match value {
+            ::db_orm::serde_json::Value::String(text) => {
+                ::db_orm::typed::FromValue::from_value(::db_orm::Value::Text(text))
+            }
+            other => Err(::db_orm::OrmError::Decode(format!("Role: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geo {
+    pub lat: f64,
+    pub lon: f64,
+}
+impl ::db_orm::typed::JsonMember for Geo {
+    fn to_json(self) -> ::db_orm::serde_json::Value {
+        let mut object = ::db_orm::serde_json::Map::new();
+        ::db_orm::typed::put_member(&mut object, "lat", self.lat);
+        ::db_orm::typed::put_member(&mut object, "lon", self.lon);
+        ::db_orm::serde_json::Value::Object(object)
+    }
+    fn from_json(value: ::db_orm::serde_json::Value) -> ::db_orm::Result<Self> {
+        let mut object = ::db_orm::typed::json_object(value, "Geo")?;
+        Ok(Self {
+            lat: ::db_orm::typed::take_member(&mut object, "lat")?,
+            lon: ::db_orm::typed::take_member(&mut object, "lon")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contact {
+    /// Absent or `null` when `None`.
+    pub phone: Option<String>,
+    pub tags: Vec<String>,
+    /// Absent or `null` when `None`.
+    pub role: Option<Role>,
+    pub spots: Vec<Geo>,
+    pub visits: i64,
+    /// Absent or `null` when `None`.
+    pub extra: Option<::db_orm::typed::Json>,
+}
+impl ::db_orm::typed::JsonMember for Contact {
+    fn to_json(self) -> ::db_orm::serde_json::Value {
+        let mut object = ::db_orm::serde_json::Map::new();
+        ::db_orm::typed::put_member(&mut object, "phone", self.phone);
+        ::db_orm::typed::put_member(&mut object, "tags", self.tags);
+        ::db_orm::typed::put_member(&mut object, "role", self.role);
+        ::db_orm::typed::put_member(&mut object, "spots", self.spots);
+        ::db_orm::typed::put_member(&mut object, "visits", self.visits);
+        ::db_orm::typed::put_member(&mut object, "extra", self.extra);
+        ::db_orm::serde_json::Value::Object(object)
+    }
+    fn from_json(value: ::db_orm::serde_json::Value) -> ::db_orm::Result<Self> {
+        let mut object = ::db_orm::typed::json_object(value, "Contact")?;
+        Ok(Self {
+            phone: ::db_orm::typed::take_member(&mut object, "phone")?,
+            tags: ::db_orm::typed::take_member(&mut object, "tags")?,
+            role: ::db_orm::typed::take_member(&mut object, "role")?,
+            spots: ::db_orm::typed::take_member(&mut object, "spots")?,
+            visits: ::db_orm::typed::take_member(&mut object, "visits")?,
+            extra: ::db_orm::typed::take_member(&mut object, "extra")?,
+        })
     }
 }
 
@@ -325,6 +398,8 @@ pub struct Profile {
     pub id: i64,
     pub user_id: ::db_orm::typed::Uuid,
     pub bio: String,
+    pub contact: Option<::db_orm::typed::JsonOf<Contact>>,
+    pub places: Option<::db_orm::typed::JsonOf<Vec<Geo>>>,
     /// Loaded only when included.
     pub user: Option<Box<User>>,
 }
@@ -338,6 +413,8 @@ impl ::db_orm::typed::Model for Profile {
             id: ::db_orm::typed::take(&mut record, "id")?,
             user_id: ::db_orm::typed::take(&mut record, "userId")?,
             bio: ::db_orm::typed::take(&mut record, "bio")?,
+            contact: ::db_orm::typed::take(&mut record, "contact")?,
+            places: ::db_orm::typed::take(&mut record, "places")?,
             user: ::db_orm::typed::one(&mut record, "user")?,
         })
     }
@@ -353,6 +430,12 @@ pub mod profile {
     }
     pub fn bio() -> ::db_orm::typed::Col<Profile, String> {
         ::db_orm::typed::Col::new("bio")
+    }
+    pub fn contact() -> ::db_orm::typed::Col<Profile, Option<::db_orm::typed::JsonOf<Contact>>> {
+        ::db_orm::typed::Col::new("contact")
+    }
+    pub fn places() -> ::db_orm::typed::Col<Profile, Option<::db_orm::typed::JsonOf<Vec<Geo>>>> {
+        ::db_orm::typed::Col::new("places")
     }
     pub fn user() -> ::db_orm::typed::Rel<Profile, User> {
         ::db_orm::typed::Rel::new("user")
@@ -387,6 +470,14 @@ pub mod profile {
             ::db_orm::typed::set(&mut self.0, "userId", value);
             self
         }
+        pub fn contact(mut self, value: Option<::db_orm::typed::JsonOf<Contact>>) -> Self {
+            ::db_orm::typed::set(&mut self.0, "contact", value);
+            self
+        }
+        pub fn places(mut self, value: Option<::db_orm::typed::JsonOf<Vec<Geo>>>) -> Self {
+            ::db_orm::typed::set(&mut self.0, "places", value);
+            self
+        }
         pub fn connect_user(mut self, key: super::user::Unique) -> Self {
             ::db_orm::typed::nest(&mut self.0, "user", ::db_orm::Nested::Connect(vec![::db_orm::typed::UniqueKey::into_key(key)]));
             self
@@ -415,6 +506,14 @@ pub mod profile {
         }
         pub fn bio(mut self, value: String) -> Self {
             ::db_orm::typed::set(&mut self.0, "bio", value);
+            self
+        }
+        pub fn contact(mut self, value: Option<::db_orm::typed::JsonOf<Contact>>) -> Self {
+            ::db_orm::typed::set(&mut self.0, "contact", value);
+            self
+        }
+        pub fn places(mut self, value: Option<::db_orm::typed::JsonOf<Vec<Geo>>>) -> Self {
+            ::db_orm::typed::set(&mut self.0, "places", value);
             self
         }
         pub fn connect_user(mut self, key: super::user::Unique) -> Self {

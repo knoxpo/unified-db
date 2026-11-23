@@ -104,6 +104,42 @@ save without rebuild, delete through the dialog, no page scroll at any width.
 Limits: switching index is blocked while a draft is unsaved rather than
 offering to keep it; the preview still runs against saved settings only.
 
+## Generated structs for declared JSON types: 23 November 2026
+
+Generated Rust clients emit a struct per `type` block and TypeScript clients an
+interface; a model field of that type is `JsonOf<T>` in Rust. `db-orm` gained
+`typed::JsonMember`, `JsonOf` and three helpers for generated code, and
+re-exports `serde_json`. The TypeScript wire encoder now sends a declared type,
+or a list of one, as one JSON value; before this it rejected such a field as
+"expected a string". No core, SQL or server code changed. The test schema
+`shop.udb` gained two types and two nullable `Profile` fields.
+
+Tests added:
+
+- `db-orm` (1): through the generated client against the real engine, a struct
+  with nested lists, an enum, an integer beyond 2^53 and free JSON written and
+  read back equal; update and clear; a value missing a required member written
+  by other means refused by the database; wrong member type and non-object
+  refused on decode; absent and `null` both read as `None`.
+- TypeScript client: two wire-encoding cases, and in the end-to-end test a
+  declared type and a list of one written and read back, and a value of the
+  wrong shape rejected by the server.
+- The checked-in generated clients are compiled and compared by the existing
+  freshness test.
+
+Executed on the shared working tree: `cargo fmt --all -- --check`, `cargo clippy
+--workspace --all-targets --locked -- -D warnings`, `cargo test --workspace
+--locked` (**523 passed, zero failed, four ignored**; one formatting-only change to `generate.rs` was made after this run), `node --test` in
+`clients/typescript` (5 passed, 1 skipped), and the opt-in
+`the_typescript_client_works_over_the_native_protocol` against a started server
+with Node 24.17 (passed).
+
+Not executed: `tsc --noEmit` on the TypeScript client (its dev dependencies are
+not installed here), so the generated interfaces are not type-checked.
+
+Limits: no typed filter on a member of a declared type; the client does not
+validate shape before sending.
+
 ## JSON types and search settings in the schema language: 23 November 2026
 
 `type` blocks and query-time `@@search` arguments in `db-schema`
@@ -146,7 +182,7 @@ was refreshed because the embedded schema model gained `types`), and the Zed
 and VS Code packages in a running editor.
 
 Limits: a pull shows a bound schema as `Unsupported("…")`, not as a `type`
-block; generated clients type such a field as plain JSON; a type holds only
+block; a type holds only
 Bool, Int, Float, Text, Json, enums and other types; facet size and order and
 typo word lengths have no syntax.
 

@@ -1,4 +1,16 @@
 enum Role { ADMIN MEMBER }
+type Geo {
+  lat Float
+  lon Float
+}
+type Contact {
+  phone Text?
+  tags  Text[]
+  role  Role?
+  spots Geo[]
+  visits Int
+  extra Json?
+}
 model User {
   id        Uuid      @id @default(uuid())
   email     Text      @unique
@@ -18,6 +30,8 @@ model Profile {
   id     Int  @id
   userId Uuid @unique
   bio    Text
+  contact Contact?
+  places Geo[]?
   user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 model Post {

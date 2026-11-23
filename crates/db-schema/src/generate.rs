@@ -146,13 +146,21 @@ fn rust_type(ty: &Type) -> String {
         Type::Date => format!("{t}::Date"),
         Type::Time => format!("{t}::Time"),
         Type::Interval => format!("{t}::Interval"),
-        // ponytail: a declared type is read and written as plain JSON; the database checks
-        // its shape. Generated structs per type are the upgrade.
-        Type::Json | Type::Composite(_) => format!("{t}::Json"),
-        Type::Array(_) if ty.is_composite() => format!("{t}::Json"),
+        Type::Json => format!("{t}::Json"),
+        // One JSON column, whatever the nesting of lists around the declared type.
+        Type::Composite(_) => format!("{t}::JsonOf<{}>", rust_json_type(ty)),
+        Type::Array(_) if ty.is_composite() => format!("{t}::JsonOf<{}>", rust_json_type(ty)),
         Type::Enum(name) => type_ident(name),
         Type::Array(inner) => format!("Vec<{}>", rust_type(inner)),
         Type::Unsupported(_) => "::db_orm::Value".into(),
+    }
+}
+/// The Rust type of a value inside JSON: a member of a declared type.
+fn rust_json_type(ty: &Type) -> String {
+    match ty {
+        Type::Array(inner) => format!("Vec<{}>", rust_json_type(inner)),
+        Type::Composite(name) => type_ident(name),
+        other => rust_type(other),
     }
 }
 fn field_type(scalar: &Scalar) -> String {
@@ -230,8 +238,62 @@ pub fn rust(schema: &Schema) -> Result<String> {
         }
         let _ = writeln!(
             w,
-            "            other => Err(::db_orm::OrmError::Decode(format!(\"{name}: {{other:?}}\"))),\n        }}\n    }}\n}}\n"
+            "            other => Err(::db_orm::OrmError::Decode(format!(\"{name}: {{other:?}}\"))),\n        }}\n    }}\n}}"
         );
+        let _ = writeln!(
+            w,
+            "impl ::db_orm::typed::JsonMember for {name} {{\n    fn to_json(self) -> ::db_orm::serde_json::Value {{\n        match ::db_orm::typed::IntoValue::into_value(self) {{\n            ::db_orm::Value::Text(text) => ::db_orm::serde_json::Value::String(text),\n            _ => ::db_orm::serde_json::Value::Null,\n        }}\n    }}\n    fn from_json(value: ::db_orm::serde_json::Value) -> ::db_orm::Result<Self> {{\n        match value {{\n            ::db_orm::serde_json::Value::String(text) => {{\n                ::db_orm::typed::FromValue::from_value(::db_orm::Value::Text(text))\n            }}\n            other => Err(::db_orm::OrmError::Decode(format!(\"{name}: {{other}}\"))),\n        }}\n    }}\n}}\n"
+        );
+    }
+
+    // Declared JSON types: plain structs that convert to and from a JSON object.
+    for t in &schema.types {
+        let name = types.claim(type_ident(&t.name))?;
+        let mut members = Names::new(format!("type {}", t.name), &[]);
+        let members: Vec<(String, &TypeField)> = t
+            .fields
+            .iter()
+            .map(|f| Ok((members.claim(ident(&f.name))?, f)))
+            .collect::<Result<_>>()?;
+        let _ = writeln!(
+            w,
+            "#[derive(Debug, Clone, PartialEq)]\npub struct {name} {{"
+        );
+        for (member, f) in &members {
+            let ty = rust_json_type(&f.ty);
+            if f.nullable {
+                let _ = writeln!(
+                    w,
+                    "    /// Absent or `null` when `None`.\n    pub {member}: Option<{ty}>,"
+                );
+            } else {
+                let _ = writeln!(w, "    pub {member}: {ty},");
+            }
+        }
+        let _ = writeln!(
+            w,
+            "}}\nimpl ::db_orm::typed::JsonMember for {name} {{\n    fn to_json(self) -> ::db_orm::serde_json::Value {{\n        let mut object = ::db_orm::serde_json::Map::new();"
+        );
+        for (member, f) in &members {
+            let _ = writeln!(
+                w,
+                "        ::db_orm::typed::put_member(&mut object, \"{}\", self.{member});",
+                f.name
+            );
+        }
+        let _ = writeln!(
+            w,
+            "        ::db_orm::serde_json::Value::Object(object)\n    }}\n    fn from_json(value: ::db_orm::serde_json::Value) -> ::db_orm::Result<Self> {{\n        let mut object = ::db_orm::typed::json_object(value, \"{}\")?;\n        Ok(Self {{",
+            t.name
+        );
+        for (member, f) in &members {
+            let _ = writeln!(
+                w,
+                "            {member}: ::db_orm::typed::take_member(&mut object, \"{}\")?,",
+                f.name
+            );
+        }
+        let _ = writeln!(w, "        }})\n    }}\n}}\n");
     }
 
     let mut modules = Names::new(
@@ -584,8 +646,8 @@ fn ts_type(ty: &Type, input: bool) -> String {
         Type::Decimal { .. } => "rt.Decimal".into(),
         Type::Bytes => "Uint8Array".into(),
         Type::Interval => "rt.Interval".into(),
-        Type::Json | Type::Composite(_) => "rt.Json".into(),
-        Type::Array(_) if ty.is_composite() => "rt.Json".into(),
+        Type::Json => "rt.Json".into(),
+        Type::Composite(name) => type_ident(name),
         Type::Enum(name) => type_ident(name),
         Type::Array(inner) => format!("{}[]", ts_type(inner, input)),
         Type::File | Type::Unsupported(_) => "rt.Value".into(),
@@ -636,6 +698,21 @@ pub fn typescript(schema: &Schema) -> Result<String> {
         let name = types.claim(type_ident(&e.name))?;
         let values: Vec<String> = e.values.iter().map(|v| format!("\"{v}\"")).collect();
         let _ = writeln!(w, "export type {name} = {};\n", values.join(" | "));
+    }
+    // Declared JSON types. Inside JSON an integer is a number, or a bigint beyond 2^53.
+    for t in &schema.types {
+        let name = types.claim(type_ident(&t.name))?;
+        let mut members = Names::new(format!("type {}", t.name), &TS_RESERVED_FIELDS);
+        let _ = writeln!(w, "export interface {name} {{");
+        for f in &t.fields {
+            let member = members.claim(f.name.clone())?;
+            let ty = match ts_type(&f.ty, true) {
+                ty if f.nullable => format!("?: {ty} | null"),
+                ty => format!(": {ty}"),
+            };
+            let _ = writeln!(w, "  {member}{ty};");
+        }
+        let _ = writeln!(w, "}}\n");
     }
     let mut delegates = Names::new(
         "schema",
