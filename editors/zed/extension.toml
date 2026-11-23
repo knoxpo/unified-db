@@ -11,8 +11,8 @@ repository = "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
 # point `repository` at this checkout (file:///absolute/path/to/unified-db) and `rev` at a
 # commit that contains editors/tree-sitter-udb. See editors/README.md.
 [grammars.udb]
-repository = "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
-rev = "REPLACE-WITH-COMMIT-SHA"
+repository = "file:///Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db"
+rev = "ad80f2d6822b05bf4036ea969d4afb6cdb04d031"
 path = "editors/tree-sitter-udb"
 
 [language_servers.unified-db-schema]
