@@ -1704,7 +1704,7 @@ body.sidebar-resizing .app:not(.sidebar-collapsed) .sidebar {
   font-weight: 400;
 }
 .action-inspector-body {
-  padding: 0 16px 12px;
+  padding: 0 0 4px;
 }
 .action-inspector-toolbar {
   display: flex;
@@ -1713,6 +1713,7 @@ body.sidebar-resizing .app:not(.sidebar-collapsed) .sidebar {
   justify-content: space-between;
   color: var(--muted);
   margin-bottom: 8px;
+  padding: 0 16px;
 }
 .action-inspector-toolbar button {
   border: 1px solid var(--line);
@@ -1721,7 +1722,14 @@ body.sidebar-resizing .app:not(.sidebar-collapsed) .sidebar {
 }
 .action-inspector-entry {
   border-top: 1px solid var(--line);
-  padding: 8px 0;
+  padding: 8px 16px;
+  transition: background-color 0.12s ease;
+}
+.action-inspector-entry:hover {
+  background: var(--surface-2);
+}
+.action-inspector-body > p {
+  padding: 0 16px;
 }
 .action-inspector-entry summary {
   cursor: pointer;

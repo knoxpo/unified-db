@@ -393,3 +393,25 @@
   width: 220px;
   flex: none;
 }
+/* Tables and dividers run edge to edge inside their section card. */
+.rp-section > .rp-table-scroll {
+  margin: 0 -15px -15px;
+  max-width: none;
+  border-radius: 0 0 5px 5px;
+}
+.rp-section > .rp-storage-totals {
+  margin: 0 -15px;
+  padding-inline: 15px;
+}
+.rp-section > .rp-table-scroll .rp-table :is(th, td):first-child {
+  padding-left: 15px;
+}
+.rp-section > .rp-table-scroll .rp-table :is(th, td):last-child {
+  padding-right: 15px;
+}
+.rp-table tbody tr {
+  transition: background-color 0.12s ease;
+}
+.rp-table tbody tr:hover {
+  background: var(--surface-2);
+}
