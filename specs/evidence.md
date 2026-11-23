@@ -2,6 +2,51 @@
 
 Results below describe executed checks, not release certification.
 
+## Schema language server, formatter and editor packages: 23 November 2026
+
+`unified-db schema lsp` (`crates/db-schema/src/lsp.rs`), a comment-preserving
+`db_schema::format` now used by `schema format`, a tree-sitter grammar, and Zed
+and VS Code packages ([editors/README.md](../editors/README.md)). No core, SQL
+or server code changed. The code is in commit 4e93edc, where a concurrent
+session's commit of unrelated search-settings work picked it up from the shared
+index; this entry was committed after it. `schema format` previously went through the canonical
+printer and silently dropped comments; it no longer does.
+
+Tests added:
+
+- `db-schema` (6): formatting to an exact expected text, then for five real
+  schemas the formatted text parses to the same model, is a fixed point and
+  keeps every comment; completion at each documented position, including in a
+  file with a broken declaration and an unclosed model; a scripted protocol
+  session (diagnostic range and message equal to the parser's, formatting edit,
+  completion snippet, hover, definition, outline, refused unknown request,
+  nothing answered after `exit`); UTF-16 positions and out-of-range positions;
+  framing failures ending the session with an error; 600 deterministically
+  mutated sources through every feature without a panic; the attribute table
+  checked against a schema the real parser accepts.
+- `db-admin` lifecycle (1): the built `unified-db schema lsp` exchanging real
+  frames over standard streams, and `schema format` keeping comments.
+
+Executed on a clean checkout holding only this change on top of 83c04e1: `cargo fmt --all --
+--check`, strict all-target workspace Clippy with `--locked`, and `cargo test
+--locked -p db-schema -p db-admin` (**72 passed, zero failed, two ignored**).
+Also executed: `tree-sitter test` (8 corpus cases) and `tree-sitter parse` of
+`shop.udb` and both schema fuzz seeds with no `ERROR` or `MISSING` node; every
+Zed query file compiled against the grammar with `tree-sitter query`; the Zed
+launcher built for `wasm32-wasip2` against `zed_extension_api` 0.7.0; the VS
+Code package built with `vsce package`.
+
+Not done: the full `cargo test --workspace` was run only on the shared working
+tree, which held unrelated uncommitted `db-core` storage changes and concurrent
+builds, and stopped at a `db-sim` failure
+(`storage_crash_matrix_1000_seeded_cycles`, `Store::open` returned an error)
+with 390 passed before it; the cause was not investigated and later crates were
+not reached. The Zed extension was never loaded in Zed (its grammar must be
+committed first) and no editor feature was checked by hand in either editor
+from this change. The release-download path in both launchers is disabled and
+untested; it has no checksum. No fuzz campaign on the server or formatter.
+Diagnostics report one error per file.
+
 ## Stored search settings and the Studio Search tab: 23 November 2026
 
 Search indexes gained query-time settings (stored facets, typo tolerance, prefix
