@@ -390,14 +390,18 @@ export class Client implements Executor {
 
   /** A new connection with the previous database and namespace selected again. */
   private async reconnect(): Promise<boolean> {
+    const { database, namespace } = this;
     try {
       this.socket.destroy();
       this.attach(await Client.dial(this.options));
-      const { database, namespace } = this;
       if (database !== null) await this.send(null, { DatabaseSelect: { name: database } }, requestId());
       if (namespace !== null) await this.send(null, { NamespaceSelect: { name: namespace } }, requestId());
       return true;
     } catch (error) {
+      // The saved context outlives a failed restore: a later attempt must select it again
+      // rather than resend into the default database or namespace.
+      this.database = database;
+      this.namespace = namespace;
       this.fail(error as Error);
       return false;
     }

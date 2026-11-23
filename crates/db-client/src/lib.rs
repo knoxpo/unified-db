@@ -150,12 +150,18 @@ impl Client {
         self.usable = false;
         self.stream = open(&self.config)?;
         self.usable = true;
-        let namespace = self.namespace.take();
+        // The saved context outlives a failed restore: a later attempt must select it again
+        // rather than resend into the default database or namespace.
+        let saved = (self.database.clone(), self.namespace.clone());
         let selections = [
-            self.database
-                .take()
+            saved
+                .0
+                .clone()
                 .map(|name| Operation::DatabaseSelect { name }),
-            namespace.map(|name| Operation::NamespaceSelect { name }),
+            saved
+                .1
+                .clone()
+                .map(|name| Operation::NamespaceSelect { name }),
         ];
         for operation in selections.into_iter().flatten() {
             let restored = self.send(&Request {
@@ -166,6 +172,7 @@ impl Client {
             });
             if let Err(error) = restored {
                 self.usable = false;
+                (self.database, self.namespace) = saved;
                 return Err(error);
             }
         }

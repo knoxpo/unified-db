@@ -9,24 +9,38 @@ use db_core::{
     StoragePolicy, Value,
     wire::{Operation, Output},
 };
+use db_server::ServerHandle;
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
-use support::{Running, receipt, row, table};
+use support::{Running, mappings, receipt, row, table};
 
-/// Returns the relay address and the switch that loses the next server reply.
-fn relay(server: String) -> (String, Arc<AtomicBool>) {
+/// Returns the relay address, the number of server replies still to lose, and the number of
+/// reconnects the server must refuse after a loss (it forgets the client's identity meanwhile).
+fn relay(server: String, handle: ServerHandle) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let lose = Arc::new(AtomicBool::new(false));
+    let lose = Arc::new(AtomicUsize::new(0));
     let flag = lose.clone();
+    let refuse = Arc::new(AtomicUsize::new(0));
+    let refusals = refuse.clone();
     std::thread::spawn(move || {
+        let take = |count: &AtomicUsize| {
+            count
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        };
         for client in listener.incoming() {
+            if !take(&refusals) {
+                handle.replace_identities(mappings()).unwrap();
+            }
             let (Ok(mut client), Ok(mut upstream)) = (client, TcpStream::connect(&server)) else {
                 continue;
             };
@@ -38,13 +52,21 @@ fn relay(server: String) -> (String, Arc<AtomicBool>) {
                 let _ = std::io::copy(&mut client, &mut to_server);
                 let _ = to_server.shutdown(Shutdown::Both);
             });
-            let lose = flag.clone();
+            let (lose, refusals, handle) = (flag.clone(), refusals.clone(), handle.clone());
             std::thread::spawn(move || {
                 let mut buffer = [0; 16 * 1024];
                 while let Ok(read @ 1..) = upstream.read(&mut buffer) {
-                    if lose.swap(false, Ordering::SeqCst)
-                        || to_client.write_all(&buffer[..read]).is_err()
-                    {
+                    if take(&lose) {
+                        if refusals.load(Ordering::SeqCst) > 0 {
+                            let others = mappings()
+                                .into_iter()
+                                .filter(|(_, identity)| identity.principal != "admin")
+                                .collect();
+                            handle.replace_identities(others).unwrap();
+                        }
+                        break;
+                    }
+                    if to_client.write_all(&buffer[..read]).is_err() {
                         break;
                     }
                 }
@@ -53,19 +75,20 @@ fn relay(server: String) -> (String, Arc<AtomicBool>) {
             });
         }
     });
-    (address, lose)
+    (address, lose, refuse)
 }
 
 struct Fixture {
     running: Running,
-    lose: Arc<AtomicBool>,
+    lose: Arc<AtomicUsize>,
+    refuse: Arc<AtomicUsize>,
     address: String,
 }
 
 impl Fixture {
     fn new() -> Self {
         let running = Running::new();
-        let (address, lose) = relay(running.address.clone());
+        let (address, lose, refuse) = relay(running.address.clone(), running.handle.clone());
         receipt(
             running
                 .client("admin")
@@ -79,6 +102,7 @@ impl Fixture {
         Self {
             running,
             lose,
+            refuse,
             address,
         }
     }
@@ -140,11 +164,12 @@ fn a_write_whose_reply_is_lost_is_resent_and_applied_once() {
     for seed in 0..10 {
         let id = format!("row-{seed}");
         let request = format!("retry-{seed}");
-        fixture.lose.store(true, Ordering::SeqCst);
+        fixture.lose.store(1, Ordering::SeqCst);
         // A second application of this insert would fail its primary key, not return a receipt.
         let returned = receipt(client.execute(None, request.clone(), insert(&id)).unwrap());
-        assert!(
-            !fixture.lose.load(Ordering::SeqCst),
+        assert_eq!(
+            fixture.lose.load(Ordering::SeqCst),
+            0,
             "the reply was not lost"
         );
         assert_eq!(Some(returned), fixture.outcome(&request));
@@ -164,10 +189,11 @@ fn a_commit_whose_reply_is_lost_is_reconciled_by_its_receipt() {
     client
         .execute(Some(transaction), request_id(), insert("committed"))
         .unwrap();
-    fixture.lose.store(true, Ordering::SeqCst);
+    fixture.lose.store(1, Ordering::SeqCst);
     let returned = client.commit(transaction, "lost-commit").unwrap();
-    assert!(
-        !fixture.lose.load(Ordering::SeqCst),
+    assert_eq!(
+        fixture.lose.load(Ordering::SeqCst),
+        0,
         "the reply was not lost"
     );
     assert_eq!(Some(returned), fixture.outcome("lost-commit"));
@@ -199,12 +225,17 @@ fn a_resent_write_stays_in_the_selected_namespace() {
         table: "scoped".into(),
         row: row("a", "written once"),
     };
-    fixture.lose.store(true, Ordering::SeqCst);
+    // The write reply is lost, and the server refuses the first reconnect after its handshake,
+    // so that attempt fails while selecting the namespace again. The next attempt must still
+    // select it before resending.
+    fixture.refuse.store(1, Ordering::SeqCst);
+    fixture.lose.store(1, Ordering::SeqCst);
     // The request digest covers the namespace: a resend from the default namespace would be
     // a request mismatch, or a write to the wrong place.
     receipt(client.execute(None, "scoped-write", write).unwrap());
-    assert!(
-        !fixture.lose.load(Ordering::SeqCst),
+    assert_eq!(
+        fixture.lose.load(Ordering::SeqCst),
+        0,
         "the reply was not lost"
     );
     match client
@@ -227,7 +258,7 @@ fn nothing_is_resent_while_a_transaction_is_open() {
     let fixture = Fixture::new();
     let mut client = fixture.client();
     let transaction = client.begin().unwrap();
-    fixture.lose.store(true, Ordering::SeqCst);
+    fixture.lose.store(1, Ordering::SeqCst);
     let error = client
         .execute(None, "unknown-outcome", insert("once"))
         .unwrap_err();
@@ -245,13 +276,14 @@ fn nothing_is_resent_while_a_transaction_is_open() {
 fn maintenance_is_never_resent() {
     let fixture = Fixture::new();
     let mut client = fixture.client();
-    fixture.lose.store(true, Ordering::SeqCst);
+    fixture.lose.store(1, Ordering::SeqCst);
     let error = client
         .execute(None, request_id(), Operation::Checkpoint)
         .unwrap_err();
     assert!(matches!(error, ClientError::Transport { .. }), "{error}");
-    assert!(
-        !fixture.lose.load(Ordering::SeqCst),
+    assert_eq!(
+        fixture.lose.load(Ordering::SeqCst),
+        0,
         "the reply was not lost"
     );
 }
