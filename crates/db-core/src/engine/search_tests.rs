@@ -70,7 +70,7 @@ fn fixture(path: &std::path::Path) -> Database {
     db
 }
 
-const QUERIES: [&str; 22] = [
+const QUERIES: [&str; 24] = [
     "cotton",
     "missing",
     "cotton linen",
@@ -87,6 +87,8 @@ const QUERIES: [&str; 22] = [
     "\"the blue\"",
     "\"blue the indigo\"",
     "title:\"woven wool\"",
+    "\"cotton linen\"~2",
+    "body:\"blue indigo\"~1",
     "cotton NOT linen",
     "cotton AND NOT body:wool",
     "NOT cotton",
@@ -902,6 +904,12 @@ fn query_language_has_precedence_grouping_fuzzy_wildcards_and_boosts() {
     assert_eq!(ids(&db, "NOT cotton linen"), [2]);
     assert_eq!(ids(&db, "((cotton))"), [0, 1, 7]);
     assert_eq!(ids(&db, "(\"linen denim\" OR wool) NOT twill"), [3, 7]);
+    // Phrase slop: the words in order, spread over at most that many extra positions.
+    assert_eq!(ids(&db, "\"linen cotton\""), Vec::<i64>::new());
+    assert_eq!(ids(&db, "\"linen cotton\"~1"), [7]);
+    assert_eq!(ids(&db, "\"linen denim cotton\"~0"), [7]);
+    assert_eq!(ids(&db, "\"cotton linen\"~16"), Vec::<i64>::new());
+    assert_eq!(ids(&db, "(\"linen cotton\"~2 OR wool) NOT twill"), [3, 7]);
     // Fuzzy: explicit distances, and a default that grows with the word.
     assert_eq!(ids(&db, "cotton~0"), [0, 1, 7]);
     assert_eq!(ids(&db, "cotton~1"), [0, 1, 4, 5, 6, 7]);
@@ -960,6 +968,9 @@ fn query_language_has_precedence_grouping_fuzzy_wildcards_and_boosts() {
         "***",
         "\"open phrase",
         "\"a\"b",
+        "\"a b\"~",
+        "\"a b\"~17",
+        "\"a b\"~2x",
         "NOT",
         "",
     ] {

@@ -5161,6 +5161,8 @@ enum SearchQuery {
         words: Vec<String>,
         /// Slot of the first word; each following word takes the next.
         slot: usize,
+        /// Extra positions the words may be spread over, in phrase order.
+        slop: usize,
     },
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -5177,11 +5179,21 @@ impl SearchQuery {
                     Some(Self::Term(t))
                 }
             }
-            Self::Phrase { field, words, slot } => {
+            Self::Phrase {
+                field,
+                words,
+                slot,
+                slop,
+            } => {
                 if words.iter().all(|w| index.stop_words.contains(w)) {
                     None
                 } else {
-                    Some(Self::Phrase { field, words, slot })
+                    Some(Self::Phrase {
+                        field,
+                        words,
+                        slot,
+                        slop,
+                    })
                 }
             }
             Self::And(a, b) => match (a.analyze(index), b.analyze(index)) {
@@ -5200,7 +5212,9 @@ impl SearchQuery {
     fn terms(&self) -> Vec<SearchTerm> {
         match self {
             Self::Term(t) => vec![t.clone()],
-            Self::Phrase { field, words, slot } => words
+            Self::Phrase {
+                field, words, slot, ..
+            } => words
                 .iter()
                 .enumerate()
                 .map(|(offset, w)| SearchTerm {
@@ -5223,7 +5237,9 @@ impl SearchQuery {
                         .get(&format!("{}:{f}", index.name))
                         .is_some_and(|p| p.keys().any(|w| t.matches(w)))
                 }),
-            Self::Phrase { field, words, .. } => {
+            Self::Phrase {
+                field, words, slop, ..
+            } => {
                 let significant = words
                     .iter()
                     .enumerate()
@@ -5241,10 +5257,22 @@ impl SearchQuery {
                             .get(&format!("{}:{f}", index.name))
                             .is_some_and(|p| {
                                 p.get(*word).is_some_and(|positions| {
+                                    // From each start, every later word takes its earliest
+                                    // position no nearer than the phrase puts it, which
+                                    // spreads the match least; slop bounds that spread.
                                     positions.iter().any(|start| {
-                                        significant.iter().all(|(i, w)| {
-                                            p.get(*w)
-                                                .is_some_and(|ps| ps.contains(&(start + i - first)))
+                                        let (mut at, mut offset) = (*start, *first);
+                                        significant.iter().skip(1).all(|(i, w)| {
+                                            let next = p.get(*w).and_then(|ps| {
+                                                ps.iter()
+                                                    .copied()
+                                                    .filter(|x| *x >= at + i - offset)
+                                                    .min()
+                                            });
+                                            next.is_some_and(|next| {
+                                                (at, offset) = (next, *i);
+                                                at - start <= i - first + slop
+                                            })
                                         })
                                     })
                                 })

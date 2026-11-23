@@ -82,6 +82,7 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `Bool`, `Int`, `Float`, `Text`, `Bytes`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval` | the same core type |
 | `Decimal(p, s)` | decimal, `1 <= p <= 38`, `s <= p` |
 | `Varchar(n)` | the `varchar_n` domain SQL's `VARCHAR(n)` produces |
+| `Timestamp(p)`, `Time(p)` | the `timestamp_p` / `time_p` domain SQL's `TIMESTAMP(p)` / `TIME(p)` produces, `0 <= p <= 5`: the database rounds every assigned value to p fractional-second digits |
 | `Json` | JSON without a bound schema |
 | `File` | object-storage file field without a named connection |
 | an `enum` name | an enum type with those values |
@@ -176,6 +177,8 @@ switches have no syntax; a push keeps whatever the database holds for them.
 - **No value conversion.** A changed field type is sent with the stored values
   unchanged and the core revalidates every row, so the change succeeds only if every
   stored value already fits (widening an enum, `Text` to a long enough `Varchar`).
+  The one exception is a change of `Timestamp` or `Time` precision, where the core
+  rounds the stored values and fails the push if two rows round onto one key.
 - **Kept but not shown.** Check constraints, hidden fields and search-index synonyms
   and related fields have no syntax. A push preserves them; a pull notes them.
 - **Types are not pulled.** `schema pull` shows a bound JSON schema as
@@ -335,7 +338,7 @@ the schema model JSON and model names.
 | Schema type | Read as | Written as |
 | --- | --- | --- |
 | `Int`, `Time` | `bigint` | `bigint`, or a `number` that is a safe integer |
-| `Timestamp` | `bigint` microseconds since the Unix epoch | `bigint`, or a `Date` |
+| `Timestamp`, `Timestamp(p)` | `bigint` microseconds since the Unix epoch | `bigint`, or a `Date`; with a precision the stored value is the rounded one |
 | `Float` | `number` | finite `number` |
 | `Date` | `number` of days since 1970-01-01 | the same |
 | `Text`, `Varchar`, enums | `string` (enums as a union of their values) | the same |

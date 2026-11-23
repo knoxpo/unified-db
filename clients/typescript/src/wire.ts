@@ -89,6 +89,8 @@ export type Type =
   | "Json"
   | { Decimal: unknown }
   | { Varchar: unknown }
+  | { TimestampP: number }
+  | { TimeP: number }
   | { Enum: string }
   | { Composite: string }
   | { Array: Type }
@@ -136,8 +138,8 @@ export function encode(type: Type, value: unknown, what = "value"): Value {
       return { Decimal: { coefficient, scale } };
     }
     if ("Unsupported" in type) return value as Value;
-    // Varchar and enum values travel as text.
-    type = "Text";
+    // A precision is its base type; the database rounds. Varchar and enum values travel as text.
+    type = "TimestampP" in type ? "Timestamp" : "TimeP" in type ? "Time" : "Text";
   }
   switch (type) {
     case "Bool":

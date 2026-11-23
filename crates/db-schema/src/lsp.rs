@@ -428,9 +428,15 @@ const TYPES: [(&str, &str); 15] = [
     ("Bytes", "Byte string."),
     ("File", "Object-storage file field."),
     ("Uuid", "128-bit identifier."),
-    ("Timestamp", "Instant in microseconds since 1970-01-01 UTC."),
+    (
+        "Timestamp",
+        "Instant in microseconds since 1970-01-01 UTC; `Timestamp(p)` keeps p fractional-second digits (0 to 5), rounded by the database.",
+    ),
     ("Date", "Calendar date."),
-    ("Time", "Time of day in microseconds."),
+    (
+        "Time",
+        "Time of day in microseconds; `Time(p)` keeps p fractional-second digits (0 to 5).",
+    ),
     ("Interval", "Months plus microseconds."),
     ("Json", "JSON value without a bound schema."),
     (

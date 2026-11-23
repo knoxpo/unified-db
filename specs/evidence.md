@@ -2,6 +2,43 @@
 
 Results below describe executed checks, not release certification.
 
+## Precision types in the schema language, phrase slop: 23 November 2026
+
+On branch `merge-main-schema`, after a second merge that brought in
+`b1b181a` and `af5970e` from `schema-and-typed-client` (clean; the same gate
+as the first merge passed on it: 529 Rust tests, 155 Studio tests, five
+TypeScript client tests with one skipped).
+
+The schema language accepts `Timestamp(p)` and `Time(p)` with p from 0 to 5.
+They lower to the domain SQL's `TIMESTAMP(p)` and `TIME(p)` make, read back as
+written, take `@default(now())`, and generate the base Rust and TypeScript
+types; the TypeScript client sends such a field as its base type and the
+database rounds. Tests: the fixture schema that touches every construct
+gained both, with assertions on the parsed type, the stored domain and the
+type read back; three more refused spellings; two encode cases in the
+TypeScript client test.
+
+Search phrases take a slop, `"a b"~N` with N up to 16: the significant words
+in phrase order, spread over at most N more positions than the phrase has.
+Words are never reordered, unlike Lucene's slop. Tests: five cases and three
+malformed spellings in
+`query_language_has_precedence_grouping_fuzzy_wildcards_and_boosts`, and two
+slop queries added to the set every path-agreement test runs through both
+the postings path and the reference scan.
+
+Not built: per-field analyzers (a query word is analyzed once, with the
+index's analyzer), index-time synonyms (they would change stored postings and
+the statistics BM25 reads), nested aggregations, vector search. No push of a
+precision change through the schema planner was exercised; the core path it
+uses is tested from SQL. Studio's search help does not mention slop.
+
+Executed on that tree plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**529 passed, zero failed, four ignored**, no test binary aborted),
+the `db-sql` catalog example, all offline; Studio `tsc --noEmit` and `bun
+test` (155 passed); the TypeScript client `node --test` (five passed, one
+skipped). Not run: editor package checks, Prettier, a fuzz campaign.
+
 ## Merge of `main` into `schema-and-typed-client`: 23 November 2026
 
 Branch `merge-main-schema` merges `main` (`b184ded`) into

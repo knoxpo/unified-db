@@ -28,6 +28,8 @@ pub(crate) fn type_name(ty: &Type) -> String {
         Type::File => "File".into(),
         Type::Uuid => "Uuid".into(),
         Type::Timestamp => "Timestamp".into(),
+        Type::TimestampP(p) => format!("Timestamp({p})"),
+        Type::TimeP(p) => format!("Time({p})"),
         Type::Date => "Date".into(),
         Type::Time => "Time".into(),
         Type::Interval => "Interval".into(),

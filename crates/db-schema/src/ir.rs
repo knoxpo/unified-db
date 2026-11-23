@@ -146,8 +146,12 @@ pub enum Type {
     File,
     Uuid,
     Timestamp,
+    /// `Timestamp(p)`: p fractional-second digits (0 to 5), rounded by the database.
+    TimestampP(u8),
     Date,
     Time,
+    /// `Time(p)`, as `TimestampP`.
+    TimeP(u8),
     Interval,
     Json,
     Enum(String),
@@ -448,8 +452,9 @@ impl Schema {
             let set = &s.settings;
             let indexed = |f: &String| seen.contains(f);
             let histogram = |f: &str| {
-                m.scalar(f)
-                    .is_some_and(|s| matches!(s.ty, Type::Int | Type::Timestamp))
+                m.scalar(f).is_some_and(|s| {
+                    matches!(s.ty, Type::Int | Type::Timestamp | Type::TimestampP(_))
+                })
             };
             let mut facets = BTreeSet::new();
             if !set.facets.iter().all(|f| {
@@ -606,6 +611,9 @@ impl Schema {
                 err("Decimal(precision, scale) needs 1 <= precision <= 38 and scale <= precision")
             }
             Type::Varchar(n) if *n < 1 => err("Varchar(n) needs n >= 1"),
+            Type::TimestampP(p) | Type::TimeP(p) if *p > 5 => err(
+                "fractional-second precision is 0 to 5; plain Timestamp and Time keep all six digits",
+            ),
             Type::Enum(name) if self.enum_def(name).is_none() => {
                 err(format!("unknown type `{name}`"))
             }
@@ -643,7 +651,8 @@ impl Schema {
 
     fn validate_default(&self, ty: &Type, default: &DefaultValue) -> Result<()> {
         let ok = match (default, ty) {
-            (DefaultValue::Uuid, Type::Uuid) | (DefaultValue::Now, Type::Timestamp) => true,
+            (DefaultValue::Uuid, Type::Uuid)
+            | (DefaultValue::Now, Type::Timestamp | Type::TimestampP(_)) => true,
             (DefaultValue::Literal(Value::Text(_)), Type::Text) => true,
             (DefaultValue::Literal(Value::Text(v)), Type::Varchar(n)) => {
                 v.chars().count() as i64 <= *n

@@ -23,6 +23,23 @@ fn varchar(limit: i64) -> DataType {
     }
 }
 
+/// The shape `TIME(p)` and `TIMESTAMP(p)` have in the catalog, shared with the SQL front end.
+fn rounded(base: DataType, digits: u8) -> DataType {
+    DataType::Domain {
+        name: format!(
+            "{}_{digits}",
+            if base == DataType::Time {
+                "time"
+            } else {
+                "timestamp"
+            }
+        ),
+        base: Box::new(base),
+        check: None,
+        round: Some(digits),
+    }
+}
+
 /// The JSON schema a type denotes. A nullable member may be absent or `null`; an object
 /// accepts no members beyond the declared ones.
 pub fn json_schema(schema: &Schema, ty: &Type, nullable: bool) -> Result<serde_json::Value> {
@@ -135,6 +152,8 @@ pub fn data_type(schema: &Schema, ty: &Type) -> Result<DataType> {
         Type::File => DataType::ObjectStorage { connection: None },
         Type::Uuid => DataType::Uuid,
         Type::Timestamp => DataType::Timestamp,
+        Type::TimestampP(p) => rounded(DataType::Timestamp, *p),
+        Type::TimeP(p) => rounded(DataType::Time, *p),
         Type::Date => DataType::Date,
         Type::Time => DataType::Time,
         Type::Interval => DataType::Interval,
@@ -312,6 +331,17 @@ impl Enums<'_> {
                 if values.iter().all(|v| valid_name(v)) && !values.is_empty() =>
             {
                 Type::Enum(self.name(values, hint))
+            }
+            DataType::Domain {
+                base,
+                round: Some(digits),
+                ..
+            } if *data_type == rounded((**base).clone(), *digits) => {
+                if **base == DataType::Time {
+                    Type::TimeP(*digits)
+                } else {
+                    Type::TimestampP(*digits)
+                }
             }
             DataType::Domain { name, .. } => name
                 .strip_prefix("varchar_")

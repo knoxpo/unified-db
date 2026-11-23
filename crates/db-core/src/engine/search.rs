@@ -1408,8 +1408,8 @@ enum Lexeme {
     And,
     Or,
     Not,
-    /// A quoted phrase with its optional `field:` prefix.
-    Phrase(Option<String>, String),
+    /// A quoted phrase with its optional `field:` prefix and its `~slop`.
+    Phrase(Option<String>, String, usize),
     Word(String),
 }
 
@@ -1443,11 +1443,27 @@ fn lex(query: &str) -> Result<Vec<Lexeme>> {
                 None if open == 0 => None,
                 _ => return Err(Error::Validation("search phrase prefix".into())),
             };
-            let after = &rest[close + 1..];
+            let mut after = &rest[close + 1..];
+            // `"a b"~2`: up to two more positions between the words than the phrase has.
+            let mut slop = 0;
+            if let Some(tail) = after.strip_prefix('~') {
+                let digits =
+                    tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                slop = tail[..digits]
+                    .parse()
+                    .ok()
+                    .filter(|slop| *slop <= 16)
+                    .ok_or_else(|| Error::Validation("search phrase slop 0..16".into()))?;
+                after = &tail[digits..];
+            }
             if !after.is_empty() && !after.starts_with(|c: char| c.is_whitespace() || c == ')') {
                 return Err(Error::Validation("text after a search phrase".into()));
             }
-            lexemes.push(Lexeme::Phrase(field, rest[open + 1..close].to_owned()));
+            lexemes.push(Lexeme::Phrase(
+                field,
+                rest[open + 1..close].to_owned(),
+                slop,
+            ));
             rest = after.trim_start();
             continue;
         }
@@ -1545,7 +1561,7 @@ impl QueryParser<'_> {
                 self.position += 1;
                 Ok(inner)
             }
-            Lexeme::Phrase(field, text) => {
+            Lexeme::Phrase(field, text, slop) => {
                 let words: Vec<String> = text
                     .unicode_words()
                     .map(|word| self.analyzer.word(word))
@@ -1556,6 +1572,7 @@ impl QueryParser<'_> {
                     field: field.clone(),
                     words,
                     slot,
+                    slop: *slop,
                 })
             }
             Lexeme::Word(chunk) => {

@@ -142,9 +142,9 @@ fn rust_type(ty: &Type) -> String {
         Type::Bytes => format!("{t}::Bytes"),
         Type::File => format!("{t}::FileValue"),
         Type::Uuid => format!("{t}::Uuid"),
-        Type::Timestamp => format!("{t}::Timestamp"),
+        Type::Timestamp | Type::TimestampP(_) => format!("{t}::Timestamp"),
         Type::Date => format!("{t}::Date"),
-        Type::Time => format!("{t}::Time"),
+        Type::Time | Type::TimeP(_) => format!("{t}::Time"),
         Type::Interval => format!("{t}::Interval"),
         Type::Json => format!("{t}::Json"),
         // One JSON column, whatever the nesting of lists around the declared type.
@@ -639,8 +639,8 @@ fn ts_type(ty: &Type, input: bool) -> String {
     let pick = |input_type: &str, output: &str| if input { input_type } else { output }.to_string();
     match ty {
         Type::Bool => "boolean".into(),
-        Type::Int | Type::Time => pick("rt.IntInput", "bigint"),
-        Type::Timestamp => pick("rt.TimestampInput", "bigint"),
+        Type::Int | Type::Time | Type::TimeP(_) => pick("rt.IntInput", "bigint"),
+        Type::Timestamp | Type::TimestampP(_) => pick("rt.TimestampInput", "bigint"),
         Type::Float | Type::Date => "number".into(),
         Type::Text | Type::Varchar(_) | Type::Uuid => "string".into(),
         Type::Decimal { .. } => "rt.Decimal".into(),

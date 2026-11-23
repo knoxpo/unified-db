@@ -52,6 +52,8 @@ model Follows {
 
 model Session {
   token Text @id
+  seen  Timestamp(3) @default(now())
+  slot  Time(0)?
 
   @@storage(MemoryOnly)
 }
@@ -104,6 +106,9 @@ fn unsupported_constructs_are_rejected_with_a_position() {
         ("model A { id Int? @id }", "primary key"),
         ("model A { id Money @id }", "unknown type"),
         ("model A { id Int @id x Decimal(40, 2) }", "precision"),
+        ("model A { id Int @id x Timestamp(6) }", "0 to 5"),
+        ("model A { id Int @id x Time(1, 2) }", "Time(digits)"),
+        ("model A { id Int @id x Date(1) }", "takes no arguments"),
         (
             "model A { id Int @id @default(uuid()) }",
             "@default does not fit",
@@ -185,6 +190,16 @@ fn the_engine_accepts_lowered_tables_and_introspection_inverts_lowering() {
     }
     assert_eq!(normal(again), expected);
     assert_eq!(pulled.enums[0].values, ["ADMIN", "MEMBER"]);
+    // A precision is the domain SQL's TIMESTAMP(p) makes, and reads back as written.
+    let session = schema.models.iter().find(|m| m.name == "Session").unwrap();
+    assert_eq!(session.scalar("seen").unwrap().ty, Type::TimestampP(3));
+    let pulled_session = pulled.models.iter().find(|m| m.name == "Session").unwrap();
+    assert_eq!(pulled_session.scalar("slot").unwrap().ty, Type::TimeP(0));
+    let stored = catalog.tables.iter().find(|t| t.name == "Session").unwrap();
+    assert!(stored.columns.iter().any(|c| matches!(
+        &c.data_type,
+        db_core::DataType::Domain { name, round: Some(3), .. } if name == "timestamp_3"
+    )));
 }
 
 const TYPED: &str = r#"

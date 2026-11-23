@@ -516,6 +516,14 @@ fn scalar_type(
         "Bytes" => no_args(Type::Bytes),
         "File" => no_args(Type::File),
         "Uuid" => no_args(Type::Uuid),
+        "Timestamp" | "Time" if !raw.args.is_empty() => match raw.args.as_slice() {
+            [p] if p.key.is_none() => Ok(if raw.name == "Time" {
+                Type::TimeP(number(p)?)
+            } else {
+                Type::TimestampP(number(p)?)
+            }),
+            _ => at(pos, "write Timestamp(digits) or Time(digits)"),
+        },
         "Timestamp" => no_args(Type::Timestamp),
         "Date" => no_args(Type::Date),
         "Time" => no_args(Type::Time),

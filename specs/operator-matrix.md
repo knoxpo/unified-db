@@ -236,7 +236,9 @@ claimed.
   the starting vertex's candidates. The initial authorized scan remains.
   Weighted shortest path and general graph algorithms are deferred.
 - Search scores with exact snapshot BM25 over authorized records. The query
-  language has terms, `field:` scopes, `"phrases"`, `prefix*`, `wild?card*`,
+  language has terms, `field:` scopes, `"phrases"`, `"phrases"~N` (the words in
+  phrase order, spread over at most N more positions than the phrase has, N up
+  to 16; never reordered, unlike Lucene's slop), `prefix*`, `wild?card*`,
   `fuzzy~` or `fuzzy~N` (0 to 2 single-character edits; unspecified grows with
   word length), `term^boost`, `AND`, `OR`, `NOT` and parentheses. `OR` binds
   loosest, then `AND` (also implied between adjacent terms), then `NOT`;
@@ -326,7 +328,7 @@ claimed.
   foreign key or ordered index a relation names is refused until the index is
   dropped. Graph edges and more than one hop are not followed.
   Settings cannot be given in SQL
-  `CREATE FULLTEXT INDEX`. Not provided: phrase slop, spelling suggestions
+  `CREATE FULLTEXT INDEX`. Not provided: spelling suggestions
   ("did you mean"), an optional-words ranking rule, per-request typo or prefix
   overrides, multi-word synonyms, whole-phrase or popularity-ranked suggestions,
   per-field analyzers, index-time synonyms, nested aggregations, calendar

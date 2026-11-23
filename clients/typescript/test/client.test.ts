@@ -70,6 +70,9 @@ test("values round trip through their wire form, and mismatches are rejected", (
   }
   assert.deepEqual(encode("Int", 5), { Int: 5n });
   assert.deepEqual(encode("Timestamp", new Date(1500)), { Timestamp: 1_500_000n });
+  // A precision travels as its base type; the database rounds.
+  assert.deepEqual(encode({ TimestampP: 3 }, new Date(1500)), { Timestamp: 1_500_000n });
+  assert.deepEqual(encode({ TimeP: 0 }, 5), { Time: 5n });
   assert.equal(encode("Text", null), "Null");
   assert.equal(decode("Null"), null);
   for (const [type, value] of [
