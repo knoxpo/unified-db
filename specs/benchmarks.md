@@ -375,3 +375,36 @@ Unified DB is now 1.2 to 1.3 times slower than PostgreSQL on a primary-key selec
 key and a memory-only get, 1.5 to 1.9 times on loads, `LIMIT` and an index lookup, 2.2 times
 on a durable update and 2.5 times on an `IN` list. A memory-only put costs 2.2 times a Redis
 `SET`. Still one connection, no concurrency, two rounds, and a host that was not idle.
+
+### `IN` lists and exact lookups (2026-11-23)
+
+Changes: several primary keys are read by one core call that resolves the table, its key
+fields and the policy once; the first table is no longer joined to an empty seed row; when
+an exact lookup's key states the whole predicate the recheck is skipped; exact lookups
+return only the columns the query names (a row policy or denied path still sees the whole
+row); record keys are built without intermediate copies. The probe client also uses
+mimalloc on musl, since its own parsing of a ten-row response was part of the earlier
+figures while `pgbench` discards rows.
+
+Same VM, 2 CPUs and 6 GiB, three interleaved rounds per configuration, host load average
+3 to 7. Mean µs through the server; "before" is commit `8bac6e2` with the earlier client.
+
+| Operation | Before | After | PostgreSQL 17, same rounds | After / PostgreSQL |
+|---|---|---|---|---|
+| Select `IN` list of 10 keys | 130 | 84 | 49 | 1.7 |
+| Select 10 rows by index | 102 | 80 | 43 | 1.9 |
+| Select by primary key | 55 | 51 | 40 | 1.3 |
+| Join, first table by key | 60 | 55 | 51 | 1.1 |
+| `ORDER BY id LIMIT 10` | 57 | 55 | 44 | 1.3 |
+| Memory-only get | 50 | 45 | 40 | 1.1 |
+| Memory-only put | 85 | 67 | 46 | 1.5 |
+| Durable single-row update | 240 | 233 | 137 | 1.7 |
+| Load, 1,000 inserts per transaction (rows/s) | 16,000 | 17,066 | 28,900 | 1.7 |
+
+All engines were slower in these rounds than in the run on `7cd327d` above, PostgreSQL
+included, so rows compare within this table only. The `IN` list went from 2.6 to 1.7 times
+PostgreSQL. What remains is per returned row, not per key: the two ten-row queries cost
+about 3 µs per row over a one-row select, against under 1 µs for PostgreSQL. A row is still
+built as a name-keyed map, rebuilt with qualified names, projected into a third map, and
+encoded as JSON twice on the server. Raw output: `in-list-*` in
+[scale-probe-2026-11-23](evidence/scale-probe-2026-11-23/).

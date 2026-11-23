@@ -523,10 +523,21 @@ fn receipt_key(s: &Session, id: &str) -> String {
     )
 }
 fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<String> {
-    let mut k = vec![Value::Text(tenant.into())];
-    k.extend(key.iter().cloned());
-    let bytes = encode_key(&k)?;
-    Ok(format!("{:016x}:{}", table.id, hex(&bytes)))
+    // The table id in sixteen hex digits, a colon, then the hex of the tenant and the key
+    // values encoded as one key. Built in place: this runs for every row read or written.
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let tenant = Value::Text(tenant.into());
+    let bytes = crate::model::encode_values(std::iter::once(&tenant).chain(key))?;
+    let mut identity = String::with_capacity(17 + bytes.len() * 2);
+    for shift in (0..16).rev() {
+        identity.push(DIGITS[((table.id >> (shift * 4)) & 15) as usize] as char);
+    }
+    identity.push(':');
+    for byte in bytes {
+        identity.push(DIGITS[(byte >> 4) as usize] as char);
+        identity.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    Ok(identity)
 }
 
 /// Every tenant's records of one table: record keys start with the table's fixed-width id.
@@ -2203,8 +2214,15 @@ impl Transaction {
     }
     /// `lookup_primary` for several keys: the table, its key fields and the policy are
     /// resolved once, then every key is read, fenced and authorized as a point read is.
-    /// Rows come back in the order of `keys`; an absent or hidden key adds none.
-    pub fn lookup_primary_any(&mut self, table: &str, keys: &[Key]) -> Result<Relation> {
+    /// Rows come back in the order of `keys`; an absent or hidden key adds none. `fields`
+    /// names the columns the caller reads; others are left out unless a row policy or a
+    /// denied path needs the whole row.
+    pub fn lookup_primary_any(
+        &mut self,
+        table: &str,
+        keys: &[Key],
+        fields: Option<&BTreeSet<String>>,
+    ) -> Result<Relation> {
         let t = self.table(table)?;
         let provenance = t.storage.provenance().union(self.control);
         let result = (|| {
@@ -2226,7 +2244,8 @@ impl Transaction {
                 let Some(stored) = self.working.records.get(&k).cloned() else {
                     continue;
                 };
-                let Some(row) = self.authorized(&t, &stored, false)? else {
+                let policy = self.row_policy(&t.name, false)?;
+                let Some(row) = self.authorized_projected(&t, &stored, &policy, fields)? else {
                     continue;
                 };
                 let bytes = row.fields.iter().fold(0usize, |n, (name, datum)| {
@@ -4498,7 +4517,13 @@ fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
 
 impl Transaction {
     /// Ordered native lookup with policy and snapshot rechecks; NULLs use a scan fallback.
-    fn lookup_index_inner(&mut self, table: &str, index: &str, key: &Key) -> Result<Relation> {
+    fn lookup_index_inner(
+        &mut self,
+        table: &str,
+        index: &str,
+        key: &Key,
+        fields: Option<&BTreeSet<String>>,
+    ) -> Result<Relation> {
         let t = self.table(table)?;
         let columns = t
             .indexes
@@ -4541,9 +4566,11 @@ impl Transaction {
             .unwrap_or_default();
         for k in &refs {
             self.charge(1)?;
-            if let Some(r) = self.working.records.get(k).cloned()
-                && let Some(row) = self.authorized(&t, &r, false)?
-            {
+            let Some(r) = self.working.records.get(k).cloned() else {
+                continue;
+            };
+            let policy = self.row_policy(&t.name, false)?;
+            if let Some(row) = self.authorized_projected(&t, &r, &policy, fields)? {
                 result.provenance = result.provenance.union(row.provenance);
                 result.rows.push(row);
             }
@@ -5318,8 +5345,18 @@ impl Transaction {
         result
     }
     pub fn lookup_index(&mut self, table: &str, index: &str, key: &Key) -> Result<Relation> {
+        self.lookup_index_projected(table, index, key, None)
+    }
+    /// `lookup_index` returning only the columns in `fields`, as `lookup_primary_any` does.
+    pub fn lookup_index_projected(
+        &mut self,
+        table: &str,
+        index: &str,
+        key: &Key,
+        fields: Option<&BTreeSet<String>>,
+    ) -> Result<Relation> {
         let p = self.table(table)?.storage.provenance();
-        let result = self.lookup_index_inner(table, index, key);
+        let result = self.lookup_index_inner(table, index, key, fields);
         if result.is_err() {
             self.observe_control(p);
         }

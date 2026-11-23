@@ -827,8 +827,12 @@ pub(crate) fn domain_expression(e: &Expr, value: &Value, depth: usize) -> Result
 
 /// Portable memcomparable tuple encoder. No host struct layout reaches storage.
 pub fn encode_key(key: &Key) -> Result<Vec<u8>> {
+    encode_values(key.iter())
+}
+/// `encode_key` over borrowed values: each value's encoding follows the previous one.
+pub(crate) fn encode_values<'a>(values: impl Iterator<Item = &'a Value>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    for v in key {
+    for v in values {
         match v {
             Value::Null => return Err(Error::Constraint),
             Value::Bool(v) => {

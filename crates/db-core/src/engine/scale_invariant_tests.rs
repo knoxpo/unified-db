@@ -399,3 +399,30 @@ fn pooled_entropy_never_repeats_an_identifier_and_spans_refills() {
     assert_eq!(ids.len(), 1000);
     assert!(!ids.contains(&[0; 16]));
 }
+
+#[test]
+fn record_identities_keep_their_exact_text_form() {
+    let mut table = Table::new(
+        "t",
+        vec![column("id", DataType::Int, false)],
+        vec!["id".into()],
+        StoragePolicy::Durable,
+    );
+    for (id, tenant, key) in [
+        (0, "", vec![]),
+        (0x1f, "tenant-a", vec![Value::Int(-7), text("k")]),
+        (u64::MAX, "t", vec![Value::Bool(true), Value::Int(i64::MAX)]),
+    ] {
+        table.id = id;
+        let mut whole = vec![text(tenant)];
+        whole.extend(key.iter().cloned());
+        assert_eq!(
+            record_key(&table, tenant, &key).unwrap(),
+            format!("{id:016x}:{}", hex(&encode_key(&whole).unwrap()))
+        );
+    }
+    assert_eq!(
+        record_key(&table, "t", &vec![Value::Null]),
+        Err(Error::Constraint)
+    );
+}
