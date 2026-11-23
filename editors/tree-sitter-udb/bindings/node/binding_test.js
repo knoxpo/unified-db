@@ -1,11 +1,11 @@
 import assert from "node:assert";
 import { test } from "node:test";
 import Parser from "tree-sitter";
+import language from "./index.js";
 
-test("can load grammar", async () => {
+test("parses a schema and flags a broken one", () => {
   const parser = new Parser();
-  await assert.doesNotReject(async () => {
-    const { default: language } = await import("./index.js");
-    parser.setLanguage(language);
-  });
+  parser.setLanguage(language);
+  assert.equal(parser.parse("model User { id Int @id }").rootNode.hasError, false);
+  assert.equal(parser.parse("model User { id Int @id @@ }").rootNode.hasError, true);
 });
