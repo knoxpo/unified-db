@@ -1,0 +1,180 @@
+import { describe, expect, test } from "bun:test";
+import { parse, stringify } from "lossless-json";
+import {
+  addSynonym,
+  draftFromIndex,
+  indexFromDraft,
+  move,
+  removeField,
+  saveOperation,
+} from "./search-settings";
+
+/** A stored definition as Studio receives it: numbers are lossless objects. */
+const stored = parse(`{
+  "name": "text",
+  "fields": {"title": 2.5, "body": 1},
+  "stop_words": ["the"],
+  "k1": 1.2,
+  "b": 0.75,
+  "analyzer": "english_v1",
+  "synonyms": {"sofa": ["couch", "settee"]},
+  "settings": {
+    "facets": [
+      {"field": "brand", "kind": "Terms", "size": 5, "order": "Alpha"},
+      {"field": "price", "kind": {"Histogram": {"interval": 50}}, "size": 10, "order": "Count"}
+    ],
+    "typo": {"enabled": true, "min_len_one": 4, "min_len_two": 8,
+             "disabled_fields": ["body"], "exempt_words": ["ikea"]},
+    "prefix": "Last",
+    "ranking": ["Typo", "Attribute", "Score"],
+    "attribute_order": ["title", "body"],
+    "custom_ranking": [{"field": "sales", "descending": true}],
+    "distinct": "brand",
+    "snippets": {"body": 30},
+    "default_limit": 20,
+    "default_highlight": ["title"]
+  }
+}`);
+const json = (value: unknown) => parse(stringify(value) ?? "null");
+
+describe("search settings draft", () => {
+  test("a stored definition survives the round trip through a draft unchanged", () => {
+    expect(stringify(indexFromDraft(draftFromIndex(stored)))).toBe(
+      stringify(stored),
+    );
+    // In particular the synonyms the old editor dropped on every save.
+    expect(indexFromDraft(draftFromIndex(stored)).synonyms).toEqual({
+      sofa: ["couch", "settee"],
+    });
+  });
+  test("a definition written before settings existed opens with the engine defaults", () => {
+    const draft = draftFromIndex(
+      json({
+        name: "old",
+        fields: { title: 1 },
+        stop_words: [],
+        k1: 1.2,
+        b: 0.75,
+      }),
+    );
+    expect(draft.analyzer).toBe("unicode_v1");
+    expect(draft.typo).toEqual({
+      enabled: false,
+      minOne: "4",
+      minTwo: "8",
+      disabledFields: [],
+      exemptWords: "",
+    });
+    expect(draft.prefix).toBe("None");
+    expect(draft.ranking).toEqual([]);
+    expect(
+      saveOperation("docs", json(indexFromDraft(draft)), draft),
+    ).toBeNull();
+  });
+  test("settings changes update in place; structural changes rebuild; no change sends nothing", () => {
+    const draft = draftFromIndex(stored);
+    expect(saveOperation("docs", stored, draft)).toBeNull();
+    for (const settingsOnly of [
+      { ranking: ["Score" as const] },
+      { prefix: "All" as const },
+      { distinct: "" },
+      { typo: { ...draft.typo, enabled: false } },
+      { facets: [] },
+      { defaultLimit: "" },
+      // Order of the searchable attributes is a ranking setting, not index data.
+      { fields: move(draft.fields, 0, 1) },
+    ]) {
+      const saved = saveOperation("docs", stored, {
+        ...draft,
+        ...settingsOnly,
+      });
+      expect(saved?.kind).toBe("settings");
+      const operation = saved?.operation as any;
+      expect(operation.UpdateSearchSettings.table).toBe("docs");
+      expect(operation.UpdateSearchSettings.index).toBe("text");
+    }
+    for (const structural of [
+      { analyzer: "folded_v1" },
+      { stopWords: "the\na" },
+      { k1: "1.5" },
+      removeField(draft, "body"),
+      { fields: [{ ...draft.fields[0], weight: "3" }, draft.fields[1]] },
+      { synonyms: [] },
+    ]) {
+      const saved = saveOperation("docs", stored, { ...draft, ...structural });
+      expect(saved?.kind).toBe("rebuild");
+      // A rebuild carries the whole definition, settings and synonyms included.
+      const index = (saved?.operation as any).ReplaceSearchIndex.index;
+      expect(index.settings.distinct).toBe("brand");
+      if (!("synonyms" in structural))
+        expect(index.synonyms).toEqual({ sofa: ["couch", "settee"] });
+    }
+    const created = saveOperation("docs", undefined, { ...draft, name: "new" });
+    expect(created?.kind).toBe("create");
+    expect((created?.operation as any).CreateSearchIndex.index.name).toBe(
+      "new",
+    );
+  });
+  test("exact decimals reach the engine as typed", () => {
+    const draft = draftFromIndex(stored);
+    draft.fields[0].weight = "1.0000000000000000001";
+    expect(stringify(indexFromDraft(draft).fields)).toContain(
+      "1.0000000000000000001",
+    );
+  });
+  test("bounds the engine enforces are reported before anything is sent", () => {
+    const draft = draftFromIndex(stored);
+    const invalid: Partial<typeof draft>[] = [
+      { name: " " },
+      { fields: [] },
+      { fields: [{ name: "title", weight: "0" }] },
+      { k1: "0" },
+      { b: "1.5" },
+      { typo: { ...draft.typo, minOne: "0" } },
+      { typo: { ...draft.typo, minOne: "9" } },
+      { typo: { ...draft.typo, minTwo: "65" } },
+      { typo: { ...draft.typo, disabledFields: ["brand"] } },
+      { typo: { ...draft.typo, exemptWords: "two words" } },
+      { facets: [{ ...draft.facets[0], size: "0" }] },
+      { facets: [{ ...draft.facets[0], size: "1001" }] },
+      { facets: [draft.facets[0], draft.facets[0]] },
+      { facets: [{ ...draft.facets[1], interval: "0" }] },
+      { ranking: ["Typo", "Typo"] },
+      { customRanking: [draft.customRanking[0], draft.customRanking[0]] },
+      { snippets: [{ field: "body", words: "201" }] },
+      { snippets: [{ field: "brand", words: "10" }] },
+      { defaultLimit: "1001" },
+      { defaultHighlight: ["brand"] },
+      { synonyms: [{ word: "sofa", alternatives: "" }] },
+      { synonyms: [{ word: "sofa", alternatives: "day bed" }] },
+    ];
+    for (const patch of invalid)
+      expect(() => indexFromDraft({ ...draft, ...patch })).toThrow();
+    // Removing a searchable attribute that settings still name is caught as well.
+    expect(() =>
+      indexFromDraft({ ...draft, fields: [draft.fields[0]] }),
+    ).toThrow("searchable attributes");
+  });
+  test("a two-way synonym is one entry in each direction, merged with existing ones", () => {
+    const synonyms = addSynonym(
+      [{ word: "sofa", alternatives: "couch" }],
+      " sofa ",
+      "settee, divan",
+      true,
+    );
+    const draft = { ...draftFromIndex(stored), synonyms };
+    expect(indexFromDraft(draft).synonyms).toEqual({
+      sofa: ["couch", "settee", "divan"],
+      settee: ["sofa"],
+      divan: ["sofa"],
+    });
+    expect(
+      addSynonym([], "sofa", "couch", false).map((row) => row.word),
+    ).toEqual(["sofa"]);
+  });
+  test("moving keeps every item and ignores moves past either end", () => {
+    expect(move(["a", "b", "c"], 0, 1)).toEqual(["b", "a", "c"]);
+    expect(move(["a", "b", "c"], 2, 1)).toEqual(["a", "b", "c"]);
+    expect(move(["a", "b", "c"], 0, -1)).toEqual(["a", "b", "c"]);
+  });
+});

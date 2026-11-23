@@ -240,7 +240,7 @@ pub fn run(arguments: &[String]) -> Result<()> {
         "schema" => {
             let offline = matches!(
                 options.arguments.first().map(String::as_str),
-                Some("validate" | "format")
+                Some("validate" | "format" | "lsp")
             );
             if options.arguments.is_empty() {
                 return Err(crate::schema::USAGE.into());

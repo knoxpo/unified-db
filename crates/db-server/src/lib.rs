@@ -1537,6 +1537,14 @@ fn execute(tx: &mut Transaction, operation: &Operation) -> db_core::Result<Outpu
             tx.create_search_index(table, index.clone())?;
             Ok(Output::Ok)
         }),
+        Operation::UpdateSearchSettings {
+            table,
+            index,
+            settings,
+        } => {
+            tx.update_search_settings(table, index, settings.clone())?;
+            Ok(Output::Ok)
+        }
         Operation::RegisterJsonSchema {
             name,
             version,
@@ -1727,6 +1735,7 @@ fn execute(tx: &mut Transaction, operation: &Operation) -> db_core::Result<Outpu
                         row: found.hit.row.values(),
                         score: found.hit.score,
                         highlights: found.highlights,
+                        snippets: found.snippets,
                     })
                     .collect(),
                 total: response.total,
@@ -1874,6 +1883,7 @@ fn operation_family(operation: &Operation) -> &'static str {
         | Operation::CreateJsonIndex { .. }
         | Operation::CreateSearchIndex { .. }
         | Operation::ReplaceSearchIndex { .. }
+        | Operation::UpdateSearchSettings { .. }
         | Operation::DropIndex { .. }
         | Operation::RebuildIndexes { .. }
         | Operation::PreviewMigration(_)

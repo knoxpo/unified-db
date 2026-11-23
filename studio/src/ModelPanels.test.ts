@@ -179,8 +179,8 @@ describe("workspace permission boundaries and usable forms", () => {
     expect(render("json")).not.toContain("Register version");
     expect(render("json")).not.toContain("Create path index");
     expect(render("full-text")).toContain('aria-label="Search query"');
-    expect(render("full-text")).not.toContain("Create index");
-    expect(render("full-text")).not.toContain("Drop selected index");
+    for (const control of ["New index", "Maintenance", "Typo tolerance"])
+      expect(render("full-text")).not.toContain(control);
     expect(render("logic")).toContain("Call routine");
     expect(render("logic")).not.toContain("Save routine");
     expect(render("logic")).not.toContain("Save trigger");
@@ -188,10 +188,21 @@ describe("workspace permission boundaries and usable forms", () => {
   test("administrator workspaces expose graphical actions and keep Logic editors closed until requested", () => {
     expect(render("json", true)).toContain("Register version");
     expect(render("json", true)).toContain("Create path index");
-    expect(render("full-text", true)).toContain("Create index");
-    expect(render("full-text", true)).toContain(
-      "Rebuild all collection indexes",
-    );
+    for (const control of [
+      "New index",
+      "Searchable attributes",
+      "Facets",
+      "Ranking",
+      "Typo tolerance",
+      "Language",
+      "Synonyms",
+      "Typeahead",
+      "Display",
+      "Maintenance",
+      "Live preview",
+      'aria-label="Search query"',
+    ])
+      expect(render("full-text", true)).toContain(control);
     expect(render("logic", true)).toContain("Add function");
     expect(render("logic", true, "procedures")).toContain("Add procedure");
     expect(render("logic", true, "triggers")).toContain("Add trigger");

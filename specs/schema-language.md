@@ -134,7 +134,8 @@ Two relations between the same pair of models need distinct names.
 
 ```sh
 unified-db schema validate schema.udb       # offline check
-unified-db schema format schema.udb         # canonical layout
+unified-db schema format schema.udb         # standard spacing; comments kept
+unified-db schema lsp                       # language server for editors
 unified-db schema pull [new-file.udb]       # live catalog to schema text
 unified-db schema diff schema.udb           # what push would do
 unified-db schema push schema.udb [--accept-data-loss] [--prune]
@@ -230,6 +231,15 @@ Known costs, marked in the code:
 - A cursor pages by primary key only. `group_by` has no `HAVING`.
 - `upsert` is a lookup followed by a create or an update in one transaction, because
   SQL's conflict target is the primary key only.
+
+## Editors
+
+`unified-db schema lsp` serves the Language Server Protocol on standard input and output:
+diagnostics from the same parser as `schema validate`, formatting from the same code as
+`schema format`, completion, hover, go to definition and an outline. VS Code and Zed
+packages, a tree-sitter grammar, their limits and what must be set before publishing are
+in [editors/README.md](../editors/README.md). The parser stops at the first error, so
+an editor shows one problem per file at a time.
 
 ## Other languages
 

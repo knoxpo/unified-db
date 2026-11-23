@@ -258,10 +258,40 @@ claimed.
   10,000 distinct completions fails the request. Studio offers these as
   completions of the last word in the search box, and its search screen can
   request a summary per column and one fixed-width histogram over an integer or
-  timestamp column; choosing a histogram bucket filters to that bucket's range. Not provided: phrase slop,
-  spelling correction, whole-phrase or popularity-ranked suggestions, per-field
-  analyzers, index-time synonyms, nested aggregations, calendar (month, year,
-  time-zone) histogram intervals, averages and percentiles,
+  timestamp column; choosing a histogram bucket filters to that bucket's range.
+  Each index also stores settings that apply to structured requests only; the
+  plain search operation and SQL `SEARCH_MATCH`/`SEARCH_SCORE` never use them.
+  Settings are query-time: an administrator replaces them with one operation
+  that rewrites the catalog entry and no record or posting, and the defaults
+  change nothing. They are: stored facets (values or fixed-width histogram, a
+  size, and most-frequent or by-value order) that a request asks for as
+  configured; typo tolerance for plain words (one edit from a minimum word
+  length, default 4, two from a second, default 8, with fields and words that
+  stay exact); a prefix mode that also matches the start of a longer word for
+  the last word still being typed or for all words; ordered ranking rules (fewer
+  edits, most important matching field, proximity, whole-word matches, BM25
+  score) followed by custom ranking columns and the primary key; one hit per
+  value of a distinct column; snippets (the run of N words of a field holding
+  the most matches, with the matches inside it); and a default page size and
+  highlight fields. Explicit request fields override stored defaults. Tolerance
+  and prefixes never apply to phrases, negated terms or words written with `*`,
+  `?` or `~`; `word~0` keeps one word exact. A tolerant word reads the whole
+  term dictionary of each field, charged and not capped by a count, exactly as
+  `word~` does. Ranking signals are computed for every match from the hit's own
+  indexed terms, so the order is the same on both search paths; a field sort
+  overrides the rules. Proximity adds the smallest gap of each consecutive pair
+  of query words on its own, capped at 8, so it can be lower than any single
+  alignment of all the words reaches. With distinct, the total counts the hits
+  kept while facets and statistics still count every matching row. A custom
+  ranking or distinct column the caller may not read fails the request; asking
+  for all configured facets leaves out the ones the caller may not read, and
+  naming one is denied. Renaming a column a setting names renames it there, and
+  such a column is a dependency of the index. Settings cannot be given in SQL
+  `CREATE FULLTEXT INDEX`. Not provided: phrase slop, spelling suggestions
+  ("did you mean"), an optional-words ranking rule, per-request typo or prefix
+  overrides, multi-word synonyms, whole-phrase or popularity-ranked suggestions,
+  per-field analyzers, index-time synonyms, nested aggregations, calendar
+  (month, year, time-zone) histogram intervals, averages and percentiles,
   relevance models other than BM25, and Elasticsearch request compatibility.
   A caller who sees every row of the table unmodified is answered from stored
   postings: candidates come from posting sets, are confirmed by the same matcher,

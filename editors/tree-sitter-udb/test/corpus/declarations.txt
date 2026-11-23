@@ -1,0 +1,585 @@
+==================
+Enum on one line and many
+==================
+
+enum Role { ADMIN MEMBER }
+enum Empty {}
+enum State {
+  ON
+  OFF
+}
+
+---
+
+(source_file
+  (enum_declaration
+    (identifier)
+    (enum_value
+      (identifier))
+    (enum_value
+      (identifier)))
+  (enum_declaration
+    (identifier))
+  (enum_declaration
+    (identifier)
+    (enum_value
+      (identifier))
+    (enum_value
+      (identifier))))
+
+==================
+Comments
+==================
+
+// leading
+model A { // trailing
+  // inside
+  id Int @id // after a field
+}
+
+---
+
+(source_file
+  (comment)
+  (model_declaration
+    (identifier)
+    (comment)
+    (comment)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)))
+    (comment)))
+
+==================
+Field types and suffixes
+==================
+
+model T {
+  a Int
+  b Text?
+  c Text[]
+  d Text[][]
+  e Decimal(10, 2)?
+  f Varchar(40)
+  g Unsupported("{\"Enum\":[\"A\"]}")
+  h Role
+  model Post[]
+}
+
+---
+
+(source_file
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier)))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (optional_suffix)))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (array_suffix)))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (array_suffix)
+        (array_suffix)))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (arguments
+          (argument
+            (number))
+          (argument
+            (number)))
+        (optional_suffix)))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content)
+              (escape_sequence)
+              (string_content)
+              (escape_sequence)
+              (string_content)
+              (escape_sequence)
+              (string_content)
+              (escape_sequence)
+              (string_content))))))
+    (field
+      (identifier)
+      (type
+        (identifier)))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (array_suffix)))))
+
+==================
+Field attributes
+==================
+
+model U {
+  id     Uuid @id @default(uuid())
+  email  Text @unique @map("e_mail") @was("mail")
+  at     Timestamp @default(now())
+  role   Role @default(MEMBER)
+  title  Text @default("un\"titled\\")
+  ok     Bool @default(true)
+  off    Bool @default(false)
+  boss   U? @relation("management", fields: [bossId], references: [id], onDelete: SetNull)
+  team   U[] @relation("management")
+}
+
+---
+
+(source_file
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (call
+              (identifier))))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content)))))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content))))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (call
+              (identifier))))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (identifier)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content)
+              (escape_sequence)
+              (string_content)
+              (escape_sequence))))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (boolean)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (boolean)))))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (optional_suffix))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content)))
+          (argument
+            (identifier)
+            (list
+              (argument
+                (identifier))))
+          (argument
+            (identifier)
+            (list
+              (argument
+                (identifier))))
+          (argument
+            (identifier)
+            (identifier)))))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (array_suffix))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content))))))))
+
+==================
+Numbers
+==================
+
+model N {
+  a Int   @default(0)
+  b Int   @default(-12)
+  c Float @default(1.5)
+  d Float @default(-0.25)
+  e Float @default(1e21)
+  f Float @default(2.5e-3)
+  g Float @default(1e+9)
+}
+
+---
+
+(source_file
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))))
+
+==================
+Model attributes
+==================
+
+model M {
+  @@id([a, b])
+  @@unique([a, b])
+  @@index([a], name: "x", unique: true)
+  @@jsonIndex(field, "$.path", type: Int, name: "j")
+  @@search(name: "x", fields: [a: 2.0, b], k1: 1.2, b: 0.75, analyzer: "unicode_v1", stopWords: ["the", "a"])
+  @@edge(from: M, fromFields: [a], to: M, toFields: [b], onDelete: Cascade)
+  @@map("ms")
+  @@namespace("ns")
+  @@storage(MemoryOnly)
+  @@was("old")
+}
+
+---
+
+(source_file
+  (model_declaration
+    (identifier)
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (list
+            (argument
+              (identifier))
+            (argument
+              (identifier))))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (list
+            (argument
+              (identifier))
+            (argument
+              (identifier))))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (list
+            (argument
+              (identifier))))
+        (argument
+          (identifier)
+          (string
+            (string_content)))
+        (argument
+          (identifier)
+          (boolean))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (identifier))
+        (argument
+          (string
+            (string_content)))
+        (argument
+          (identifier)
+          (identifier))
+        (argument
+          (identifier)
+          (string
+            (string_content)))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (identifier)
+          (string
+            (string_content)))
+        (argument
+          (identifier)
+          (list
+            (argument
+              (identifier)
+              (number))
+            (argument
+              (identifier))))
+        (argument
+          (identifier)
+          (number))
+        (argument
+          (identifier)
+          (number))
+        (argument
+          (identifier)
+          (string
+            (string_content)))
+        (argument
+          (identifier)
+          (list
+            (argument
+              (string
+                (string_content)))
+            (argument
+              (string
+                (string_content)))))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (identifier)
+          (identifier))
+        (argument
+          (identifier)
+          (list
+            (argument
+              (identifier))))
+        (argument
+          (identifier)
+          (identifier))
+        (argument
+          (identifier)
+          (list
+            (argument
+              (identifier))))
+        (argument
+          (identifier)
+          (identifier))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (string
+            (string_content)))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (string
+            (string_content)))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (identifier))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (string
+            (string_content)))))))
+
+==================
+Layout is free
+==================
+
+model
+L{id
+Int@id@default(
+1)@@map(
+"l")}
+
+---
+
+(source_file
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (string
+            (string_content)))))))
+
+==================
+Strings keep spaces and slashes
+==================
+
+model S {
+  a Text @default("// not a comment")
+  b Text @default("  http://x  ")
+  c Text @default("")
+}
+
+---
+
+(source_file
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content))))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string
+              (string_content))))))
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (string)))))))

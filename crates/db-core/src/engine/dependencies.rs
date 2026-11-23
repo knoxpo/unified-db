@@ -594,6 +594,10 @@ fn walk_catalog(
         }
         for index in &mut descriptor.search {
             if own && let Some(column) = column {
+                // A column a setting names is a dependency exactly like an indexed field.
+                if index.settings.rename_column(column, replacement) {
+                    affected.insert(format!("index:{table}:{}", index.name));
+                }
                 if index.fields.contains_key(column) {
                     affected.insert(format!("index:{table}:{}", index.name));
                     if let Some(replacement) = replacement {
@@ -1686,5 +1690,57 @@ mod tests {
         let before = serde_json::to_string(&catalog).unwrap();
         assert!(rename_column(&mut catalog, "items", "label", "heading").is_err());
         assert_eq!(serde_json::to_string(&catalog).unwrap(), before);
+    }
+    #[test]
+    fn renaming_or_dropping_a_settings_column_keeps_the_catalog_valid() {
+        let mut items = table("items");
+        let other = items
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .find(|name| name != "title")
+            .unwrap();
+        let mut index = SearchIndex::new("text", [("title".into(), 1.0)]);
+        index.settings.facets = vec![FacetSetting {
+            field: other.clone(),
+            kind: FacetKind::Terms,
+            size: 10,
+            order: FacetOrder::Count,
+        }];
+        index.settings.distinct = Some(other.clone());
+        index.settings.custom_ranking = vec![CustomRank {
+            field: other.clone(),
+            descending: true,
+        }];
+        index.settings.attribute_order = vec!["title".into()];
+        index.settings.default_highlight = vec!["title".into()];
+        index.settings.snippets.insert("title".into(), 8);
+        index.settings.typo.disabled_fields.insert("title".into());
+        items.search.push(index);
+        let mut catalog = AdminCatalog {
+            tables: vec![items],
+            ..AdminCatalog::default()
+        };
+        // A column only a setting names is a dependency of the index, so it cannot be
+        // dropped from under it.
+        assert!(
+            dependencies(&catalog, "items", Some(&other))
+                .unwrap()
+                .contains(&"index:items:text".to_string())
+        );
+        rename_column(&mut catalog, "items", &other, "renamed").unwrap();
+        rename_column(&mut catalog, "items", "title", "label").unwrap();
+        let settings = &catalog.tables[0].search[0].settings;
+        assert_eq!(settings.facets[0].field, "renamed");
+        assert_eq!(settings.distinct.as_deref(), Some("renamed"));
+        assert_eq!(settings.custom_ranking[0].field, "renamed");
+        assert_eq!(settings.attribute_order, ["label"]);
+        assert_eq!(settings.default_highlight, ["label"]);
+        assert_eq!(settings.snippets["label"], 8);
+        assert!(settings.typo.disabled_fields.contains("label"));
+        // Every name the settings hold is still a column: the catalog loads again.
+        let mut renamed = catalog.tables[0].clone();
+        let columns = renamed.columns.clone();
+        crate::engine::search::validate_settings(&columns, &mut renamed.search[0]).unwrap();
     }
 }

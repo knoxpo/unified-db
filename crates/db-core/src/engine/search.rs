@@ -34,6 +34,12 @@ pub enum SearchFacet {
     /// a multiple of `interval`, given in the column's own unit, and only buckets that
     /// hold a match are returned, ascending.
     Histogram { field: String, interval: i64 },
+    /// A facet stored in the index's settings, with its stored kind, size and order.
+    /// Without a field, every stored facet the caller may read.
+    Configured {
+        #[serde(default)]
+        field: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -58,13 +64,22 @@ pub struct SearchRequest {
     pub sort: SearchSort,
     #[serde(default)]
     pub offset: usize,
-    pub limit: usize,
+    /// Page size; without it the index's stored default applies.
+    #[serde(default)]
+    pub limit: Option<usize>,
     /// Continue after the hit with this primary key instead of counting an offset.
     #[serde(default)]
     pub after: Option<Key>,
     /// Indexed text fields whose matching words should be located in each returned hit.
+    /// Without it the index's stored default applies; an empty list asks for none.
     #[serde(default)]
-    pub highlight: Vec<String>,
+    pub highlight: Option<Vec<String>>,
+    /// Indexed text field to excerpt length in words, overriding the stored snippets.
+    #[serde(default)]
+    pub snippets: Option<BTreeMap<String, u16>>,
+    /// Whether to keep one hit per value of the index's stored distinct column.
+    #[serde(default)]
+    pub distinct: Option<bool>,
     /// Columns to summarize over the matches: count, minimum, maximum and sum.
     #[serde(default)]
     pub stats: Vec<String>,
@@ -109,17 +124,29 @@ pub struct FieldStats {
     pub sum: Value,
 }
 
+/// The run of consecutive words of one field that holds the most query words, as scalar
+/// offsets `start..end`, with the matching words inside it. Earliest run on a tie.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchSnippet {
+    pub field: String,
+    pub start: usize,
+    pub end: usize,
+    pub ranges: Vec<(usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchResponseHit {
     pub hit: SearchHit,
     pub highlights: Vec<SearchHighlight>,
+    pub snippets: Vec<SearchSnippet>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SearchResponse {
     pub hits: Vec<SearchResponseHit>,
-    /// Matches after filters, before paging.
+    /// Matches after filters, before paging; with distinct, the hits kept.
     pub total: u64,
+    /// Facets and stats count every matching row, also the ones distinct folds away.
     pub facets: Vec<FacetResult>,
     pub stats: Vec<FieldStats>,
     pub provenance: Provenance,
@@ -152,6 +179,8 @@ const MAX_FACETS: usize = 16;
 const MAX_FACET_SIZE: usize = 1_000;
 const MAX_FACET_VALUES: usize = 10_000;
 const MAX_RANGE_BOUNDS: usize = 101;
+const MAX_SNIPPETS: usize = 16;
+const MAX_SNIPPET_WORDS: u16 = 200;
 
 fn field_value<'a>(row: &'a LabeledRow, field: &str) -> &'a Value {
     row.fields.get(field).map_or(&Value::Null, Datum::value)
@@ -222,17 +251,6 @@ impl Transaction {
     }
 
     fn search_request_inner(&mut self, request: &SearchRequest) -> Result<SearchResponse> {
-        if request.limit > MAX_PAGE
-            || request.facets.len() > MAX_FACETS
-            || request.stats.len() > MAX_FACETS
-            || request.filters.len() > 64
-            || request.highlight.len() > 16
-            || (request.after.is_some() && request.offset != 0)
-        {
-            return Err(Error::ResourceLimit(
-                "search page, facets, filters or highlight fields".into(),
-            ));
-        }
         // Read authority first: a caller without it learns nothing about indexes or columns.
         let table = self.readable_table(&request.table)?;
         let index = table
@@ -242,9 +260,91 @@ impl Transaction {
             .cloned()
             .ok_or(Error::NotFound)?;
         let known = |field: &str| table.columns.iter().any(|column| column.name == field);
-        let mut used: Vec<&str> = request.filters.iter().map(SearchFilter::field).collect();
+        let unknown = || Error::Validation("unknown search request field".into());
+        // Explicit request fields win; the index's stored settings fill what is left out.
+        let settings = &index.settings;
+        let limit = request
+            .limit
+            .or(settings.default_limit)
+            .ok_or_else(|| Error::Validation("search limit".into()))?;
+        let highlight = request
+            .highlight
+            .clone()
+            .unwrap_or_else(|| settings.default_highlight.clone());
+        let snippets = request
+            .snippets
+            .clone()
+            .unwrap_or_else(|| settings.snippets.clone());
+        let distinct =
+            match request.distinct {
+                Some(false) => None,
+                Some(true) => Some(settings.distinct.clone().ok_or_else(|| {
+                    Error::Validation("search index has no distinct column".into())
+                })?),
+                None => settings.distinct.clone(),
+            };
+        let ranked = request.sort == SearchSort::Score
+            && (!settings.ranking.is_empty() || !settings.custom_ranking.is_empty());
+        let mut facets: Vec<(SearchFacet, FacetOrder)> = Vec::new();
         for facet in &request.facets {
+            let SearchFacet::Configured { field } = facet else {
+                facets.push((facet.clone(), FacetOrder::Count));
+                continue;
+            };
+            // A named field is checked before it is looked up, so the answer never says
+            // whether a column the caller may not read is configured.
+            if let Some(field) = field {
+                if !known(field) {
+                    return Err(unknown());
+                }
+                self.check_field(&request.table, field)?;
+                if !settings.facets.iter().any(|stored| &stored.field == field) {
+                    return Err(Error::Validation("facet is not configured".into()));
+                }
+            }
+            for stored in &settings.facets {
+                let wanted = field.as_ref().is_none_or(|field| field == &stored.field);
+                // Asking for all configured facets leaves out the unreadable ones.
+                if !wanted || self.check_field(&request.table, &stored.field).is_err() {
+                    continue;
+                }
+                let field = stored.field.clone();
+                facets.push((
+                    match stored.kind {
+                        FacetKind::Terms => SearchFacet::Terms {
+                            field,
+                            size: stored.size,
+                        },
+                        FacetKind::Histogram { interval } => {
+                            SearchFacet::Histogram { field, interval }
+                        }
+                    },
+                    stored.order,
+                ));
+            }
+        }
+        if limit > MAX_PAGE
+            || facets.len() > MAX_FACETS
+            || request.stats.len() > MAX_FACETS
+            || request.filters.len() > 64
+            || highlight.len() > 16
+            || snippets.len() > MAX_SNIPPETS
+            || (request.after.is_some() && request.offset != 0)
+        {
+            return Err(Error::ResourceLimit(
+                "search page, facets, filters, highlight or snippet fields".into(),
+            ));
+        }
+        if snippets
+            .values()
+            .any(|words| !(1..=MAX_SNIPPET_WORDS).contains(words))
+        {
+            return Err(Error::ResourceLimit("snippet words 1..200".into()));
+        }
+        let mut used: Vec<&str> = request.filters.iter().map(SearchFilter::field).collect();
+        for (facet, _) in &facets {
             match facet {
+                SearchFacet::Configured { .. } => return Err(Error::Corruption),
                 SearchFacet::Terms { field, size } => {
                     if *size == 0 || *size > MAX_FACET_SIZE {
                         return Err(Error::ResourceLimit("facet size 1..1000".into()));
@@ -287,17 +387,28 @@ impl Transaction {
         if let SearchSort::Field { field, .. } = &request.sort {
             used.push(field);
         }
-        for field in &request.highlight {
+        for field in highlight.iter().chain(snippets.keys()) {
             if !index.fields.contains_key(field) {
                 return Err(Error::Validation(
-                    "highlight needs a field of this search index".into(),
+                    "highlight and snippets need a field of this search index".into(),
                 ));
             }
             used.push(field);
         }
+        // Ordering or folding by a column the caller may not read is refused, never done
+        // silently: the order of the hits would describe the hidden values.
+        if ranked {
+            used.extend(
+                settings
+                    .custom_ranking
+                    .iter()
+                    .map(|rank| rank.field.as_str()),
+            );
+        }
+        used.extend(distinct.as_deref());
         for field in used {
             if !known(field) {
-                return Err(Error::Validation("unknown search request field".into()));
+                return Err(unknown());
             }
             self.check_field(&request.table, field)?;
         }
@@ -313,6 +424,7 @@ impl Transaction {
             usize::MAX,
             false,
             &request.filters,
+            true,
         )?;
         let mut provenance = results.provenance;
         let mut hits = Vec::new();
@@ -326,11 +438,13 @@ impl Transaction {
                 hits.push(hit);
             }
         }
-        let total = hits.len() as u64;
+        let mut total = hits.len() as u64;
 
-        let mut facets = Vec::with_capacity(request.facets.len());
-        for facet in &request.facets {
+        let resolved = facets;
+        let mut facets = Vec::with_capacity(resolved.len());
+        for (facet, order) in &resolved {
             facets.push(match facet {
+                SearchFacet::Configured { .. } => return Err(Error::Corruption),
                 SearchFacet::Terms { field, size } => {
                     let mut counts: BTreeMap<Vec<u8>, (Value, u64)> = BTreeMap::new();
                     let mut count = |value: &Value| -> Result<()> {
@@ -362,7 +476,10 @@ impl Transaction {
                         }
                     }
                     let mut buckets: Vec<_> = counts.into_iter().collect();
-                    buckets.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+                    // The map is already in value order, which is the alphabetical one.
+                    if *order == FacetOrder::Count {
+                        buckets.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+                    }
                     let other_values = buckets.len().saturating_sub(*size) as u64;
                     buckets.truncate(*size);
                     FacetResult {
@@ -506,17 +623,89 @@ impl Transaction {
                 let key = encode_key(&hit.key)?;
                 keyed.push((sort, key, hit));
             }
-            keyed.sort_by(|a, b| {
-                let values = match (&a.0, &b.0) {
-                    (Some(a), Some(b)) if *descending => b.cmp(a),
-                    (Some(a), Some(b)) => a.cmp(b),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                };
-                values.then_with(|| a.1.cmp(&b.1))
-            });
+            keyed.sort_by(|a, b| nulls_last(&a.0, &b.0, *descending).then_with(|| a.1.cmp(&b.1)));
             hits = keyed.into_iter().map(|(_, _, hit)| hit).collect();
+        }
+
+        // The query's positive terms, with the slot of the query word each stands for.
+        let terms = if ranked || !highlight.is_empty() || !snippets.is_empty() {
+            SearchQuery::parse(&index, &request.query, true)?
+                .analyze(&index)
+                .map(|query| query.terms())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if ranked {
+            // Every match is ranked, never a truncated candidate set. Signals read only
+            // the hit's own indexed terms, so both search paths order identically.
+            let mut priority = settings.attribute_order.clone();
+            priority.extend(
+                index
+                    .fields
+                    .keys()
+                    .filter(|field| !settings.attribute_order.contains(field))
+                    .cloned(),
+            );
+            let mut keyed = Vec::with_capacity(hits.len());
+            for hit in hits {
+                self.charge(1)?;
+                let stored = self
+                    .working
+                    .records
+                    .get(&record_key(&table, &self.session.tenant, &hit.key)?)
+                    .ok_or(Error::Corruption)?
+                    .clone();
+                let (signals, work) = rank_signals(&index, &priority, &terms, &stored.derived);
+                self.charge(work)?;
+                let mut custom = Vec::with_capacity(settings.custom_ranking.len());
+                for rank in &settings.custom_ranking {
+                    let value = field_value(&hit.row, &rank.field);
+                    custom.push(if value == &Value::Null {
+                        None
+                    } else {
+                        Some(bucket_key(value)?)
+                    });
+                }
+                keyed.push((signals, custom, encode_key(&hit.key)?, hit));
+            }
+            keyed.sort_by(|a, b| {
+                let mut order = std::cmp::Ordering::Equal;
+                for rule in &settings.ranking {
+                    order = order.then_with(|| match rule {
+                        RankingRule::Typo => a.0.typos.cmp(&b.0.typos),
+                        RankingRule::Attribute => a.0.attribute.cmp(&b.0.attribute),
+                        RankingRule::Proximity => a.0.proximity.cmp(&b.0.proximity),
+                        RankingRule::Exactness => b.0.exact.cmp(&a.0.exact),
+                        RankingRule::Score => b.3.score.total_cmp(&a.3.score),
+                    });
+                }
+                if settings.ranking.is_empty() {
+                    order = b.3.score.total_cmp(&a.3.score);
+                }
+                for (position, rank) in settings.custom_ranking.iter().enumerate() {
+                    order = order
+                        .then_with(|| nulls_last(&a.1[position], &b.1[position], rank.descending));
+                }
+                order.then_with(|| a.2.cmp(&b.2))
+            });
+            hits = keyed.into_iter().map(|(_, _, _, hit)| hit).collect();
+        }
+
+        if let Some(field) = &distinct {
+            // The best-ranked hit of each value stays; rows without a value all stay.
+            let mut seen = BTreeSet::new();
+            let mut kept = Vec::with_capacity(hits.len());
+            for hit in hits {
+                self.charge(1)?;
+                let value = field_value(&hit.row, field);
+                if value == &Value::Null || seen.insert(bucket_key(value)?) {
+                    kept.push(hit);
+                }
+            }
+            hits = kept;
+            total = hits.len() as u64;
         }
 
         let skip = match &request.after {
@@ -530,20 +719,32 @@ impl Transaction {
             }
             None => request.offset,
         };
-        let terms = if request.highlight.is_empty() {
-            Vec::new()
-        } else {
-            SearchQuery::parse(&index, &request.query)?
-                .analyze(&index)
-                .map(|query| query.terms())
-                .unwrap_or_default()
-        };
         let mut page = Vec::new();
-        for hit in hits.into_iter().skip(skip).take(request.limit) {
+        for hit in hits.into_iter().skip(skip).take(limit) {
             self.charge(1)?;
             provenance = provenance.union(hit.row.provenance());
-            let highlights = self.search_highlights(&index, &terms, &hit, &request.highlight)?;
-            page.push(SearchResponseHit { hit, highlights });
+            let mut highlights = Vec::with_capacity(highlight.len());
+            for field in &highlight {
+                highlights.push(SearchHighlight {
+                    field: field.clone(),
+                    ranges: self
+                        .located_words(&index, &terms, &hit, field)?
+                        .into_iter()
+                        .filter(|word| word.2)
+                        .map(|word| (word.0, word.1))
+                        .collect(),
+                });
+            }
+            let mut excerpts = Vec::with_capacity(snippets.len());
+            for (field, length) in &snippets {
+                let words = self.located_words(&index, &terms, &hit, field)?;
+                excerpts.push(snippet(field, &words, usize::from(*length)));
+            }
+            page.push(SearchResponseHit {
+                hit,
+                highlights,
+                snippets: excerpts,
+            });
         }
         Ok(SearchResponse {
             hits: page,
@@ -700,50 +901,172 @@ impl Transaction {
         Ok(suggestions)
     }
 
-    /// Locates the query's words in the stored text of the requested fields.
+    /// Every word of one stored text field as `(start, end, matched)`, in scalar offsets.
     ///
     /// Each stored word is analyzed exactly as it was indexed and compared with the query's
     /// positive terms for that field, so stemmed, folded, prefix, wildcard and fuzzy matches
     /// are all located. Words of a phrase are located individually.
-    fn search_highlights(
+    fn located_words(
         &mut self,
         index: &SearchIndex,
         terms: &[SearchTerm],
         hit: &SearchHit,
-        fields: &[String],
-    ) -> Result<Vec<SearchHighlight>> {
-        let mut highlights = Vec::with_capacity(fields.len());
-        if fields.is_empty() {
-            return Ok(highlights);
-        }
+        field: &str,
+    ) -> Result<Vec<(usize, usize, bool)>> {
+        let mut words = Vec::new();
+        let Value::Text(text) = field_value(&hit.row, field) else {
+            return Ok(words);
+        };
         let analyzer = Analyzer::named(&index.analyzer)?;
-        for field in fields {
-            let mut ranges = Vec::new();
-            if let Value::Text(text) = field_value(&hit.row, field) {
-                let scoped: Vec<&SearchTerm> = terms
-                    .iter()
-                    .filter(|term| term.field.as_ref().is_none_or(|scope| scope == field))
-                    .collect();
-                let (mut byte, mut scalar) = (0, 0);
-                for (offset, word) in text.unicode_word_indices() {
-                    self.charge(1)?;
-                    scalar += text[byte..offset].chars().count();
-                    byte = offset;
-                    let token = analyzer.word(word);
-                    if !index.stop_words.contains(&token)
-                        && scoped.iter().any(|term| term.matches(&token))
-                    {
-                        ranges.push((scalar, scalar + word.chars().count()));
-                    }
+        let scoped: Vec<&SearchTerm> = terms
+            .iter()
+            .filter(|term| term.field.as_ref().is_none_or(|scope| scope == field))
+            .collect();
+        let (mut byte, mut scalar) = (0, 0);
+        for (offset, word) in text.unicode_word_indices() {
+            self.charge(1)?;
+            scalar += text[byte..offset].chars().count();
+            byte = offset;
+            let token = analyzer.word(word);
+            let matched = !index.stop_words.contains(&token)
+                && scoped.iter().any(|term| term.matches(&token));
+            words.push((scalar, scalar + word.chars().count(), matched));
+        }
+        Ok(words)
+    }
+}
+
+/// Values ascending or descending, with rows that have no value after every other.
+fn nulls_last(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>, descending: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) if descending => b.cmp(a),
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// The `length` consecutive words holding the most matches, earliest on a tie.
+fn snippet(field: &str, words: &[(usize, usize, bool)], length: usize) -> SearchSnippet {
+    let window = length.min(words.len());
+    let count = |from: usize| words[from..from + window].iter().filter(|w| w.2).count();
+    let mut best = (0, 0);
+    if window > 0 {
+        let mut matches = count(0);
+        best = (0, matches);
+        for from in 1..=words.len() - window {
+            matches += usize::from(words[from + window - 1].2);
+            matches -= usize::from(words[from - 1].2);
+            if matches > best.1 {
+                best = (from, matches);
+            }
+        }
+    }
+    let inside = &words[best.0..best.0 + window];
+    SearchSnippet {
+        field: field.into(),
+        start: inside.first().map_or(0, |word| word.0),
+        end: inside.last().map_or(0, |word| word.1),
+        ranges: inside
+            .iter()
+            .filter(|word| word.2)
+            .map(|word| (word.0, word.1))
+            .collect(),
+    }
+}
+
+/// What the ranking rules compare, read from one hit's own indexed terms.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct RankSignals {
+    /// Edits needed, summed over the query words that matched.
+    pub(super) typos: u32,
+    /// Position of the most important field any query word matched in.
+    pub(super) attribute: u32,
+    /// Gaps between consecutive matched query words, each capped.
+    pub(super) proximity: u32,
+    /// Query words matched as a whole, unedited word.
+    pub(super) exact: u32,
+}
+
+const PROXIMITY_CAP: usize = 8;
+
+/// Ranking signals of one row, and the number of indexed words examined to find them.
+///
+/// ponytail: proximity adds the smallest gap of each consecutive pair of query words on
+/// its own, so the sum can be lower than any single alignment of all words reaches. A
+/// joint alignment is the upgrade if that ever misorders results that matter.
+pub(super) fn rank_signals(
+    index: &SearchIndex,
+    priority: &[String],
+    terms: &[SearchTerm],
+    derived: &Derived,
+) -> (RankSignals, u64) {
+    struct Slot {
+        typos: u32,
+        exact: bool,
+        /// Positions matched, per field in priority order.
+        positions: Vec<Vec<usize>>,
+    }
+    let mut slots: BTreeMap<usize, Slot> = BTreeMap::new();
+    let mut attribute = None;
+    let mut work = 0u64;
+    for (rank, field) in priority.iter().enumerate() {
+        let Some(posting) = derived.terms.get(&format!("{}:{field}", index.name)) else {
+            continue;
+        };
+        for term in terms
+            .iter()
+            .filter(|term| term.field.as_ref().is_none_or(|scope| scope == field))
+        {
+            for (word, positions) in posting {
+                work += 1;
+                if !term.matches(word) {
+                    continue;
+                }
+                let whole = *word == term.word && term.kind != TermKind::Wildcard;
+                let typos = match term.kind {
+                    _ if whole => 0,
+                    // Reached only through the prefix setting: a word still being typed.
+                    TermKind::Fuzzy(edits) if !within_edits(&term.word, word, edits) => 0,
+                    TermKind::Fuzzy(_) if within_edits(&term.word, word, 1) => 1,
+                    TermKind::Fuzzy(_) => 2,
+                    _ => 0,
+                };
+                let slot = slots.entry(term.slot).or_insert_with(|| Slot {
+                    typos: u32::MAX,
+                    exact: false,
+                    positions: vec![Vec::new(); priority.len()],
+                });
+                slot.typos = slot.typos.min(typos);
+                slot.exact |= whole;
+                slot.positions[rank].extend(positions);
+                attribute.get_or_insert(rank as u32);
+            }
+        }
+    }
+    let mut signals = RankSignals {
+        attribute: attribute.unwrap_or(0),
+        ..RankSignals::default()
+    };
+    let matched: Vec<&Slot> = slots.values().collect();
+    for slot in &matched {
+        signals.typos += slot.typos;
+        signals.exact += u32::from(slot.exact);
+    }
+    for pair in matched.windows(2) {
+        let mut gap = PROXIMITY_CAP;
+        for (a, b) in pair[0].positions.iter().zip(&pair[1].positions) {
+            work += (a.len() * b.len()) as u64;
+            for x in a {
+                for y in b {
+                    gap = gap.min(x.abs_diff(*y));
                 }
             }
-            highlights.push(SearchHighlight {
-                field: field.clone(),
-                ranges,
-            });
         }
-        Ok(highlights)
+        signals.proximity += gap as u32;
     }
+    (signals, work)
 }
 
 // ---- Text analysis -----------------------------------------------------------------
@@ -875,6 +1198,109 @@ pub(super) fn normalize_index(index: &mut SearchIndex) -> Result<()> {
     Ok(())
 }
 
+fn all_distinct<'a>(names: impl IntoIterator<Item = &'a String>) -> bool {
+    let mut seen = BTreeSet::new();
+    names.into_iter().all(|name| seen.insert(name))
+}
+
+/// Bounds every stored setting against the table's columns and the index's own fields,
+/// and stores exempt words in analyzed form. Run on create, on update and on catalog load.
+pub(super) fn validate_settings(columns: &[Column], index: &mut SearchIndex) -> Result<()> {
+    let bad = |what: &str| Err(Error::Validation(format!("search settings: {what}")));
+    let column = |name: &str| columns.iter().find(|column| column.name == name);
+    let indexed = |name: &String| index.fields.contains_key(name);
+    let settings = &index.settings;
+
+    if settings.facets.len() > MAX_FACETS || !all_distinct(settings.facets.iter().map(|f| &f.field))
+    {
+        return bad("at most 16 facets, each field once");
+    }
+    for facet in &settings.facets {
+        let Some(column) = column(&facet.field) else {
+            return bad("facet column");
+        };
+        if facet.size == 0 || facet.size > MAX_FACET_SIZE {
+            return bad("facet size 1..1000");
+        }
+        if let FacetKind::Histogram { interval } = facet.kind
+            && (interval <= 0 || !matches!(column.data_type, DataType::Int | DataType::Timestamp))
+        {
+            return bad("histogram needs a positive interval on an integer or timestamp column");
+        }
+    }
+
+    let typo = &settings.typo;
+    if typo.min_len_one == 0 || typo.min_len_one > typo.min_len_two || typo.min_len_two > 64 {
+        return bad("typo word lengths 1 <= one <= two <= 64");
+    }
+    // An unscoped tolerant term is split per field when some fields stay exact.
+    if !typo.disabled_fields.iter().all(indexed)
+        || (!typo.disabled_fields.is_empty() && index.fields.len() > 32)
+    {
+        return bad("typo-disabled fields must be index fields, of at most 32");
+    }
+    if typo.exempt_words.len() > 1_000 {
+        return bad("at most 1000 exempt words");
+    }
+    let mut exempt = BTreeSet::new();
+    for word in &typo.exempt_words {
+        let mut words = analyze(&index.analyzer, word)?;
+        if word.len() > 256 || words.len() != 1 {
+            return bad("exempt word must analyze to one word of at most 256 bytes");
+        }
+        exempt.insert(words.remove(0));
+    }
+
+    if settings.ranking.len() > 5
+        || settings.ranking.iter().collect::<BTreeSet<_>>().len() != settings.ranking.len()
+    {
+        return bad("each ranking rule at most once");
+    }
+    if !settings.attribute_order.iter().all(indexed) || !all_distinct(&settings.attribute_order) {
+        return bad("attribute order must list index fields once");
+    }
+    let rankable = |name: &str| column(name).is_some_and(|column| orderable(&column.data_type));
+    if settings.custom_ranking.len() > 8
+        || !all_distinct(settings.custom_ranking.iter().map(|rank| &rank.field))
+        || !settings
+            .custom_ranking
+            .iter()
+            .all(|rank| rankable(&rank.field))
+    {
+        return bad("at most 8 custom ranking columns of an ordered type, each once");
+    }
+    if settings
+        .distinct
+        .as_ref()
+        .is_some_and(|field| !rankable(field))
+    {
+        return bad("distinct column of an ordered type");
+    }
+    if settings.snippets.len() > MAX_SNIPPETS
+        || !settings.snippets.keys().all(indexed)
+        || settings
+            .snippets
+            .values()
+            .any(|words| !(1..=MAX_SNIPPET_WORDS).contains(words))
+    {
+        return bad("at most 16 snippet fields of the index, 1..200 words");
+    }
+    if settings
+        .default_limit
+        .is_some_and(|limit| limit == 0 || limit > MAX_PAGE)
+    {
+        return bad("default page size 1..1000");
+    }
+    if settings.default_highlight.len() > 16
+        || !settings.default_highlight.iter().all(indexed)
+        || !all_distinct(&settings.default_highlight)
+    {
+        return bad("default highlight must list at most 16 index fields once");
+    }
+    index.settings.typo.exempt_words = exempt;
+    Ok(())
+}
+
 /// `*` matches any run of characters, `?` exactly one.
 pub(super) fn wildcard_matches(pattern: &str, word: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
@@ -995,6 +1421,12 @@ struct QueryParser<'a> {
     lexemes: Vec<Lexeme>,
     position: usize,
     depth: usize,
+    /// Apply the index's typo and prefix settings to plain words.
+    settings: bool,
+    /// The raw query ends in a word, not whitespace: its last word may still be typed.
+    open_ended: bool,
+    negated: usize,
+    slots: usize,
 }
 
 impl QueryParser<'_> {
@@ -1031,7 +1463,10 @@ impl QueryParser<'_> {
             return self.primary();
         }
         self.position += 1;
-        self.nested(|parser| Ok(SearchQuery::Not(Box::new(parser.not()?))))
+        self.negated += 1;
+        let parsed = self.nested(|parser| Ok(SearchQuery::Not(Box::new(parser.not()?))));
+        self.negated -= 1;
+        parsed
     }
 
     fn nested(
@@ -1062,23 +1497,32 @@ impl QueryParser<'_> {
                 self.position += 1;
                 Ok(inner)
             }
-            Lexeme::Phrase(field, text) => Ok(SearchQuery::Phrase {
-                field: field.clone(),
-                words: text
+            Lexeme::Phrase(field, text) => {
+                let words: Vec<String> = text
                     .unicode_words()
                     .map(|word| self.analyzer.word(word))
-                    .collect(),
-            }),
+                    .collect();
+                let slot = self.slots;
+                self.slots += words.len();
+                Ok(SearchQuery::Phrase {
+                    field: field.clone(),
+                    words,
+                    slot,
+                })
+            }
             Lexeme::Word(chunk) => {
                 let chunk = chunk.clone();
-                self.word(&chunk)
+                let slot = self.slots;
+                self.slots += 1;
+                let last = self.position == self.lexemes.len() && self.open_ended;
+                self.word(&chunk, slot, last)
             }
             _ => Err(Error::Validation("misplaced search operator".into())),
         }
     }
 
     /// `[field:]text[*][~[N]][^boost]`, where `text` may hold `*` and `?`.
-    fn word(&self, chunk: &str) -> Result<SearchQuery> {
+    fn word(&self, chunk: &str, slot: usize, last: bool) -> Result<SearchQuery> {
         let (chunk, boost) = match chunk.rsplit_once('^') {
             Some((head, boost)) => {
                 let boost: f64 = boost
@@ -1155,21 +1599,89 @@ impl QueryParser<'_> {
             };
             (word, kind)
         };
-        let term = |word: String| {
+        let term = |field: Option<String>, word: String, kind, prefix| {
             SearchQuery::Term(SearchTerm {
-                field: field.clone(),
+                field,
                 word,
                 kind,
                 boost,
+                prefix,
+                slot,
             })
         };
-        let mut query = term(word.clone());
-        // Synonyms widen an exact word to its alternatives; each is scored as its own term.
-        if kind == TermKind::Exact
-            && let Some(alternatives) = self.index.synonyms.get(&word)
+        // A plain word carries no operator of its own, so the index's settings may widen it.
+        let plain = kind == TermKind::Exact;
+        let settings = &self.index.settings;
+        let widen = plain && self.settings && self.negated == 0;
+        let typo = &settings.typo;
+        let length = word.chars().count();
+        let edits = if !widen
+            || !typo.enabled
+            || typo.exempt_words.contains(&word)
+            || length < usize::from(typo.min_len_one)
         {
+            0
+        } else if length < usize::from(typo.min_len_two) {
+            1
+        } else {
+            2
+        };
+        let tolerant = |edits| match edits {
+            0 => TermKind::Exact,
+            edits => TermKind::Fuzzy(edits),
+        };
+        let prefixed = widen
+            && match settings.prefix {
+                PrefixMode::None => false,
+                PrefixMode::Last => last,
+                PrefixMode::All => true,
+            }
+            // Elsewhere a stop word is dropped; one still being typed may yet be longer.
+            && (last || !self.index.stop_words.contains(&word));
+        let prefix = prefixed
+            .then(|| {
+                body.unicode_words()
+                    .next()
+                    .map(|word| self.analyzer.pattern(word))
+            })
+            .flatten();
+        let exact_only = |field: &String| typo.disabled_fields.contains(field);
+        let mut query = match &field {
+            // Fields that stay exact split an unscoped tolerant word into one term per
+            // field. Scores are unchanged: statistics are already kept per field and term.
+            None if edits > 0 && !typo.disabled_fields.is_empty() => self
+                .index
+                .fields
+                .keys()
+                .map(|field| {
+                    let edits = if exact_only(field) { 0 } else { edits };
+                    term(
+                        Some(field.clone()),
+                        word.clone(),
+                        tolerant(edits),
+                        prefix.clone(),
+                    )
+                })
+                .reduce(|a, b| SearchQuery::Or(Box::new(a), Box::new(b)))
+                .ok_or_else(|| Error::Validation("search index definition".into()))?,
+            Some(scope) if exact_only(scope) => {
+                term(field.clone(), word.clone(), TermKind::Exact, prefix)
+            }
+            _ if plain => term(field.clone(), word.clone(), tolerant(edits), prefix),
+            _ => term(field.clone(), word.clone(), kind, None),
+        };
+        // Synonyms widen a plain word to its alternatives; each is scored as its own term.
+        if plain && let Some(alternatives) = self.index.synonyms.get(&word) {
             for alternative in alternatives {
-                query = SearchQuery::Or(Box::new(query), Box::new(term(alternative.clone())));
+                query = SearchQuery::Or(
+                    Box::new(query),
+                    Box::new(term(
+                        field.clone(),
+                        alternative.clone(),
+                        TermKind::Exact,
+                        None,
+                    )),
+                );
             }
         }
         Ok(query)
@@ -1181,7 +1693,11 @@ impl SearchQuery {
     /// `OR` binds loosest, then `AND` (also implied between adjacent terms), then `NOT`;
     /// parentheses group. Terms are `word`, `field:word`, `"a phrase"`, `prefix*`,
     /// `wild?card*`, `word~` or `word~N` (edit distance) and any term with `^boost`.
-    pub(super) fn parse(index: &SearchIndex, query: &str) -> Result<Self> {
+    ///
+    /// With `settings`, plain words outside phrases and negations also follow the index's
+    /// typo tolerance and prefix mode; `word~0` keeps one word exact.
+    pub(super) fn parse(index: &SearchIndex, query: &str, settings: bool) -> Result<Self> {
+        let open_ended = !query.ends_with(char::is_whitespace);
         let query = query.trim();
         if query.is_empty() || query.len() > 4096 || query.split_whitespace().count() > 128 {
             return Err(Error::Validation("search query length".into()));
@@ -1192,6 +1708,10 @@ impl SearchQuery {
             lexemes: lex(query)?,
             position: 0,
             depth: 0,
+            settings,
+            open_ended,
+            negated: 0,
+            slots: 0,
         };
         let parsed = parser.or()?;
         if parser.position != parser.lexemes.len() {

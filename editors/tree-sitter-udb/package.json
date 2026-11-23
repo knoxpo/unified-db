@@ -1,0 +1,29 @@
+{
+  "name": "tree-sitter-udb",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Tree-sitter grammar for Unified DB schema files (.udb)",
+  "type": "module",
+  "main": "bindings/node",
+  "types": "bindings/node",
+  "dependencies": {
+    "node-addon-api": "^8.5.0",
+    "node-gyp-build": "^4.8.4"
+  },
+  "devDependencies": {
+    "tree-sitter": "^0.25.0"
+  },
+  "peerDependencies": {
+    "tree-sitter": "^0.25.0"
+  },
+  "peerDependenciesMeta": {
+    "tree-sitter": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "install": "node-gyp-build",
+    "generate": "tree-sitter generate",
+    "test": "node --test bindings/node/*_test.js"
+  }
+}

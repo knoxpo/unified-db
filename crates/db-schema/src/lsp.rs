@@ -1,0 +1,1056 @@
+//! Editor support: a comment-preserving formatter and a language server.
+//!
+//! Diagnostics and formatting go through [`parse`], so an editor cannot disagree with
+//! `schema validate`. Completion, hover, definition and the outline have to work on text
+//! that does not parse (the normal state while typing), so they use a lexer that never
+//! fails and a scan that only looks for declarations.
+use crate::{MAX_SOURCE_BYTES, Result, SCALARS, parse};
+use serde_json::{Value as Json, json};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead, Read, Write},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ident,
+    Str,
+    Num,
+    Sym,
+    AtAt,
+    Comment,
+}
+/// `line` and `col` are zero-based; `col` counts characters, as the parser's positions do.
+#[derive(Debug, Clone, Copy)]
+struct Token<'a> {
+    kind: Kind,
+    text: &'a str,
+    line: usize,
+    col: usize,
+}
+impl Token<'_> {
+    fn end(&self) -> usize {
+        self.col + self.text.chars().count()
+    }
+}
+
+fn number_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let digits = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    };
+    let mut i = digits(1);
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i = digits(i + 1);
+    }
+    let sign = usize::from(matches!(bytes.get(i + 1), Some(b'-' | b'+')));
+    if bytes.get(i) == Some(&b'e') && bytes.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
+        i = digits(i + 1 + sign);
+    }
+    i
+}
+/// Through the closing quote, or up to the end of the line when there is none.
+fn string_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return i + 1,
+            b'\n' => return i,
+            b'\\' if matches!(bytes.get(i + 1), Some(b'"' | b'\\')) => i += 2,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// The parser's token rules without its errors: characters it would reject are skipped.
+fn lex(source: &str) -> Vec<Token<'_>> {
+    let mut out = Vec::new();
+    let (mut i, mut line, mut col) = (0, 0, 0);
+    while let Some(c) = source[i..].chars().next() {
+        let rest = &source[i..];
+        let (kind, len) = if c == '\n' {
+            (i, line, col) = (i + 1, line + 1, 0);
+            continue;
+        } else if rest.starts_with("//") {
+            (Kind::Comment, rest.find('\n').unwrap_or(rest.len()))
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            (Kind::Ident, end.unwrap_or(rest.len()))
+        } else if c.is_ascii_digit()
+            || (c == '-' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        {
+            (Kind::Num, number_len(rest))
+        } else if c == '"' {
+            (Kind::Str, string_len(rest))
+        } else if rest.starts_with("@@") {
+            (Kind::AtAt, 2)
+        } else if "{}()[],:?@".contains(c) {
+            (Kind::Sym, 1)
+        } else {
+            (i, col) = (i + c.len_utf8(), col + 1);
+            continue;
+        };
+        let text = &rest[..len];
+        out.push(Token {
+            kind,
+            text,
+            line,
+            col,
+        });
+        (i, col) = (i + len, col + text.chars().count());
+    }
+    out
+}
+
+fn join(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if i > 0 {
+            let previous = &tokens[i - 1];
+            let tight = matches!(token.text, "," | ")" | "]" | "?" | ":" | "(")
+                || matches!(previous.text, "(" | "[" | "@" | "@@")
+                || (token.text == "["
+                    && (previous.kind == Kind::Ident || matches!(previous.text, "]" | ")")));
+            if !tight {
+                out.push(' ');
+            }
+        }
+        out += token.text;
+    }
+    out
+}
+
+/// Lays a schema file out one declaration per line with two-space indentation, keeping
+/// comments, declaration order and at most one blank line between neighbours. Only spacing
+/// changes, so the result parses to the same schema. A file that does not parse is an error.
+pub fn format(source: &str) -> Result<String> {
+    parse(source)?;
+    let (mut code, mut comments) = (Vec::new(), Vec::new());
+    for token in lex(source) {
+        if token.kind == Kind::Comment {
+            comments.push((code.len(), token));
+        } else {
+            code.push(token);
+        }
+    }
+    // After a name: an optional parenthesised argument list.
+    let group = |mut p: usize| {
+        if code.get(p).is_none_or(|t| t.text != "(") {
+            return p;
+        }
+        let mut depth = 0usize;
+        while let Some(token) = code.get(p) {
+            match token.text {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            p += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        p
+    };
+    // Output lines as token ranges with their indentation. The parse above accepted the
+    // file, so the shapes below are the only ones present.
+    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    let mut p = 0;
+    while p < code.len() {
+        let model = code[p].text == "model";
+        lines.push((p, (p + 3).min(code.len()), 0));
+        p += 3;
+        while code.get(p).is_some_and(|t| t.text != "}") {
+            let start = p;
+            if !model {
+                p += 1;
+            } else if code[p].kind == Kind::AtAt {
+                p = group(p + 2);
+            } else {
+                p = group(p + 2);
+                while code
+                    .get(p)
+                    .is_some_and(|t| matches!(t.text, "[" | "]" | "?"))
+                {
+                    p += 1;
+                }
+                while code.get(p).is_some_and(|t| t.text == "@") {
+                    p = group(p + 2);
+                }
+            }
+            lines.push((start, p.min(code.len()), 1));
+        }
+        if p < code.len() {
+            lines.push((p, p + 1, 0));
+        }
+        p += 1;
+    }
+
+    struct Item {
+        first: usize,
+        last: usize,
+        text: String,
+        indent: usize,
+        open: bool,
+        close: bool,
+    }
+    let comment = |token: &Token, indent: usize| Item {
+        first: token.line,
+        last: token.line,
+        text: token.text.trim_end().to_string(),
+        indent,
+        open: false,
+        close: false,
+    };
+    let mut items = Vec::new();
+    let (mut c, mut inside) = (0, false);
+    for &(a, b, indent) in &lines {
+        // Comments before the line, and any inside it, go on their own lines above it.
+        while c < comments.len() && comments[c].0 < b {
+            let mut item = comment(&comments[c].1, usize::from(inside));
+            if comments[c].0 > a {
+                (item.first, item.last) = (code[a].line, code[a].line);
+            }
+            items.push(item);
+            c += 1;
+        }
+        let mut text = join(&code[a..b]);
+        while c < comments.len() && comments[c].0 == b && comments[c].1.line == code[b - 1].line {
+            text = format!("{text} {}", comments[c].1.text.trim_end());
+            c += 1;
+        }
+        let close = indent == 0 && code[a].text == "}";
+        items.push(Item {
+            first: code[a].line,
+            last: code[b - 1].line,
+            text,
+            indent,
+            open: indent == 0 && !close,
+            close,
+        });
+        if indent == 0 {
+            inside = !close;
+        }
+    }
+    items.extend(comments[c..].iter().map(|(_, token)| comment(token, 0)));
+
+    let mut out = String::new();
+    let mut previous: Option<&Item> = None;
+    for item in &items {
+        let blank = previous.is_some_and(|p| {
+            !item.close
+                && !p.open
+                && ((item.indent == 0 && p.close) || item.first.saturating_sub(p.last) > 1)
+        });
+        if blank {
+            out.push('\n');
+        }
+        out += &"  ".repeat(item.indent);
+        out += &item.text;
+        out.push('\n');
+        previous = Some(item);
+    }
+    Ok(out)
+}
+
+struct Attribute {
+    name: &'static str,
+    /// `@@name` on a model rather than `@name` on a field.
+    model: bool,
+    /// What completion inserts after the `@`, in LSP snippet syntax.
+    snippet: &'static str,
+    /// Named arguments.
+    args: &'static [&'static str],
+    doc: &'static str,
+}
+const fn attribute(
+    name: &'static str,
+    model: bool,
+    snippet: &'static str,
+    args: &'static [&'static str],
+    doc: &'static str,
+) -> Attribute {
+    Attribute {
+        name,
+        model,
+        snippet,
+        args,
+        doc,
+    }
+}
+const ATTRIBUTES: [Attribute; 16] = [
+    attribute("id", false, "id", &[], "Single-field primary key."),
+    attribute(
+        "unique",
+        false,
+        "unique",
+        &[],
+        "Unique constraint on this field.",
+    ),
+    attribute(
+        "default",
+        false,
+        "default($1)",
+        &[],
+        "Value a generated client supplies on create: `uuid()`, `now()` or a literal. The \
+         database stores no column defaults, so other writers and raw SQL do not get it.",
+    ),
+    attribute(
+        "map",
+        false,
+        "map(\"$1\")",
+        &[],
+        "Column name when it differs from the field name.",
+    ),
+    attribute(
+        "was",
+        false,
+        "was(\"$1\")",
+        &[],
+        "The column's earlier name; a push renames it instead of dropping and adding.",
+    ),
+    attribute(
+        "relation",
+        false,
+        "relation(fields: [$1], references: [$2])",
+        &["fields", "references", "onDelete"],
+        "Foreign key on this model: `fields` here point at `references` on the target, which \
+         must be its primary key or a unique set. An optional first string names the relation. \
+         `onDelete` is `Restrict` (default), `Cascade` or `SetNull`.",
+    ),
+    attribute("id", true, "id([$1])", &[], "Composite primary key."),
+    attribute(
+        "unique",
+        true,
+        "unique([$1])",
+        &[],
+        "Unique constraint over several fields.",
+    ),
+    attribute(
+        "index",
+        true,
+        "index([$1])",
+        &["name", "unique"],
+        "Ordered index. The default name is `<collection>_<columns>_idx`.",
+    ),
+    attribute(
+        "jsonIndex",
+        true,
+        "jsonIndex($1, \"\\$.$2\", type: ${3:Text})",
+        &["type", "name"],
+        "Index on one path inside a `Json` field; `type` is `Int`, `Text` or `Bool`.",
+    ),
+    attribute(
+        "search",
+        true,
+        "search(name: \"$1\", fields: [$2])",
+        &["name", "fields", "k1", "b", "analyzer", "stopWords"],
+        "Full-text index over `Text` fields. A field may carry a weight: `fields: [title: 2.0, body]`.",
+    ),
+    attribute(
+        "edge",
+        true,
+        "edge(from: $1, fromFields: [$2], to: $3, toFields: [$4])",
+        &["from", "fromFields", "to", "toFields", "onDelete"],
+        "Makes the model a graph edge collection between two models. `onDelete` is `Restrict` \
+         (default) or `Cascade`.",
+    ),
+    attribute(
+        "map",
+        true,
+        "map(\"$1\")",
+        &[],
+        "Collection name when it differs from the model name.",
+    ),
+    attribute(
+        "namespace",
+        true,
+        "namespace(\"$1\")",
+        &[],
+        "Namespace of the collection; `public` when absent.",
+    ),
+    attribute(
+        "storage",
+        true,
+        "storage(MemoryOnly)",
+        &[],
+        "`MemoryOnly` keeps the collection out of persistence; `Durable` is the default.",
+    ),
+    attribute(
+        "was",
+        true,
+        "was(\"$1\")",
+        &[],
+        "The collection's earlier name in the same namespace; a push renames it.",
+    ),
+];
+/// One entry per name in [`SCALARS`], in the same order.
+const TYPES: [(&str, &str); 15] = [
+    ("Bool", "Boolean."),
+    ("Int", "64-bit signed integer."),
+    (
+        "Decimal",
+        "Exact decimal, written `Decimal(precision, scale)` with precision 1 to 38.",
+    ),
+    ("Float", "Finite 64-bit floating point number."),
+    ("Text", "Unicode text."),
+    (
+        "Varchar",
+        "Text of at most `n` characters, written `Varchar(n)`.",
+    ),
+    ("Bytes", "Byte string."),
+    ("File", "Object-storage file field."),
+    ("Uuid", "128-bit identifier."),
+    ("Timestamp", "Instant in microseconds since 1970-01-01 UTC."),
+    ("Date", "Calendar date."),
+    ("Time", "Time of day in microseconds."),
+    ("Interval", "Months plus microseconds."),
+    ("Json", "JSON value without a bound schema."),
+    (
+        "Unsupported",
+        "A catalog type the language cannot spell, carried verbatim: `Unsupported(\"…\")`.",
+    ),
+];
+
+struct Block<'a> {
+    model: bool,
+    name: Token<'a>,
+    /// Last line seen inside the block.
+    end: usize,
+    /// Field name and type, or an enum value and nothing.
+    fields: Vec<(Token<'a>, Option<Token<'a>>)>,
+}
+
+/// Declarations found without parsing. `code` holds no comments.
+// ponytail: declarations are recognised by line shape, so a model written on one line
+// lists only its first field. Parser error recovery would replace this and also give more
+// than one diagnostic per file; add it when single-error linting proves too little.
+fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
+    let starts = |i: usize| {
+        matches!(code[i].text, "model" | "enum")
+            && code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident)
+            && code.get(i + 2).is_some_and(|t| t.text == "{")
+    };
+    let mut blocks: Vec<Block> = Vec::new();
+    let (mut open, mut nest, mut i) = (false, 0usize, 0);
+    while i < code.len() {
+        let token = code[i];
+        let first = i == 0 || code[i - 1].line < token.line;
+        // A declaration at the start of a line also ends a block left without its `}`.
+        if starts(i) && (!open || first) {
+            blocks.push(Block {
+                model: token.text == "model",
+                name: code[i + 1],
+                end: token.line,
+                fields: Vec::new(),
+            });
+            (open, nest, i) = (true, 0, i + 3);
+            continue;
+        }
+        i += 1;
+        let Some(block) = blocks.last_mut().filter(|_| open) else {
+            continue;
+        };
+        block.end = token.line;
+        match token.text {
+            "(" | "[" => nest += 1,
+            ")" | "]" => nest = nest.saturating_sub(1),
+            "}" => open = false,
+            _ if token.kind != Kind::Ident || nest > 0 => {}
+            _ if !block.model => block.fields.push((token, None)),
+            _ if first || code[i - 2].text == "{" => {
+                let ty = code
+                    .get(i)
+                    .filter(|t| t.kind == Kind::Ident && t.line == token.line);
+                block.fields.push((token, ty.copied()));
+                i += usize::from(ty.is_some());
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+const KEYWORD: u8 = 14;
+const CLASS: u8 = 7;
+const ENUM: u8 = 13;
+const ENUM_MEMBER: u8 = 20;
+const FIELD: u8 = 5;
+const PROPERTY: u8 = 10;
+const VALUE: u8 = 12;
+
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    label: String,
+    kind: u8,
+    /// LSP snippet to insert when it differs from the label.
+    insert: Option<String>,
+    doc: &'static str,
+}
+fn entries<'a>(labels: impl IntoIterator<Item = &'a str>, kind: u8) -> Vec<Entry> {
+    labels
+        .into_iter()
+        .map(|label| Entry {
+            label: label.to_string(),
+            kind,
+            insert: None,
+            doc: "",
+        })
+        .collect()
+}
+fn attributes(model: bool, prefix: &str) -> Vec<Entry> {
+    ATTRIBUTES
+        .iter()
+        .filter(|a| a.model == model)
+        .map(|a| Entry {
+            label: format!("{prefix}{}", a.name),
+            kind: PROPERTY,
+            insert: Some(format!("{prefix}{}", a.snippet)),
+            doc: a.doc,
+        })
+        .collect()
+}
+
+/// What may be written at a zero-based line and character column.
+fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
+    let all = lex(source);
+    let in_text = |t: &Token| match t.kind {
+        Kind::Comment => t.col < col,
+        Kind::Str => {
+            let closed = t.text.len() > 1 && t.text.ends_with('"');
+            t.col < col && (col < t.end() || !closed)
+        }
+        _ => false,
+    };
+    if all.iter().any(|t| t.line == line && in_text(t)) {
+        return Vec::new();
+    }
+    let code: Vec<Token> = all
+        .into_iter()
+        .filter(|t| t.kind != Kind::Comment)
+        .collect();
+    let blocks = outline(&code);
+    let mut before: Vec<Token> = code
+        .iter()
+        .copied()
+        .filter(|t| (t.line, t.end()) <= (line, col))
+        .collect();
+    // A word that ends at the cursor is being typed; the editor filters by it.
+    if before.last().is_some_and(|t| {
+        matches!(t.kind, Kind::Ident | Kind::Num) && (t.line, t.end()) == (line, col)
+    }) {
+        before.pop();
+    }
+    let last = before.last().map_or("", |t| t.text);
+    let open = before
+        .iter()
+        .rposition(|t| t.text == "{")
+        .filter(|&open| open > 0 && !before[open..].iter().any(|t| t.text == "}"));
+    let Some(open) = open else {
+        return if before.is_empty() || last == "}" {
+            vec![
+                Entry {
+                    label: "model".into(),
+                    kind: KEYWORD,
+                    insert: Some("model ${1:Name} {\n  ${2:id} ${3:Int} @id\n  $0\n}".into()),
+                    doc: "A collection.",
+                },
+                Entry {
+                    label: "enum".into(),
+                    kind: KEYWORD,
+                    insert: Some("enum ${1:Name} {\n  $0\n}".into()),
+                    doc: "A fixed set of named values.",
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+    };
+    let name = before[open - 1];
+    let Some(block) = blocks
+        .iter()
+        .find(|b| b.model && (b.name.line, b.name.col) == (name.line, name.col))
+    else {
+        return Vec::new();
+    };
+    let is_model = |name: &str| blocks.iter().any(|b| b.model && b.name.text == name);
+    let fields = |block: &Block| {
+        let scalars = block
+            .fields
+            .iter()
+            .filter(|(_, ty)| ty.is_none_or(|ty| !is_model(ty.text)));
+        entries(scalars.map(|(name, _)| name.text), FIELD)
+    };
+    let models = || {
+        entries(
+            blocks.iter().filter(|b| b.model).map(|b| b.name.text),
+            CLASS,
+        )
+    };
+
+    let mut stack = Vec::new();
+    for (i, token) in before.iter().enumerate().skip(open + 1) {
+        match token.text {
+            "(" | "[" => stack.push(i),
+            ")" | "]" => drop(stack.pop()),
+            _ => {}
+        }
+    }
+    let (Some(&outer), Some(&inner)) = (stack.first(), stack.last()) else {
+        let on_line: Vec<&Token> = before[open + 1..]
+            .iter()
+            .filter(|t| t.line == line)
+            .collect();
+        return match (last, on_line.as_slice()) {
+            ("@", _) => attributes(false, ""),
+            ("@@", _) => attributes(true, ""),
+            (_, []) => attributes(true, "@@"),
+            (_, [first, ..]) if first.kind != Kind::Ident => Vec::new(),
+            (_, [_]) => {
+                let mut types = entries(SCALARS, KEYWORD);
+                types.extend(models());
+                let enums = blocks.iter().filter(|b| !b.model).map(|b| b.name.text);
+                types.extend(entries(enums, ENUM));
+                for entry in &mut types {
+                    entry.doc = TYPES
+                        .iter()
+                        .find(|(name, _)| *name == entry.label)
+                        .map_or("", |(_, doc)| doc);
+                }
+                types
+            }
+            _ => attributes(false, "@"),
+        };
+    };
+    if outer < 2 || before[outer].text != "(" {
+        return Vec::new();
+    }
+    let attr = before[outer - 1].text;
+    let on_model = match before[outer - 2].text {
+        "@" => false,
+        "@@" => true,
+        _ => return Vec::new(),
+    };
+    let field_type = block
+        .fields
+        .iter()
+        .rfind(|(name, _)| name.line <= line)
+        .and_then(|(_, ty)| *ty)
+        .map_or("", |ty| ty.text);
+    if before[inner].text == "[" {
+        let key = if before[inner - 1].text == ":" {
+            before[inner - 2].text
+        } else {
+            ""
+        };
+        return match (attr, key) {
+            ("relation", "references") => blocks
+                .iter()
+                .find(|b| b.model && b.name.text == field_type)
+                .map(fields)
+                .unwrap_or_default(),
+            ("relation" | "search", "fields")
+            | ("id" | "unique" | "index", "")
+            | ("edge", "fromFields" | "toFields") => fields(block),
+            _ => Vec::new(),
+        };
+    }
+    if last == ":" {
+        return match (attr, before[before.len() - 2].text) {
+            ("relation", "onDelete") => entries(["Restrict", "Cascade", "SetNull"], VALUE),
+            ("edge", "onDelete") => entries(["Restrict", "Cascade"], VALUE),
+            ("edge", "from" | "to") => models(),
+            ("jsonIndex", "type") => entries(["Int", "Text", "Bool"], KEYWORD),
+            ("index", "unique") => entries(["true", "false"], VALUE),
+            _ => Vec::new(),
+        };
+    }
+    if !matches!(last, "(" | ",") {
+        return Vec::new();
+    }
+    match (attr, on_model) {
+        ("default", false) => {
+            let mut values = entries(["uuid()", "now()", "true", "false"], VALUE);
+            if let Some(found) = blocks
+                .iter()
+                .find(|b| !b.model && b.name.text == field_type)
+            {
+                values.extend(entries(
+                    found.fields.iter().map(|(name, _)| name.text),
+                    ENUM_MEMBER,
+                ));
+            }
+            values
+        }
+        ("storage", true) => entries(["Durable", "MemoryOnly"], VALUE),
+        ("jsonIndex", true) if last == "(" => fields(block),
+        _ => {
+            let used: Vec<&str> = before[outer..]
+                .windows(2)
+                .filter(|pair| pair[1].text == ":")
+                .map(|pair| pair[0].text)
+                .collect();
+            ATTRIBUTES
+                .iter()
+                .filter(|a| a.name == attr && a.model == on_model)
+                .flat_map(|a| a.args)
+                .filter(|arg| !used.contains(arg))
+                .map(|arg| Entry {
+                    label: arg.to_string(),
+                    kind: PROPERTY,
+                    insert: Some(format!("{arg}: ")),
+                    doc: "",
+                })
+                .collect()
+        }
+    }
+}
+
+/// Columns in UTF-16 units, which is what the protocol counts in.
+fn utf16(line: &str, chars: usize) -> usize {
+    line.chars().take(chars).map(char::len_utf16).sum()
+}
+fn from_utf16(line: &str, units: usize) -> usize {
+    let mut seen = 0;
+    line.chars()
+        .take_while(|c| {
+            seen += c.len_utf16();
+            seen <= units
+        })
+        .count()
+}
+
+struct Document<'a> {
+    lines: Vec<&'a str>,
+    code: Vec<Token<'a>>,
+    blocks: Vec<Block<'a>>,
+}
+impl<'a> Document<'a> {
+    fn new(source: &'a str) -> Self {
+        let code: Vec<Token> = lex(source)
+            .into_iter()
+            .filter(|t| t.kind != Kind::Comment)
+            .collect();
+        Self {
+            lines: source.split('\n').collect(),
+            blocks: outline(&code),
+            code,
+        }
+    }
+    fn position(&self, line: usize, col: usize) -> Json {
+        let text = self.lines.get(line).copied().unwrap_or("");
+        json!({"line": line, "character": utf16(text, col)})
+    }
+    fn range(&self, token: &Token) -> Json {
+        json!({
+            "start": self.position(token.line, token.col),
+            "end": self.position(token.line, token.end()),
+        })
+    }
+    /// The zero-based line and character column a protocol position names.
+    fn cursor(&self, position: &Json) -> (usize, usize) {
+        let line = position["line"].as_u64().unwrap_or(0) as usize;
+        let units = position["character"].as_u64().unwrap_or(0) as usize;
+        let text = self.lines.get(line).copied().unwrap_or("");
+        (line, from_utf16(text, units))
+    }
+    /// The name at the cursor and the token before it.
+    fn word(&self, line: usize, col: usize) -> Option<(Token<'a>, &'a str)> {
+        let i = self.code.iter().position(|t| {
+            t.kind == Kind::Ident && t.line == line && t.col <= col && col <= t.end()
+        })?;
+        let previous = i.checked_sub(1).map_or("", |i| self.code[i].text);
+        Some((self.code[i], previous))
+    }
+    fn block(&self, name: &str) -> Option<&Block<'a>> {
+        self.blocks.iter().find(|b| b.name.text == name)
+    }
+}
+
+fn diagnostics(source: &str) -> Json {
+    let Err(error) = parse(source) else {
+        return json!([]);
+    };
+    let document = Document::new(source);
+    let (line, col) = (error.line.saturating_sub(1), error.column.saturating_sub(1));
+    let found = lex(source)
+        .into_iter()
+        .find(|t| (t.line, t.col) == (line, col));
+    let end = found.map_or(col + 1, |t| t.end());
+    json!([{
+        "range": {"start": document.position(line, col), "end": document.position(line, end)},
+        "severity": 1,
+        "source": "unified-db",
+        "message": error.message,
+    }])
+}
+
+fn hover(source: &str, position: &Json) -> Json {
+    let document = Document::new(source);
+    let (line, col) = document.cursor(position);
+    let Some((token, previous)) = document.word(line, col) else {
+        return Json::Null;
+    };
+    let text = match previous {
+        "@" | "@@" => ATTRIBUTES
+            .iter()
+            .find(|a| a.name == token.text && a.model == (previous == "@@"))
+            .map(|a| format!("`{previous}{}` — {}", a.name, a.doc)),
+        _ => None,
+    }
+    .or_else(|| {
+        document.block(token.text).map(|block| {
+            let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
+            if block.model {
+                format!("model `{}` — fields: {}", token.text, names.join(", "))
+            } else {
+                format!("enum `{}` — {}", token.text, names.join(", "))
+            }
+        })
+    })
+    .or_else(|| {
+        TYPES
+            .iter()
+            .find(|(name, _)| *name == token.text)
+            .map(|(name, doc)| format!("`{name}` — {doc}"))
+    });
+    match text {
+        Some(text) => json!({
+            "contents": {"kind": "markdown", "value": text},
+            "range": document.range(&token),
+        }),
+        None => Json::Null,
+    }
+}
+
+fn definition(source: &str, uri: &Json, position: &Json) -> Json {
+    let document = Document::new(source);
+    let (line, col) = document.cursor(position);
+    match document
+        .word(line, col)
+        .and_then(|(token, _)| document.block(token.text))
+    {
+        Some(block) => json!({"uri": uri, "range": document.range(&block.name)}),
+        None => Json::Null,
+    }
+}
+
+fn symbols(source: &str) -> Json {
+    let document = Document::new(source);
+    let symbol = |name: &Token, kind: u8, end: usize, children: Vec<Json>| {
+        let width = document.lines.get(end).map_or(0, |l| l.chars().count());
+        json!({
+            "name": name.text,
+            "kind": kind,
+            "range": {
+                "start": document.position(name.line, 0),
+                "end": document.position(end, width),
+            },
+            "selectionRange": document.range(name),
+            "children": children,
+        })
+    };
+    // Symbol kinds: class 5, enum 10, field 8, enum member 22.
+    let all: Vec<Json> = document
+        .blocks
+        .iter()
+        .map(|block| {
+            let child = if block.model { 8 } else { 22 };
+            let children = block
+                .fields
+                .iter()
+                .map(|(name, _)| symbol(name, child, name.line, Vec::new()))
+                .collect();
+            symbol(
+                &block.name,
+                if block.model { 5 } else { 10 },
+                block.end.max(block.name.line),
+                children,
+            )
+        })
+        .collect();
+    Json::Array(all)
+}
+
+fn formatting(source: &str) -> Json {
+    let Ok(formatted) = format(source) else {
+        return Json::Null;
+    };
+    if formatted == source {
+        return json!([]);
+    }
+    let document = Document::new(source);
+    let last = document.lines.len() - 1;
+    let width = document.lines[last].chars().count();
+    json!([{
+        "range": {"start": document.position(0, 0), "end": document.position(last, width)},
+        "newText": formatted,
+    }])
+}
+
+fn completion(source: &str, position: &Json, snippets: bool) -> Json {
+    let document = Document::new(source);
+    let (line, col) = document.cursor(position);
+    let items: Vec<Json> = complete(source, line, col)
+        .into_iter()
+        .map(|entry| {
+            let mut item = json!({"label": entry.label, "kind": entry.kind});
+            if !entry.doc.is_empty() {
+                item["documentation"] = json!({"kind": "markdown", "value": entry.doc});
+            }
+            match entry.insert {
+                Some(insert) if snippets => {
+                    item["insertText"] = insert.into();
+                    item["insertTextFormat"] = 2.into();
+                }
+                // Without snippet support only the name is inserted.
+                Some(insert) if insert.ends_with(": ") => item["insertText"] = insert.into(),
+                _ => {}
+            }
+            item
+        })
+        .collect();
+    Json::Array(items)
+}
+
+/// Requests larger than this are a framing failure. Sources are at most 1 MiB; JSON
+/// escaping can enlarge them.
+const MAX_MESSAGE_BYTES: usize = 8 * MAX_SOURCE_BYTES;
+
+fn read_message(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    let mut length = None;
+    loop {
+        let mut header = String::new();
+        if Read::take(&mut *input, 4096).read_line(&mut header)? == 0 {
+            return Ok(None);
+        }
+        if !header.ends_with('\n') {
+            return Err(invalid("header line too long"));
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse::<usize>().ok();
+        }
+    }
+    let length = length
+        .filter(|n| *n <= MAX_MESSAGE_BYTES)
+        .ok_or_else(|| invalid("missing or oversized Content-Length"))?;
+    let mut body = vec![0; length];
+    input.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+fn send(output: &mut impl Write, message: &Json) -> io::Result<()> {
+    let body = message.to_string();
+    write!(output, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    output.flush()
+}
+
+/// Serves the Language Server Protocol until `exit` or end of input. Documents are held
+/// in memory as the editor sends them; nothing is read from or written to disk.
+pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut documents: BTreeMap<String, String> = BTreeMap::new();
+    let mut snippets = false;
+    while let Some(body) = read_message(&mut input)? {
+        let Ok(message) = serde_json::from_slice::<Json>(&body) else {
+            let error = json!({"code": -32700, "message": "invalid JSON"});
+            send(
+                &mut output,
+                &json!({"jsonrpc": "2.0", "id": null, "error": error}),
+            )?;
+            continue;
+        };
+        let (id, params) = (&message["id"], &message["params"]);
+        let uri = &params["textDocument"]["uri"];
+        let source = uri.as_str().and_then(|uri| documents.get(uri));
+        let position = &params["position"];
+        let method = message["method"].as_str().unwrap_or("");
+        let result = match method {
+            "initialize" => {
+                snippets = params["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
+                    == true;
+                json!({
+                    "capabilities": {
+                        "textDocumentSync": 1,
+                        "completionProvider": {"triggerCharacters": ["@", "(", "[", ":", ",", " "]},
+                        "hoverProvider": true,
+                        "definitionProvider": true,
+                        "documentSymbolProvider": true,
+                        "documentFormattingProvider": true,
+                    },
+                    "serverInfo": {"name": "unified-db schema", "version": env!("CARGO_PKG_VERSION")},
+                })
+            }
+            "shutdown" => Json::Null,
+            "exit" => return Ok(()),
+            "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
+                let text = match method {
+                    "textDocument/didOpen" => params["textDocument"]["text"].as_str(),
+                    "textDocument/didChange" => params["contentChanges"]
+                        .as_array()
+                        .and_then(|changes| changes.last())
+                        .and_then(|change| change["text"].as_str()),
+                    _ => None,
+                };
+                if let Some(uri) = uri.as_str() {
+                    let found = match text {
+                        Some(text) => {
+                            documents.insert(uri.to_string(), text.to_string());
+                            diagnostics(text)
+                        }
+                        None => {
+                            documents.remove(uri);
+                            json!([])
+                        }
+                    };
+                    let params = json!({"uri": uri, "diagnostics": found});
+                    send(
+                        &mut output,
+                        &json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params}),
+                    )?;
+                }
+                continue;
+            }
+            "textDocument/completion" => {
+                source.map_or(Json::Null, |s| completion(s, position, snippets))
+            }
+            "textDocument/hover" => source.map_or(Json::Null, |s| hover(s, position)),
+            "textDocument/definition" => {
+                source.map_or(Json::Null, |s| definition(s, uri, position))
+            }
+            "textDocument/documentSymbol" => source.map_or(Json::Null, |s| symbols(s)),
+            "textDocument/formatting" => source.map_or(Json::Null, |s| formatting(s)),
+            // Notifications are never answered; unknown requests are refused.
+            _ if id.is_null() => continue,
+            _ => {
+                let error =
+                    json!({"code": -32601, "message": format!("unsupported method `{method}`")});
+                send(
+                    &mut output,
+                    &json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                )?;
+                continue;
+            }
+        };
+        if !id.is_null() {
+            send(
+                &mut output,
+                &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

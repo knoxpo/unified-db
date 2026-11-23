@@ -1,0 +1,104 @@
+# Editor support for `.udb` schema files
+
+Experimental. Highlighting, completion, hover, go to definition, outline, diagnostics
+and formatting for the [schema language](../specs/schema-language.md) in VS Code and Zed.
+
+All language behaviour is the Rust language server built into the database binary:
+
+```sh
+unified-db schema lsp        # Language Server Protocol on standard input and output
+```
+
+It checks files with the same parser as `unified-db schema validate` and formats with the
+same code as `unified-db schema format`, so an editor cannot disagree with the command
+line. The packages here only colour text and start that command.
+
+| Directory | What it is |
+| --- | --- |
+| `tree-sitter-udb/` | Tree-sitter grammar and highlight queries (used by Zed; usable by Neovim and Helix) |
+| `zed/` | Zed extension: language configuration, queries, launcher compiled to WebAssembly |
+| `vscode/` | VS Code extension: TextMate grammar, language configuration, launcher (also loads in Cursor) |
+
+## What the server does
+
+- **Diagnostics**: the parser's error, at its position. The parser stops at the first
+  error, so a file shows one problem at a time.
+- **Formatting**: one declaration per line, two-space indentation, single spaces, at most
+  one blank line; comments and declaration order are kept. A file that does not parse is
+  left untouched.
+- **Completion**: `model`/`enum`; types (scalars, models, enums); `@` and `@@` attributes;
+  argument names not yet written; field names inside `fields`, `references`, `@@id`,
+  `@@unique`, `@@index`, `@@search` and `@@edge` lists; `onDelete` actions, `@default`
+  values including enum members, `@@storage` values.
+- **Hover**, **go to definition** and **outline** for models, enums, attributes and types.
+
+Completion, definition and outline work on files that do not currently parse. They find
+declarations by line shape, so a model written entirely on one line lists only its first
+field.
+
+## Install from this checkout
+
+Put `unified-db` on `PATH` first (`cargo install --path crates/db-admin --bin unified-db`).
+
+**VS Code**
+
+```sh
+cd editors/vscode
+npm install
+npx @vscode/vsce package --allow-missing-repository
+code --install-extension unified-db-schema-0.1.0.vsix
+```
+
+A VS Code started from the Dock may not see your shell's `PATH`; set
+`unifiedDb.serverPath` to the absolute path of `unified-db` in that case.
+
+**Zed**
+
+Zed builds the grammar from a git repository at a commit, so the grammar must be
+committed. In `editors/zed/extension.toml` set, under `[grammars.udb]`:
+
+```toml
+repository = "file:///absolute/path/to/unified-db"
+rev = "<commit that contains editors/tree-sitter-udb>"
+```
+
+Then run `zed: install dev extension` and choose `editors/zed`. Zed needs Rust installed
+through rustup; it adds the `wasm32-wasip2` target and downloads the WASI SDK itself.
+
+## Before publishing
+
+Values only the owner can supply. Each is a marked placeholder, none is guessed:
+
+| Value | Where |
+| --- | --- |
+| Public repository URL | `vscode/package.json` `repository.url`; `zed/extension.toml` `repository` and `[grammars.udb] repository` |
+| Grammar commit | `zed/extension.toml` `[grammars.udb] rev` |
+| VS Code publisher ID | `vscode/package.json` `publisher` (also remove `"private": true`) |
+| Release repository, `owner/repo` | `RELEASE_REPO` in `vscode/extension.js` and `zed/src/lib.rs` |
+| Licence | The workspace is `UNLICENSED` and has no licence file. The Zed registry requires an accepted open-source licence file inside `editors/zed/`; the VS Code Marketplace expects one too. |
+
+While `RELEASE_REPO` is empty the launchers never download anything: they use
+`unifiedDb.serverPath` (VS Code) or `unified-db` on `PATH`. When it is set they fetch,
+from the repository's latest release, an uncompressed executable named:
+
+```
+unified-db-darwin-arm64    unified-db-darwin-x64
+unified-db-linux-arm64     unified-db-linux-x64
+unified-db-win32-x64.exe
+```
+
+The download is trusted on HTTPS alone; there is no checksum or signature check yet.
+
+Release steps: tag, build `unified-db` per platform and attach the files above to the
+release, then `npx @vscode/vsce publish` in `vscode/`, and open a pull request adding the
+extension to `zed-industries/extensions`.
+
+## Regenerating the grammar
+
+```sh
+cargo install tree-sitter-cli --locked
+cd editors/tree-sitter-udb
+tree-sitter generate && tree-sitter test
+```
+
+`zed/languages/udb/highlights.scm` is a copy of `tree-sitter-udb/queries/highlights.scm`.

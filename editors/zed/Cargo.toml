@@ -1,0 +1,14 @@
+[package]
+name = "unified-db-schema-zed"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"
+
+# Built by Zed to WebAssembly; deliberately not part of the database workspace.
+[workspace]

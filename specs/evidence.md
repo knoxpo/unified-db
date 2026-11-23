@@ -2,6 +2,59 @@
 
 Results below describe executed checks, not release certification.
 
+## Stored search settings and the Studio Search tab: 23 November 2026
+
+Search indexes gained query-time settings (stored facets, typo tolerance, prefix
+mode, ordered ranking rules with custom ranking, distinct, snippets, default
+page size and highlight fields), an `UpdateSearchSettings` operation that
+rewrites no record or posting, and request fields that override the stored
+defaults. `SearchRequest.limit` and `highlight` became optional, so the native
+protocol version is 3. Studio's Full-text tab became a Search tab that edits
+all of it beside a live preview, and no longer drops synonyms on save.
+
+Core tests added in `search_tests.rs` (13): default settings decode from an old
+definition and answer all 22 fixture queries with the same keys and score bits
+as the plain search; a settings update leaves the record root, postings and text
+statistics untouched, stages no write, stores exempt words analyzed, is refused
+for a non-administrator, leaves the catalog unchanged when rejected, and
+survives a reopen; 25 out-of-bound settings are each rejected on update and on
+create; with settings applied, 13 queries under typo on/off, three prefix modes
+and a typo-disabled field return identical keys and score bits from postings
+and from the reference scan, while the plain search still agrees on both paths;
+tolerance spares phrases, `~0`, `*`, negations, exempt and short words; a
+per-field split with every field exact is score-neutral; rules that read only a
+hit's own terms order a row-condition caller's hits exactly as the
+administrator's order restricted to the visible rows; each rule, custom
+ranking in both directions with NULLs last, the primary-key tie and the field
+sort override decide a hand-built corpus; distinct keeps the best-ranked hit per
+value, keeps NULL rows, totals the kept hits, pages by offset and continuation
+without repeating, and leaves facet counts on rows; configured facets follow
+stored size and order, a named unreadable facet is denied and an unnamed one is
+left out; an unreadable custom ranking or distinct column denies the request;
+snippet windows are checked against the text for four lengths with a multi-byte
+prefix and equal the highlights inside them; request fields override each
+stored default. A dependency test checks that a column named only by a setting
+is a dependency of the index and that renames reach every setting. A server
+test sends the update, its denial, a rejected update and a request naming only
+the query across mutual TLS. The `search` fuzz target now builds its indexes
+with every setting on; it was compiled, not run.
+
+Studio: `bun run check`, `bun test` (150 passed), `bun run build`, Prettier on
+the changed files, and a browser check on a throwaway profile: a settings-only
+change saved with no rebuild, `coton shi` then found the cotton shirt with the
+stored brand facet counted, and adding a two-way synonym announced and performed
+a rebuild after which synonyms and settings were both still present.
+
+Not done: no timing, memory or work-count measurement; typo-tolerant words read
+the whole term dictionary of each field; proximity is the sum of pairwise
+minima, not a joint alignment; no optional-words rule, multi-word synonyms or
+spelling suggestions; the Studio preview does not render engine snippets; no
+fuzz run; the dependencies were not re-audited. Executed beside another
+contributor's uncommitted changes on `83c04e1`, not on a clean checkout:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy, and
+`cargo test --locked` for every workspace crate (**494 passed, zero failed,
+four ignored** opt-in gates), run as two invocations.
+
 ## Schema language, migration planner, client runtime and Rust generator: 23 November 2026
 
 New crates `db-schema` and `db-orm`, and `schema`/`generate` commands in

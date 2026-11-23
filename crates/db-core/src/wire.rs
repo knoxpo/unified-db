@@ -2,7 +2,7 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Transport envelopes have their own bound; typed JSON values still use 1 MiB.
 pub fn parse_protocol_json(text: &str) -> Result<serde_json::Value> {
@@ -226,6 +226,12 @@ pub enum Operation {
         table: String,
         index: SearchIndex,
     },
+    /// Replaces an index's query-time settings without rebuilding its postings.
+    UpdateSearchSettings {
+        table: String,
+        index: String,
+        settings: SearchSettings,
+    },
     Grant {
         principal: String,
         tenant: String,
@@ -345,6 +351,8 @@ pub struct WireSearchResponseHit {
     pub score: f64,
     #[serde(default)]
     pub highlights: Vec<crate::SearchHighlight>,
+    #[serde(default)]
+    pub snippets: Vec<crate::SearchSnippet>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireSearchResponse {

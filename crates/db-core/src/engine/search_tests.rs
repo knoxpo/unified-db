@@ -102,10 +102,10 @@ fn assert_paths_agree(tx: &mut Transaction, expect_postings: bool) -> usize {
     for query in QUERIES {
         for limit in [0, 1, 5, usize::MAX] {
             let (fast, postings) = tx
-                .search_inner("docs", "text", query, limit, false, &[])
+                .search_inner("docs", "text", query, limit, false, &[], false)
                 .unwrap();
             let (reference, forced) = tx
-                .search_inner("docs", "text", query, limit, true, &[])
+                .search_inner("docs", "text", query, limit, true, &[], false)
                 .unwrap();
             assert!(!forced);
             let shape = |results: &SearchResults| {
@@ -349,10 +349,12 @@ fn request(query: &str) -> SearchRequest {
         facets: vec![],
         sort: SearchSort::Score,
         offset: 0,
-        limit: 1_000,
+        limit: Some(1_000),
         after: None,
-        highlight: vec![],
+        highlight: Some(vec![]),
         stats: vec![],
+        snippets: None,
+        distinct: None,
     }
 }
 
@@ -392,7 +394,7 @@ fn structured_search_counts_filters_sorts_and_pages_exactly() {
 
     // Facet counts equal a hand count over the reference match set.
     let mut faceted = request("cotton OR linen");
-    faceted.limit = 5;
+    faceted.limit = Some(5);
     faceted.facets = vec![
         SearchFacet::Terms {
             field: "kind".into(),
@@ -532,7 +534,7 @@ fn structured_search_counts_filters_sorts_and_pages_exactly() {
     let mut after = None;
     for page in 0.. {
         let mut paged = request("cotton OR linen");
-        paged.limit = 7;
+        paged.limit = Some(7);
         paged.offset = page * 7;
         let offset_page = tx.search_request(&paged).unwrap().hits;
         paged.offset = 0;
@@ -557,7 +559,7 @@ fn structured_search_counts_filters_sorts_and_pages_exactly() {
         tx.search_request(&bad).unwrap_err()
     };
     assert!(matches!(
-        fails(&mut tx, &|r| r.limit = 1_001),
+        fails(&mut tx, &|r| r.limit = Some(1_001)),
         Error::ResourceLimit(_)
     ));
     assert!(matches!(
@@ -745,10 +747,10 @@ fn corpus(analyzer: &str, texts: &[&str], adjust: impl FnOnce(&mut SearchIndex))
 fn ids(db: &Database, query: &str) -> Vec<i64> {
     let mut tx = db.begin(&db.admin_session("t")).unwrap();
     let (fast, _) = tx
-        .search_inner("docs", "text", query, usize::MAX, false, &[])
+        .search_inner("docs", "text", query, usize::MAX, false, &[], false)
         .unwrap();
     let (reference, _) = tx
-        .search_inner("docs", "text", query, usize::MAX, true, &[])
+        .search_inner("docs", "text", query, usize::MAX, true, &[], false)
         .unwrap();
     let shape = |results: &SearchResults| {
         results
@@ -1057,7 +1059,7 @@ fn highlights_locate_matching_words_by_scalar_offsets() {
     let mut tx = db.begin(&db.admin_session("t")).unwrap();
     let highlighted = |tx: &mut Transaction, query: &str, id: i64| {
         let mut wanted = request(query);
-        wanted.highlight = vec!["title".into()];
+        wanted.highlight = Some(vec!["title".into()]);
         wanted.filters = vec![SearchFilter::Equals {
             field: "id".into(),
             value: Value::Int(id),
@@ -1092,7 +1094,7 @@ fn highlights_locate_matching_words_by_scalar_offsets() {
     assert_eq!(highlighted(&mut tx, "run NOT cafe", 1), ["running", "Runs"]);
 
     let mut wanted = request("cafe");
-    wanted.highlight = vec!["id".into()];
+    wanted.highlight = Some(vec!["id".into()]);
     assert!(matches!(
         tx.search_request(&wanted),
         Err(Error::Validation(_))
@@ -1461,7 +1463,7 @@ fn histograms_and_stats_summarize_exactly_the_filtered_matches() {
     let field = |hit: &SearchHit, name: &str| hit.row.values()[name].clone();
 
     let mut summarized = request("cotton OR linen");
-    summarized.limit = 3;
+    summarized.limit = Some(3);
     summarized.facets = vec![
         SearchFacet::Histogram {
             field: "n".into(),
@@ -1931,4 +1933,872 @@ fn suggestions_count_authorized_rows_and_agree_with_the_scan() {
         [("cafe".to_string(), 2), ("cab".to_string(), 1)]
     );
     assert_eq!(terms(&mut tx, "run"), [("run".to_string(), 1)]);
+}
+
+// ---- Stored search settings --------------------------------------------------------
+
+/// Replaces the fixture index's settings, starting from the defaults.
+fn configure(tx: &mut Transaction, adjust: impl FnOnce(&mut SearchSettings)) {
+    let mut settings = SearchSettings::default();
+    adjust(&mut settings);
+    tx.update_search_settings("docs", "text", settings).unwrap();
+}
+
+fn keys(response: &SearchResponse) -> Vec<i64> {
+    response
+        .hits
+        .iter()
+        .map(|found| match found.hit.key[0] {
+            Value::Int(id) => id,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+/// Hit ids of a structured request, in ranked order.
+fn ranked(db: &Database, query: &str) -> Vec<i64> {
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    keys(&tx.search_request(&request(query)).unwrap())
+}
+
+/// A two-field corpus with a number to rank by and a nullable brand to fold by.
+fn shop(rows: &[(&str, &str, Option<i64>, Option<&str>)], settings: SearchSettings) -> Database {
+    let db = Database::memory().unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let column = |name: &str, data_type, nullable| Column {
+        name: name.into(),
+        data_type,
+        nullable,
+    };
+    tx.create_table(Table::new(
+        "docs",
+        vec![
+            column("id", DataType::Int, false),
+            column("title", DataType::Text, false),
+            column("body", DataType::Text, false),
+            column("rank", DataType::Int, true),
+            column("brand", DataType::Text, true),
+        ],
+        vec!["id".into()],
+        StoragePolicy::MemoryOnly,
+    ))
+    .unwrap();
+    let mut index = SearchIndex::new("text", [("title".into(), 1.0), ("body".into(), 1.0)]);
+    index.settings = settings;
+    tx.create_search_index("docs", index).unwrap();
+    tx.commit("schema").unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    for (id, (title, body, rank, brand)) in rows.iter().enumerate() {
+        tx.insert(
+            "docs",
+            Row::from([
+                ("id".into(), Value::Int(id as i64)),
+                ("title".into(), text_value(title)),
+                ("body".into(), text_value(body)),
+                ("rank".into(), rank.map_or(Value::Null, Value::Int)),
+                ("brand".into(), brand.map_or(Value::Null, text_value)),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit("rows").unwrap();
+    db
+}
+
+fn rules(ranking: &[RankingRule]) -> SearchSettings {
+    SearchSettings {
+        ranking: ranking.to_vec(),
+        ..SearchSettings::default()
+    }
+}
+
+#[test]
+fn settings_default_to_todays_behaviour() {
+    // A definition written before settings existed decodes to the defaults.
+    let old: SearchIndex = serde_json::from_str(
+        r#"{"name":"text","fields":{"title":1.0},"stop_words":[],"k1":1.2,"b":0.75}"#,
+    )
+    .unwrap();
+    assert_eq!(old.settings, SearchSettings::default());
+
+    // With default settings a structured request answers exactly like the plain search.
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    for query in QUERIES {
+        let plain = tx.search("docs", "text", query, usize::MAX).unwrap();
+        let mut all = request(query);
+        all.limit = Some(1_000);
+        let structured = tx.search_request(&all).unwrap();
+        let shape = |hits: Vec<&SearchHit>| {
+            hits.into_iter()
+                .map(|hit| (hit.key.clone(), hit.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shape(plain.hits.iter().collect()),
+            shape(structured.hits.iter().map(|found| &found.hit).collect()),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn updating_settings_rewrites_no_record_and_no_posting() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    admin
+        .grant(
+            "reader",
+            "t",
+            "docs",
+            AccessPolicy {
+                read: true,
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("grant").unwrap();
+
+    let wanted = SearchSettings {
+        facets: vec![FacetSetting {
+            field: "kind".into(),
+            kind: FacetKind::Terms,
+            size: 5,
+            order: FacetOrder::Alpha,
+        }],
+        typo: TypoTolerance {
+            enabled: true,
+            exempt_words: ["Cotton".into()].into_iter().collect(),
+            ..TypoTolerance::default()
+        },
+        prefix: PrefixMode::Last,
+        ranking: vec![RankingRule::Typo, RankingRule::Score],
+        default_limit: Some(20),
+        ..SearchSettings::default()
+    };
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let records = tx.working.records.clone();
+    let access = tx.working.access.clone();
+    let stats = tx.working.text_stats.clone();
+    tx.update_search_settings("docs", "text", wanted.clone())
+        .unwrap();
+    assert!(tx.working.records.ptr_eq(&records));
+    assert_eq!(tx.working.access, access);
+    assert_eq!(tx.working.text_stats, stats);
+    assert!(tx.writes.is_empty());
+    // Exempt words are stored as the index analyzes them.
+    let stored = tx.table("docs").unwrap().search[0].settings.clone();
+    assert_eq!(
+        stored.typo.exempt_words,
+        ["cotton".to_string()].into_iter().collect()
+    );
+
+    tx.commit("settings").unwrap();
+
+    // A rejected update leaves the catalog as it was, and an unknown index is not found.
+    let mut invalid = wanted.clone();
+    invalid.default_limit = Some(0);
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    assert!(matches!(
+        tx.update_search_settings("docs", "text", invalid),
+        Err(Error::Validation(_))
+    ));
+    assert_eq!(tx.table("docs").unwrap().search[0].settings, stored);
+    drop(tx);
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    assert_eq!(
+        tx.update_search_settings("docs", "missing", wanted.clone())
+            .unwrap_err(),
+        Error::NotFound
+    );
+    drop(tx);
+
+    let mut reader = db.begin(&db.session("reader", "t")).unwrap();
+    assert_eq!(
+        reader
+            .update_search_settings("docs", "text", wanted)
+            .unwrap_err(),
+        Error::Denied
+    );
+    drop(reader);
+    drop(db);
+    // Settings are catalog state: they survive a reopen and the index still agrees.
+    let db = Database::open(directory.path(), [31; 32]).unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    assert_eq!(tx.table("docs").unwrap().search[0].settings, stored);
+    assert!(assert_paths_agree(&mut tx, true) > 0);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn settings_validation_rejects_every_out_of_bound_field() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let facet = |field: &str, kind, size| FacetSetting {
+        field: field.into(),
+        kind,
+        size,
+        order: FacetOrder::Count,
+    };
+    let rank = |field: &str| CustomRank {
+        field: field.into(),
+        descending: false,
+    };
+    type Adjust = Box<dyn Fn(&mut SearchSettings)>;
+    let cases: Vec<(&str, Adjust)> = vec![
+        (
+            "unknown facet column",
+            Box::new(move |s| s.facets = vec![facet("nope", FacetKind::Terms, 10)]),
+        ),
+        (
+            "facet twice",
+            Box::new(move |s| s.facets = vec![facet("kind", FacetKind::Terms, 10); 2]),
+        ),
+        (
+            "facet size zero",
+            Box::new(move |s| s.facets = vec![facet("kind", FacetKind::Terms, 0)]),
+        ),
+        (
+            "facet size large",
+            Box::new(move |s| s.facets = vec![facet("kind", FacetKind::Terms, 1_001)]),
+        ),
+        (
+            "histogram on text",
+            Box::new(move |s| {
+                s.facets = vec![facet("kind", FacetKind::Histogram { interval: 5 }, 10)]
+            }),
+        ),
+        (
+            "histogram interval",
+            Box::new(move |s| {
+                s.facets = vec![facet("id", FacetKind::Histogram { interval: 0 }, 10)]
+            }),
+        ),
+        ("typo length zero", Box::new(|s| s.typo.min_len_one = 0)),
+        (
+            "typo lengths reversed",
+            Box::new(|s| s.typo.min_len_one = 9),
+        ),
+        ("typo length large", Box::new(|s| s.typo.min_len_two = 65)),
+        (
+            "typo field outside index",
+            Box::new(|s| {
+                s.typo.disabled_fields.insert("kind".into());
+            }),
+        ),
+        (
+            "exempt phrase",
+            Box::new(|s| {
+                s.typo.exempt_words.insert("two words".into());
+            }),
+        ),
+        (
+            "rule twice",
+            Box::new(|s| s.ranking = vec![RankingRule::Typo, RankingRule::Typo]),
+        ),
+        (
+            "attribute outside index",
+            Box::new(|s| s.attribute_order = vec!["kind".into()]),
+        ),
+        (
+            "attribute twice",
+            Box::new(|s| s.attribute_order = vec!["title".into(), "title".into()]),
+        ),
+        (
+            "custom rank unknown",
+            Box::new(move |s| s.custom_ranking = vec![rank("nope")]),
+        ),
+        (
+            "custom rank twice",
+            Box::new(move |s| s.custom_ranking = vec![rank("id"), rank("id")]),
+        ),
+        (
+            "custom rank many",
+            Box::new(move |s| s.custom_ranking = vec![rank("id"); 9]),
+        ),
+        (
+            "distinct unknown",
+            Box::new(|s| s.distinct = Some("nope".into())),
+        ),
+        (
+            "snippet outside index",
+            Box::new(|s| {
+                s.snippets.insert("kind".into(), 10);
+            }),
+        ),
+        (
+            "snippet zero words",
+            Box::new(|s| {
+                s.snippets.insert("title".into(), 0);
+            }),
+        ),
+        (
+            "snippet many words",
+            Box::new(|s| {
+                s.snippets.insert("title".into(), 201);
+            }),
+        ),
+        ("page zero", Box::new(|s| s.default_limit = Some(0))),
+        ("page large", Box::new(|s| s.default_limit = Some(1_001))),
+        (
+            "highlight outside index",
+            Box::new(|s| s.default_highlight = vec!["kind".into()]),
+        ),
+        (
+            "highlight twice",
+            Box::new(|s| s.default_highlight = vec!["title".into(); 2]),
+        ),
+    ];
+    for (name, adjust) in cases {
+        let mut settings = SearchSettings::default();
+        adjust(&mut settings);
+        let mut tx = db.begin(&db.admin_session("t")).unwrap();
+        assert!(
+            matches!(
+                tx.update_search_settings("docs", "text", settings.clone()),
+                Err(Error::Validation(_))
+            ),
+            "{name}"
+        );
+        // The same bounds hold when an index is created with settings.
+        let mut index = SearchIndex::new("other", [("title".into(), 1.0), ("body".into(), 1.0)]);
+        index.settings = settings;
+        assert!(tx.create_search_index("docs", index).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn tolerant_and_prefix_queries_agree_on_both_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let queries = [
+        "coton",
+        "cottn linen",
+        "cot",
+        "wov blu",
+        "title:coton",
+        "body:linne title:den",
+        "the",
+        "th",
+        "cotton NOT linn",
+        "\"cotton linen\"",
+        "denim wo",
+        "coton~0",
+        "(coton OR wol) fabr",
+    ];
+    let mut found = 0;
+    for typo in [false, true] {
+        for prefix in [PrefixMode::None, PrefixMode::Last, PrefixMode::All] {
+            for disabled in [false, true] {
+                let mut tx = db.begin(&db.admin_session("t")).unwrap();
+                configure(&mut tx, |settings| {
+                    settings.typo.enabled = typo;
+                    settings.prefix = prefix;
+                    if disabled {
+                        settings.typo.disabled_fields.insert("body".into());
+                    }
+                });
+                for query in queries {
+                    let run = |tx: &mut Transaction, reference| {
+                        tx.search_inner("docs", "text", query, usize::MAX, reference, &[], true)
+                            .map(|(results, _)| {
+                                results
+                                    .hits
+                                    .iter()
+                                    .map(|hit| (hit.key.clone(), hit.score.to_bits()))
+                                    .collect::<Vec<_>>()
+                            })
+                    };
+                    let fast = run(&mut tx, false);
+                    let reference = run(&mut tx, true);
+                    assert_eq!(fast, reference, "{query} {typo} {prefix:?} {disabled}");
+                    found += fast.map_or(0, |hits| hits.len());
+                }
+                // Settings never change what the plain search and SQL functions answer.
+                assert!(assert_paths_agree(&mut tx, true) > 0);
+            }
+        }
+    }
+    assert!(found > 0);
+    // The settings do what they say: a misspelling and an unfinished word both find rows.
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    assert_eq!(tx.search_request(&request("coton")).unwrap().total, 0);
+    assert_eq!(tx.search_request(&request("cott")).unwrap().total, 0);
+    let exact = tx.search_request(&request("cotton")).unwrap().total;
+    configure(&mut tx, |settings| settings.typo.enabled = true);
+    assert!(tx.search_request(&request("coton")).unwrap().total >= exact);
+    configure(&mut tx, |settings| settings.prefix = PrefixMode::Last);
+    assert!(tx.search_request(&request("cott")).unwrap().total > exact);
+    // A trailing space ends the word, so it is no longer a prefix.
+    assert_eq!(tx.search_request(&request("cott ")).unwrap().total, 0);
+
+    // A stop word is dropped, except as the start of a word still being typed.
+    let db = corpus("unicode_v1", &["theory of cloth", "cloth"], |index| {
+        index.stop_words.insert("the".into());
+        index.settings.prefix = PrefixMode::Last;
+    });
+    assert_eq!(ranked(&db, "the"), [0]);
+    assert_eq!(ranked(&db, "the cloth"), [1, 0]);
+    assert_eq!(ranked(&db, "cloth the"), [0]);
+}
+
+#[test]
+fn typo_tolerance_spares_phrases_operators_negations_exempt_words_and_short_words() {
+    let texts = ["cotton shirt", "cottan shirt", "cot", "linen shirts"];
+    let db = corpus("unicode_v1", &texts, |index| {
+        index.settings.typo.enabled = true;
+        index.settings.typo.exempt_words.insert("shirt".into());
+    });
+    let found = |query: &str| {
+        let mut ids = ranked(&db, query);
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(found("cotton"), [0, 1]);
+    assert_eq!(found("\"cotton\""), [0]);
+    assert_eq!(found("cotton~0"), [0]);
+    assert_eq!(found("cotton*"), [0]);
+    assert_eq!(found("NOT cotton"), [1, 2, 3]);
+    // Shorter than the one-edit length: exact only.
+    assert_eq!(found("cog"), Vec::<i64>::new());
+    assert_eq!(found("shirt"), [0, 1]);
+    assert_eq!(found("shirts"), [0, 1, 3]);
+    // The plain search never applies settings.
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    assert_eq!(
+        tx.search("docs", "text", "cotton", 10).unwrap().hits.len(),
+        1
+    );
+}
+
+#[test]
+fn field_split_is_score_neutral() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let shape = |tx: &mut Transaction| {
+        tx.search_request(&request("cotton linen OR wool"))
+            .unwrap()
+            .hits
+            .iter()
+            .map(|found| (found.hit.key.clone(), found.hit.score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let exact = shape(&mut tx);
+    // Tolerance on, but every field exact: each word is split per field and nothing else.
+    configure(&mut tx, |settings| {
+        settings.typo.enabled = true;
+        settings.typo.disabled_fields = ["title".into(), "body".into()].into_iter().collect();
+    });
+    assert!(!exact.is_empty());
+    assert_eq!(shape(&mut tx), exact);
+}
+
+#[test]
+fn ranking_rules_order_identically_for_restricted_callers() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    admin
+        .grant(
+            "filtered",
+            "t",
+            "docs",
+            AccessPolicy {
+                read: true,
+                using: Some(Expr::eq(
+                    Expr::column("kind"),
+                    Expr::Literal(text_value("k1")),
+                )),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    // Rules that read only the hit's own terms: the order cannot depend on which rows
+    // the caller sees, unlike a score, whose statistics follow the visible corpus.
+    configure(&mut admin, |settings| {
+        settings.typo.enabled = true;
+        settings.prefix = PrefixMode::Last;
+        settings.ranking = vec![
+            RankingRule::Typo,
+            RankingRule::Attribute,
+            RankingRule::Proximity,
+            RankingRule::Exactness,
+        ];
+        settings.attribute_order = vec!["body".into(), "title".into()];
+    });
+    admin.commit("settings").unwrap();
+    for query in ["coton line", "wool OR denim", "blue indgo fab"] {
+        let mut admin = db.begin(&db.admin_session("t")).unwrap();
+        let everyone = admin.search_request(&request(query)).unwrap();
+        let visible: Vec<i64> = everyone
+            .hits
+            .iter()
+            .filter(|found| found.hit.row.values()["kind"] == text_value("k1"))
+            .map(|found| match found.hit.key[0] {
+                Value::Int(id) => id,
+                _ => unreachable!(),
+            })
+            .collect();
+        let mut filtered = db.begin(&db.session("filtered", "t")).unwrap();
+        let subset = filtered.search_request(&request(query)).unwrap();
+        assert!(!visible.is_empty() && visible.len() < everyone.hits.len());
+        assert_eq!(keys(&subset), visible, "{query}");
+    }
+}
+
+#[test]
+fn each_ranking_rule_orders_a_constructed_corpus() {
+    let row = |title: &'static str, body: &'static str| (title, body, None, None);
+    // Typo: the unedited word first.
+    let mut typo = rules(&[RankingRule::Typo]);
+    typo.typo.enabled = true;
+    let db = shop(&[row("cottan", "x"), row("cotton", "x")], typo);
+    assert_eq!(ranked(&db, "cotton"), [1, 0]);
+
+    // Attribute: a match in the more important field first, in either order.
+    for (order, expected) in [(["body", "title"], [1, 0]), (["title", "body"], [0, 1])] {
+        let mut attribute = rules(&[RankingRule::Attribute]);
+        attribute.attribute_order = order.map(String::from).to_vec();
+        let db = shop(&[row("linen", "x"), row("x", "linen")], attribute);
+        assert_eq!(ranked(&db, "linen"), expected);
+    }
+
+    // Proximity: words next to each other first; words in different fields are farthest.
+    let db = shop(
+        &[
+            row("cotton", "linen"),
+            row("cotton a b linen", "x"),
+            row("cotton linen", "x"),
+        ],
+        rules(&[RankingRule::Proximity]),
+    );
+    assert_eq!(ranked(&db, "cotton linen"), [2, 1, 0]);
+
+    // Exactness: a whole word before a longer word it only starts.
+    let mut exact = rules(&[RankingRule::Exactness]);
+    exact.prefix = PrefixMode::All;
+    let db = shop(&[row("cottonwood", "x"), row("cotton", "x")], exact);
+    assert_eq!(ranked(&db, "cotton"), [1, 0]);
+
+    // Custom ranking breaks what the rules leave tied; rows without a value come last.
+    for (descending, expected) in [(true, [1, 0, 2]), (false, [0, 1, 2])] {
+        let mut custom = rules(&[RankingRule::Typo]);
+        custom.custom_ranking = vec![CustomRank {
+            field: "rank".into(),
+            descending,
+        }];
+        let db = shop(
+            &[
+                ("cotton", "x", Some(1), None),
+                ("cotton", "x", Some(5), None),
+                ("cotton", "x", None, None),
+            ],
+            custom,
+        );
+        assert_eq!(ranked(&db, "cotton"), expected);
+    }
+
+    // Everything tied: primary key.
+    let db = shop(
+        &[row("cotton", "x"), row("cotton", "x"), row("cotton", "x")],
+        rules(&[RankingRule::Typo, RankingRule::Exactness]),
+    );
+    assert_eq!(ranked(&db, "cotton"), [0, 1, 2]);
+    // A field sort still overrides the rules.
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let mut sorted = request("cotton");
+    sorted.sort = SearchSort::Field {
+        field: "id".into(),
+        descending: true,
+    };
+    assert_eq!(keys(&tx.search_request(&sorted).unwrap()), [2, 1, 0]);
+}
+
+#[test]
+fn distinct_keeps_best_ranked_and_totals_groups() {
+    let mut settings = rules(&[RankingRule::Typo]);
+    settings.custom_ranking = vec![CustomRank {
+        field: "rank".into(),
+        descending: true,
+    }];
+    settings.distinct = Some("brand".into());
+    let db = shop(
+        &[
+            ("cotton", "x", Some(1), Some("a")),
+            ("cotton", "x", Some(9), Some("a")),
+            ("cotton", "x", Some(5), Some("b")),
+            ("cotton", "x", Some(3), None),
+            ("cotton", "x", Some(2), None),
+        ],
+        settings,
+    );
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let mut folded = request("cotton");
+    folded.facets = vec![SearchFacet::Terms {
+        field: "brand".into(),
+        size: 10,
+    }];
+    let response = tx.search_request(&folded).unwrap();
+    // The best of brand `a`, brand `b`, and both rows without a brand.
+    assert_eq!(keys(&response), [1, 2, 3, 4]);
+    assert_eq!(response.total, 4);
+    // Facets describe the matching rows, not the folded hits.
+    assert_eq!(response.facets[0].buckets[0].count, 2);
+
+    // Paging by offset and by continuation walks the folded list once.
+    let mut walked = Vec::new();
+    let mut page = request("cotton");
+    page.limit = Some(2);
+    let first = tx.search_request(&page).unwrap();
+    walked.extend(keys(&first));
+    page.after = Some(first.hits[1].hit.key.clone());
+    walked.extend(keys(&tx.search_request(&page).unwrap()));
+    assert_eq!(walked, [1, 2, 3, 4]);
+    page.after = None;
+    page.offset = 2;
+    assert_eq!(keys(&tx.search_request(&page).unwrap()), [3, 4]);
+
+    // A request may turn the stored fold off, but not on without a stored column.
+    let mut unfolded = request("cotton");
+    unfolded.distinct = Some(false);
+    assert_eq!(tx.search_request(&unfolded).unwrap().total, 5);
+    configure(&mut tx, |_| {});
+    let mut wanted = request("cotton");
+    wanted.distinct = Some(true);
+    assert!(matches!(
+        tx.search_request(&wanted),
+        Err(Error::Validation(_))
+    ));
+}
+
+#[test]
+fn configured_facets_follow_stored_options_and_authorization() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    admin
+        .grant(
+            "masked",
+            "t",
+            "docs",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["kind".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    configure(&mut admin, |settings| {
+        settings.facets = vec![
+            FacetSetting {
+                field: "kind".into(),
+                kind: FacetKind::Terms,
+                size: 2,
+                order: FacetOrder::Alpha,
+            },
+            FacetSetting {
+                field: "id".into(),
+                kind: FacetKind::Histogram { interval: 50 },
+                size: 10,
+                order: FacetOrder::Count,
+            },
+        ];
+    });
+    admin.commit("settings").unwrap();
+    let configured = |field: Option<&str>| {
+        let mut wanted = request("cotton OR linen OR wool");
+        wanted.facets = vec![SearchFacet::Configured {
+            field: field.map(String::from),
+        }];
+        wanted
+    };
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    let all = admin.search_request(&configured(None)).unwrap();
+    assert_eq!(all.facets.len(), 2);
+    let values: Vec<_> = all.facets[0].buckets.iter().map(|b| &b.value).collect();
+    assert_eq!(values, [&text_value("k0"), &text_value("k1")]);
+    assert_eq!(all.facets[0].other_values, 1);
+    assert_eq!(all.facets[1].field, "id");
+    assert_eq!(
+        all.facets[1].buckets.iter().map(|b| b.count).sum::<u64>(),
+        all.total
+    );
+    // The stored facet is the explicit one with the stored options; only order differs.
+    let mut explicit = configured(None);
+    explicit.facets = vec![SearchFacet::Terms {
+        field: "kind".into(),
+        size: 3,
+    }];
+    let by_count = admin.search_request(&explicit).unwrap();
+    for bucket in &all.facets[0].buckets {
+        let same = by_count.facets[0]
+            .buckets
+            .iter()
+            .find(|b| b.value == bucket.value);
+        assert_eq!(same.unwrap().count, bucket.count);
+    }
+    let one = admin.search_request(&configured(Some("kind"))).unwrap();
+    assert_eq!(one.facets, all.facets[..1]);
+    for missing in ["title", "nope"] {
+        assert!(matches!(
+            admin.search_request(&configured(Some(missing))),
+            Err(Error::Validation(_))
+        ));
+    }
+
+    // A reader who may not read `kind`: asking for it by name is denied, asking for all
+    // configured facets leaves it out, and nothing says whether it is configured.
+    let mut masked = db.begin(&db.session("masked", "t")).unwrap();
+    assert_eq!(
+        masked
+            .search_request(&configured(Some("kind")))
+            .unwrap_err(),
+        Error::Denied
+    );
+    let visible = masked.search_request(&configured(None)).unwrap();
+    assert_eq!(visible.facets.len(), 1);
+    assert_eq!(visible.facets[0].field, "id");
+}
+
+#[test]
+fn hidden_custom_ranking_or_distinct_field_is_denied() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let grant = |name: &str, settings: &dyn Fn(&mut SearchSettings)| {
+        let mut admin = db.begin(&db.admin_session("t")).unwrap();
+        admin
+            .grant(
+                "masked",
+                "t",
+                "docs",
+                AccessPolicy {
+                    read: true,
+                    denied_fields: ["kind".into()].into_iter().collect(),
+                    ..AccessPolicy::default()
+                },
+            )
+            .unwrap();
+        configure(&mut admin, settings);
+        admin.commit(name).unwrap();
+    };
+    grant("ranking", &|settings| {
+        settings.custom_ranking = vec![CustomRank {
+            field: "kind".into(),
+            descending: false,
+        }]
+    });
+    let mut masked = db.begin(&db.session("masked", "t")).unwrap();
+    assert_eq!(
+        masked.search_request(&request("cotton")).unwrap_err(),
+        Error::Denied
+    );
+    // An explicit field sort does not use the custom ranking, so nothing hidden orders it.
+    let mut sorted = request("cotton");
+    sorted.sort = SearchSort::Field {
+        field: "id".into(),
+        descending: false,
+    };
+    assert!(masked.search_request(&sorted).unwrap().total > 0);
+    drop(masked);
+
+    grant("distinct", &|settings| {
+        settings.distinct = Some("kind".into())
+    });
+    let mut masked = db.begin(&db.session("masked", "t")).unwrap();
+    assert_eq!(
+        masked.search_request(&request("cotton")).unwrap_err(),
+        Error::Denied
+    );
+    let mut unfolded = request("cotton");
+    unfolded.distinct = Some(false);
+    assert!(masked.search_request(&unfolded).unwrap().total > 0);
+}
+
+#[test]
+fn snippets_are_bounded_windows_with_inner_highlights() {
+    let text = "éa alpha beta cotton gamma delta cotton linen epsilon";
+    let db = corpus("unicode_v1", &[text, "wool"], |_| {});
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let mut wanted = request("cotton linen OR wool");
+    wanted.highlight = Some(vec!["title".into()]);
+    let slice = |text: &str, start: usize, end: usize| -> String {
+        text.chars().skip(start).take(end - start).collect()
+    };
+    for (words, expected) in [
+        (3, "delta cotton linen"),
+        (1, "cotton"),
+        (5, "cotton gamma delta cotton linen"),
+        (200, text),
+    ] {
+        wanted.snippets = Some([("title".into(), words)].into_iter().collect());
+        let response = tx.search_request(&wanted).unwrap();
+        let found = response
+            .hits
+            .iter()
+            .find(|found| found.hit.key == vec![Value::Int(0)])
+            .unwrap();
+        let snippet = &found.snippets[0];
+        assert_eq!(slice(text, snippet.start, snippet.end), expected, "{words}");
+        // Its ranges are exactly the highlights that fall inside the window.
+        let inside: Vec<_> = found.highlights[0]
+            .ranges
+            .iter()
+            .filter(|range| range.0 >= snippet.start && range.1 <= snippet.end)
+            .copied()
+            .collect();
+        assert_eq!(snippet.ranges, inside);
+        assert!(!snippet.ranges.is_empty());
+        // A text shorter than the window is returned whole.
+        let short = response
+            .hits
+            .iter()
+            .find(|found| found.hit.key == vec![Value::Int(1)])
+            .unwrap();
+        assert_eq!((short.snippets[0].start, short.snippets[0].end), (0, 4));
+    }
+    for (field, words) in [("title", 0), ("title", 201), ("id", 5)] {
+        wanted.snippets = Some([(field.into(), words)].into_iter().collect());
+        assert!(tx.search_request(&wanted).is_err(), "{field} {words}");
+    }
+}
+
+#[test]
+fn request_fields_override_stored_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let mut bare = request("cotton");
+    bare.limit = None;
+    bare.highlight = None;
+    // Without a stored default a request must say how many hits it wants.
+    assert!(matches!(
+        tx.search_request(&bare),
+        Err(Error::Validation(_))
+    ));
+    configure(&mut tx, |settings| {
+        settings.default_limit = Some(2);
+        settings.default_highlight = vec!["title".into()];
+        settings.snippets.insert("body".into(), 3);
+    });
+    let stored = tx.search_request(&bare).unwrap();
+    assert_eq!(stored.hits.len(), 2);
+    assert!(stored.total > 2);
+    assert_eq!(stored.hits[0].highlights.len(), 1);
+    assert_eq!(stored.hits[0].highlights[0].field, "title");
+    assert_eq!(stored.hits[0].snippets.len(), 1);
+    assert_eq!(stored.hits[0].snippets[0].field, "body");
+
+    let mut explicit = bare.clone();
+    explicit.limit = Some(1);
+    explicit.highlight = Some(vec![]);
+    explicit.snippets = Some(BTreeMap::new());
+    let overridden = tx.search_request(&explicit).unwrap();
+    assert_eq!(overridden.hits.len(), 1);
+    assert!(overridden.hits[0].highlights.is_empty());
+    assert!(overridden.hits[0].snippets.is_empty());
+    explicit.limit = Some(0);
+    assert!(tx.search_request(&explicit).unwrap().hits.is_empty());
 }

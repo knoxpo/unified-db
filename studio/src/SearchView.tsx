@@ -44,6 +44,7 @@ export function SearchView({
   indexFields,
   columns,
   histogramColumns,
+  defaultFacets = [],
   execute,
   cell,
 }: {
@@ -55,6 +56,8 @@ export function SearchView({
   columns: string[];
   /** Integer and timestamp columns, which can be bucketed by a fixed width. */
   histogramColumns: string[];
+  /** Facets counted from the first search on, from the index's stored settings. */
+  defaultFacets?: string[];
   execute: (
     operation: unknown,
     independent?: boolean,
@@ -63,7 +66,7 @@ export function SearchView({
   cell: (value: unknown) => string;
 }) {
   const [query, setQuery] = useState("");
-  const [facetFields, setFacetFields] = useState<string[]>([]);
+  const [facetFields, setFacetFields] = useState<string[]>(defaultFacets);
   const [filters, setFilters] = useState<SearchFilterChip[]>([]);
   const [statFields, setStatFields] = useState<string[]>([]);
   const [histogramField, setHistogramField] = useState("");

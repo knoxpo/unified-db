@@ -1,0 +1,78 @@
+{
+  "name": "unified-db-schema",
+  "displayName": "Unified DB Schema",
+  "description": "Syntax highlighting and language server client for Unified DB schema files (.udb).",
+  "version": "0.1.0",
+  "private": true,
+  "publisher": "REPLACE-WITH-PUBLISHER-ID",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
+  },
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "unified-db",
+    "udb",
+    "schema",
+    "database",
+    "orm"
+  ],
+  "icon": "icon.png",
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:udb"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "A workspace cannot choose the language server executable until it is trusted.",
+      "restrictedConfigurations": [
+        "unifiedDb.serverPath"
+      ]
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "udb",
+        "aliases": [
+          "Unified DB Schema",
+          "udb"
+        ],
+        "extensions": [
+          ".udb"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "udb",
+        "scopeName": "source.udb",
+        "path": "./syntaxes/udb.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Unified DB",
+      "properties": {
+        "unifiedDb.serverPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Path to the `unified-db` executable. When empty, `unified-db` is looked up on `PATH`. Reload the window after changing it."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  }
+}

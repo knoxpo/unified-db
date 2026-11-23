@@ -108,7 +108,10 @@ declared corpus and fields. Otherwise compute exact statistics over the
 authorized snapshot subset or return a bounded-work error. Never return a
 truncated candidate set as exact top-K. Ties use deterministic primary-key
 order. Schema and analyzer versions are immutable and rebuild into new index
-generations.
+generations. Stored search settings are query-time: changing them never touches
+postings. Ranking rules read only a hit's own indexed terms and columns the
+caller may read, never corpus statistics, and rank every match rather than a
+truncated candidate set.
 
 ## Formats and compatibility
 

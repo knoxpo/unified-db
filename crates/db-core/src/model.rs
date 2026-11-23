@@ -353,9 +353,150 @@ pub struct SearchIndex {
     /// Words that also match their listed alternatives at query time.
     #[serde(default)]
     pub synonyms: BTreeMap<String, BTreeSet<String>>,
+    /// How structured search requests use this index. Query-time only: changing these
+    /// never touches postings.
+    #[serde(default)]
+    pub settings: SearchSettings,
 }
 fn default_search_analyzer() -> String {
     "unicode_v1".into()
+}
+/// Stored defaults and ranking for structured search requests on one index. The default
+/// value changes nothing: exact terms, BM25 order, no stored facets.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchSettings {
+    /// Facets a request can ask for as configured.
+    pub facets: Vec<FacetSetting>,
+    pub typo: TypoTolerance,
+    pub prefix: PrefixMode,
+    /// Applied in order before custom ranking and the primary key. Empty means score only.
+    pub ranking: Vec<RankingRule>,
+    /// Index fields from most to least important, for the attribute rule. Unlisted fields
+    /// follow in name order.
+    pub attribute_order: Vec<String>,
+    pub custom_ranking: Vec<CustomRank>,
+    /// Keep only the best-ranked hit per value of this column.
+    pub distinct: Option<String>,
+    /// Index field to excerpt length in words.
+    pub snippets: BTreeMap<String, u16>,
+    pub default_limit: Option<usize>,
+    pub default_highlight: Vec<String>,
+}
+impl SearchSettings {
+    /// Whether any setting names `column`; with a replacement, renames it everywhere.
+    pub(crate) fn rename_column(&mut self, column: &str, replacement: Option<&str>) -> bool {
+        let mut named = false;
+        let mut name = |field: &mut String| {
+            if field == column {
+                named = true;
+                if let Some(replacement) = replacement {
+                    *field = replacement.into();
+                }
+            }
+        };
+        self.facets.iter_mut().for_each(|f| name(&mut f.field));
+        self.attribute_order.iter_mut().for_each(&mut name);
+        self.custom_ranking
+            .iter_mut()
+            .for_each(|rank| name(&mut rank.field));
+        self.distinct.iter_mut().for_each(&mut name);
+        self.default_highlight.iter_mut().for_each(&mut name);
+        if self.typo.disabled_fields.remove(column) {
+            named = true;
+            self.typo
+                .disabled_fields
+                .insert(replacement.unwrap_or(column).into());
+        }
+        if let Some(words) = self.snippets.remove(column) {
+            named = true;
+            self.snippets
+                .insert(replacement.unwrap_or(column).into(), words);
+        }
+        named
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FacetSetting {
+    pub field: String,
+    #[serde(default)]
+    pub kind: FacetKind,
+    #[serde(default = "default_facet_size")]
+    pub size: usize,
+    #[serde(default)]
+    pub order: FacetOrder,
+}
+fn default_facet_size() -> usize {
+    10
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FacetKind {
+    #[default]
+    Terms,
+    Histogram {
+        interval: i64,
+    },
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FacetOrder {
+    /// Most frequent first.
+    #[default]
+    Count,
+    /// By value ascending.
+    Alpha,
+}
+/// Lets a plain query word match indexed words within one or two single-character edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypoTolerance {
+    pub enabled: bool,
+    /// Shortest word, in characters, that may match with one edit.
+    pub min_len_one: u8,
+    /// Shortest word that may match with two edits.
+    pub min_len_two: u8,
+    /// Index fields that only match exactly.
+    pub disabled_fields: BTreeSet<String>,
+    /// Words that only match exactly, stored in analyzed form.
+    pub exempt_words: BTreeSet<String>,
+}
+impl Default for TypoTolerance {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_len_one: 4,
+            min_len_two: 8,
+            disabled_fields: BTreeSet::new(),
+            exempt_words: BTreeSet::new(),
+        }
+    }
+}
+/// Which plain query words also match as the start of a longer indexed word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrefixMode {
+    #[default]
+    None,
+    /// The final word, while the query does not end in whitespace.
+    Last,
+    All,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RankingRule {
+    /// Fewer edits first.
+    Typo,
+    /// A match in a more important field first.
+    Attribute,
+    /// Query words closer together first.
+    Proximity,
+    /// More whole-word, unedited matches first.
+    Exactness,
+    /// Higher BM25 score first.
+    Score,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRank {
+    pub field: String,
+    #[serde(default)]
+    pub descending: bool,
 }
 impl SearchIndex {
     pub fn new(name: impl Into<String>, fields: impl IntoIterator<Item = (String, f64)>) -> Self {
@@ -367,6 +508,7 @@ impl SearchIndex {
             b: 0.75,
             analyzer: default_search_analyzer(),
             synonyms: BTreeMap::new(),
+            settings: SearchSettings::default(),
         }
     }
 }

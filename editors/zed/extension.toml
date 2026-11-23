@@ -1,0 +1,20 @@
+id = "unified-db-schema"
+name = "Unified DB Schema"
+version = "0.1.0"
+schema_version = 1
+authors = ["Unified DB contributors"]
+description = "Highlighting, completion, diagnostics and formatting for Unified DB schema files (.udb)."
+# OWNER MUST SET before publishing: the public repository that holds this extension.
+repository = "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
+
+# OWNER MUST SET: Zed fetches the grammar from a git repository at a commit. For local use,
+# point `repository` at this checkout (file:///absolute/path/to/unified-db) and `rev` at a
+# commit that contains editors/tree-sitter-udb. See editors/README.md.
+[grammars.udb]
+repository = "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
+rev = "REPLACE-WITH-COMMIT-SHA"
+path = "editors/tree-sitter-udb"
+
+[language_servers.unified-db-schema]
+name = "Unified DB Schema"
+languages = ["Unified DB Schema"]

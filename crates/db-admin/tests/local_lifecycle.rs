@@ -736,3 +736,66 @@ fn the_orm_runtime_works_over_the_native_protocol() {
     .unwrap();
     assert_eq!(result["Rows"]["rows"][0][0]["Text"], "native protocol");
 }
+
+#[test]
+fn the_schema_language_server_speaks_over_standard_streams() {
+    use std::io::Write as _;
+    // Offline: no profile, no server, and nothing but protocol frames on standard output.
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .arg("--home")
+        .arg(home.path())
+        .args(["schema", "lsp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let frame = |message: serde_json::Value| {
+        let body = message.to_string();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let uri = "file:///schema.udb";
+    let text = "model User {\n  id Uuid @id\n  email Text @unknown\n}\n";
+    let input = [
+        frame(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})),
+        frame(serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "text": text}}})),
+        frame(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/completion", "params": {"textDocument": {"uri": uri}, "position": {"line": 2, "character": 14}}})),
+        frame(serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown"})),
+        frame(serde_json::json!({"jsonrpc": "2.0", "method": "exit"})),
+    ]
+    .concat();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let out = success(output);
+    assert!(out.starts_with("Content-Length: "), "{out}");
+    assert!(out.contains("\"documentFormattingProvider\":true"));
+    assert!(out.contains("textDocument/publishDiagnostics"));
+    assert!(out.contains(&format!(
+        "{:?}",
+        db_schema::parse(text).unwrap_err().message
+    )));
+    assert!(out.contains("\"label\":\"unique\""));
+    assert!(out.contains("\"id\":3"));
+
+    // `schema format` keeps comments, which the canonical printer cannot.
+    let file = home.path().join("schema.udb");
+    fs::write(
+        &file,
+        "// users\nmodel   User {\n id  Uuid   @id // key\n}\n",
+    )
+    .unwrap();
+    success(command(
+        home.path(),
+        &["schema", "format", file.to_str().unwrap()],
+    ));
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "// users\nmodel User {\n  id Uuid @id // key\n}\n"
+    );
+}

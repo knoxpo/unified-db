@@ -19,8 +19,7 @@ import { RecordForm, dateText, timeText } from "./RecordForm";
 import { Select } from "./Select";
 import "./model-panels.css";
 import { CopyPanel } from "./CopyPanel";
-import { SearchView } from "./SearchView";
-import { SEARCH_ANALYZERS } from "./search-view";
+import { SearchSettingsPanel } from "./SearchSettings";
 import { NativeRequestError } from "./native";
 import { Dialog } from "./WorkspaceSwitcher";
 
@@ -609,7 +608,7 @@ export function ModelPanels({
                 {workspace === "key-value"
                   ? "Memory cache"
                   : workspace === "full-text"
-                    ? "Full-text"
+                    ? "Search"
                     : workspace[0].toUpperCase() + workspace.slice(1)}
               </strong>
               {workspace !== "transactions" &&
@@ -729,11 +728,12 @@ export function ModelPanels({
                 />
               )}
               {workspace === "full-text" && (
-                <SearchPanel
+                <SearchSettingsPanel
                   table={table}
                   execute={execute}
                   busy={locked}
                   canManage={!!catalog}
+                  cell={modelCell}
                 />
               )}
             </div>
@@ -1262,303 +1262,6 @@ function JsonPanel({
             Create path index
           </Button>
           <pre>{json(table.json_indexes ?? [], 2)}</pre>
-        </Card>
-      )}
-      {error && (
-        <p className="mp-error" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-}
-
-type SearchDefinition = {
-  name: string;
-  fields: Record<string, unknown>;
-  stop_words: string[];
-  k1: unknown;
-  b: unknown;
-  analyzer?: string;
-};
-function SearchPanel({
-  table,
-  execute,
-  busy,
-  canManage,
-}: {
-  table: NativeTable;
-  execute: Execute;
-  busy: boolean;
-  canManage: boolean;
-}) {
-  const indexes = (table.search ?? []) as SearchDefinition[];
-  const [selected, setSelected] = useState(indexes[0]?.name ?? "");
-  const [name, setName] = useState("");
-  const [analyzer, setAnalyzer] = useState("unicode_v1");
-  const [weights, setWeights] = useState<Record<string, string>>({});
-  const [stopWords, setStopWords] = useState("");
-  const [k1, setK1] = useState("1.2");
-  const [b, setB] = useState("0.75");
-  const [editing, setEditing] = useState(false);
-  const [confirmed, setConfirmed] = useState(false);
-  const [error, setError] = useState("");
-  async function attempt(job: () => Promise<unknown>) {
-    setError("");
-    try {
-      return await job();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      throw e;
-    }
-  }
-  function load(index: SearchDefinition) {
-    setName(index.name);
-    setWeights(
-      Object.fromEntries(
-        Object.entries(index.fields).map(([k, v]) => [k, String(v)]),
-      ),
-    );
-    setStopWords(index.stop_words.join("\n"));
-    setK1(String(index.k1));
-    setB(String(index.b));
-    setAnalyzer(index.analyzer ?? "unicode_v1");
-    setEditing(true);
-    setConfirmed(false);
-  }
-  function definition() {
-    const fields = Object.fromEntries(
-      Object.entries(weights)
-        .filter(([, weight]) => weight !== "")
-        .map(([field, weight]) => {
-          const n = Number(weight);
-          if (!Number.isFinite(n) || n <= 0)
-            throw Error("Weights must be positive finite numbers.");
-          return [field, parseModelJSON(weight)];
-        }),
-    );
-    if (!Object.keys(fields).length)
-      throw Error("Select at least one indexed field.");
-    if (
-      !Number.isFinite(Number(k1)) ||
-      Number(k1) <= 0 ||
-      !Number.isFinite(Number(b)) ||
-      Number(b) < 0 ||
-      Number(b) > 1
-    )
-      throw Error("BM25 k1 must be positive; b must be within 0..1.");
-    return {
-      name: name.trim(),
-      fields,
-      stop_words: [
-        ...new Set(
-          stopWords
-            .split(/\n/)
-            .map((v) => v.trim())
-            .filter(Boolean),
-        ),
-      ],
-      k1: parseModelJSON(k1),
-      b: parseModelJSON(b),
-      analyzer,
-    };
-  }
-  return (
-    <div className="mp-grid">
-      <Card title="Search">
-        {indexes.length ? (
-          <Choice
-            label="Search index"
-            value={selected}
-            options={indexes.map((i) => i.name)}
-            onChange={(value) => {
-              setSelected(value);
-              setConfirmed(false);
-            }}
-          />
-        ) : (
-          <Input
-            label="Search index name"
-            value={selected}
-            onChange={setSelected}
-            hint="Enter an index name authorized for this collection."
-          />
-        )}
-        <div className="mp-object-list">
-          {indexes.map((index) => (
-            <button type="button" key={index.name} onClick={() => load(index)}>
-              {index.name}
-              <span>Edit definition</span>
-            </button>
-          ))}
-        </div>
-      </Card>
-      {selected && (
-        <section className="mp-card sv-card">
-          <h3>Search {selected}</h3>
-          <SearchView
-            key={`${table.name}:${selected}`}
-            table={table.name}
-            index={selected}
-            indexFields={Object.keys(
-              indexes.find((index) => index.name === selected)?.fields ?? {},
-            )}
-            columns={table.columns.map((column) => column.name)}
-            histogramColumns={table.columns
-              .filter(
-                (column) =>
-                  column.data_type === "Int" ||
-                  column.data_type === "Timestamp",
-              )
-              .map((column) => column.name)}
-            execute={execute}
-            cell={modelCell}
-          />
-        </section>
-      )}
-      {canManage && (
-        <Card title={editing ? "Edit search index" : "Create search index"}>
-          <Input
-            label="Index name"
-            value={name}
-            onChange={setName}
-            disabled={editing}
-          />
-          <p className="mp-note">Enable fields and set their ranking weight.</p>
-          <div className="mp-weight-fields">
-            {table.columns
-              .filter((c) => c.data_type === "Text")
-              .map((c) => (
-                <label key={c.name}>
-                  <input
-                    type="checkbox"
-                    checked={weights[c.name] !== undefined}
-                    onChange={(e) =>
-                      setWeights((current) => {
-                        const next = { ...current };
-                        if (e.target.checked) next[c.name] = "1";
-                        else delete next[c.name];
-                        return next;
-                      })
-                    }
-                  />
-                  <span>{c.name}</span>
-                  <input
-                    aria-label={`${c.name} weight`}
-                    value={weights[c.name] ?? ""}
-                    disabled={weights[c.name] === undefined}
-                    onChange={(e) =>
-                      setWeights({ ...weights, [c.name]: e.target.value })
-                    }
-                  />
-                </label>
-              ))}
-          </div>
-          <Editor
-            label="Stop words (one per line)"
-            value={stopWords}
-            onChange={setStopWords}
-            rows={3}
-          />
-          <Choice
-            label="Analyzer"
-            value={analyzer}
-            options={SEARCH_ANALYZERS}
-            onChange={setAnalyzer}
-          />
-          <p className="mp-note">
-            unicode_v1 splits words and lowercases; folded_v1 also strips
-            accents; language analyzers also stem. Fixed once created: changing
-            it rebuilds the index.
-          </p>
-          <div className="mp-inline">
-            <Input label="BM25 k1" value={k1} onChange={setK1} />
-            <Input label="BM25 b" value={b} onChange={setB} />
-          </div>
-          {editing && (
-            <p className="mp-warning">
-              Editing replaces the index definition and rebuilds its derived
-              data atomically.
-            </p>
-          )}
-          <div className="mp-actions">
-            <Button
-              disabled={busy || !name.trim()}
-              onClick={() =>
-                action(() =>
-                  attempt(() =>
-                    execute({
-                      [editing ? "ReplaceSearchIndex" : "CreateSearchIndex"]: {
-                        table: table.name,
-                        index: definition(),
-                      },
-                    }),
-                  ),
-                )
-              }
-            >
-              {editing ? "Save index changes" : "Create index"}
-            </Button>
-            {editing && (
-              <Button
-                onClick={() => {
-                  setEditing(false);
-                  setName("");
-                  setWeights({});
-                }}
-                disabled={busy}
-              >
-                New index
-              </Button>
-            )}
-          </div>
-        </Card>
-      )}
-      {canManage && (
-        <Card title="Index maintenance">
-          <Choice
-            label="Index to remove"
-            value={selected}
-            options={indexes.map((i) => i.name)}
-            onChange={(value) => {
-              setSelected(value);
-              setConfirmed(false);
-            }}
-          />
-          <label className="mp-check">
-            <input
-              type="checkbox"
-              checked={confirmed}
-              onChange={(e) => setConfirmed(e.target.checked)}
-            />
-            Confirm removal of {selected || "selected index"}
-          </label>
-          <div className="mp-actions">
-            <Button
-              danger
-              disabled={busy || !selected || !confirmed}
-              onClick={() =>
-                action(() =>
-                  attempt(async () => {
-                    await execute({
-                      DropIndex: { table: table.name, name: selected },
-                    });
-                    setConfirmed(false);
-                  }),
-                )
-              }
-            >
-              Drop selected index
-            </Button>
-            <Button
-              disabled={busy}
-              onClick={() =>
-                action(() => execute({ RebuildIndexes: { table: table.name } }))
-              }
-            >
-              Rebuild all collection indexes
-            </Button>
-          </div>
         </Card>
       )}
       {error && (

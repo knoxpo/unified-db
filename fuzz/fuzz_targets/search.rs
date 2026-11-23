@@ -33,6 +33,24 @@ fn fixture() -> &'static Database {
             index
                 .synonyms
                 .insert("flax".into(), ["linen".to_owned()].into_iter().collect());
+            // Every stored setting on, so each input also runs tolerance, prefixes,
+            // ranking rules, custom ranking and snippets.
+            let settings = &mut index.settings;
+            settings.typo.enabled = true;
+            settings.typo.exempt_words.insert("wool".into());
+            settings.prefix = db_core::PrefixMode::Last;
+            settings.ranking = vec![
+                db_core::RankingRule::Typo,
+                db_core::RankingRule::Attribute,
+                db_core::RankingRule::Proximity,
+                db_core::RankingRule::Exactness,
+                db_core::RankingRule::Score,
+            ];
+            settings.custom_ranking = vec![db_core::CustomRank {
+                field: "id".into(),
+                descending: true,
+            }];
+            settings.snippets.insert("title".into(), 2);
             tx.create_search_index("docs", index).unwrap();
         }
         // Lets the id filter below narrow candidates through the ordered index.
@@ -102,10 +120,12 @@ fuzz_target!(|data: &[u8]| {
         }],
         sort: db_core::SearchSort::Score,
         offset: 0,
-        limit: 10,
+        limit: Some(10),
         after: None,
-        highlight: vec!["title".into()],
+        highlight: Some(vec!["title".into()]),
         stats: vec!["id".into(), "title".into()],
+        snippets: None,
+        distinct: None,
     });
     if let Ok(response) = response {
         // Every summary describes the filtered matches, none of which has a NULL here.

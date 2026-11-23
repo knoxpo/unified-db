@@ -169,7 +169,7 @@ Only the trusted host constructs identities. Ordinary sessions are default-deny 
 
 ## Contracts and limits
 
-- S3-compatible file fields upload before database publication and fall back to inline bytes when unbound. Configure them in Studio's Storage workspace or the Rust terminal; see [file storage setup and guarantees](specs/object-storage.md). Remote files need separate backup retention. Native SDK/server protocol version is now 2.
+- S3-compatible file fields upload before database publication and fall back to inline bytes when unbound. Configure them in Studio's Storage workspace or the Rust terminal; see [file storage setup and guarantees](specs/object-storage.md). Remote files need separate backup retention. Native SDK/server protocol version is now 3; rebuild SDK, server and Studio bridge together.
 - Durable success follows log synchronization and atomic publication. Ambiguous persistence stops safe service; reconcile the request receipt after recovery.
 - Read transactions, statements and savepoints share an immutable state root. Ordinary row writes and publication share persistent maps/posting sets and copy affected tree paths; unchanged metadata stays shared. Schema/policy edits may still copy metadata containers. Commits retain conservative collection conflict fences; false conflicts are expected, so start a new transaction to retry. See [write sharing measurements](specs/write-sharing.md) and the [earlier transaction overhead measurements](specs/transaction-overhead.md).
 - Memory-only rows and indexes disappear on restart. Mixed durable/volatile writes fail. Data and control provenance block database-managed volatile persistence; independent client statements remain independent.

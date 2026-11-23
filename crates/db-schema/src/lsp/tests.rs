@@ -1,0 +1,450 @@
+use super::*;
+use crate::print;
+
+const SHOP: &str = include_str!("../../../db-orm/src/shop.udb");
+const SEEDS: [&str; 2] = [
+    include_str!("../../../../fuzz/corpus/schema/seed-blog"),
+    include_str!("../../../../fuzz/corpus/schema/seed-shop"),
+];
+
+/// Every attribute and named argument the editor offers, in one schema.
+const EVERYTHING: &str = r#"
+enum Role { ADMIN MEMBER }
+model User {
+  id      Uuid @id @default(uuid())
+  email   Text @unique @map("mail") @was("old_mail")
+  role    Role @default(MEMBER)
+  meta    Json?
+  bossId  Uuid?
+  boss    User? @relation("management", fields: [bossId], references: [id], onDelete: SetNull)
+  reports User[] @relation("management")
+  @@unique([email, role])
+  @@index([role], name: "by_role", unique: true)
+  @@jsonIndex(meta, "$.age", type: Int, name: "by_age")
+  @@search(name: "user_text", fields: [email: 2.0], k1: 1.5, b: 0.5, analyzer: "unicode_v1", stopWords: ["the"])
+  @@map("users")
+  @@namespace("app")
+  @@was("people")
+}
+model Follows {
+  a Uuid
+  b Uuid
+  @@id([a, b])
+  @@edge(from: User, fromFields: [a], to: User, toFields: [b], onDelete: Cascade)
+}
+model Cache {
+  id Int @id
+  @@storage(MemoryOnly)
+}
+"#;
+
+#[test]
+fn the_attribute_table_names_only_what_the_parser_accepts() {
+    parse(EVERYTHING).unwrap();
+    for attribute in &ATTRIBUTES {
+        let marker = if attribute.model { "@@" } else { " @" };
+        assert!(
+            EVERYTHING.contains(&format!("{marker}{}", attribute.name)),
+            "{} is not exercised",
+            attribute.name
+        );
+        for arg in attribute.args {
+            assert!(EVERYTHING.contains(&format!("{arg}: ")), "{arg}");
+        }
+        // The snippet itself, with its placeholders removed, starts with the attribute name.
+        assert!(attribute.snippet.starts_with(attribute.name));
+    }
+    assert_eq!(TYPES.map(|(name, _)| name), SCALARS);
+}
+
+#[test]
+fn formatting_keeps_comments_order_and_meaning() {
+    let source = "// shop schema\n\n\n// roles\nenum Role { ADMIN // boss\n MEMBER }\nmodel   User{ // people\n\n  id   Uuid   @id   @default( uuid( ) )\n\n\n  // contact\n  email Text @unique // login\n  tags Text [ ] ?\n  price Decimal( 10 ,2 )\n  posts Post[]\n  @@index( [ email ] , name : \"e\" )\n  // tail\n}\nmodel Post { id Int @id\n authorId Uuid\n author User @relation(fields:[authorId],\n   // owner\n   references:[id],onDelete:Cascade) }\n// end";
+    let expected = "// shop schema\n\n// roles\nenum Role {\n  ADMIN // boss\n  MEMBER\n}\n\nmodel User { // people\n  id Uuid @id @default(uuid())\n\n  // contact\n  email Text @unique // login\n  tags Text[]?\n  price Decimal(10, 2)\n  posts Post[]\n  @@index([email], name: \"e\")\n  // tail\n}\n\nmodel Post {\n  id Int @id\n  authorId Uuid\n  // owner\n  author User @relation(fields: [authorId], references: [id], onDelete: Cascade)\n}\n\n// end\n";
+    assert_eq!(format(source).unwrap(), expected);
+
+    for source in [source, SHOP, EVERYTHING, SEEDS[0], SEEDS[1], ""] {
+        let formatted = format(source).unwrap();
+        assert_eq!(parse(&formatted).unwrap(), parse(source).unwrap());
+        assert_eq!(format(&formatted).unwrap(), formatted, "not a fixed point");
+        for token in lex(source).iter().filter(|t| t.kind == Kind::Comment) {
+            assert!(formatted.contains(token.text.trim_end()), "{}", token.text);
+        }
+    }
+    // Canonical printer output is already formatted.
+    let printed = print(&parse(SHOP).unwrap());
+    assert_eq!(format(&printed).unwrap(), printed);
+    // A file that does not parse is not touched.
+    assert_eq!(format("model User {").unwrap_err().line, 1);
+}
+
+/// Completion labels at the `|` marker.
+fn labels(marked: &str) -> Vec<String> {
+    let offset = marked.find('|').expect("marker");
+    let source = marked.replacen('|', "", 1);
+    let line = marked[..offset].matches('\n').count();
+    let col = marked[..offset]
+        .rsplit('\n')
+        .next()
+        .unwrap()
+        .chars()
+        .count();
+    complete(&source, line, col)
+        .into_iter()
+        .map(|entry| entry.label)
+        .collect()
+}
+fn has(found: &[String], wanted: &[&str]) {
+    for label in wanted {
+        assert!(found.iter().any(|l| l == label), "{label} not in {found:?}");
+    }
+}
+
+#[test]
+fn completion_follows_the_position_in_the_file() {
+    assert_eq!(labels("|"), ["model", "enum"]);
+    assert_eq!(labels("model A {\n  id Int @id\n}\n|"), ["model", "enum"]);
+    assert!(labels("model |").is_empty());
+    assert!(labels("enum Role {\n  |\n}").is_empty());
+
+    let base =
+        "enum Role { ADMIN MEMBER }\nmodel Post {\n  id Int @id\n  slug Text\n  author User\n}\n";
+    // Type position: scalar types, models and enums, also while a word is being typed.
+    for text in ["model User {\n  id |\n}", "model User {\n  id Te|\n}"] {
+        let found = labels(&format!("{base}{text}"));
+        has(&found, &["Text", "Decimal", "Post", "User", "Role"]);
+        assert!(!found.iter().any(|l| l.starts_with('@')));
+    }
+    // Attribute position, with and without the marker typed.
+    let found = labels(&format!("{base}model User {{\n  id Uuid |\n}}"));
+    has(&found, &["@id", "@default", "@relation"]);
+    let found = labels(&format!("{base}model User {{\n  id Uuid @|\n}}"));
+    has(
+        &found,
+        &["id", "unique", "default", "map", "was", "relation"],
+    );
+    assert!(!found.contains(&"edge".to_string()));
+    let found = labels(&format!("{base}model User {{\n  id Uuid @id\n  @@|\n}}"));
+    has(
+        &found,
+        &[
+            "id",
+            "index",
+            "jsonIndex",
+            "search",
+            "edge",
+            "storage",
+            "namespace",
+        ],
+    );
+    assert!(!found.contains(&"default".to_string()));
+    let found = labels(&format!("{base}model User {{\n  id Uuid @id\n  |\n}}"));
+    has(&found, &["@@index", "@@map"]);
+
+    // Argument names, without the ones already written.
+    let found = labels(&format!(
+        "{base}model User {{\n  post Post @relation(fields: [postId], |)\n}}"
+    ));
+    assert_eq!(found, ["references", "onDelete"]);
+    let found = labels(&format!(
+        "{base}model User {{\n  id Int @id\n  @@search(|)\n}}"
+    ));
+    assert_eq!(
+        found,
+        ["name", "fields", "k1", "b", "analyzer", "stopWords"]
+    );
+
+    // Field lists: own scalar fields, or the target's for `references`.
+    let own = "model User {\n  id Uuid @id\n  postId Int\n  post Post";
+    let found = labels(&format!("{base}{own} @relation(fields: [|\n}}"));
+    assert_eq!(found, ["id", "postId"]);
+    let found = labels(&format!(
+        "{base}{own} @relation(fields: [postId], references: [|])\n}}"
+    ));
+    assert_eq!(found, ["id", "slug"]);
+    let found = labels(&format!("{base}{own}\n  @@index([id, |])\n}}"));
+    assert_eq!(found, ["id", "postId"]);
+    let found = labels(&format!(
+        "{base}{own}\n  @@edge(from: User, fromFields: [|\n}}"
+    ));
+    assert_eq!(found, ["id", "postId"]);
+
+    // Values.
+    let found = labels(&format!(
+        "{base}{own} @relation(fields: [postId], onDelete: |)\n}}"
+    ));
+    assert_eq!(found, ["Restrict", "Cascade", "SetNull"]);
+    let found = labels(&format!("{base}{own}\n  @@edge(from: |\n}}"));
+    assert_eq!(found, ["Post", "User"]);
+    let found = labels(&format!(
+        "{base}{own}\n  @@edge(from: User, onDelete: |\n}}"
+    ));
+    assert_eq!(found, ["Restrict", "Cascade"]);
+    let found = labels(&format!("{base}model User {{\n  role Role @default(|)\n}}"));
+    assert_eq!(
+        found,
+        ["uuid()", "now()", "true", "false", "ADMIN", "MEMBER"]
+    );
+    let found = labels(&format!(
+        "{base}model User {{\n  id Int @id\n  @@storage(|)\n}}"
+    ));
+    assert_eq!(found, ["Durable", "MemoryOnly"]);
+    let found = labels(&format!(
+        "{base}{own}\n  @@jsonIndex(id, \"$.a\", type: |\n}}"
+    ));
+    assert_eq!(found, ["Int", "Text", "Bool"]);
+
+    // Nothing inside text, comments or a type's own arguments.
+    assert!(labels(&format!("{base}model User {{\n  id Int @map(\"a|\")\n}}")).is_empty());
+    assert!(labels(&format!("{base}model User {{\n  id Int // note |\n}}")).is_empty());
+    assert!(labels(&format!("{base}model User {{\n  price Decimal(|)\n}}")).is_empty());
+
+    // A broken declaration elsewhere, and a model left open, do not stop it.
+    let broken = format!("model Broken {{\n  id Int @@@ ((\n{base}model User {{\n  post |\n");
+    has(&labels(&broken), &["Post", "Role", "Uuid"]);
+}
+
+fn frame(message: &Json) -> Vec<u8> {
+    let body = message.to_string();
+    format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+/// Runs a session and returns every message the server sent.
+fn session(messages: &[Json]) -> Vec<Json> {
+    let input: Vec<u8> = messages.iter().flat_map(frame).collect();
+    let mut output = Vec::new();
+    serve(input.as_slice(), &mut output).unwrap();
+    let mut replies = Vec::new();
+    let mut rest = output.as_slice();
+    while let Some(body) = read_message(&mut rest).unwrap() {
+        replies.push(serde_json::from_slice(&body).unwrap());
+    }
+    replies
+}
+fn request(id: u64, method: &str, params: Json) -> Json {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+fn notify(method: &str, params: Json) -> Json {
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+fn at(line: u64, character: u64) -> Json {
+    json!({"textDocument": {"uri": "file:///s.udb"}, "position": {"line": line, "character": character}})
+}
+
+#[test]
+fn a_session_lints_formats_and_navigates() {
+    let document = json!({"textDocument": {"uri": "file:///s.udb"}});
+    let broken = "model User {\n  id Uuid @id\n  name Txt\n}\n";
+    let fixed = "model  User {\n  id Uuid @id\n  name Text\n  posts Post[]\n}\nmodel Post {\n  id Int @id\n  userId Uuid\n  user User @relation(fields: [userId], references: [id])\n}\n";
+    let snippets = json!({"capabilities": {"textDocument": {"completion": {"completionItem": {"snippetSupport": true}}}}});
+    let replies = session(&[
+        request(1, "initialize", snippets),
+        notify("initialized", json!({})),
+        notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": "file:///s.udb", "text": broken}}),
+        ),
+        request(2, "textDocument/formatting", document.clone()),
+        notify(
+            "textDocument/didChange",
+            json!({"textDocument": {"uri": "file:///s.udb"}, "contentChanges": [{"text": fixed}]}),
+        ),
+        request(3, "textDocument/formatting", document.clone()),
+        request(4, "textDocument/completion", at(1, 10)),
+        request(5, "textDocument/hover", at(8, 14)),
+        request(6, "textDocument/definition", at(3, 9)),
+        request(7, "textDocument/documentSymbol", document.clone()),
+        request(8, "workspace/unknown", json!({})),
+        notify("$/unknown", json!({})),
+        notify("textDocument/didClose", document.clone()),
+        request(9, "textDocument/hover", at(0, 0)),
+        request(10, "shutdown", Json::Null),
+        notify("exit", Json::Null),
+        request(11, "textDocument/hover", at(0, 0)),
+    ]);
+    let reply = |id: u64| {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("no reply {id}"))
+    };
+    let published: Vec<&Json> = replies
+        .iter()
+        .filter(|r| r["method"] == "textDocument/publishDiagnostics")
+        .map(|r| &r["params"]["diagnostics"])
+        .collect();
+
+    let capabilities = &reply(1)["result"]["capabilities"];
+    assert_eq!(capabilities["textDocumentSync"], 1);
+    assert_eq!(capabilities["documentFormattingProvider"], true);
+
+    // The unknown type is reported on its field, by the same parser the CLI uses.
+    assert_eq!(published.len(), 3);
+    assert_eq!(
+        published[0][0]["message"],
+        parse(broken).unwrap_err().message
+    );
+    assert_eq!(
+        published[0][0]["range"],
+        json!({"start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 6}})
+    );
+    assert_eq!(published[1], &json!([]));
+    assert_eq!(published[2], &json!([]));
+
+    // A file with an error is left alone; a valid one becomes its formatted text.
+    assert_eq!(reply(2)["result"], Json::Null);
+    let edit = &reply(3)["result"][0];
+    assert_eq!(edit["newText"], format(fixed).unwrap());
+    assert_eq!(
+        edit["range"],
+        json!({"start": {"line": 0, "character": 0}, "end": {"line": 10, "character": 0}})
+    );
+
+    let items = reply(4)["result"].as_array().unwrap();
+    let default = items.iter().find(|i| i["label"] == "@default").unwrap();
+    assert_eq!(default["insertText"], "@default($1)");
+    assert_eq!(default["insertTextFormat"], 2);
+
+    let hover = reply(5)["result"]["contents"]["value"].as_str().unwrap();
+    assert!(hover.starts_with("`@relation`"), "{hover}");
+    assert_eq!(
+        reply(6)["result"],
+        json!({"uri": "file:///s.udb", "range": {"start": {"line": 5, "character": 6}, "end": {"line": 5, "character": 10}}})
+    );
+    let symbols = reply(7)["result"].as_array().unwrap();
+    assert_eq!(symbols.len(), 2);
+    assert_eq!(symbols[0]["name"], "User");
+    assert_eq!(symbols[0]["range"]["end"]["line"], 4);
+    let fields: Vec<&Json> = symbols[1]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["name"])
+        .collect();
+    assert_eq!(fields, ["id", "userId", "user"]);
+
+    assert_eq!(reply(8)["error"]["code"], -32601);
+    // Closed documents are forgotten, and nothing is answered after `exit`.
+    assert_eq!(reply(9)["result"], Json::Null);
+    assert_eq!(reply(10)["result"], Json::Null);
+    assert!(!replies.iter().any(|r| r["id"] == 11));
+}
+
+#[test]
+fn positions_count_utf16_units_and_survive_being_out_of_range() {
+    // A character outside the Basic Multilingual Plane is two units.
+    let source = "// 😀\nmodel User {\n  id Int @id // 😀😀\n  name Text @map(\"😀\") @bad\n}\n";
+    let found = diagnostics(source);
+    assert_eq!(
+        found[0]["range"]["start"],
+        json!({"line": 3, "character": 24})
+    );
+    let document = Document::new(source);
+    assert_eq!(
+        document.cursor(&json!({"line": 3, "character": 24})),
+        (3, 23)
+    );
+    for position in [
+        json!({"line": 99, "character": 0}),
+        json!({"line": 2, "character": 9999}),
+        json!({"line": -1, "character": "x"}),
+        Json::Null,
+    ] {
+        let _ = hover(source, &position);
+        let _ = definition(source, &Json::Null, &position);
+        let _ = completion(source, &position, true);
+    }
+}
+
+#[test]
+fn damaged_frames_and_sources_never_panic() {
+    // Framing failures end the session with an error instead of guessing at a boundary.
+    for input in [
+        "Content-Type: x\r\n\r\n{}".to_string(),
+        "Content-Length: 99999999999\r\n\r\n".to_string(),
+        "Content-Length: 10\r\n\r\n{}".to_string(),
+        format!("{}\r\n\r\n", "x".repeat(5000)),
+    ] {
+        assert!(serve(input.as_bytes(), Vec::new()).is_err(), "{input:.40}");
+    }
+    assert!(serve(&b""[..], Vec::new()).is_ok());
+    // A well-framed body that is not JSON is answered and the session goes on.
+    let mut input = b"Content-Length: 3\r\n\r\n{]}".to_vec();
+    input.extend(frame(&request(1, "shutdown", Json::Null)));
+    let mut output = Vec::new();
+    serve(input.as_slice(), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("-32700") && text.contains("\"id\":1"));
+    // Requests of the wrong shape are answered with nothing rather than a crash.
+    let replies = session(&[
+        request(1, "textDocument/hover", json!([1, 2])),
+        request(2, "textDocument/formatting", json!({"textDocument": 5})),
+        notify("textDocument/didOpen", json!({"textDocument": {"uri": 7}})),
+        notify(
+            "textDocument/didChange",
+            json!({"textDocument": {"uri": "u"}, "contentChanges": 3}),
+        ),
+    ]);
+    assert_eq!(replies[0]["result"], Json::Null);
+    assert_eq!(replies[1]["result"], Json::Null);
+
+    // Deterministic mutations of real schemas: every feature at every tenth position.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound.max(1) as u64) as usize
+    };
+    let pieces = [
+        "@",
+        "@@",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "\"",
+        "//",
+        "\n",
+        ":",
+        ",",
+        "😀",
+        "model X {",
+        "?",
+    ];
+    let mut formatted = 0;
+    for round in 0..600 {
+        let base = [SHOP, EVERYTHING, SEEDS[0], SEEDS[1]][round % 4];
+        let mut chars: Vec<char> = base.chars().collect();
+        for _ in 0..=next(3) {
+            let i = next(chars.len());
+            match next(3) {
+                0 => drop(chars.remove(i)),
+                1 => chars.truncate(i),
+                _ => drop(chars.splice(i..i, pieces[next(pieces.len())].chars())),
+            }
+        }
+        let source: String = chars.into_iter().collect();
+        let _ = diagnostics(&source);
+        let _ = symbols(&source);
+        if let Ok(text) = format(&source) {
+            formatted += 1;
+            assert_eq!(parse(&text).unwrap(), parse(&source).unwrap(), "{source}");
+            assert_eq!(format(&text).unwrap(), text, "{source}");
+        }
+        let lines: Vec<&str> = source.split('\n').collect();
+        for (line, text) in lines.iter().enumerate().step_by(3) {
+            for character in (0..=text.len()).step_by(10) {
+                let position = json!({"line": line, "character": character});
+                let _ = completion(&source, &position, true);
+                let _ = hover(&source, &position);
+                let _ = definition(&source, &Json::Null, &position);
+            }
+        }
+    }
+    assert!(
+        formatted > 20,
+        "only {formatted} mutated sources still parsed"
+    );
+}

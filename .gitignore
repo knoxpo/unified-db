@@ -8,3 +8,7 @@
 /.playwright-mcp/
 /output/playwright/
 /.playwright-cli/
+/editors/**/node_modules/
+/editors/**/target/
+/editors/**/*.vsix
+/editors/**/*.wasm

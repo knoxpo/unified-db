@@ -15,7 +15,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const USAGE: &str = "schema commands:
   schema validate FILE       Check a schema file without connecting
-  schema format FILE         Rewrite a schema file in canonical form
+  schema format FILE         Rewrite a schema file with standard spacing; comments are kept
+  schema lsp                 Serve the Language Server Protocol on standard input and output
   schema pull [FILE]         Write the database's schema to a new FILE, or print it
   schema diff FILE           Show what push would change; runs it and rolls back
   schema push FILE [--accept-data-loss] [--prune]
@@ -106,9 +107,13 @@ pub fn run(args: &[String], connect: &dyn Fn() -> Result<Client>) -> Result<()> 
                 schema.enums.len()
             );
         }
+        ("lsp", []) => {
+            db_schema::lsp::serve(std::io::stdin().lock(), std::io::stdout().lock())?;
+        }
         ("format", [file]) => {
-            let text = print(&load(file)?);
-            if fs::read_to_string(file)? != text {
+            let source = fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
+            let text = db_schema::format(&source).map_err(|error| format!("{file}:{error}"))?;
+            if source != text {
                 fs::write(file, text)?;
                 println!("formatted {file}");
             }

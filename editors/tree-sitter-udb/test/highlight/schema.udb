@@ -1,0 +1,42 @@
+// Highlight assertions: each caret names the capture for the column above it.
+enum Role { ADMIN MEMBER }
+// <- keyword
+//   ^ type
+//        ^ punctuation.bracket
+//          ^ constant
+model User {
+// <- keyword
+//    ^ type
+//         ^ punctuation.bracket
+  id Uuid? @id @default(uuid())
+//^ property
+//   ^ type
+//       ^ punctuation.special
+//         ^ attribute
+//          ^ attribute
+//              ^ attribute
+//                     ^ punctuation.bracket
+//                      ^ function
+  n Decimal(10, 2) @default(-1.5e3) @map("a\"b")
+//  ^ type
+//          ^ number
+//            ^ punctuation.delimiter
+//                          ^ number
+//                                       ^ string
+//                                         ^ string.escape
+//                                           ^ string
+  ok Bool @default(true) // note
+//                 ^ boolean
+//                       ^ comment
+  boss User? @relation("m", fields: [bossId], onDelete: SetNull)
+//                          ^ variable.parameter
+//                                ^ punctuation.delimiter
+//                                  ^ punctuation.bracket
+//                                   ^ constant
+//                                                      ^ constant
+  @@index([a], unique: true)
+//^ attribute
+//  ^ attribute
+//             ^ variable.parameter
+//                     ^ boolean
+}

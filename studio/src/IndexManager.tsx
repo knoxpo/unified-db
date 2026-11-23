@@ -265,7 +265,7 @@ export function IndexManager({
                       </span>
                     ) : (
                       <span className="im-actions">
-                        {/* Full-text definitions are edited in the Full-text tab. */}
+                        {/* Full-text definitions are edited in the Search tab. */}
                         {kind !== "Full-text" && (
                           <button
                             className="icon"
@@ -332,7 +332,7 @@ export function IndexManager({
             <fieldset disabled={locked}>
               <p>
                 Choose its key order explicitly. Full-text ranking and field
-                weights are configured in the Full-text tab.
+                weights are configured in the Search tab.
                 {editing &&
                   " Saving removes this index and builds the new definition; the two steps are not atomic."}
               </p>

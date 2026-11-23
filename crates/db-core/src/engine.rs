@@ -30,7 +30,7 @@ mod transaction_state_tests;
 use management::decode_scope;
 pub use search::{
     FacetBucket, FacetResult, FieldStats, SearchFacet, SearchFilter, SearchHighlight,
-    SearchRequest, SearchResponse, SearchResponseHit, SearchSort, SearchSuggestion,
+    SearchRequest, SearchResponse, SearchResponseHit, SearchSnippet, SearchSort, SearchSuggestion,
     search_analyzers,
 };
 use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
@@ -1431,9 +1431,39 @@ impl Transaction {
                     return Err(Error::Validation("search text field".into()));
                 }
             }
+            search::validate_settings(&t.columns, &mut index)?;
             t.search.push(index);
             t.version += 1;
             tx.rebuild_table(t)
+        })
+    }
+    /// Replaces how structured requests use a search index. Settings are query-time only,
+    /// so this rewrites the catalog entry and no record or posting.
+    pub fn update_search_settings(
+        &mut self,
+        table: &str,
+        index: &str,
+        settings: SearchSettings,
+    ) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            let mut t = tx.table(table)?;
+            let columns = t.columns.clone();
+            let stored = t
+                .search
+                .iter_mut()
+                .find(|i| i.name == index)
+                .ok_or(Error::NotFound)?;
+            stored.settings = settings;
+            search::validate_settings(&columns, stored)?;
+            t.version += 1;
+            tx.read_tables.insert(t.name.clone());
+            tx.working.tables.insert(t.name.clone(), t);
+            tx.metadata = true;
+            Ok(())
         })
     }
     pub fn create_json_index(&mut self, table: &str, mut index: JsonPathIndex) -> Result<()> {
@@ -3281,6 +3311,7 @@ fn validate_initial_indexes(t: &mut Table) -> Result<()> {
             return Err(Error::Validation("search index definition".into()));
         }
         search::normalize_index(i)?;
+        search::validate_settings(columns, i)?;
     }
     Ok(())
 }
@@ -3565,6 +3596,7 @@ impl Transaction {
         Ok((score, memo.provenance))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_inner(
         &mut self,
         table: &str,
@@ -3573,6 +3605,7 @@ impl Transaction {
         limit: usize,
         force_reference: bool,
         narrow: &[SearchFilter],
+        settings: bool,
     ) -> Result<(SearchResults, bool)> {
         // Read authority first: a caller without it learns nothing about index names.
         let t = self.readable_table(table)?;
@@ -3586,7 +3619,7 @@ impl Transaction {
             self.check_field(table, f)?;
         }
         let policy = self.policy(table, false)?;
-        let parsed = SearchQuery::parse(&i, query)?
+        let parsed = SearchQuery::parse(&i, query, settings)?
             .analyze(&i)
             .ok_or_else(|| Error::Validation("query has no searchable terms".into()))?;
         // Postings and maintained statistics describe every stored row of the tenant. They
@@ -3625,7 +3658,7 @@ impl Transaction {
         );
         let start = format!("{base}{}", term.literal_prefix());
         self.charge(1)?;
-        if term.kind == TermKind::Exact {
+        if term.kind == TermKind::Exact && term.prefix.is_none() {
             return Ok(self.working.access.get(&start).cloned().unwrap_or_default());
         }
         // Every other kind reads the field's term dictionary from the literal prefix on and
@@ -3668,7 +3701,7 @@ impl Transaction {
                 }
                 Some(found)
             }
-            SearchQuery::Phrase { field, words } => {
+            SearchQuery::Phrase { field, words, .. } => {
                 // Every phrase match holds its first significant word; positions are
                 // verified on the candidates.
                 let mut found = imbl::OrdSet::new();
@@ -4047,6 +4080,11 @@ struct SearchTerm {
     kind: TermKind,
     /// Multiplies this term's share of the score.
     boost: f64,
+    /// Also matches any indexed word starting with this, from an index's prefix setting.
+    prefix: Option<String>,
+    /// Which word of the query this term stands for; synonyms and per-field splits of one
+    /// word share it. Ranking rules count per slot.
+    slot: usize,
 }
 impl SearchTerm {
     fn exact(field: Option<String>, word: String) -> Self {
@@ -4055,25 +4093,43 @@ impl SearchTerm {
             word,
             kind: TermKind::Exact,
             boost: 1.0,
+            prefix: None,
+            slot: 0,
         }
     }
     fn matches(&self, word: &str) -> bool {
-        match self.kind {
+        (match self.kind {
             TermKind::Exact => word == self.word,
             TermKind::Prefix => word.starts_with(&self.word),
             TermKind::Wildcard => search::wildcard_matches(&self.word, word),
             TermKind::Fuzzy(distance) => search::within_edits(&self.word, word, distance),
-        }
+        }) || self
+            .prefix
+            .as_ref()
+            .is_some_and(|prefix| word.starts_with(prefix))
     }
     /// The literal start every matching word shares, to narrow the dictionary read.
     fn literal_prefix(&self) -> &str {
-        match self.kind {
+        let own = match self.kind {
             TermKind::Exact | TermKind::Prefix => &self.word,
             TermKind::Wildcard => {
                 let end = self.word.find(['*', '?']).unwrap_or(self.word.len());
                 &self.word[..end]
             }
+            // ponytail: a tolerant term reads the field's whole dictionary. Narrow by
+            // first letter or an n-gram dictionary when that read shows up in profiles.
             TermKind::Fuzzy(_) => "",
+        };
+        match &self.prefix {
+            None => own,
+            Some(prefix) => {
+                let shared = own
+                    .char_indices()
+                    .zip(prefix.chars())
+                    .find(|((_, a), b)| a != b)
+                    .map_or(own.len().min(prefix.len()), |((at, _), _)| at);
+                &own[..shared]
+            }
         }
     }
 }
@@ -4082,6 +4138,8 @@ enum SearchQuery {
     Phrase {
         field: Option<String>,
         words: Vec<String>,
+        /// Slot of the first word; each following word takes the next.
+        slot: usize,
     },
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -4091,17 +4149,18 @@ impl SearchQuery {
     fn analyze(self, index: &SearchIndex) -> Option<Self> {
         match self {
             Self::Term(t) => {
-                if index.stop_words.contains(&t.word) {
+                // A stop word is kept only as the prefix of a word still being typed.
+                if index.stop_words.contains(&t.word) && t.prefix.is_none() {
                     None
                 } else {
                     Some(Self::Term(t))
                 }
             }
-            Self::Phrase { field, words } => {
+            Self::Phrase { field, words, slot } => {
                 if words.iter().all(|w| index.stop_words.contains(w)) {
                     None
                 } else {
-                    Some(Self::Phrase { field, words })
+                    Some(Self::Phrase { field, words, slot })
                 }
             }
             Self::And(a, b) => match (a.analyze(index), b.analyze(index)) {
@@ -4120,9 +4179,13 @@ impl SearchQuery {
     fn terms(&self) -> Vec<SearchTerm> {
         match self {
             Self::Term(t) => vec![t.clone()],
-            Self::Phrase { field, words } => words
+            Self::Phrase { field, words, slot } => words
                 .iter()
-                .map(|w| SearchTerm::exact(field.clone(), w.clone()))
+                .enumerate()
+                .map(|(offset, w)| SearchTerm {
+                    slot: slot + offset,
+                    ..SearchTerm::exact(field.clone(), w.clone())
+                })
                 .collect(),
             Self::And(a, b) | Self::Or(a, b) => [a.terms(), b.terms()].concat(),
             Self::Not(_) => vec![],
@@ -4139,7 +4202,7 @@ impl SearchQuery {
                         .get(&format!("{}:{f}", index.name))
                         .is_some_and(|p| p.keys().any(|w| t.matches(w)))
                 }),
-            Self::Phrase { field, words } => {
+            Self::Phrase { field, words, .. } => {
                 let significant = words
                     .iter()
                     .enumerate()
@@ -4184,7 +4247,7 @@ impl Transaction {
     ) -> Result<SearchResults> {
         let p = self.table(table)?.storage.provenance();
         let result = self
-            .search_inner(table, index, query, limit, false, &[])
+            .search_inner(table, index, query, limit, false, &[], false)
             .map(|(results, _)| results);
         if result.is_err() {
             self.observe_control(p);

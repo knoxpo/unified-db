@@ -929,7 +929,7 @@ function App() {
               ? [{ id: "json", label: "JSON", icon: Braces }]
               : []),
             ...(!systemCatalog && capabilities?.features.includes("search")
-              ? [{ id: "full-text", label: "Full-text", icon: Search }]
+              ? [{ id: "full-text", label: "Search", icon: Search }]
               : []),
             ...(!systemCatalog && capabilities?.features.includes("routines")
               ? [{ id: "logic", label: "Logic", icon: Workflow }]
