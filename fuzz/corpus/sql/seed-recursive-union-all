@@ -1,0 +1,1 @@
+WITH RECURSIVE t(k, depth) AS (SELECT id, 0 FROM records WHERE id = $1 UNION ALL SELECT r.id, t.depth + 1 FROM records r JOIN t ON r.n = t.k WHERE t.depth < 5) SELECT k, depth FROM t ORDER BY depth, k

@@ -737,6 +737,43 @@ fn the_orm_runtime_works_over_the_native_protocol() {
     assert_eq!(result["Rows"]["rows"][0][0]["Text"], "native protocol");
 }
 
+/// The TypeScript runtime and a generated TypeScript client against a started server: its own
+/// TLS, framing, lossless numbers, SQL and transactions, with no Rust client in between.
+/// Opt-in because it needs Node 22.18 or later on PATH.
+#[test]
+#[ignore = "needs Node 22.18+; run with --ignored"]
+fn the_typescript_client_works_over_the_native_protocol() {
+    let local = Local::new();
+    local.start();
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/typescript");
+    let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../db-orm/src/shop.udb");
+    success(local.command(&["schema", "push", schema.to_str().unwrap()]));
+    let output = Command::new("node")
+        .args(["--test", "test/client.test.ts"])
+        .current_dir(&package)
+        .env("UNIFIED_DB_CLIENT", local.root.join("client.json"))
+        .output()
+        .expect("node is on PATH");
+    let report = success(output);
+    // The end-to-end case ran rather than being skipped, and nothing else was skipped either.
+    assert!(
+        report.contains("pass 6") && report.contains("skipped 0"),
+        "{report}"
+    );
+    // Rows written by the TypeScript client are ordinary rows to every other adapter.
+    let result: serde_json::Value = serde_json::from_str(&success(
+        local.command(&["sql", "SELECT \"email\" FROM \"User\" ORDER BY \"email\""]),
+    ))
+    .unwrap();
+    let emails: Vec<&str> = result["Rows"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0]["Text"].as_str().unwrap())
+        .collect();
+    assert_eq!(emails, ["ann@x", "cy@x", "dee@x"]);
+}
+
 #[test]
 fn the_schema_language_server_speaks_over_standard_streams() {
     use std::io::Write as _;

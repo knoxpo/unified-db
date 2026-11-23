@@ -1,0 +1,1 @@
+SELECT * FROM records a NATURAL FULL JOIN (SELECT id, n FROM records WHERE id % 2 = 0) b NATURAL LEFT JOIN records c ORDER BY id

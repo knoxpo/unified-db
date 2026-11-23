@@ -49,7 +49,7 @@ impl Transaction {
                     let pending = self
                         .pending_files
                         .get(&object.key)
-                        .is_some_and(|pending| pending.object == *object);
+                        .is_some_and(|pending| &pending.object == object.as_ref());
                     if !retained && !pending {
                         return Err(Error::Denied);
                     }
@@ -203,7 +203,8 @@ impl Transaction {
                     let retained =
                         old.is_some_and(|r| r.row.get(&column.name) == Some(datum.value()));
                     let pending = self.pending_files.get(&object.key).is_some_and(|pending| {
-                        pending.object == *object && connection.as_ref() == Some(&object.connection)
+                        &pending.object == object.as_ref()
+                            && connection.as_ref() == Some(&object.connection)
                     });
                     if !retained && !pending {
                         return Err(Error::Denied);
@@ -254,7 +255,7 @@ impl Transaction {
                         bytes: Arc::new(bytes.clone()),
                     },
                 );
-                Value::File(FileValue::Remote(object))
+                Value::File(FileValue::Remote(Box::new(object)))
             } else {
                 Value::File(FileValue::Inline(bytes.clone()))
             };
@@ -322,9 +323,7 @@ impl Transaction {
             if inner.state.catalog_epoch != self.snapshot.catalog_epoch {
                 return Err(Error::Conflict);
             }
-            if self.read_tables.iter().any(|t| {
-                inner.state.table_versions.get(t).copied().unwrap_or(0) > self.snapshot.sequence
-            }) {
+            if self.reads_conflict(&inner.state) {
                 return Err(Error::Conflict);
             }
         }

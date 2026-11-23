@@ -7,6 +7,235 @@ use crate::{execute, execute_labeled};
 static REQUEST: AtomicU64 = AtomicU64::new(0);
 
 #[test]
+fn streaming_queries_fit_a_budget_smaller_than_the_input_and_match_materialized_results() {
+    let (_directory, db) = database();
+    let session = db.admin_session("catalog");
+    let mut setup = db.begin(&session).unwrap();
+    execute(&mut setup, "CREATE TABLE stream_items (id INTEGER PRIMARY KEY, parent_id INTEGER, quantity INTEGER, unit INTEGER NOT NULL, note TEXT NOT NULL)", &[]).unwrap();
+    execute(
+        &mut setup,
+        "CREATE TABLE stream_parents (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    execute(
+        &mut setup,
+        "CREATE TABLE stream_customers (id INTEGER PRIMARY KEY, region INTEGER NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    for id in 0..512 {
+        execute(
+            &mut setup,
+            "INSERT INTO stream_items VALUES ($1,$2,$3,7,$4)",
+            &[
+                Value::Int(id),
+                if id % 11 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int(id % 32)
+                },
+                if id % 5 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int(id % 4)
+                },
+                Value::Text("x".repeat(4096)),
+            ],
+        )
+        .unwrap();
+    }
+    for id in 0..32 {
+        execute(
+            &mut setup,
+            "INSERT INTO stream_parents VALUES ($1,$2)",
+            &[Value::Int(id), Value::Int(id % 4)],
+        )
+        .unwrap();
+    }
+    for id in 0..4 {
+        execute(
+            &mut setup,
+            "INSERT INTO stream_customers VALUES ($1,$1)",
+            &[Value::Int(id)],
+        )
+        .unwrap();
+    }
+    setup.commit("stream-setup").unwrap();
+    let bounded = db.clone().with_limits(db_core::Limits {
+        transaction_bytes: 128 * 1024,
+        ..Default::default()
+    });
+    assert!(matches!(
+        bounded.begin(&session).unwrap().scan("stream_items"),
+        Err(Error::ResourceLimit(_))
+    ));
+    for query in [
+        "SELECT COUNT(*) AS n, COUNT(*) AS again FROM stream_items i",
+        "SELECT COUNT(*) AS n FROM stream_items i WHERE i.id > 600",
+        "SELECT COUNT(*) AS n, COUNT(i.quantity) AS nonnull, SUM(i.quantity * i.unit) AS total, AVG(i.quantity) AS average, MIN(i.quantity) AS minimum, MAX(i.quantity) AS maximum FROM stream_items i",
+        "SELECT i.quantity, COUNT(*) AS n, SUM(i.quantity * i.unit) AS total FROM stream_items i GROUP BY i.quantity ORDER BY i.quantity",
+        "SELECT i.parent_id, COUNT(*) AS n, SUM(i.quantity * i.unit) AS total FROM stream_items i GROUP BY i.parent_id ORDER BY i.parent_id",
+        "SELECT i.quantity, COUNT(*) AS n FROM stream_items i WHERE i.id > 17 GROUP BY i.quantity HAVING COUNT(*) > 1 ORDER BY i.quantity DESC",
+        "SELECT i.id, i.quantity FROM stream_items i WHERE i.id > 10 AND i.id <= 60 ORDER BY i.id",
+        "SELECT i.id, p.customer_id FROM stream_items i JOIN stream_parents p ON i.parent_id = p.id ORDER BY i.id LIMIT 100 OFFSET 3",
+        "SELECT i.id, c.region FROM stream_items i JOIN stream_parents p ON i.parent_id = p.id JOIN stream_customers c ON p.customer_id = c.id ORDER BY i.id LIMIT 100",
+        "SELECT i.id, p.customer_id FROM stream_items i LEFT JOIN stream_parents p ON i.parent_id = p.id ORDER BY i.id LIMIT 100",
+    ] {
+        // Derived outer source forces the existing materialized reference implementation.
+        let reference = query.replace("FROM stream_items i", "FROM (SELECT * FROM stream_items) i");
+        let expected = run(&db, &reference, &[]).rows;
+        assert_eq!(run(&bounded, query, &[]).rows, expected, "{query}");
+    }
+    let mut too_many_groups = bounded.begin(&session).unwrap();
+    assert!(matches!(
+        execute(
+            &mut too_many_groups,
+            "SELECT i.id, COUNT(*) AS n FROM stream_items i GROUP BY i.id",
+            &[]
+        ),
+        Err(Error::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        too_many_groups.commit("over-budget-groups"),
+        Err(Error::TransactionFailed)
+    ));
+
+    let mut grant = db.begin(&session).unwrap();
+    grant
+        .grant(
+            "stream-reader",
+            "catalog",
+            "stream_items",
+            AccessPolicy {
+                read: true,
+                denied_fields: ["note".into()].into(),
+                using: Some(db_core::Expr::eq(
+                    db_core::Expr::column("quantity"),
+                    db_core::Expr::Literal(Value::Int(2)),
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    grant.commit("stream-grant").unwrap();
+    let mut reader = bounded
+        .begin(&bounded.session("stream-reader", "catalog"))
+        .unwrap();
+    let result = execute(
+        &mut reader,
+        "SELECT COUNT(*) AS n, SUM(quantity * unit) AS total FROM stream_items",
+        &[],
+    )
+    .unwrap();
+    let count = (0..512).filter(|id| id % 5 != 0 && id % 4 == 2).count() as i64;
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Int(count), Value::Int(count * 14)]]
+    );
+    assert_eq!(
+        execute(
+            &mut reader,
+            "SELECT SUM(LENGTH(note)) FROM stream_items",
+            &[]
+        ),
+        Err(Error::Denied)
+    );
+}
+
+#[test]
+fn disjoint_sql_point_writes_commit_without_retries_but_same_key_and_phantoms_conflict() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE point_writes (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO point_writes VALUES (1,0),(2,0),(3,0),(4,0)",
+        &[],
+    );
+    let session = db.admin_session("catalog");
+    for sql in [
+        "UPDATE point_writes SET value = value + 1 WHERE id = $1",
+        "DELETE FROM point_writes WHERE id = $1",
+    ] {
+        let mut first = db.begin(&session).unwrap();
+        let mut second = db.begin(&session).unwrap();
+        execute(&mut first, sql, &[Value::Int(1)]).unwrap();
+        execute(&mut second, sql, &[Value::Int(2)]).unwrap();
+        first.commit(format!("{sql}-first")).unwrap();
+        second.commit(format!("{sql}-second")).unwrap();
+    }
+    let mut first = db.begin(&session).unwrap();
+    let mut second = db.begin(&session).unwrap();
+    execute(
+        &mut first,
+        "UPDATE point_writes SET value = 9 WHERE id = 3",
+        &[],
+    )
+    .unwrap();
+    execute(
+        &mut second,
+        "UPDATE point_writes SET value = 8 WHERE id = 3",
+        &[],
+    )
+    .unwrap();
+    first.commit("same-first").unwrap();
+    assert_eq!(second.commit("same-second"), Err(Error::Conflict));
+    let mut left = db.begin(&session).unwrap();
+    let mut right = db.begin(&session).unwrap();
+    execute(
+        &mut left,
+        "SELECT value FROM point_writes WHERE id = 3",
+        &[],
+    )
+    .unwrap();
+    execute(
+        &mut right,
+        "SELECT value FROM point_writes WHERE id = 4",
+        &[],
+    )
+    .unwrap();
+    execute(
+        &mut left,
+        "UPDATE point_writes SET value = 7 WHERE id = 4",
+        &[],
+    )
+    .unwrap();
+    execute(
+        &mut right,
+        "UPDATE point_writes SET value = 7 WHERE id = 3",
+        &[],
+    )
+    .unwrap();
+    left.commit("skew-left").unwrap();
+    assert_eq!(right.commit("skew-right"), Err(Error::Conflict));
+    let mut absent = db.begin(&session).unwrap();
+    execute(
+        &mut absent,
+        "SELECT value FROM point_writes WHERE id = 99",
+        &[],
+    )
+    .unwrap();
+    run(&db, "INSERT INTO point_writes VALUES (99,1)", &[]);
+    execute(&mut absent, "INSERT INTO point_writes VALUES (100,1)", &[]).unwrap();
+    assert_eq!(absent.commit("absence"), Err(Error::Conflict));
+    let mut scan = db.begin(&session).unwrap();
+    execute(&mut scan, "SELECT COUNT(*) FROM point_writes", &[]).unwrap();
+    run(&db, "INSERT INTO point_writes VALUES (101,1)", &[]);
+    execute(
+        &mut scan,
+        "UPDATE point_writes SET value = 2 WHERE id = 4",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(scan.commit("stream-phantom"), Err(Error::Conflict));
+    db.check_integrity().unwrap();
+}
+
+#[test]
 fn object_storage_sql_parameters_share_the_core_file_model() {
     let (_directory, db) = database();
     run(
@@ -2178,16 +2407,14 @@ fn index_and_composite_key_lookups_match_reference_scans() {
         ("n < 3", "Ordered-index range indexed_n"),
         // Rows with a NULL `n` have no entry in the (cat, n) index: prefix alone must scan.
         ("cat = 'c1'", "Scan indexed"),
-        ("id > 100", "Scan indexed"),
+        ("id > 100", "Primary-key range indexed"),
         ("NOT (n = 3)", "Scan indexed"),
     ] {
         let indexed = format!("SELECT id, n, cat, code FROM indexed WHERE {predicate}");
-        let reference = format!("SELECT id, n, cat, code FROM plain WHERE {predicate}");
+        let reference = format!("SELECT id, n, cat, code FROM plain WHERE ({predicate}) OR false");
         let chosen = plan(&db, &indexed, &p);
         assert!(chosen.starts_with(operator), "{predicate}: {chosen}");
-        assert!(
-            plan(&db, &reference, &p).starts_with("Scan plain") || predicate.starts_with("id = 42")
-        );
+        assert!(plan(&db, &reference, &p).starts_with("Scan plain"));
         assert_eq!(
             sorted_rows(run(&db, &indexed, &p)),
             sorted_rows(run(&db, &reference, &p)),
@@ -3179,11 +3406,12 @@ fn index_range_scans_match_reference_scans() {
         ("n > 3 AND LENGTH(cat) > 1", "Scan ranged"),
         ("n > NULL", "Scan ranged"),
         ("cat > 'c1'", "Scan ranged"),
-        ("id > 100 AND id < 120", "Scan ranged"),
+        ("id > 100 AND id < 120", "Primary-key range ranged"),
     ] {
         let ranged = format!("SELECT id, n, cat, word, price, ratio FROM ranged WHERE {predicate}");
-        let reference =
-            format!("SELECT id, n, cat, word, price, ratio FROM plain WHERE {predicate}");
+        let reference = format!(
+            "SELECT id, n, cat, word, price, ratio FROM plain WHERE ({predicate}) OR false"
+        );
         let chosen = plan(&db, &ranged, &p);
         assert!(chosen.starts_with(operator), "{predicate}: {chosen}");
         assert_eq!(
@@ -7280,4 +7508,196 @@ fn lateral_derived_tables_run_once_per_row_to_their_left() {
     ] {
         assert!(execute(&mut tx, sql, &[]).is_err(), "{sql}");
     }
+}
+
+/// Lookup plans must return exactly what the scan returns, in the scan's order, and must
+/// leave every error the scan would raise in place.
+#[test]
+fn lookup_plans_for_in_lists_joins_and_limits_match_the_scan() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE plan_owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE plan_items (id INTEGER PRIMARY KEY, owner INTEGER, grp INTEGER NOT NULL, tag TEXT)",
+        &[],
+    );
+    run(&db, "CREATE INDEX plan_items_grp ON plan_items (grp)", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for id in 0..20 {
+        execute(
+            &mut tx,
+            "INSERT INTO plan_owners VALUES ($1,$2)",
+            &[Value::Int(id), Value::Text(format!("owner-{id}"))],
+        )
+        .unwrap();
+    }
+    for id in 0..600 {
+        execute(
+            &mut tx,
+            "INSERT INTO plan_items VALUES ($1,$2,$3,$4)",
+            &[
+                Value::Int(id),
+                // Owners 20..24 do not exist; every seventh item has none.
+                if id % 7 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int(id % 25)
+                },
+                Value::Int(id % 40),
+                if id % 3 == 0 {
+                    Value::Null
+                } else {
+                    Value::Text(format!("tag-{}", id % 5))
+                },
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit("plan-rows").unwrap();
+
+    // `+ 0` keeps the comparison off the lookup path: the scan is the reference.
+    for (lookup, scan, expected_plan) in [
+        (
+            "SELECT id, tag FROM plan_items WHERE id IN (5, 3, 3, 599, 9999, 0)",
+            "SELECT id, tag FROM plan_items WHERE id + 0 IN (5, 3, 3, 599, 9999, 0)",
+            "Primary-key lookups plan_items (5 keys",
+        ),
+        (
+            "SELECT id, grp FROM plan_items WHERE grp IN (39, 1, 1, 77) AND tag IS NOT NULL",
+            "SELECT id, grp FROM plan_items WHERE grp + 0 IN (39, 1, 1, 77) AND tag IS NOT NULL",
+            "Ordered-index lookups plan_items_grp on plan_items (3 keys",
+        ),
+        (
+            "SELECT i.id, o.name FROM plan_items i JOIN plan_owners o ON i.owner = o.id WHERE i.id = 17",
+            "SELECT i.id, o.name FROM plan_items i JOIN plan_owners o ON i.owner = o.id WHERE i.id + 0 = 17",
+            "Primary-key lookup plan_items",
+        ),
+        (
+            "SELECT i.id, o.name FROM plan_items i LEFT JOIN plan_owners o ON i.owner = o.id WHERE i.grp = 21 AND o.name IS NULL",
+            "SELECT i.id, o.name FROM plan_items i LEFT JOIN plan_owners o ON i.owner = o.id WHERE i.grp + 0 = 21 AND o.name IS NULL",
+            "Ordered-index lookup plan_items_grp",
+        ),
+        (
+            "SELECT i.id, o.name FROM plan_items i JOIN plan_owners o ON i.owner = o.id WHERE i.id IN (1, 2, 3, 4) AND o.name = 'owner-3'",
+            "SELECT i.id, o.name FROM plan_items i JOIN plan_owners o ON i.owner = o.id WHERE i.id + 0 IN (1, 2, 3, 4) AND o.name = 'owner-3'",
+            "Primary-key lookups plan_items (4 keys",
+        ),
+    ] {
+        let expected = run(&db, scan, &[]).rows;
+        assert!(!expected.is_empty(), "{scan}");
+        assert_eq!(run(&db, lookup, &[]).rows, expected, "{lookup}");
+        assert!(plan(&db, lookup, &[]).contains(expected_plan), "{lookup}");
+        assert!(plan(&db, scan, &[]).contains("Scan plan_items"), "{scan}");
+    }
+
+    // A conjunct that can fail, or a join that is not a plain typed equality, keeps the scan.
+    for sql in [
+        "SELECT i.id FROM plan_items i JOIN plan_owners o ON i.owner = o.id WHERE i.id = 17 AND 1 / (i.grp - i.grp) = 1",
+        "SELECT id FROM plan_items WHERE id IN (1, 2) AND 1 / (grp - grp) = 1",
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        assert!(execute(&mut tx, sql, &[]).is_err(), "{sql}");
+    }
+    assert!(
+        plan(
+            &db,
+            "SELECT i.id FROM plan_items i JOIN plan_owners o ON i.owner + 0 = o.id WHERE i.id = 17",
+            &[]
+        )
+        .contains("Scan plan_items")
+    );
+
+    // LIMIT stops the read early without changing which rows come back.
+    let ids = |sql: &str| {
+        run(&db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+    };
+    let range = |ids: std::ops::Range<i64>| ids.map(Value::Int).collect::<Vec<_>>();
+    assert_eq!(
+        ids("SELECT id FROM plan_items LIMIT 5 OFFSET 2"),
+        range(2..7)
+    );
+    assert_eq!(
+        ids("SELECT id FROM plan_items ORDER BY id LIMIT 3"),
+        range(0..3)
+    );
+    assert_eq!(
+        ids("SELECT id FROM plan_items ORDER BY id DESC LIMIT 2"),
+        [Value::Int(599), Value::Int(598)]
+    );
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    tx.charge(10_000_000 - 200).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT id FROM plan_items ORDER BY id LIMIT 3",
+            &[]
+        )
+        .unwrap()
+        .rows
+        .len(),
+        3,
+        "a three-row LIMIT fits a budget far below one unit per stored row"
+    );
+
+    // An equality join with more distinct outer keys than the fixed cap still uses lookups
+    // when the inner table is much larger than the key set.
+    run(
+        &db,
+        "CREATE TABLE plan_wide (id INTEGER PRIMARY KEY, item INTEGER NOT NULL)",
+        &[],
+    );
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for id in 0..300 {
+        execute(
+            &mut tx,
+            "INSERT INTO plan_wide VALUES ($1,$2)",
+            &[Value::Int(id), Value::Int(id * 2)],
+        )
+        .unwrap();
+    }
+    tx.commit("plan-wide").unwrap();
+    for id in 600..1400 {
+        run(
+            &db,
+            "INSERT INTO plan_items VALUES ($1,NULL,0,NULL)",
+            &[Value::Int(id)],
+        );
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT COUNT(*) FROM plan_wide w JOIN plan_items i ON w.item = i.id",
+            &[]
+        )
+        .rows,
+        [[Value::Int(300)]]
+    );
+
+    // Writes choose their rows the same way.
+    assert_eq!(
+        run(
+            &db,
+            "UPDATE plan_items SET tag = 'hit' WHERE id IN (2, 4, 4, 100000)",
+            &[]
+        )
+        .affected,
+        2
+    );
+    assert_eq!(
+        run(&db, "DELETE FROM plan_items WHERE grp IN (38, 39)", &[]).affected,
+        30
+    );
+    assert_eq!(
+        ids("SELECT id FROM plan_items WHERE tag = 'hit'"),
+        [Value::Int(2), Value::Int(4)]
+    );
+    db.check_integrity().unwrap();
 }

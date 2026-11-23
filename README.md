@@ -116,10 +116,16 @@ The client sends parameterized SQL and native operations over the ordinary proto
 core authorization, constraints and index maintenance apply unchanged. Limits that
 matter: `@default` values are applied by generated clients because the catalog stores
 no column defaults; a field type change converts no values; there is no migration
-history; only the Rust client exists. `generate --emit-ir` writes the language-neutral
-schema model other generators would consume. See the
+history. `generate --lang typescript` writes the same client for TypeScript over the
+dependency-free runtime in [clients/typescript](clients/typescript), which speaks the
+protocol itself (Node 22.18 or later; one connection, no pool); Go is not built.
+`generate --emit-ir` writes the language-neutral schema model every generator
+consumes. See the
 [schema language, commands and client API](specs/schema-language.md) and the
 [wire protocol description](specs/wire-protocol.md).
+
+Editor support for schema files (VS Code and Zed: highlighting, completion, diagnostics,
+formatting) is in [editors/](editors/README.md); it runs `unified-db schema lsp`.
 
 ## Web Studio
 
@@ -163,7 +169,8 @@ connection settings, and a server configuration editor through the Rust SDK.
 See the [terminal workbench controls](crates/db-admin/README.md#terminal-workbench).
 The database core (`db-core`), native server, SDK, terminal UI, and database tooling remain in Rust.
 The optional Studio web host and client use Bun/TypeScript and React; its database
-adapter remains Rust. Shell scripts orchestrate build and validation tools.
+adapter remains Rust. The TypeScript client runtime in `clients/typescript` is
+necessarily TypeScript; its generator is Rust. Shell scripts orchestrate build and validation tools.
 
 Only the trusted host constructs identities. Ordinary sessions are default-deny and receive explicit table/routine grants. Tenant identity comes from the server's certificate mapping. Row policies, field/path denial, constraints, triggers, indexes, and provenance apply in the core across adapters. Filtered write policies and otherwise hidden constraint probes require explicit `constraint_probe` authority.
 
@@ -178,8 +185,8 @@ Only the trusted host constructs identities. Ordinary sessions are default-deny 
 - Hidden fields cannot be targeted by guessing their existing value. Full replacement of restricted records fails. `patch_json` supports authorized sibling-path updates while preserving hidden paths. Restricted array positions become `null` in read projections so masking does not shift other restricted indices.
 - Durable request receipts default to 24 hours. Expired identifiers return uncertainty. A bounded conservative expiry filter may also return uncertainty for a new identifier; it never authorizes automatic replay of a possible old commit. Volatile receipts are not restart-safe.
 - Defaults include 16 MiB frames, 64 MiB staged/query work, 1 MiB JSON documents, bounded execution/leases, and a 256 MiB estimated resident-data admission budget. These limits are configurable and do not claim a hard process-RSS ceiling. Copy source materialization is bounded by the query budget and 1,000 chunks.
-- Persistent records are currently resident in memory, with immutable shared snapshots, normalized derived entries, encrypted WAL, and whole sorted-map checkpoints. This favors a correct reference implementation over a disk-scale buffer manager. Checkpoints run automatically every 64 durable commits and through the admin interface.
-- SQL uses bounded scans, exact primary-key and ordered-index equality lookups and ordered-index range reads for single-table error-free conjunctions, and scalar equality hash joins with a nested-loop fallback; a single-column equality join can read the inner table by primary-key or ordered-index lookups for up to 256 distinct outer keys. INNER, LEFT, RIGHT table joins and CROSS joins are supported; there is no advanced cost optimizer. Unsupported syntax fails explicitly. Metadata identifiers use ASCII letters, digits, and underscores, up to 128 bytes; `__edge_id` is reserved for traversal results.
+- Persistent records are currently resident in memory, with immutable shared snapshots, normalized derived entries, encrypted WAL, and whole sorted-map checkpoints. This favors a correct reference implementation over a disk-scale buffer manager. Checkpoints run automatically once at least 64 durable commits have added as many log bytes as the estimated resident data, and through the admin interface; a checkpoint still rewrites every durable row while commits wait.
+- SQL uses bounded scans, exact primary-key and ordered-index equality lookups and ordered-index range reads for error-free conjunctions on a single table or on the first table of joins that are plain typed equalities, one lookup per value for an `IN` list on the primary key or an ordered index, and scalar equality hash joins with a nested-loop fallback; a single-column equality join can read the inner table by primary-key or ordered-index lookups for up to 256 distinct outer keys, or more while they number under a quarter of the inner table's rows. `LIMIT` without a filter stops a primary-key-ordered read early. INNER, LEFT, RIGHT table joins and CROSS joins are supported; there is no advanced cost optimizer. Unsupported syntax fails explicitly. Metadata identifiers use ASCII letters, digits, and underscores, up to 128 bytes; `__edge_id` is reserved for traversal results.
 - Database-controlled volatile persistence is covered; host swap/dumps, application-mediated copying, timing channels, and a compromised administrator/OS are outside that claim. No strict no-disk deployment profile is certified.
 
 See [operator matrix](specs/operator-matrix.md), [architecture](specs/architecture.md), [requirements](specs/requirements.md), and [operations](specs/operations.md) for supported behavior and remaining gates.

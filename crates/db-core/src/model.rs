@@ -886,7 +886,7 @@ pub(crate) fn estimate_row(row: &Row) -> usize {
         n.saturating_add(k.len()).saturating_add(estimate_value(v))
     })
 }
-fn estimate_value(v: &Value) -> usize {
+pub(crate) fn estimate_value(v: &Value) -> usize {
     match v {
         Value::Text(v) => v.len(),
         Value::Bytes(v) => v.len(),

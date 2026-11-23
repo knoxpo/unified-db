@@ -47,6 +47,12 @@ pub struct Recovery {
     pub batches: Vec<Vec<u8>>,
 }
 
+pub(crate) struct SnapshotRecovery<T> {
+    pub checkpoint: Option<T>,
+    pub metadata: Option<[u8; 40]>,
+    pub batches: Vec<Vec<u8>>,
+}
+
 /// Deterministic storage fault hooks. They do not bypass authentication or reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultPoint {
@@ -77,6 +83,31 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<(Self, Recovery), StorageError> {
+        let (store, recovered) = Self::open_with_checkpoint(path, key, |reader, length| {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(
+                    usize::try_from(length)
+                        .map_err(|_| unavailable_message("record exceeds the address space"))?,
+                )
+                .map_err(|_| unavailable_message("insufficient memory for recovery"))?;
+            reader.read_to_end(&mut bytes).map_err(unavailable)?;
+            Ok(bytes)
+        })?;
+        Ok((
+            store,
+            Recovery {
+                checkpoint: recovered.checkpoint,
+                batches: recovered.batches,
+            },
+        ))
+    }
+
+    pub(crate) fn open_with_checkpoint<T>(
+        path: impl AsRef<Path>,
+        key: [u8; 32],
+        decode: impl FnOnce(&mut dyn Read, u64) -> Result<T, StorageError>,
+    ) -> Result<(Self, SnapshotRecovery<T>), StorageError> {
         let directory = create_directory_tree(path.as_ref())?;
         let lock = open_lock(&directory.join("LOCK"))?;
         lock.try_lock_exclusive()
@@ -87,20 +118,21 @@ impl Store {
         let current = directory.join("CURRENT");
         let (manifest, recovery) = if current.exists() {
             let manifest = read_manifest(&current, &key)?;
+            let mut metadata = None;
             let checkpoint = match manifest.snapshot {
                 Some(id) => {
-                    let mut records = read_records(
-                        &run_path(&directory, id),
-                        RUN_MAGIC,
-                        id,
-                        &key,
-                        MAX_SNAPSHOT_BYTES,
-                        false,
-                    )?;
-                    if records.len() != 1 {
-                        return Err(corruption("snapshot requires exactly one complete record"));
+                    let mut reader = SnapshotReader::open(&run_path(&directory, id), id, key)?;
+                    let length = u64::from_le_bytes(reader.metadata[..8].try_into().unwrap());
+                    let decoded = decode(&mut reader, length);
+                    if let Some(error) = reader.failure.take() {
+                        return Err(error);
                     }
-                    Some(records.remove(0))
+                    let decoded = decoded?;
+                    if let Err(error) = io::copy(&mut reader, &mut io::sink()) {
+                        return Err(reader.failure.take().unwrap_or_else(|| unavailable(error)));
+                    }
+                    metadata = Some(reader.metadata);
+                    Some(decoded)
                 }
                 None => None,
             };
@@ -114,8 +146,9 @@ impl Store {
             )?;
             (
                 manifest,
-                Recovery {
+                SnapshotRecovery {
                     checkpoint,
+                    metadata,
                     batches,
                 },
             )
@@ -132,7 +165,11 @@ impl Store {
                     snapshot: None,
                     wal: [0; 16],
                 },
-                Recovery::default(),
+                SnapshotRecovery {
+                    checkpoint: None,
+                    metadata: None,
+                    batches: Vec::new(),
+                },
             )
         };
         prepare_directories(&directory)?;
@@ -220,13 +257,28 @@ impl Store {
     }
 
     pub fn checkpoint(&mut self, payload: &[u8]) -> Result<(), StorageError> {
+        self.checkpoint_with(|writer| writer.write_all(payload))
+    }
+
+    pub(crate) fn checkpoint_with(
+        &mut self,
+        write: impl Fn(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), StorageError> {
         self.require_healthy()?;
-        self.install_snapshot(payload, self.key)
+        self.install_snapshot(write, self.key)
     }
 
     pub fn rotate_key(&mut self, new_key: [u8; 32], snapshot: &[u8]) -> Result<(), StorageError> {
+        self.rotate_key_with(new_key, |writer| writer.write_all(snapshot))
+    }
+
+    pub(crate) fn rotate_key_with(
+        &mut self,
+        new_key: [u8; 32],
+        write: impl Fn(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), StorageError> {
         self.require_healthy()?;
-        self.install_snapshot(snapshot, new_key)
+        self.install_snapshot(write, new_key)
     }
 
     pub fn backup(&mut self, destination: &Path) -> Result<(), StorageError> {
@@ -259,13 +311,49 @@ impl Store {
         Ok(())
     }
 
-    fn install_snapshot(&mut self, payload: &[u8], key: [u8; 32]) -> Result<(), StorageError> {
-        if payload.len() as u64 > MAX_SNAPSHOT_BYTES {
-            return Err(unavailable_message("snapshot exceeds storage limit"));
-        }
+    fn install_snapshot(
+        &mut self,
+        write: impl Fn(&mut dyn Write) -> io::Result<()>,
+        key: [u8; 32],
+    ) -> Result<(), StorageError> {
+        // Validate and hash before creating a generation; serialize again into bounded frames.
+        let mut measured = RecordMeasure::new(MAX_SNAPSHOT_BYTES);
+        write(&mut measured).map_err(unavailable)?;
+        let metadata = measured.metadata();
         let (snapshot_id, mut snapshot) =
             create_data_file(&self.directory.join("runs"), "sst", RUN_MAGIC)?;
-        write_record(&mut snapshot, RUN_MAGIC, snapshot_id, &key, &mut 0, payload)?;
+        let mut sequence = 0;
+        write_frame(
+            &mut snapshot,
+            RUN_MAGIC,
+            snapshot_id,
+            &key,
+            &mut sequence,
+            BEGIN,
+            &metadata,
+        )?;
+        let mut output = SnapshotWriter {
+            file: &mut snapshot,
+            id: snapshot_id,
+            key: &key,
+            sequence: &mut sequence,
+            buffer: Vec::with_capacity(CHUNK_BYTES),
+            measured: RecordMeasure::new(MAX_SNAPSHOT_BYTES),
+        };
+        write(&mut output).map_err(unavailable)?;
+        output.flush().map_err(unavailable)?;
+        if output.measured.metadata() != metadata {
+            return Err(unavailable_message("snapshot changed during encoding"));
+        }
+        write_frame(
+            &mut snapshot,
+            RUN_MAGIC,
+            snapshot_id,
+            &key,
+            &mut sequence,
+            COMMIT,
+            &metadata,
+        )?;
         snapshot.sync_all().map_err(unavailable)?;
         sync_directory(&self.directory.join("runs"))?;
         let (wal_id, wal) = create_data_file(&self.directory.join("wal"), "log", WAL_MAGIC)?;
@@ -419,6 +507,80 @@ fn record_metadata(payload: &[u8]) -> [u8; 40] {
     metadata
 }
 
+struct RecordMeasure {
+    length: u64,
+    limit: u64,
+    hash: Sha256,
+}
+impl RecordMeasure {
+    fn new(limit: u64) -> Self {
+        Self {
+            length: 0,
+            limit,
+            hash: Sha256::new(),
+        }
+    }
+    fn metadata(&self) -> [u8; 40] {
+        let mut metadata = [0; 40];
+        metadata[..8].copy_from_slice(&self.length.to_le_bytes());
+        metadata[8..].copy_from_slice(&self.hash.clone().finalize());
+        metadata
+    }
+}
+impl Write for RecordMeasure {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.length = self
+            .length
+            .checked_add(bytes.len() as u64)
+            .filter(|length| *length <= self.limit)
+            .ok_or_else(|| io::Error::other("snapshot exceeds storage limit"))?;
+        self.hash.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SnapshotWriter<'a> {
+    file: &'a mut File,
+    id: FileId,
+    key: &'a [u8; 32],
+    sequence: &'a mut u64,
+    buffer: Vec<u8>,
+    measured: RecordMeasure,
+}
+impl Write for SnapshotWriter<'_> {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let length = self.measured.write(bytes)?;
+        while !bytes.is_empty() {
+            let take = bytes.len().min(CHUNK_BYTES - self.buffer.len());
+            self.buffer.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buffer.len() == CHUNK_BYTES {
+                self.flush()?;
+            }
+        }
+        Ok(length)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            write_frame(
+                self.file,
+                RUN_MAGIC,
+                self.id,
+                self.key,
+                self.sequence,
+                CHUNK,
+                &self.buffer,
+            )
+            .map_err(io::Error::other)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+}
+
 fn encode_frame(
     magic: &[u8; 8],
     id: FileId,
@@ -497,6 +659,108 @@ enum FrameRead {
     End,
     Torn,
     Frame(u8, Vec<u8>),
+}
+
+// Only authenticated chunks reach the decoder; publication waits for the record's
+// complete length/hash, COMMIT and end-of-file checks, even if the decoder stops early.
+struct SnapshotReader {
+    file: File,
+    id: FileId,
+    key: [u8; 32],
+    sequence: u64,
+    metadata: [u8; 40],
+    measured: RecordMeasure,
+    chunk: Vec<u8>,
+    offset: usize,
+    complete: bool,
+    failure: Option<StorageError>,
+}
+impl SnapshotReader {
+    fn open(path: &Path, id: FileId, key: [u8; 32]) -> Result<Self, StorageError> {
+        let mut file = open_data_file(path, RUN_MAGIC, id)?;
+        let FrameRead::Frame(BEGIN, bytes) = read_frame(&mut file, RUN_MAGIC, id, &key, 0)? else {
+            return Err(corruption("invalid snapshot begin"));
+        };
+        let metadata: [u8; 40] = bytes
+            .try_into()
+            .map_err(|_| corruption("invalid snapshot metadata"))?;
+        let length = u64::from_le_bytes(metadata[..8].try_into().unwrap());
+        if length > MAX_SNAPSHOT_BYTES || length > file.metadata().map_err(unavailable)?.len() {
+            return Err(corruption("record length exceeds bounds"));
+        }
+        Ok(Self {
+            file,
+            id,
+            key,
+            sequence: 1,
+            metadata,
+            measured: RecordMeasure::new(length),
+            chunk: Vec::new(),
+            offset: 0,
+            complete: false,
+            failure: None,
+        })
+    }
+
+    fn read_checked(&mut self, output: &mut [u8]) -> Result<usize, StorageError> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        while self.offset == self.chunk.len() {
+            if self.complete {
+                return Ok(0);
+            }
+            let frame = read_frame(&mut self.file, RUN_MAGIC, self.id, &self.key, self.sequence)?;
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| corruption("frame sequence overflow"))?;
+            match frame {
+                FrameRead::Frame(CHUNK, bytes) => {
+                    self.measured
+                        .write_all(&bytes)
+                        .map_err(|_| corruption("record contains excess bytes"))?;
+                    self.chunk = bytes;
+                    self.offset = 0;
+                }
+                FrameRead::Frame(COMMIT, metadata) => {
+                    if metadata.as_slice() != self.metadata
+                        || self.measured.metadata() != self.metadata
+                    {
+                        return Err(corruption("snapshot commit checksum mismatch"));
+                    }
+                    if !matches!(
+                        read_frame(&mut self.file, RUN_MAGIC, self.id, &self.key, self.sequence)?,
+                        FrameRead::End
+                    ) {
+                        return Err(corruption("snapshot requires exactly one complete record"));
+                    }
+                    self.complete = true;
+                    return Ok(0);
+                }
+                _ => return Err(corruption("incomplete or invalid snapshot record")),
+            }
+        }
+        let length = output.len().min(self.chunk.len() - self.offset);
+        output[..length].copy_from_slice(&self.chunk[self.offset..self.offset + length]);
+        self.offset += length;
+        Ok(length)
+    }
+}
+impl Read for SnapshotReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if let Some(error) = &self.failure {
+            return Err(io::Error::other(error.to_string()));
+        }
+        match self.read_checked(output) {
+            Ok(length) => Ok(length),
+            Err(error) => {
+                let message = error.to_string();
+                self.failure = Some(error);
+                Err(io::Error::other(message))
+            }
+        }
+    }
 }
 
 fn read_frame(
@@ -769,6 +1033,138 @@ mod tests {
 
     fn open(directory: &TempDir) -> (Store, Recovery) {
         Store::open(directory.path().join("db"), KEY).unwrap()
+    }
+
+    #[test]
+    fn streamed_snapshot_keeps_frame_memory_bounded_and_recovers_existing_format() {
+        let directory = TempDir::new().unwrap();
+        let (mut store, _) = open(&directory);
+        let payload = vec![57; CHUNK_BYTES * 11 + 137];
+        store
+            .checkpoint_with(|writer| {
+                for chunk in payload.chunks(7919) {
+                    writer.write_all(chunk)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let snapshot_id = store.manifest.snapshot.unwrap();
+        let mut reader =
+            SnapshotReader::open(&run_path(&store.directory, snapshot_id), snapshot_id, KEY)
+                .unwrap();
+        let mut block = [0; 7919];
+        while reader.read(&mut block).unwrap() != 0 {
+            assert!(reader.chunk.capacity() <= CHUNK_BYTES + TAG_BYTES);
+        }
+        assert!(reader.complete);
+        assert_eq!(
+            read_records(
+                &run_path(&store.directory, snapshot_id),
+                RUN_MAGIC,
+                snapshot_id,
+                &KEY,
+                MAX_SNAPSHOT_BYTES,
+                false
+            )
+            .unwrap()
+            .as_slice(),
+            std::slice::from_ref(&payload)
+        );
+        drop(store);
+        let (_, recovery) = open(&directory);
+        assert_eq!(recovery.checkpoint.as_deref(), Some(payload.as_slice()));
+
+        let mut file = tempfile::tempfile().unwrap();
+        let mut sequence = 0;
+        let mut writer = SnapshotWriter {
+            file: &mut file,
+            id: [3; 16],
+            key: &[7; 32],
+            sequence: &mut sequence,
+            buffer: Vec::with_capacity(CHUNK_BYTES),
+            measured: RecordMeasure::new(MAX_SNAPSHOT_BYTES),
+        };
+        for chunk in payload.chunks(7919) {
+            writer.write_all(chunk).unwrap();
+            assert!(writer.buffer.len() < CHUNK_BYTES);
+            assert_eq!(writer.buffer.capacity(), CHUNK_BYTES);
+        }
+        writer.flush().unwrap();
+        assert_eq!(writer.measured.metadata(), record_metadata(&payload));
+        let mut bounded = RecordMeasure::new(4);
+        assert!(bounded.write_all(b"oversized").is_err());
+    }
+
+    #[test]
+    fn streamed_snapshot_failure_or_changed_serializer_preserves_old_generation() {
+        for fail in [true, false] {
+            let directory = TempDir::new().unwrap();
+            let (mut store, _) = open(&directory);
+            store.append(b"acknowledged").unwrap();
+            let current = fs::read(directory.path().join("db/CURRENT")).unwrap();
+            let calls = std::cell::Cell::new(0);
+            assert!(
+                store
+                    .checkpoint_with(|writer| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 2 {
+                            if fail {
+                                return Err(io::Error::other("encoding failed"));
+                            }
+                            writer.write_all(b"other")
+                        } else {
+                            writer.write_all(b"first")
+                        }
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                fs::read(directory.path().join("db/CURRENT")).unwrap(),
+                current
+            );
+            assert!(!store.is_poisoned());
+            store.append(b"still writable").unwrap();
+            drop(store);
+            let (_, recovered) = open(&directory);
+            assert!(recovered.checkpoint.is_none());
+            assert_eq!(
+                recovered.batches,
+                [b"acknowledged".to_vec(), b"still writable".to_vec()]
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_recovery_checks_commit_even_when_decoder_stops_early() {
+        let directory = TempDir::new().unwrap();
+        let (mut store, _) = open(&directory);
+        store.checkpoint(&vec![31; CHUNK_BYTES * 3 + 17]).unwrap();
+        let path = run_path(&store.directory, store.manifest.snapshot.unwrap());
+        drop(store);
+        let called = std::cell::Cell::new(false);
+        let decode = |reader: &mut dyn Read, _| {
+            let mut byte = [0];
+            reader.read_exact(&mut byte).map_err(unavailable)?;
+            called.set(true);
+            Ok(byte)
+        };
+        let (store, recovery) =
+            Store::open_with_checkpoint(directory.path().join("db"), KEY, decode).unwrap();
+        assert_eq!(recovery.checkpoint, Some([31]));
+        assert!(called.get());
+        drop(store);
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        called.set(false);
+        assert!(matches!(
+            Store::open_with_checkpoint(directory.path().join("db"), KEY, decode),
+            Err(StorageError::Corruption(_))
+        ));
+        assert!(
+            called.get(),
+            "the valid first frame reached the decoder before the corrupt COMMIT"
+        );
     }
 
     #[test]

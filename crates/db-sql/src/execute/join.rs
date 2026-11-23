@@ -17,8 +17,8 @@ pub(super) struct Join<'a> {
     pub right_fields: &'a [String],
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum EqualityKey {
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum EqualityKey {
     Number(i128, u32),
     Bool(bool),
     Float(u64),
@@ -42,7 +42,7 @@ fn family(value: &Value) -> Option<u8> {
     })
 }
 
-fn equality_key(value: &Value) -> Option<EqualityKey> {
+pub(super) fn equality_key(value: &Value) -> Option<EqualityKey> {
     Some(match value {
         Value::Int(v) => EqualityKey::Number(i128::from(*v), 0),
         Value::Decimal { coefficient, scale } => {
@@ -75,9 +75,9 @@ struct HashLookup<'a> {
     bytes: usize,
 }
 
-/// Most distinct outer keys answered by index lookups before the inner table is scanned.
-// ponytail: fixed cap, no table statistics. Compare against the inner row count once the
-// core maintains one.
+/// Distinct outer keys always answered by index lookups. Beyond it, lookups are used while
+/// they number at most a quarter of the inner table's rows; otherwise the table is scanned.
+// ponytail: one fixed lookup-to-scan cost ratio; measure per-type costs if plans go wrong.
 pub(super) const INDEX_JOIN_KEYS: usize = 256;
 
 /// For `outer.column = inner.column` on an INNER or LEFT join whose inner column is the
@@ -150,6 +150,7 @@ pub(super) fn index_probe(
     if data_type.data_type == DataType::Float {
         return Ok(None);
     }
+    let inner_rows = tx.estimated_rows(&table.name);
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
     for row in &left.rows {
@@ -167,7 +168,8 @@ pub(super) fn index_probe(
             return Ok(None);
         }
         if seen.insert(key) {
-            if keys.len() == INDEX_JOIN_KEYS {
+            if keys.len() >= INDEX_JOIN_KEYS && (keys.len() as u64).saturating_mul(4) >= inner_rows
+            {
                 return Ok(None);
             }
             keys.push(value.clone());

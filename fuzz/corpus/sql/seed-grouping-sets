@@ -1,0 +1,1 @@
+SELECT text, n, GROUPING(text), SUM(id), RANK() OVER (ORDER BY SUM(id)) FROM records GROUP BY ROLLUP (text, n), CUBE (id) HAVING GROUPING(n) = 0 ORDER BY GROUPING(text), 4

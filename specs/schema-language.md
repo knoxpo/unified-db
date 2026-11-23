@@ -139,7 +139,7 @@ unified-db schema lsp                       # language server for editors
 unified-db schema pull [new-file.udb]       # live catalog to schema text
 unified-db schema diff schema.udb           # what push would do
 unified-db schema push schema.udb [--accept-data-loss] [--prune]
-unified-db generate schema.udb --out src [--emit-ir]
+unified-db generate schema.udb --out src [--lang rust|typescript] [--emit-ir]
 ```
 
 `db-admin` has the same commands with an explicit client configuration:
@@ -165,7 +165,7 @@ administrator session.
 and models, each model with its fields (scalar or relation), keys, indexes, search
 indexes and edge definition. It is the contract between the language and every
 generator. A client in any language can embed it and needs no other description of
-the data; the Rust client does exactly that.
+the data; the Rust and TypeScript clients do exactly that.
 
 ## Generated Rust client
 
@@ -232,6 +232,76 @@ Known costs, marked in the code:
 - `upsert` is a lookup followed by a create or an update in one transaction, because
   SQL's conflict target is the primary key only.
 
+## Generated TypeScript client
+
+`generate schema.udb --out src --lang typescript` writes `unified_db.ts`. It imports
+the runtime package `unified-db-client` ([clients/typescript](../clients/typescript)),
+which has no dependencies and is not published: depend on it by path. The runtime is
+TypeScript source that Node 22.18 or later runs directly; it needs `JSON.rawJSON` and
+`JSON.parse` source access for exact integers and refuses to load without them.
+
+```ts
+import { UnifiedDb } from "./unified_db.ts";
+
+const db = await UnifiedDb.connect("client.json");
+const ann = await db.user.create({
+  data: { email: "ann@example.com", name: "Ann", posts: { create: [{ id: 1, title: "Hello" }] } },
+  include: { posts: true },
+});
+const authors = await db.user.findMany({
+  where: { posts: { some: { title: { contains: "hello", mode: "insensitive" } } } },
+  orderBy: { email: "asc" },
+  include: { posts: { orderBy: { id: "desc" }, take: 10 } },
+  take: 20,
+});
+await db.transaction(async (tx) => {
+  await tx.post.update({ where: { id: 1 }, data: { title: "Hi" } });
+  await tx.user.delete({ where: { email: "old@example.com" } });
+});
+db.close();
+```
+
+It is a port of `db-orm` with the same operations, SQL and transaction rules; the
+"behaviour to rely on" and "known costs" above apply unchanged. The API takes option
+objects instead of builders. `db_orm::Orm` corresponds to the `Orm` class, which takes
+the schema model JSON and model names.
+
+| Schema type | Read as | Written as |
+| --- | --- | --- |
+| `Int`, `Time` | `bigint` | `bigint`, or a `number` that is a safe integer |
+| `Timestamp` | `bigint` microseconds since the Unix epoch | `bigint`, or a `Date` |
+| `Float` | `number` | finite `number` |
+| `Date` | `number` of days since 1970-01-01 | the same |
+| `Text`, `Varchar`, enums | `string` (enums as a union of their values) | the same |
+| `Uuid` | lower-case hyphenated `string` | any-case, hyphens optional |
+| `Bytes` | `Uint8Array` | the same |
+| `Decimal` | `{ coefficient: bigint, scale: number }` | the same |
+| `Interval` | `{ months: number, micros: bigint }` | the same |
+| `Json` | JSON value; integers beyond 2^53 as `bigint` | JSON value |
+| `File`, `Unsupported` | the wire value | the wire value |
+
+Differences from the Rust client and limits:
+
+- **One connection, one operation at a time.** Calls started together queue. Inside
+  `transaction`, use the `tx` it passes; a call on the outer client from inside the
+  callback waits for the transaction and so never finishes.
+- A condition that is a plain object is always a set of operators, so `Decimal`,
+  `Interval` and `Json` fields are compared with `{ equals: … }`, not a bare value.
+- Unknown options, operators and fields are errors, not ignored. `take` and `skip` must
+  be non-negative integers.
+- A JSON number with a fraction is read as a double, so one with more than 17
+  significant digits loses precision. JSON `null` stored in a `Json` field and SQL
+  NULL both read as `null`; writing `null` stores SQL NULL.
+- Composite unique keys are flat objects: `{ userId, postId }`.
+- Fields named `AND`, `OR`, `NOT` or like an inherited object property (`constructor`,
+  `toString`, `__proto__`, …) are refused by the generator and the runtime.
+- Errors are `UnifiedDbError` with `code`: a database error name (`Conflict`,
+  `Constraint`, `Denied`, …) or `Transport`, `Protocol`, `CommitUnknown`, `NotFound`,
+  `Invalid`. `CommitUnknown` and `Transport` carry `requestId`; `Client.outcome(id)`
+  looks the receipt up.
+- No connection pool, no reconnect, no browser support (it uses `node:tls`). Not run
+  under Bun or Deno.
+
 ## Editors
 
 `unified-db schema lsp` serves the Language Server Protocol on standard input and output:
@@ -243,6 +313,6 @@ an editor shows one problem per file at a time.
 
 ## Other languages
 
-Not built. A TypeScript or Go client needs the wire protocol
-([wire-protocol.md](wire-protocol.md)), a port of the `db-orm` runtime, and a
-generator backend in `db-schema` reading the same schema model.
+Go is not built. It needs the wire protocol ([wire-protocol.md](wire-protocol.md)), a
+port of the runtime (about 1,400 lines in TypeScript) and a generator backend in
+`db-schema` reading the same schema model.

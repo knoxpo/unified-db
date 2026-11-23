@@ -7,7 +7,7 @@ pub(super) type TextStats = imbl::OrdMap<String, u64>;
 type Schemas = BTreeMap<String, BTreeMap<u64, serde_json::Value>>;
 
 /// Metadata is shared by ordinary writes; explicit metadata edits detach their own container.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(super) struct Shared<T>(Arc<T>);
 impl<T> Clone for Shared<T> {

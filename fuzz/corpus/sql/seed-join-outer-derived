@@ -1,0 +1,1 @@
+WITH d AS (SELECT id, n FROM records WHERE n > 0) SELECT a.id, d.n, e.id FROM records a FULL JOIN d ON a.id = d.n RIGHT JOIN (SELECT id FROM records) e USING (id) ORDER BY e.id

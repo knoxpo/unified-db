@@ -501,7 +501,7 @@ fn connection(core: Arc<Core>, mut socket: TcpStream) -> io::Result<()> {
         response_reservation: None,
     };
     let mut stream = StreamOwned::new(tls, socket);
-    serve_requests(core, &mut state, &mut stream, &fingerprint, &chain)
+    serve_requests(core, &mut state, &mut stream)
 }
 
 struct Authenticated {
@@ -561,8 +561,6 @@ fn serve_requests(
     core: Arc<Core>,
     state: &mut ConnectionState,
     stream: &mut StreamOwned<ServerConnection, TcpStream>,
-    fingerprint: &str,
-    chain: &[CertificateDer<'static>],
 ) -> io::Result<()> {
     while !core.stopping.load(Ordering::Relaxed) {
         let (request, _input_reservation) = match read_request(&core, stream) {
@@ -579,16 +577,9 @@ fn serve_requests(
             }
             Err(error) => return Err(error),
         };
-        let authorized = core
-            .identities
-            .read()
-            .map_err(|_| configuration("identity lock unavailable"))?
-            .get(fingerprint)
-            .is_some_and(|current| current == &state.identity)
-            && core
-                .verifier
-                .verify_client_cert(&chain[0], &chain[1..], UnixTime::now())
-                .is_ok();
+        // The connection's revalidator checks the identity mapping on every call and the
+        // certificate chain once per second, the precision of X.509 validity.
+        let authorized = (state.revalidator)();
         let started = Instant::now();
         core.requests.fetch_add(1, Ordering::Relaxed);
         let result = if !authorized {

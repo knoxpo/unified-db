@@ -1,0 +1,1 @@
+SELECT a.id FROM records a WHERE EXISTS (SELECT 1 FROM records b WHERE b.n = a.n AND NOT EXISTS (SELECT 1 FROM records c, LATERAL (SELECT d.id AS id FROM records d WHERE d.n = a.n AND d.id > b.id) t WHERE c.id = a.id))

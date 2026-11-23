@@ -385,7 +385,7 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> std::io:
     struct Bounded(Vec<u8>);
     impl Write for Bounded {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            if self.0.len().saturating_add(b.len()) > MAX_FRAME {
+            if self.0.len().saturating_add(b.len()) > MAX_FRAME + 4 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "frame limit",
@@ -398,11 +398,13 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> std::io:
             Ok(())
         }
     }
-    let mut bytes = Bounded(Vec::new());
+    // Length prefix and body leave in one write: one TLS record, one packet for small frames.
+    let mut bytes = Bounded(vec![0; 4]);
     serde_json::to_writer(&mut bytes, value).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "frame encoding or limit")
     })?;
-    writer.write_all(&(bytes.0.len() as u32).to_be_bytes())?;
+    let length = (bytes.0.len() - 4) as u32;
+    bytes.0[..4].copy_from_slice(&length.to_be_bytes());
     writer.write_all(&bytes.0)?;
     writer.flush()
 }

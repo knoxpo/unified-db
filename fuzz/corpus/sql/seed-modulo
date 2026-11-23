@@ -1,0 +1,1 @@
+SELECT id, n % 3, MOD(n, id), -n % 2.5 FROM records WHERE id % 2 = 1 ORDER BY n % 7

@@ -11,17 +11,20 @@ pub(super) fn now_ms() -> Result<u64> {
         .ok_or(Error::StorageUnavailable)
 }
 pub(super) fn next_expiry(state: &State) -> Option<u64> {
+    // Deadlines are ordered; a durable row never carries one, so the first entry answers.
+    state
+        .totals
+        .expiring
+        .iter()
+        .find(|(_, key)| memory_only(state, key))
+        .map(|(deadline, _)| *deadline)
+}
+fn memory_only(state: &State, key: &str) -> bool {
     state
         .records
-        .values()
-        .filter(|row| {
-            state
-                .tables
-                .get(&row.table)
-                .is_some_and(|table| table.storage == StoragePolicy::MemoryOnly)
-        })
-        .filter_map(|row| row.expires_unix_ms)
-        .min()
+        .get(key)
+        .and_then(|row| state.tables.get(&row.table))
+        .is_some_and(|table| table.storage == StoragePolicy::MemoryOnly)
 }
 fn table_compatible(state: &State, name: &str) -> Result<()> {
     let table = state.tables.get(name).ok_or(Error::Corruption)?;
@@ -49,6 +52,13 @@ fn table_compatible(state: &State, name: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn expiry_compatible(state: &State) -> Result<()> {
+    expiry_compatible_rows(state, state.totals.expiring.iter().map(|(_, key)| key))
+}
+/// Checks the named records; absent ones and ones without a deadline pass.
+pub(super) fn expiry_compatible_rows<'a>(
+    state: &State,
+    keys: impl Iterator<Item = &'a String>,
+) -> Result<()> {
     let mut blocked = BTreeSet::new();
     for table in state.tables.values() {
         if table.storage != StoragePolicy::MemoryOnly
@@ -66,9 +76,8 @@ pub(super) fn expiry_compatible(state: &State) -> Result<()> {
         }
     }
     blocked.extend(state.triggers.iter().map(|trigger| trigger.table.as_str()));
-    for row in state
-        .records
-        .values()
+    for row in keys
+        .filter_map(|key| state.records.get(key))
         .filter(|row| row.expires_unix_ms.is_some())
     {
         if !state.tables.contains_key(&row.table) {
@@ -90,19 +99,21 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
     expiry_compatible(&inner.state)?;
     let mut next = (*inner.state).clone();
     let mut tables = BTreeSet::new();
-    retain_map(&mut next.records, |_, row| {
-        let expired = row
-            .expires_unix_ms
-            .is_some_and(|deadline| deadline <= timestamp)
-            && next
-                .tables
-                .get(&row.table)
-                .is_some_and(|table| table.storage == StoragePolicy::MemoryOnly);
-        if expired {
+    let due: Vec<String> = next
+        .totals
+        .expiring
+        .iter()
+        .take_while(|(deadline, _)| *deadline <= timestamp)
+        .filter(|(_, key)| memory_only(&next, key))
+        .map(|(_, key)| key.clone())
+        .collect();
+    for key in due {
+        if let Some(row) = next.records.get(&key) {
             tables.insert(row.table.clone());
         }
-        !expired
-    });
+        // Derived references and totals leave with the row; nothing else is rebuilt.
+        replace_record(&mut next, key, None);
+    }
     if tables.is_empty() {
         inner.next_expiry = next_expiry(&next);
         return Ok(());
@@ -114,8 +125,6 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
     for table in tables {
         next.table_versions.insert(table, next.sequence);
     }
-    next.access = build_access(&next);
-    next.text_stats = build_text_stats(&next);
     let deadline = next_expiry(&next);
     // Publication is one in-memory snapshot swap. No WAL, receipt, audit, or checkpoint operation.
     inner.state = Arc::new(next);
@@ -159,14 +168,14 @@ impl Transaction {
                 .transpose()?;
             let identity = record_key(&descriptor, &tx.session.tenant, key)?;
             let added_bytes = {
-                let row = tx
-                    .working
-                    .records
-                    .get_mut(&identity)
-                    .ok_or(Error::NotFound)?;
+                let row = tx.working.records.get(&identity).ok_or(Error::NotFound)?;
                 let before = encode(row)?.len();
-                Arc::make_mut(row).expires_unix_ms = deadline;
-                encode(row)?.len().saturating_sub(before)
+                let mut updated = (**row).clone();
+                updated.expires_unix_ms = deadline;
+                let after = encode(&updated)?.len();
+                // The deadline index changes with the row, as every derived entry does.
+                replace_record(&mut tx.working, identity.clone(), Some(Arc::new(updated)));
+                after.saturating_sub(before)
             };
             tx.bytes = tx
                 .bytes
@@ -175,7 +184,7 @@ impl Transaction {
             if tx.bytes > tx.limits().transaction_bytes {
                 return Err(Error::ResourceLimit("transaction bytes".into()));
             }
-            expiry_compatible(&tx.working)?;
+            expiry_compatible_rows(&tx.working, std::iter::once(&identity))?;
             Ok(())
         })
     }
@@ -439,6 +448,8 @@ mod tests {
                 let record = next.records.get_mut(&key).unwrap();
                 Arc::make_mut(record).expires_unix_ms = Some(0);
             }
+            // The injection edits records directly, so their derived totals follow by hand.
+            next.totals = build_totals(&next);
             inner.state = Arc::new(next);
             inner.next_expiry = Some(0);
         }

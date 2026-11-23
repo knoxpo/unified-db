@@ -26,6 +26,7 @@ use crate::{
 
 mod join;
 mod recursive;
+mod streaming;
 mod window;
 use join::{Join, JoinKind};
 
@@ -850,6 +851,17 @@ fn sources(
 #[allow(clippy::large_enum_variant)]
 enum Access {
     Primary(Key),
+    /// One primary-key lookup per listed key (`IN`), in primary-key order.
+    PrimaryAny(Vec<Key>),
+    /// One ordered-index lookup per listed key (`IN`).
+    IndexAny {
+        name: String,
+        keys: Vec<Key>,
+    },
+    PrimaryRange {
+        lower: Option<(Key, bool)>,
+        upper: Option<(Key, bool)>,
+    },
     Index {
         name: String,
         key: Key,
@@ -914,10 +926,31 @@ fn exact_value(data_type: &DataType, value: &Value, ordering: bool) -> bool {
 /// skips rows; it is used only when no conjunct can raise an error on any row, otherwise
 /// the lookup could hide an error the reference scan reports. The complete predicate is
 /// still rechecked on the rows the lookup returns.
-fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> Option<Access> {
+///
+/// `others` are the tables joined after `source`. A comparison of one of their columns with
+/// a constant cannot fail either; it narrows nothing here and is rechecked after the join.
+fn access_path(
+    source: &Source,
+    predicate: Option<&Expr>,
+    params: &[Datum],
+    others: &[Source],
+) -> Option<Access> {
     let table = source.table().ok()?;
     let mut parts = Vec::new();
     conjuncts(predicate?, &mut parts);
+    let foreign = |expression: &Expr| -> Option<(&Table, &str)> {
+        let Expr::Column(name) = expression else {
+            return None;
+        };
+        others.iter().find_map(|other| {
+            let table = other.table().ok()?;
+            let column = name.strip_prefix(&other.alias)?.strip_prefix('.')?;
+            let column = &table.columns.iter().find(|c| c.name == column)?.name;
+            Some((table, column.as_str()))
+        })
+    };
+    // First `IN` list (an OR of equalities on one column); later ones are only rechecked.
+    let mut members: Option<(String, Vec<Value>)> = None;
     let local = |expression: &Expr| match expression {
         Expr::Column(name) => name
             .strip_prefix(&source.alias)
@@ -936,6 +969,34 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
                 let ordering = match op {
                     BinaryOp::Eq | BinaryOp::Ne => false,
                     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => true,
+                    BinaryOp::Or => {
+                        let mut leaves = Vec::new();
+                        disjuncts(part, &mut leaves);
+                        let mut column = None;
+                        let mut values = Vec::new();
+                        for leaf in leaves {
+                            let Expr::Binary {
+                                left,
+                                op: BinaryOp::Eq,
+                                right,
+                            } = leaf
+                            else {
+                                return None;
+                            };
+                            let (name, value) = match (local(left), local(right)) {
+                                (Some(name), None) => (name, right),
+                                (None, Some(name)) => (name, left),
+                                _ => return None,
+                            };
+                            let value = exact_constant(table, &name, value, params, false)?;
+                            if column.get_or_insert_with(|| name.clone()) != &name {
+                                return None;
+                            }
+                            values.push(value.clone());
+                        }
+                        members.get_or_insert((column?, values));
+                        continue;
+                    }
                     _ => return None,
                 };
                 // `flipped`: the constant is on the left, so the comparison reads backwards.
@@ -948,7 +1009,15 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
                         let value = exact_constant(table, &column, left, params, ordering)?;
                         (column, value, true)
                     }
-                    _ => return None,
+                    _ => {
+                        let (other, value) = match (foreign(left), foreign(right)) {
+                            (Some(other), None) => (other, right),
+                            (None, Some(other)) => (other, left),
+                            _ => return None,
+                        };
+                        exact_constant(other.0, other.1, value, params, ordering)?;
+                        continue;
+                    }
                 };
                 match (op, flipped) {
                     (BinaryOp::Eq, _) => {
@@ -970,26 +1039,72 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
                 }
             }
             Expr::IsNull(inner) => {
-                local(inner)?;
+                if local(inner).is_none() {
+                    foreign(inner)?;
+                }
             }
             Expr::Not(inner) => {
                 let Expr::IsNull(inner) = inner.as_ref() else {
                     return None;
                 };
-                local(inner)?;
+                if local(inner).is_none() {
+                    foreign(inner)?;
+                }
             }
             _ => return None,
         }
     }
-    let key = |columns: &[String]| -> Option<Key> {
-        columns
-            .iter()
-            .map(|column| equalities.get(column).cloned())
-            .collect()
+    // Every key the equalities allow for `columns`: one, or one per `IN` value when exactly
+    // the `IN` column is not fixed by an equality.
+    let keys = |columns: &[String]| -> Option<Vec<Key>> {
+        let mut keys = vec![Key::new()];
+        for column in columns {
+            if let Some(value) = equalities.get(column) {
+                keys.iter_mut().for_each(|key| key.push(value.clone()));
+            } else if let Some((member, values)) = &members
+                && member == column
+                && keys.len() == 1
+            {
+                keys = values
+                    .iter()
+                    .map(|value| {
+                        let mut key = keys[0].clone();
+                        key.push(value.clone());
+                        key
+                    })
+                    .collect();
+            } else {
+                return None;
+            }
+        }
+        distinct_keys(keys)
     };
-    if let Some(key) = key(&table.primary_key) {
-        return Some(Access::Primary(key));
+    if let Some(mut keys) = keys(&table.primary_key) {
+        return Some(if keys.len() == 1 {
+            Access::Primary(keys.remove(0))
+        } else {
+            Access::PrimaryAny(keys)
+        });
     }
+    let primary_range = || {
+        if table.primary_key.len() == 1 {
+            let column = &table.primary_key[0];
+            if table.columns.iter().any(|c| {
+                &c.name == column
+                    && matches!(
+                        c.data_type,
+                        DataType::Int | DataType::Text | DataType::Timestamp
+                    )
+            }) {
+                let lower = lowers.get(column).map(|(v, b)| (vec![v.clone()], *b));
+                let upper = uppers.get(column).map(|(v, b)| (vec![v.clone()], *b));
+                if lower.is_some() || upper.is_some() {
+                    return Some(Access::PrimaryRange { lower, upper });
+                }
+            }
+        }
+        None
+    };
     let ready = || {
         table
             .indexes
@@ -997,13 +1112,18 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
             .filter(|index| index.state == IndexState::Ready && !index.columns.is_empty())
     };
     // A unique index returns at most one row; prefer it, then the widest key.
-    if let Some((index, key)) = ready()
-        .filter_map(|index| Some((index, key(&index.columns)?)))
-        .max_by_key(|(index, key)| (index.unique, key.len()))
+    if let Some((index, mut keys)) = ready()
+        .filter_map(|index| Some((index, keys(&index.columns)?)))
+        .max_by_key(|(index, keys)| (index.unique, keys[0].len()))
     {
-        return Some(Access::Index {
-            name: index.name.clone(),
-            key,
+        let name = index.name.clone();
+        return Some(if keys.len() == 1 {
+            Access::Index {
+                name,
+                key: keys.remove(0),
+            }
+        } else {
+            Access::IndexAny { name, keys }
         });
     }
     // Otherwise the longest equality prefix of an index, narrowed by bounds on the column
@@ -1041,6 +1161,95 @@ fn access_path(source: &Source, predicate: Option<&Expr>, params: &[Datum]) -> O
             lower,
             upper,
         })
+        .or_else(primary_range)
+}
+
+fn disjuncts<'a>(expression: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary {
+        left,
+        op: BinaryOp::Or,
+        right,
+    } = expression
+    {
+        disjuncts(left, out);
+        disjuncts(right, out);
+    } else {
+        out.push(expression);
+    }
+}
+
+/// Keys in encoded order without repeats, so lookups return each row once and in the order
+/// a primary-key scan would. Exact-typed values are equal exactly when their encodings are.
+fn distinct_keys(keys: Vec<Key>) -> Option<Vec<Key>> {
+    let mut encoded = keys
+        .into_iter()
+        .map(|key| Some((db_core::encode_key(&key).ok()?, key)))
+        .collect::<Option<Vec<_>>>()?;
+    encoded.sort_by(|a, b| a.0.cmp(&b.0));
+    encoded.dedup_by(|a, b| a.0 == b.0);
+    Some(encoded.into_iter().map(|(_, key)| key).collect())
+}
+
+/// Whether every table after the first joins by one equality the index probe accepts on
+/// columns of one non-float type. Such a join condition cannot fail, so narrowing the first
+/// table by its own comparisons hides no error the unnarrowed join would report.
+fn joins_cannot_fail(sources: &[Source]) -> bool {
+    let Some((first, rest)) = sources.split_first() else {
+        return false;
+    };
+    if first.table().is_err() || first.join.is_some() || !first.merged.is_empty() {
+        return false;
+    }
+    let mut left_fields = first.scope.fields.clone();
+    rest.iter().all(|source| {
+        let Some((outer, inner, _)) = join::probe_path(source, &left_fields) else {
+            return false;
+        };
+        let column_type = |source: &Source, name: &str| {
+            source
+                .table()
+                .ok()?
+                .columns
+                .iter()
+                .find(|c| name == c.name || name == format!("{}.{}", source.alias, c.name))
+                .map(|c| c.data_type.clone())
+        };
+        let inner_type = column_type(source, inner);
+        let outer_type = sources.iter().find_map(|s| {
+            outer
+                .strip_prefix(&s.alias)
+                .filter(|rest| rest.starts_with('.'))
+                .and_then(|_| column_type(s, outer))
+        });
+        left_fields.extend(source.scope.fields.iter().cloned());
+        source.merged.is_empty()
+            && inner_type.is_some()
+            && inner_type == outer_type
+            && inner_type != Some(DataType::Float)
+    })
+}
+
+/// Rows for each key of an `IN` list, fetched by `lookup`.
+fn lookup_each(
+    tx: &mut Transaction,
+    keys: &[Key],
+    mut lookup: impl FnMut(&mut Transaction, &Key) -> Result<Relation>,
+) -> Result<Relation> {
+    let mut result: Option<Relation> = None;
+    for key in keys {
+        let found = lookup(tx, key)?;
+        match &mut result {
+            None => result = Some(found),
+            Some(result) => {
+                result.provenance = result.provenance.union(found.provenance);
+                result.rows.extend(found.rows);
+                if result.rows.len() > tx.limits().rows {
+                    return Err(Error::ResourceLimit("scan rows".into()));
+                }
+            }
+        }
+    }
+    result.ok_or(Error::Corruption)
 }
 
 fn load_sources(
@@ -1048,10 +1257,13 @@ fn load_sources(
     sources: &[Source],
     params: &[Datum],
     access: Option<&Access>,
+    fields: Option<&BTreeSet<String>>,
 ) -> Result<Relation> {
     let mut result = singleton([], Provenance::Durable);
     let mut left_fields = Vec::new();
-    for source in sources {
+    for (position, source) in sources.iter().enumerate() {
+        // The access path narrows the first table; later ones are probed or scanned.
+        let access = access.filter(|_| position == 0);
         if let SourceKind::Unnest { .. } = &source.kind {
             result = expand_array(tx, result, source, params)?;
             left_fields.extend(source.scope.fields.iter().cloned());
@@ -1074,6 +1286,48 @@ fn load_sources(
             let table = &source.table()?.name;
             match access {
                 Some(Access::Primary(key)) => tx.lookup_primary(table, key)?,
+                Some(Access::PrimaryAny(keys)) => {
+                    lookup_each(tx, keys, |tx, key| tx.lookup_primary(table, key))?
+                }
+                Some(Access::IndexAny { name, keys }) => {
+                    let mut found =
+                        lookup_each(tx, keys, |tx, key| tx.lookup_index(table, name, key))?;
+                    // Scan order is primary-key order; restore it when the key is readable.
+                    let primary = &source.table()?.primary_key;
+                    let order = found
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            let key = primary
+                                .iter()
+                                .map(|column| row.fields.get(column).map(|v| v.value().clone()))
+                                .collect::<Option<Key>>()?;
+                            db_core::encode_key(&key).ok()
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(order) = order {
+                        tx.charge(order.len() as u64)?;
+                        let mut rows: Vec<_> = order.into_iter().zip(found.rows).collect();
+                        rows.sort_by(|a, b| a.0.cmp(&b.0));
+                        found.rows = rows.into_iter().map(|(_, row)| row).collect();
+                    }
+                    found
+                }
+                Some(Access::PrimaryRange { lower, upper }) => {
+                    let mut rows = Vec::new();
+                    let mut bytes = 0;
+                    let provenance = tx.visit_rows(
+                        table,
+                        fields,
+                        lower.as_ref().map(|(k, b)| (k, *b)),
+                        upper.as_ref().map(|(k, b)| (k, *b)),
+                        |tx, row| {
+                            push_row(tx, &mut rows, row, &mut bytes)?;
+                            Ok(true)
+                        },
+                    )?;
+                    Relation { rows, provenance }
+                }
                 Some(Access::Index { name, key }) => tx.lookup_index(table, name, key)?,
                 Some(Access::Range {
                     name,
@@ -2050,7 +2304,9 @@ fn select_body(
         return Err(unsupported("HAVING requires GROUP BY or an aggregate"));
     }
     let point = if sources.len() == 1 {
-        access_path(&sources[0], predicate.as_ref(), params)
+        access_path(&sources[0], predicate.as_ref(), params, &[])
+    } else if joins_cannot_fail(&sources) {
+        access_path(&sources[0], predicate.as_ref(), params, &sources[1..])
     } else {
         None
     };
@@ -2064,8 +2320,9 @@ fn select_body(
         }
         let mut operators: Vec<String> = sources
             .iter()
-            .map(|source| match &source.kind {
-                SourceKind::Table(table) => match &point {
+            .enumerate()
+            .map(|(position, source)| match &source.kind {
+                SourceKind::Table(table) => match point.as_ref().filter(|_| position == 0) {
                     Some(Access::Index { name, .. }) => format!(
                         "Ordered-index lookup {name} on {} (exact key; predicate rechecked; transaction snapshot)",
                         table.name
@@ -2074,10 +2331,21 @@ fn select_body(
                         "Ordered-index range {name} on {} (key prefix and bounds; predicate rechecked; transaction snapshot)",
                         table.name
                     ),
+                    Some(Access::PrimaryAny(keys)) => format!(
+                        "Primary-key lookups {} ({} keys; predicate rechecked; transaction snapshot)",
+                        table.name,
+                        keys.len()
+                    ),
+                    Some(Access::IndexAny { name, keys }) => format!(
+                        "Ordered-index lookups {name} on {} ({} keys; predicate rechecked; transaction snapshot)",
+                        table.name,
+                        keys.len()
+                    ),
                     Some(Access::Primary(_)) => format!(
                         "Primary-key lookup {} (canonical primary path; transaction snapshot)",
                         table.name
                     ),
+                    Some(Access::PrimaryRange { .. }) => format!("Primary-key range {} (bounds; predicate rechecked; transaction snapshot)", table.name),
                     None => format!(
                         "Scan {} (canonical primary path; transaction snapshot)",
                         table.name
@@ -2137,9 +2405,70 @@ fn select_body(
             affected: 0,
         });
     }
-    let mut relation = load_sources(tx, &sources, params, point.as_ref())?;
+    // The streamed aggregate groups by every key at once, not per grouping set.
+    let streamed = if before.is_empty() && after.is_empty() && grouped && grouping_sets.is_none() {
+        streaming::aggregate(
+            tx,
+            &sources,
+            predicate.as_ref(),
+            &group,
+            &aggregates,
+            params,
+            point.as_ref(),
+        )?
+    } else if before.is_empty()
+        && after.is_empty()
+        // Window functions need every filtered row before ordering and LIMIT.
+        && windows.is_empty()
+        // The streamed join does not add the merged columns of USING.
+        && sources.iter().all(|source| source.merged.is_empty())
+        && !grouped
+        && predicate.is_none()
+        && select.distinct.is_none()
+    {
+        streaming::ordered_join(
+            tx,
+            &sources,
+            &projections,
+            &order,
+            limit.as_ref(),
+            offset.as_ref(),
+            params,
+        )?
+    } else {
+        None
+    };
+    let already_aggregated = grouped && streamed.is_some();
+    // Window partition, ordering and argument columns are not in this column list.
+    let fields =
+        if sources.len() == 1 && before.is_empty() && after.is_empty() && windows.is_empty() {
+            let mut referenced = BTreeSet::new();
+            for expression in projections
+                .iter()
+                .map(|p| &p.expression)
+                .chain(predicate.iter())
+                .chain(order.iter().map(|o| &o.expression))
+                .chain(group.iter())
+                .chain(aggregates.iter().filter_map(|a| a.argument.as_ref()))
+            {
+                columns(expression, &mut referenced);
+            }
+            let prefix = format!("{}.", sources[0].alias);
+            Some(
+                referenced
+                    .into_iter()
+                    .filter_map(|name| name.strip_prefix(&prefix).map(str::to_owned))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+    let mut relation = match streamed {
+        Some(relation) => relation,
+        None => load_sources(tx, &sources, params, point.as_ref(), fields.as_ref())?,
+    };
     correlate(tx, &mut relation.rows, &before, &scope, params, ctes)?;
-    if let Some(predicate) = predicate {
+    if let Some(predicate) = predicate.filter(|_| !already_aggregated) {
         tx.observe_control(relation.provenance);
         let mut retained = Vec::new();
         for mut row in relation.rows {
@@ -2208,10 +2537,11 @@ fn select_body(
         }
         relation.rows = rows;
         correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
-    } else if grouped {
+    } else if grouped && !already_aggregated {
         relation = aggregate(tx, relation, &group, &aggregates, params)?;
         // Each group row still carries the fields of its first row; the checks above
-        // let a subquery read only those every row of the group shares.
+        // let a subquery read only those every row of the group shares. The streamed
+        // aggregate is taken only when there is no correlated use.
         correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
     }
     if let Some(having) = having {
@@ -2803,29 +3133,7 @@ fn aggregate_value(
                 )?;
             }
             if aggregate.kind == "AVG" {
-                let count = i128::try_from(values.len())
-                    .map_err(|_| Error::ResourceLimit("aggregate count".into()))?;
-                let value = match total.value() {
-                    Value::Int(value) => Value::Decimal {
-                        coefficient: i128::from(*value)
-                            .checked_mul(1_000_000)
-                            .ok_or_else(|| Error::Validation("AVG overflow".into()))?
-                            / count,
-                        scale: 6,
-                    },
-                    Value::Decimal { coefficient, scale } => Value::Decimal {
-                        coefficient: coefficient
-                            .checked_mul(1_000_000)
-                            .ok_or_else(|| Error::Validation("AVG overflow".into()))?
-                            / count,
-                        scale: scale
-                            .checked_add(6)
-                            .filter(|s| *s <= 38)
-                            .ok_or_else(|| Error::Validation("AVG scale overflow".into()))?,
-                    },
-                    Value::Float(value) => Value::Float(*value / values.len() as f64),
-                    _ => return Err(Error::Validation("AVG requires numeric input".into())),
-                };
+                let value = streaming::average(total.value(), values.len())?;
                 total = Datum::derived(value, [dependencies]);
             }
         }
@@ -3197,7 +3505,17 @@ fn update_rows(
         )?;
     };
     let params = extended.as_slice();
-    let mut relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    let access = correlated
+        .is_empty()
+        .then(|| access_path(&source, predicate.as_ref(), params, &[]))
+        .flatten();
+    let mut relation = load_sources(
+        tx,
+        std::slice::from_ref(&source),
+        params,
+        access.as_ref(),
+        None,
+    )?;
     // Every correlated subquery is answered for every row before the first row changes,
     // so none of them observes this statement's own writes.
     let uses: Vec<_> = correlated.iter().collect();
@@ -3292,7 +3610,17 @@ fn delete_rows(
         )?;
     };
     let params = extended.as_slice();
-    let mut relation = load_sources(tx, std::slice::from_ref(&source), params, None)?;
+    let access = correlated
+        .is_empty()
+        .then(|| access_path(&source, predicate.as_ref(), params, &[]))
+        .flatten();
+    let mut relation = load_sources(
+        tx,
+        std::slice::from_ref(&source),
+        params,
+        access.as_ref(),
+        None,
+    )?;
     // Every correlated subquery is answered for every row before the first row changes,
     // so none of them observes this statement's own writes.
     let uses: Vec<_> = correlated.iter().collect();

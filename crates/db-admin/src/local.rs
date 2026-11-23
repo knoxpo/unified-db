@@ -19,7 +19,7 @@ const HELP: &str = "Unified DB — local database, terminal interface, and web S
   unified-db status          Check authenticated connectivity and database status
   unified-db sql SQL [JSON]  Run one SQL statement; optional tagged parameter array
   unified-db schema ...      Validate, format, pull, diff or push a schema file
-  unified-db generate FILE --out DIR   Write a typed Rust client for a schema file
+  unified-db generate FILE --out DIR   Write a typed client (--lang rust|typescript)
   unified-db stop            Stop gracefully, preserving durable records
   unified-db restart         Stop and start the local server
   unified-db init            Create a private local profile without starting it

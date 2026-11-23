@@ -1,0 +1,230 @@
+{
+  "architecture": "aarch64",
+  "build_profile": "release",
+  "experimental": true,
+  "load": "1000 rows per durable transaction unless the table is memory-only",
+  "os": "macos",
+  "runs": [
+    {
+      "bulk_insert": {
+        "rows": 1000,
+        "rows_per_second": 49797.38688212336,
+        "seconds": 0.020081375
+      },
+      "bulk_insert_fk": {
+        "rows": 1000,
+        "rows_per_second": 55722.59331611951,
+        "seconds": 0.017946042
+      },
+      "bulk_insert_unique": {
+        "rows": 1000,
+        "rows_per_second": 47328.03653724421,
+        "seconds": 0.021129125
+      },
+      "durable_put_commit": {
+        "operations": 200,
+        "p50_us": 3899.417,
+        "p95_us": 4154.125
+      },
+      "load_small_100": {
+        "rows": 100,
+        "rows_per_second": 17202.696970020173,
+        "seconds": 0.005813042
+      },
+      "rows": 1000,
+      "sql_in_list_10": {
+        "operations": 100,
+        "p50_us": 63.41700000000001,
+        "p95_us": 67.5
+      },
+      "sql_index_lookup_10_rows": {
+        "operations": 500,
+        "p50_us": 27.75,
+        "p95_us": 30.750000000000004
+      },
+      "sql_join_point": {
+        "operations": 50,
+        "p50_us": 33.417,
+        "p95_us": 46.666
+      },
+      "sql_order_limit_10": {
+        "operations": 50,
+        "p50_us": 22.208000000000002,
+        "p95_us": 28.792
+      },
+      "sql_point": {
+        "operations": 2000,
+        "p50_us": 18.584,
+        "p95_us": 20.291
+      },
+      "sql_scan_100_row_table": {
+        "operations": 100,
+        "p50_us": 86.29100000000001,
+        "p95_us": 88.75
+      },
+      "volatile_bulk_insert": {
+        "rows": 1000,
+        "rows_per_second": 93285.39210462292,
+        "seconds": 0.010719792
+      },
+      "volatile_get": {
+        "operations": 2000,
+        "p50_us": 1.7910000000000001,
+        "p95_us": 1.875
+      },
+      "volatile_put_commit": {
+        "operations": 2000,
+        "p50_us": 19.125,
+        "p95_us": 21.125
+      }
+    },
+    {
+      "bulk_insert": {
+        "rows": 10000,
+        "rows_per_second": 47866.6148909449,
+        "seconds": 0.208913875
+      },
+      "bulk_insert_fk": {
+        "rows": 10000,
+        "rows_per_second": 52060.545456451815,
+        "seconds": 0.192084042
+      },
+      "bulk_insert_unique": {
+        "rows": 10000,
+        "rows_per_second": 43873.27928066354,
+        "seconds": 0.227929167
+      },
+      "durable_put_commit": {
+        "operations": 200,
+        "p50_us": 3928.8329999999996,
+        "p95_us": 5881.041
+      },
+      "load_small_100": {
+        "rows": 100,
+        "rows_per_second": 19948.79941143062,
+        "seconds": 0.005012833
+      },
+      "rows": 10000,
+      "sql_in_list_10": {
+        "operations": 100,
+        "p50_us": 66.542,
+        "p95_us": 69.167
+      },
+      "sql_index_lookup_10_rows": {
+        "operations": 500,
+        "p50_us": 29.333,
+        "p95_us": 31.792
+      },
+      "sql_join_point": {
+        "operations": 50,
+        "p50_us": 34.791,
+        "p95_us": 40.833
+      },
+      "sql_order_limit_10": {
+        "operations": 50,
+        "p50_us": 21.959,
+        "p95_us": 26.0
+      },
+      "sql_point": {
+        "operations": 2000,
+        "p50_us": 19.167,
+        "p95_us": 35.25
+      },
+      "sql_scan_100_row_table": {
+        "operations": 100,
+        "p50_us": 87.333,
+        "p95_us": 89.25
+      },
+      "volatile_bulk_insert": {
+        "rows": 10000,
+        "rows_per_second": 84800.61937015578,
+        "seconds": 0.117923667
+      },
+      "volatile_get": {
+        "operations": 2000,
+        "p50_us": 2.125,
+        "p95_us": 2.9170000000000003
+      },
+      "volatile_put_commit": {
+        "operations": 2000,
+        "p50_us": 22.25,
+        "p95_us": 25.415999999999997
+      }
+    },
+    {
+      "bulk_insert": {
+        "rows": 100000,
+        "rows_per_second": 45413.216846918345,
+        "seconds": 2.202002125
+      },
+      "bulk_insert_fk": {
+        "rows": 100000,
+        "rows_per_second": 49626.70893753276,
+        "seconds": 2.015043958
+      },
+      "bulk_insert_unique": {
+        "rows": 100000,
+        "rows_per_second": 41355.87155381259,
+        "seconds": 2.418036333
+      },
+      "durable_put_commit": {
+        "operations": 200,
+        "p50_us": 3882.375,
+        "p95_us": 4158.625
+      },
+      "load_small_100": {
+        "rows": 100,
+        "rows_per_second": 19323.518403042603,
+        "seconds": 0.005175041
+      },
+      "rows": 100000,
+      "sql_in_list_10": {
+        "operations": 100,
+        "p50_us": 72.875,
+        "p95_us": 82.0
+      },
+      "sql_index_lookup_10_rows": {
+        "operations": 500,
+        "p50_us": 31.124999999999996,
+        "p95_us": 34.5
+      },
+      "sql_join_point": {
+        "operations": 50,
+        "p50_us": 36.917,
+        "p95_us": 42.416999999999994
+      },
+      "sql_order_limit_10": {
+        "operations": 50,
+        "p50_us": 22.125,
+        "p95_us": 23.916
+      },
+      "sql_point": {
+        "operations": 2000,
+        "p50_us": 20.334,
+        "p95_us": 37.416999999999994
+      },
+      "sql_scan_100_row_table": {
+        "operations": 100,
+        "p50_us": 89.542,
+        "p95_us": 92.875
+      },
+      "volatile_bulk_insert": {
+        "rows": 100000,
+        "rows_per_second": 77738.88674027243,
+        "seconds": 1.2863575
+      },
+      "volatile_get": {
+        "operations": 2000,
+        "p50_us": 3.0,
+        "p95_us": 5.541
+      },
+      "volatile_put_commit": {
+        "operations": 2000,
+        "p50_us": 26.375,
+        "p95_us": 31.041999999999998
+      }
+    }
+  ],
+  "session": "non-admin tenant session with explicit grants",
+  "transport": "embedded API; no network/TLS"
+}

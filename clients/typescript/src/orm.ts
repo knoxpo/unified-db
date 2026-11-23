@@ -1,0 +1,1054 @@
+// Object-relational runtime: a port of the Rust `db-orm` crate. Every statement goes to the
+// server as parameterized SQL or a native operation, so authorization, policies, constraints
+// and index maintenance are the core's. Values only ever travel as parameters; names come
+// only from the schema model.
+import { Client, UnifiedDbError, decode, encode, parse, requestId, stringify } from "./wire.ts";
+import type { ClientConfig, Executor, Type, Value } from "./wire.ts";
+import { randomFillSync } from "node:crypto";
+
+export * from "./wire.ts";
+
+// ---- schema model (the JSON `unified-db generate --emit-ir` writes) ----
+
+interface ScalarDef {
+  column: string;
+  ty: Type;
+  nullable: boolean;
+  default: "Uuid" | "Now" | { Literal: Value } | null;
+}
+interface RelationDef {
+  model: string;
+  arity: "One" | "Optional" | "Many";
+  name: string | null;
+  fields: string[];
+  references: string[];
+}
+interface ModelDef {
+  name: string;
+  table: string;
+  namespace: string;
+  fields: { name: string; kind: { Scalar?: ScalarDef; Relation?: RelationDef } }[];
+  primary_key: string[];
+  unique: string[][];
+  indexes: { fields: string[]; unique: boolean }[];
+  search: { name: string }[];
+  edge: { from_model: string; to_model: string } | null;
+}
+export interface Schema {
+  enums: { name: string; values: string[] }[];
+  models: ModelDef[];
+}
+
+interface Info {
+  def: ModelDef;
+  scalars: Map<string, ScalarDef>;
+  relations: Map<string, RelationDef>;
+  /** Field name by column name. */
+  fields: Map<string, string>;
+}
+/** How a relation field joins its model to the target. */
+interface Link {
+  target: Info;
+  /** Fields on the model that declares the relation field. */
+  local: string[];
+  /** Matching fields on the target. */
+  remote: string[];
+  ownsKey: boolean;
+  many: boolean;
+  /** Whether the foreign key may be set to NULL. */
+  nullable: boolean;
+}
+
+// ---- internal query description, in wire values ----
+
+type Rec = Record<string, any>;
+type Key = [string, Value][];
+type Cond =
+  | { and: Cond[] }
+  | { or: Cond[] }
+  | { not: Cond }
+  | { field: string; op: string; value: Value }
+  | { field: string; values: Value[]; negated: boolean }
+  | { field: string; mode: string; text: string; insensitive: boolean }
+  | { relation: string; quantifier: string; filter: Cond };
+interface Query {
+  filter?: Cond;
+  order: [string, boolean][];
+  take?: number;
+  skip?: number;
+  cursor?: Key;
+  select?: string[];
+  include: [string, Query][];
+}
+interface Nested {
+  verb: "create" | "connect" | "disconnect" | "delete";
+  writes: Write[];
+  keys: Key[];
+}
+interface Write {
+  values: Rec;
+  nested: [string, Nested][];
+}
+
+/** The engine bounds an IN list at 1,024 values. */
+const MAX_IN = 1000;
+const MAX_RELATION_DEPTH = 8;
+const SIGNS: Record<string, string> = { equals: "=", not: "<>", lt: "<", lte: "<=", gt: ">", gte: ">=" };
+const PATTERNS = ["contains", "startsWith", "endsWith"];
+const QUANTIFIERS = ["some", "every", "none", "is", "isNot"];
+const AGGREGATES = ["sum", "avg", "min", "max"] as const;
+
+const invalid = (message: string) => new UnifiedDbError("Invalid", message);
+const notFound = () => new UnifiedDbError("NotFound", "record not found");
+/** Schema names are ASCII identifiers, so quoting only preserves case. */
+const quote = (name: string) => `"${name}"`;
+const eq = (field: string, value: Value): Cond => ({ field, op: "equals", value });
+const keyFilter = (key: Key): Cond => ({ and: key.map(([field, value]) => eq(field, value)) });
+const list = <T>(value: T | T[]): T[] => (Array.isArray(value) ? value : [value]);
+const isPlain = (value: unknown): value is Rec =>
+  typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
+/** Rejects option names this runtime does not know, so a typo is an error, not a no-op. */
+function options(args: unknown, allowed: string[], what: string): Rec {
+  if (args === undefined) return {};
+  if (!isPlain(args)) throw invalid(`${what}: expected an object`);
+  for (const name of Object.keys(args)) {
+    if (!allowed.includes(name)) throw invalid(`${what}: unknown option \`${name}\``);
+  }
+  return args;
+}
+/** A row count or offset that is safe to write into SQL text. */
+function count(value: unknown, what: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw invalid(`${what}: expected a non-negative integer`);
+  }
+  return value;
+}
+function table(info: Info): string {
+  const { namespace, table } = info.def;
+  return namespace === "public" ? quote(table) : `${quote(namespace)}.${quote(table)}`;
+}
+function canonical(info: Info): string {
+  const { namespace, table } = info.def;
+  return namespace === "public" ? table : `${namespace}.${table}`;
+}
+function scalar(info: Info, field: string): ScalarDef {
+  const found = info.scalars.get(field);
+  if (!found) throw invalid(`\`${info.def.name}\` has no scalar field \`${field}\``);
+  return found;
+}
+/** `alias."column"`, or the bare quoted column when there is no alias. */
+function column(info: Info, alias: string, field: string): string {
+  const name = quote(scalar(info, field).column);
+  return alias ? `${alias}.${name}` : name;
+}
+function hasRelation(filter: Cond): boolean {
+  if ("and" in filter) return filter.and.some(hasRelation);
+  if ("or" in filter) return filter.or.some(hasRelation);
+  if ("not" in filter) return hasRelation(filter.not);
+  return "relation" in filter;
+}
+function primaryKey(info: Info, row: Rec): Key {
+  return info.def.primary_key.map((field) => [field, row[field] ?? "Null"]);
+}
+function randomUuid(): Value {
+  const bytes = randomFillSync(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return { Uuid: Array.from(bytes) };
+}
+
+const FIND = ["where", "orderBy", "take", "skip", "cursor", "select", "include"];
+const SHAPE = ["select", "include"];
+
+/**
+ * The runtime behind generated clients, usable directly by model and field name.
+ *
+ * Operations on one instance run one at a time. Inside `transaction`, use the instance the
+ * callback receives; the outer one waits for the transaction to end.
+ */
+export class Orm {
+  readonly client: Executor;
+  readonly schema: Schema;
+  private readonly models = new Map<string, Info>();
+  /** Fixed for the lifetime of an instance handed to a `transaction` callback. */
+  private readonly scoped: boolean;
+  private tx: unknown;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  /** `schema` is the schema model, as an object or as the JSON a generated client embeds. */
+  constructor(client: Executor, schema: Schema | string, transaction: unknown = null) {
+    this.client = client;
+    this.schema = typeof schema === "string" ? parse(schema) : schema;
+    this.tx = transaction;
+    this.scoped = transaction !== null;
+    if (!Array.isArray(this.schema?.models)) throw invalid("not a schema model");
+    for (const def of this.schema.models) {
+      const info: Info = { def, scalars: new Map(), relations: new Map(), fields: new Map() };
+      for (const field of def.fields) {
+        if (field.name in Object.prototype) throw invalid(`a field cannot be named ${field.name}`);
+        if (field.kind.Scalar) {
+          info.scalars.set(field.name, field.kind.Scalar);
+          info.fields.set(field.kind.Scalar.column, field.name);
+        } else if (field.kind.Relation) {
+          info.relations.set(field.name, field.kind.Relation);
+        }
+      }
+      this.models.set(def.name, info);
+    }
+  }
+  static async connect(config: ClientConfig | string, schema: Schema | string): Promise<Orm> {
+    return new Orm(await Client.connect(config), schema);
+  }
+
+  private info(name: string): Info {
+    const found = this.models.get(name);
+    if (!found) throw invalid(`unknown model \`${name}\``);
+    return found;
+  }
+  private link(info: Info, relation: string): Link {
+    const r = info.relations.get(relation);
+    if (!r) throw invalid(`\`${info.def.name}\` has no relation \`${relation}\``);
+    const target = this.info(r.model);
+    if (r.fields.length > 0) {
+      return {
+        target,
+        local: r.fields,
+        remote: r.references,
+        ownsKey: true,
+        many: false,
+        nullable: r.arity === "Optional",
+      };
+    }
+    const owner = [...target.relations.values()].find(
+      (o) => o.fields.length > 0 && o.model === info.def.name && o.name === r.name,
+    );
+    if (!owner) throw invalid(`relation \`${relation}\` has no owning side`);
+    return {
+      target,
+      local: owner.references,
+      remote: owner.fields,
+      ownsKey: false,
+      many: r.arity === "Many",
+      nullable: owner.arity === "Optional",
+    };
+  }
+
+  // ---- transactions ----
+
+  private exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+  /** Runs `work` in the open transaction, or in one of its own that then commits or rolls back. */
+  private async atomic<T>(commit: boolean, work: () => Promise<T>): Promise<T> {
+    if (this.tx !== null) return work();
+    const begun = await this.client.execute(null, "Begin");
+    if (begun?.Transaction === undefined) throw invalid("unexpected response to begin");
+    this.tx = begun.Transaction;
+    try {
+      const result = await work();
+      if (commit) await this.commit();
+      return result;
+    } finally {
+      if (this.tx !== null) {
+        // Best effort: the server discards the transaction with the connection anyway.
+        await this.client.execute(this.tx, "Rollback").catch(() => {});
+        this.tx = null;
+      }
+    }
+  }
+  private async commit(): Promise<void> {
+    const id = requestId();
+    const transaction = this.tx;
+    this.tx = null;
+    try {
+      await this.client.execute(transaction, "Commit", id);
+    } catch (error) {
+      const code = (error as UnifiedDbError).code;
+      if (code === "Transport" || code === "CommitUnknown") {
+        throw new UnifiedDbError("CommitUnknown", `commit outcome unknown; reconcile request ${id}`, id);
+      }
+      throw error;
+    }
+  }
+  /**
+   * Runs `work` in one transaction: committed if it resolves, rolled back if it throws. Conflicts
+   * are thrown, not retried. An unknown commit outcome is the error code `CommitUnknown` with the
+   * request ID and is never retried.
+   */
+  transaction<T>(work: (tx: Orm) => Promise<T>): Promise<T> {
+    if (this.scoped) return work(this);
+    return this.exclusive(() => this.atomic(true, () => work(new Orm(this.client, this.schema, this.tx))));
+  }
+  private write<T>(work: () => Promise<T>): Promise<T> {
+    return this.exclusive(() => this.atomic(true, work));
+  }
+  /** Reads against one snapshot; the transaction is discarded. */
+  private read<T>(work: () => Promise<T>): Promise<T> {
+    return this.exclusive(() => this.atomic(false, work));
+  }
+
+  private async run(query: string, params: Value[]): Promise<{ columns: string[]; rows: Value[][]; affected: number }> {
+    const output = await this.client.execute(this.tx, { Sql: { query, params } });
+    if (!output?.Rows) throw invalid("unexpected response to a statement");
+    return { ...output.Rows, affected: Number(output.Rows.affected) };
+  }
+  /** Runs a query the model API cannot express. Parameters are wire values, `$1`, `$2`, …. */
+  queryRaw(sql: string, params: Value[] = []): Promise<{ columns: string[]; rows: unknown[][] }> {
+    return this.exclusive(async () => {
+      const { columns, rows } = await this.run(sql, params);
+      return { columns, rows: rows.map((row) => row.map(decode)) };
+    });
+  }
+  /** Runs a data-changing statement in a transaction and returns the affected row count. */
+  executeRaw(sql: string, params: Value[] = []): Promise<number> {
+    return this.write(async () => (await this.run(sql, params)).affected);
+  }
+
+  // ---- arguments to the internal description ----
+
+  private key(info: Info, where: unknown, what = "where"): Key {
+    if (!isPlain(where)) throw invalid(`\`${info.def.name}\`: ${what} names the fields of a unique key`);
+    return Object.entries(where)
+      .filter(([, value]) => value !== undefined)
+      .map(([field, value]) => [field, encode(scalar(info, field).ty, value, `${info.def.name}.${field}`)]);
+  }
+  private filter(info: Info, where: unknown): Cond {
+    if (!isPlain(where)) throw invalid(`\`${info.def.name}\`: a condition is an object`);
+    const parts: Cond[] = [];
+    for (const [name, value] of Object.entries(where)) {
+      if (value === undefined) continue;
+      if (name === "AND" || name === "OR") {
+        if (!Array.isArray(value)) throw invalid(`${name} takes a list of conditions`);
+        const all = value.map((part) => this.filter(info, part));
+        parts.push(name === "AND" ? { and: all } : { or: all });
+      } else if (name === "NOT") {
+        parts.push({ not: this.filter(info, value) });
+      } else if (info.relations.has(name)) {
+        const target = this.info(info.relations.get(name)!.model);
+        if (!isPlain(value)) throw invalid(`\`${name}\`: a relation condition is an object`);
+        for (const [quantifier, inner] of Object.entries(value)) {
+          if (!QUANTIFIERS.includes(quantifier)) throw invalid(`\`${name}\`: unknown relation condition \`${quantifier}\``);
+          if (inner !== undefined) parts.push({ relation: name, quantifier, filter: this.filter(target, inner) });
+        }
+      } else {
+        parts.push(...this.conditions(info, name, value));
+      }
+    }
+    return parts.length === 1 ? parts[0] : { and: parts };
+  }
+  private conditions(info: Info, field: string, value: unknown): Cond[] {
+    const type = scalar(info, field).ty;
+    const what = `${info.def.name}.${field}`;
+    // A plain object is always a set of operators; other values are an equality shorthand.
+    if (!isPlain(value)) return [eq(field, encode(type, value, what))];
+    const insensitive = value.mode === "insensitive";
+    if (value.mode !== undefined && value.mode !== "default" && !insensitive) {
+      throw invalid(`${what}: mode is "default" or "insensitive"`);
+    }
+    const parts: Cond[] = [];
+    for (const [op, operand] of Object.entries(value)) {
+      if (operand === undefined || op === "mode") continue;
+      if (Object.hasOwn(SIGNS, op)) {
+        parts.push({ field, op, value: encode(type, operand, what) });
+      } else if (op === "in" || op === "notIn") {
+        if (!Array.isArray(operand)) throw invalid(`${what}: \`${op}\` takes a list`);
+        parts.push({ field, values: operand.map((item) => encode(type, item, what)), negated: op === "notIn" });
+      } else if (PATTERNS.includes(op)) {
+        if (typeof operand !== "string") throw invalid(`${what}: \`${op}\` takes a string`);
+        parts.push({ field, mode: op, text: operand, insensitive });
+      } else {
+        throw invalid(`${what}: unknown operator \`${op}\``);
+      }
+    }
+    return parts;
+  }
+  private query(info: Info, args: unknown, allowed: string[]): Query {
+    const a = options(args, allowed, info.def.name);
+    const order: [string, boolean][] = [];
+    for (const part of a.orderBy === undefined ? [] : list(a.orderBy)) {
+      for (const [field, direction] of Object.entries(options(part, [...info.scalars.keys()], "orderBy"))) {
+        if (direction !== "asc" && direction !== "desc") throw invalid(`orderBy.${field}: "asc" or "desc"`);
+        order.push([field, direction === "desc"]);
+      }
+    }
+    const include: [string, Query][] = [];
+    for (const [relation, sub] of Object.entries(options(a.include, [...info.relations.keys()], "include"))) {
+      if (sub === undefined || sub === false) continue;
+      const target = this.info(info.relations.get(relation)!.model);
+      include.push([relation, this.query(target, sub === true ? undefined : sub, FIND.filter((o) => o !== "cursor"))]);
+    }
+    const select =
+      a.select === undefined
+        ? undefined
+        : Object.entries(options(a.select, [...info.scalars.keys()], "select"))
+            .filter(([, wanted]) => wanted)
+            .map(([field]) => field);
+    return {
+      filter: a.where === undefined ? undefined : this.filter(info, a.where),
+      order,
+      take: count(a.take, "take"),
+      skip: count(a.skip, "skip"),
+      cursor: a.cursor === undefined ? undefined : this.key(info, a.cursor, "cursor"),
+      select,
+      include,
+    };
+  }
+  private data(info: Info, data: unknown): Write {
+    if (!isPlain(data)) throw invalid(`\`${info.def.name}\`: data is an object`);
+    const write: Write = { values: {}, nested: [] };
+    for (const [name, value] of Object.entries(data)) {
+      if (value === undefined) continue;
+      const relation = info.relations.get(name);
+      if (!relation) {
+        write.values[name] = encode(scalar(info, name).ty, value, `${info.def.name}.${name}`);
+        continue;
+      }
+      const target = this.info(relation.model);
+      for (const [verb, arg] of Object.entries(options(value, ["create", "connect", "disconnect", "delete"], name))) {
+        if (arg === undefined || arg === false) continue;
+        const nested: Nested = { verb: verb as Nested["verb"], writes: [], keys: [] };
+        if (verb === "create") nested.writes = list(arg).map((item) => this.data(target, item));
+        else if (arg !== true) nested.keys = list(arg).map((item) => this.key(target, item, `${name}.${verb}`));
+        write.nested.push([name, nested]);
+      }
+    }
+    return write;
+  }
+  /** A stored record as JavaScript values, relations included. */
+  private out(info: Info, record: Rec): Rec {
+    const result: Rec = {};
+    for (const [name, node] of Object.entries(record)) {
+      const relation = info.relations.get(name);
+      if (!relation) {
+        result[name] = decode(node);
+        continue;
+      }
+      const target = this.info(relation.model);
+      result[name] = Array.isArray(node) ? node.map((r) => this.out(target, r)) : node && this.out(target, node);
+    }
+    return result;
+  }
+
+  // ---- SQL ----
+
+  private sql(info: Info, alias: string, filter: Cond, depth: number, params: Value[]): string {
+    const bind = (value: Value) => `$${params.push(value)}`;
+    if ("and" in filter || "or" in filter) {
+      const parts = "and" in filter ? filter.and : filter.or;
+      if (parts.length === 0) return "and" in filter ? "1 = 1" : "1 = 0";
+      return `(${parts.map((part) => this.sql(info, alias, part, depth, params)).join("and" in filter ? " AND " : " OR ")})`;
+    }
+    if ("not" in filter) return `NOT (${this.sql(info, alias, filter.not, depth, params)})`;
+    if ("relation" in filter) {
+      if (depth >= MAX_RELATION_DEPTH) throw invalid("relation filters nest at most 8 deep");
+      const link = this.link(info, filter.relation);
+      const inner = `t${depth + 1}`;
+      const conditions = link.local.map(
+        (local, i) => `${column(link.target, inner, link.remote[i])} = ${column(info, alias, local)}`,
+      );
+      const condition = this.sql(link.target, inner, filter.filter, depth + 1, params);
+      conditions.push(filter.quantifier === "every" ? `NOT (${condition})` : condition);
+      const exists = filter.quantifier === "some" || filter.quantifier === "is";
+      return `${exists ? "" : "NOT "}EXISTS (SELECT ${column(link.target, inner, link.target.def.primary_key[0])} FROM ${table(link.target)} AS ${inner} WHERE ${conditions.join(" AND ")})`;
+    }
+    const name = column(info, alias, filter.field);
+    if ("values" in filter) {
+      if (filter.values.length > MAX_IN) throw invalid(`\`${filter.field}\`: an IN list holds at most ${MAX_IN} values`);
+      if (filter.values.length === 0) return filter.negated ? "1 = 1" : "1 = 0";
+      return `${name} ${filter.negated ? "NOT " : ""}IN (${filter.values.map(bind).join(", ")})`;
+    }
+    if ("text" in filter) {
+      const escaped = filter.text.replace(/[!%_]/g, "!$&");
+      const pattern =
+        filter.mode === "contains" ? `%${escaped}%` : filter.mode === "startsWith" ? `${escaped}%` : `%${escaped}`;
+      return `${name} ${filter.insensitive ? "ILIKE" : "LIKE"} ${bind({ Text: pattern })} ESCAPE '!'`;
+    }
+    if (filter.value === "Null") {
+      if (filter.op === "equals") return `${name} IS NULL`;
+      if (filter.op === "not") return `${name} IS NOT NULL`;
+      throw invalid(`\`${filter.field}\`: only equality compares with NULL`);
+    }
+    return `${name} ${SIGNS[filter.op]} ${bind(filter.value)}`;
+  }
+
+  private async fetch(info: Info, query: Query, extra: string[] = []): Promise<Rec[]> {
+    const links = query.include.map(([relation]) => this.link(info, relation));
+    const key = info.def.primary_key;
+    const fields = [...(query.select ?? info.scalars.keys())];
+    for (const field of [...key, ...extra, ...links.flatMap((l) => l.local)]) {
+      if (!fields.includes(field)) fields.push(field);
+    }
+    const params: Value[] = [];
+    let text = `SELECT ${fields.map((f) => column(info, "t0", f)).join(", ")} FROM ${table(info)} AS t0`;
+    let order = [...query.order];
+    const conditions: string[] = [];
+    if (query.filter) conditions.push(this.sql(info, "t0", query.filter, 0, params));
+    if (query.cursor) {
+      const cursor = query.cursor;
+      const descending = order.length > 0 && order[0][1];
+      if (order.length > key.length || order.some(([f, d], i) => f !== key[i] || d !== descending)) {
+        throw invalid("a cursor needs ordering by the primary key in one direction");
+      }
+      if (cursor.length !== key.length || cursor.some(([f], i) => f !== key[i])) {
+        throw invalid("a cursor lists the primary key fields in order");
+      }
+      order = key.map((f) => [f, descending]);
+      // Lexicographic "at or after": (a > x) OR (a = x AND b > y) OR … OR (all equal).
+      const [strict, last] = descending ? ["lt", "lte"] : ["gt", "gte"];
+      const alternatives: Cond[] = cursor.map(([field, value], i) => ({
+        and: [
+          ...cursor.slice(0, i).map(([f, v]) => eq(f, v)),
+          { field, op: i + 1 === cursor.length ? last : strict, value },
+        ],
+      }));
+      conditions.push(this.sql(info, "t0", { or: alternatives }, 0, params));
+    }
+    if (conditions.length > 0) text += ` WHERE ${conditions.join(" AND ")}`;
+    for (const field of key) {
+      if (!order.some(([f]) => f === field)) order.push([field, false]);
+    }
+    text += ` ORDER BY ${order.map(([f, d]) => `${column(info, "t0", f)} ${d ? "DESC" : "ASC"}`).join(", ")}`;
+    if (query.take !== undefined) text += ` LIMIT ${query.take}`;
+    if (query.skip !== undefined) text += ` OFFSET ${query.skip}`;
+    const { rows } = await this.run(text, params);
+    const records: Rec[] = rows.map((row) => Object.fromEntries(fields.map((f, i) => [f, row[i]])));
+
+    // Values have no total order in JavaScript; their encoding groups them.
+    const group = (record: Rec, names: string[]) => names.map((f) => record[f] ?? "Null");
+    for (const [i, [relation, sub]] of query.include.entries()) {
+      const link = links[i];
+      if (sub.cursor) throw invalid("a cursor is not available inside include");
+      const keys = new Map<string, Value[]>();
+      for (const record of records) {
+        const values = group(record, link.local);
+        if (!values.includes("Null")) keys.set(stringify(values), values);
+      }
+      // ponytail: related rows of all parents are read, then sliced per parent in memory.
+      // Push take/skip into SQL with a window function if wide fan-out becomes a cost.
+      const children = new Map<string, Rec[]>();
+      const all = [...keys.values()];
+      const size = link.remote.length === 1 ? MAX_IN : 32;
+      for (let at = 0; at < all.length; at += size) {
+        const chunk = all.slice(at, at + size);
+        const byParent: Cond =
+          link.remote.length === 1
+            ? { field: link.remote[0], values: chunk.map((k) => k[0]), negated: false }
+            : { or: chunk.map((k) => ({ and: link.remote.map((f, n) => eq(f, k[n])) })) };
+        const filter = sub.filter ? { and: [sub.filter, byParent] } : byParent;
+        for (const child of await this.fetch(link.target, { ...sub, filter, take: undefined, skip: undefined }, link.remote)) {
+          const parent = stringify(group(child, link.remote));
+          if (sub.select) {
+            for (const name of link.remote) if (!sub.select.includes(name)) delete child[name];
+          }
+          children.set(parent, [...(children.get(parent) ?? []), child]);
+        }
+      }
+      for (const record of records) {
+        const related = (children.get(stringify(group(record, link.local))) ?? []).slice(sub.skip ?? 0);
+        record[relation] = link.many ? related.slice(0, sub.take) : (related[0] ?? null);
+      }
+    }
+    if (query.select) {
+      for (const record of records) {
+        for (const name of fields) {
+          if (!query.select.includes(name) && !extra.includes(name)) delete record[name];
+        }
+      }
+    }
+    return records;
+  }
+
+  // ---- reads ----
+
+  private many(info: Info, query: Query): Promise<Rec[]> {
+    // A read with include spans several statements, so it gets one snapshot.
+    return query.include.length === 0 ? this.fetch(info, query) : this.atomic(false, () => this.fetch(info, query));
+  }
+  private async unique(info: Info, key: Key, shape: Query): Promise<Rec | null> {
+    const fields = key.map(([field]) => field).sort();
+    const same = (set: string[]) => stringify([...set].sort()) === stringify(fields);
+    const { primary_key, unique, indexes } = info.def;
+    if (!(same(primary_key) || unique.some(same) || indexes.some((i) => i.unique && same(i.fields)))) {
+      throw invalid(`\`${info.def.name}\`: the key is not the primary key or a unique set`);
+    }
+    const found = await this.many(info, { ...shape, filter: keyFilter(key), order: [], take: undefined, skip: undefined, cursor: undefined });
+    return found[0] ?? null;
+  }
+  private shape(info: Info, args: Rec): Query {
+    return this.query(info, { select: args.select, include: args.include }, SHAPE);
+  }
+  private plain(): Query {
+    return { order: [], include: [] };
+  }
+
+  /** Options: `where`, `orderBy`, `take`, `skip`, `cursor`, `select`, `include`. */
+  findMany(model: string, args?: unknown): Promise<any[]> {
+    return this.exclusive(async () => {
+      const info = this.info(model);
+      return (await this.many(info, this.query(info, args, FIND))).map((r) => this.out(info, r));
+    });
+  }
+  async findFirst(model: string, args?: unknown): Promise<any | null> {
+    return (await this.findMany(model, { ...options(args, FIND, model), take: 1 }))[0] ?? null;
+  }
+  /** `where` names the primary key or a declared unique set. */
+  findUnique(model: string, args: unknown): Promise<any | null> {
+    return this.exclusive(async () => {
+      const info = this.info(model);
+      const a = options(args, ["where", ...SHAPE], model);
+      const found = await this.unique(info, this.key(info, a.where), this.shape(info, a));
+      return found && this.out(info, found);
+    });
+  }
+  count(model: string, args?: unknown): Promise<number> {
+    return this.aggregate(model, { ...options(args, ["where"], model), count: true }).then((r) => r.count ?? 0);
+  }
+  /** One row of aggregates: `count: true`, and field lists for `sum`, `avg`, `min`, `max`. */
+  async aggregate(model: string, args: unknown): Promise<AggregateResult> {
+    const [first] = await this.groupBy(model, { ...options(args, ["where", "count", ...AGGREGATES], model), by: [] });
+    return first ?? {};
+  }
+  /** Aggregates per distinct combination of the `by` fields, ordered by those fields. */
+  groupBy(model: string, args: unknown): Promise<(AggregateResult & { by: Rec })[]> {
+    return this.exclusive(async () => {
+      const info = this.info(model);
+      const a = options(args, ["by", "where", "count", ...AGGREGATES], model);
+      const by: string[] = a.by ?? [];
+      const calls: [string, string | null][] = a.count ? [["count", null]] : [];
+      for (const call of AGGREGATES) for (const field of a[call] ?? []) calls.push([call, field]);
+      if (by.length + calls.length === 0) throw invalid("nothing to aggregate");
+      const params: Value[] = [];
+      const keys = by.map((f) => column(info, "t0", f));
+      const outputs = [
+        ...keys.map((k, i) => `${k} AS ${quote(`g${i}`)}`),
+        ...calls.map(
+          ([call, field], i) =>
+            `${field === null ? "COUNT(*)" : `${call.toUpperCase()}(${column(info, "t0", field)})`} AS ${quote(`a${i}`)}`,
+        ),
+      ];
+      let text = `SELECT ${outputs.join(", ")} FROM ${table(info)} AS t0`;
+      if (a.where !== undefined) text += ` WHERE ${this.sql(info, "t0", this.filter(info, a.where), 0, params)}`;
+      if (keys.length > 0) text += ` GROUP BY ${keys.join(", ")} ORDER BY ${keys.join(", ")}`;
+      const { rows } = await this.run(text, params);
+      return rows.map((row) => {
+        const result: Rec = { by: Object.fromEntries(by.map((f, i) => [f, decode(row[i])])) };
+        calls.forEach(([call, field], i) => {
+          const value = decode(row[by.length + i]);
+          if (field === null) result.count = Number(value);
+          else (result[call] ??= {})[field] = value;
+        });
+        return result as AggregateResult & { by: Rec };
+      });
+    });
+  }
+
+  // ---- writes ----
+
+  /** `UPDATE … WHERE filter`; the filter may not use relations. */
+  private async updateWhere(info: Info, filter: Cond, values: Rec): Promise<number> {
+    const names = Object.keys(values);
+    if (names.length === 0) return 0;
+    const params: Value[] = [];
+    const assignments = names.map((f) => `${column(info, "", f)} = $${params.push(values[f])}`);
+    const condition = this.sql(info, "", filter, 0, params);
+    return (await this.run(`UPDATE ${table(info)} SET ${assignments.join(", ")} WHERE ${condition}`, params)).affected;
+  }
+  private async deleteWhere(info: Info, filter: Cond): Promise<number> {
+    const params: Value[] = [];
+    const condition = this.sql(info, "", filter, 0, params);
+    return (await this.run(`DELETE FROM ${table(info)} WHERE ${condition}`, params)).affected;
+  }
+  /** The filter as ones without relations: itself, or the primary keys it selects. */
+  private async plainFilters(info: Info, where: unknown): Promise<Cond[]> {
+    if (where === undefined) return [{ and: [] }];
+    const filter = this.filter(info, where);
+    if (!hasRelation(filter)) return [filter];
+    const keys = await this.fetch(info, { ...this.plain(), filter, select: info.def.primary_key });
+    const filters: Cond[] = [];
+    for (let at = 0; at < keys.length; at += 32) {
+      filters.push({ or: keys.slice(at, at + 32).map((row) => keyFilter(primaryKey(info, row))) });
+    }
+    return filters;
+  }
+  /** Resolves the parent a to-one relation points at and copies its key into `values`. */
+  private async pointAt(link: Link, nested: Nested, values: Rec): Promise<void> {
+    let parent: Rec | null;
+    if (nested.verb === "create" && nested.writes.length === 1) {
+      parent = await this.createRow(link.target, nested.writes[0]);
+    } else if (nested.verb === "connect" && nested.keys.length === 1) {
+      parent = await this.unique(link.target, nested.keys[0], this.plain());
+      if (!parent) throw notFound();
+    } else if (nested.verb === "disconnect" && link.nullable) {
+      for (const field of link.local) values[field] = "Null";
+      return;
+    } else {
+      throw invalid("a to-one relation takes one create or connect, or a disconnect when optional");
+    }
+    link.local.forEach((local, i) => (values[local] = parent[link.remote[i]] ?? "Null"));
+  }
+  /** Applies a nested write to the records that point at `row`. */
+  private async attach(row: Rec, link: Link, nested: Nested, creating: boolean): Promise<void> {
+    const parent: Key = link.remote.map((remote, i) => [remote, row[link.local[i]] ?? "Null"]);
+    const owned = (key: Key): Cond => ({ and: [keyFilter(key), keyFilter(parent)] });
+    const exactlyOne = (affected: number) => {
+      if (affected !== 1) throw notFound();
+    };
+    if (nested.verb === "create") {
+      for (const write of nested.writes) {
+        await this.createRow(link.target, { ...write, values: { ...write.values, ...Object.fromEntries(parent) } });
+      }
+    } else if (nested.verb === "connect") {
+      for (const key of nested.keys) {
+        exactlyOne(await this.updateWhere(link.target, keyFilter(key), Object.fromEntries(parent)));
+      }
+    } else if (nested.verb === "disconnect" && !creating && link.nullable) {
+      const cleared = Object.fromEntries(link.remote.map((f) => [f, "Null"]));
+      for (const key of nested.keys) exactlyOne(await this.updateWhere(link.target, owned(key), cleared));
+    } else if (nested.verb === "delete" && !creating) {
+      for (const key of nested.keys) exactlyOne(await this.deleteWhere(link.target, owned(key)));
+    } else {
+      throw invalid("this nested write does not apply here (disconnect needs an optional relation)");
+    }
+  }
+  /** Splits a write's relations: to-one keys are resolved into `values`, the rest come later. */
+  private async resolve(info: Info, write: Write, values: Rec): Promise<[Link, Nested][]> {
+    const later: [Link, Nested][] = [];
+    for (const [relation, nested] of write.nested) {
+      const link = this.link(info, relation);
+      if (link.ownsKey) await this.pointAt(link, nested, values);
+      else later.push([link, nested]);
+    }
+    return later;
+  }
+  private async createRow(info: Info, write: Write): Promise<Rec> {
+    const values: Rec = { ...write.values };
+    const later = await this.resolve(info, write, values);
+    for (const [field, def] of info.scalars) {
+      if (Object.hasOwn(values, field)) continue;
+      if (def.default === "Uuid") values[field] = randomUuid();
+      else if (def.default === "Now") values[field] = { Timestamp: BigInt(Date.now()) * 1000n };
+      else if (def.default) values[field] = def.default.Literal;
+      else if (def.nullable) values[field] = "Null";
+      else throw invalid(`\`${info.def.name}.${field}\` is required`);
+    }
+    const params: Value[] = [];
+    const names = Object.keys(values);
+    const places = names.map((f) => `$${params.push(values[f])}`);
+    const { columns, rows } = await this.run(
+      `INSERT INTO ${table(info)} (${names.map((f) => column(info, "", f)).join(", ")}) VALUES (${places.join(", ")}) RETURNING *`,
+      params,
+    );
+    // The stored row is authoritative: triggers may have changed what was sent.
+    columns.forEach((name, i) => {
+      const field = info.fields.get(name);
+      if (field !== undefined && rows[0]) values[field] = rows[0][i];
+    });
+    for (const [link, nested] of later) await this.attach(values, link, nested, true);
+    return values;
+  }
+  private async updateRow(info: Info, key: Key, write: Write): Promise<Key> {
+    const row = await this.unique(info, key, this.plain());
+    if (!row) throw notFound();
+    const values: Rec = { ...write.values };
+    const later = await this.resolve(info, write, values);
+    if (Object.keys(values).length > 0 && (await this.updateWhere(info, keyFilter(primaryKey(info, row)), values)) !== 1) {
+      throw notFound();
+    }
+    Object.assign(row, values);
+    for (const [link, nested] of later) await this.attach(row, link, nested, false);
+    return primaryKey(info, row);
+  }
+  private async reload(info: Info, key: Key, shape: Query): Promise<Rec> {
+    const found = await this.unique(info, key, shape);
+    if (!found) throw notFound();
+    return found;
+  }
+
+  /**
+   * Creates a record and everything nested in `data`, atomically. Client-side `@default`
+   * values fill fields the data leaves out.
+   */
+  create(model: string, args: unknown): Promise<any> {
+    return this.write(async () => {
+      const info = this.info(model);
+      const a = options(args, ["data", ...SHAPE], model);
+      const row = await this.createRow(info, this.data(info, a.data));
+      return this.out(info, await this.reload(info, primaryKey(info, row), this.shape(info, a)));
+    });
+  }
+  /** Creates many records in one transaction and returns how many. */
+  createMany(model: string, args: unknown): Promise<number> {
+    // ponytail: one INSERT per record; batch into multi-row VALUES when bulk load matters.
+    return this.write(async () => {
+      const info = this.info(model);
+      const writes = list(options(args, ["data"], model).data).map((item) => this.data(info, item));
+      for (const write of writes) await this.createRow(info, write);
+      return writes.length;
+    });
+  }
+  update(model: string, args: unknown): Promise<any> {
+    return this.write(async () => {
+      const info = this.info(model);
+      const a = options(args, ["where", "data", ...SHAPE], model);
+      const key = await this.updateRow(info, this.key(info, a.where), this.data(info, a.data));
+      return this.out(info, await this.reload(info, key, this.shape(info, a)));
+    });
+  }
+  /** A lookup followed by a create or an update, in one transaction. */
+  upsert(model: string, args: unknown): Promise<any> {
+    return this.write(async () => {
+      const info = this.info(model);
+      const a = options(args, ["where", "create", "update", ...SHAPE], model);
+      const where = this.key(info, a.where);
+      const [create, update] = [this.data(info, a.create), this.data(info, a.update)];
+      const key = (await this.unique(info, where, this.plain()))
+        ? await this.updateRow(info, where, update)
+        : primaryKey(info, await this.createRow(info, create));
+      return this.out(info, await this.reload(info, key, this.shape(info, a)));
+    });
+  }
+  /** Deletes one record and returns it as it was. */
+  delete(model: string, args: unknown): Promise<any> {
+    return this.write(async () => {
+      const info = this.info(model);
+      const a = options(args, ["where", ...SHAPE], model);
+      const where = this.key(info, a.where);
+      const record = await this.reload(info, where, this.shape(info, a));
+      // A select may have dropped key fields from the record; the lookup key still works.
+      const identity = primaryKey(info, record);
+      const filter = keyFilter(identity.some(([, value]) => value === "Null") ? where : identity);
+      if ((await this.deleteWhere(info, filter)) !== 1) throw notFound();
+      return this.out(info, record);
+    });
+  }
+  updateMany(model: string, args: unknown): Promise<number> {
+    return this.write(async () => {
+      const info = this.info(model);
+      const a = options(args, ["where", "data"], model);
+      const write = this.data(info, a.data);
+      if (write.nested.length > 0) throw invalid("updateMany changes scalar fields only");
+      let affected = 0;
+      for (const filter of await this.plainFilters(info, a.where)) {
+        affected += await this.updateWhere(info, filter, write.values);
+      }
+      return affected;
+    });
+  }
+  deleteMany(model: string, args?: unknown): Promise<number> {
+    return this.write(async () => {
+      const info = this.info(model);
+      let affected = 0;
+      for (const filter of await this.plainFilters(info, options(args, ["where"], model).where)) {
+        affected += await this.deleteWhere(info, filter);
+      }
+      return affected;
+    });
+  }
+
+  // ---- native graph, text-search and JSON operations ----
+
+  /** A record by field name from a stored row keyed by column name. Undeclared columns keep their name. */
+  private stored(info: Info, row: Rec): Rec {
+    return Object.fromEntries(Object.entries(row).map(([name, value]) => [info.fields.get(name) ?? name, decode(value)]));
+  }
+  /**
+   * Records reachable from the record whose primary key is `start` over an `@@edge` model
+   * within `hops` steps: records of the edge's `to` model, or of its `from` model when `inbound`.
+   */
+  traverse(edgeModel: string, start: unknown[], args: { hops: number; inbound?: boolean }): Promise<any[]> {
+    return this.exclusive(async () => {
+      const info = this.info(edgeModel);
+      const edge = info.def.edge;
+      if (!edge) throw invalid(`\`${edgeModel}\` is not an @@edge model`);
+      const inbound = args.inbound ?? false;
+      const [from, reached] = [this.info(inbound ? edge.to_model : edge.from_model), this.info(inbound ? edge.from_model : edge.to_model)];
+      const key = from.def.primary_key;
+      if (!Array.isArray(start) || start.length !== key.length) throw invalid("start lists the primary key values of a record");
+      const operation = {
+        Traverse: {
+          table: canonical(info),
+          start: start.map((value, i) => encode(scalar(from, key[i]).ty, value, "start")),
+          hops: count(args.hops, "hops"),
+          inbound,
+        },
+      };
+      const output = await this.client.execute(this.tx, operation);
+      if (!Array.isArray(output?.Records)) throw invalid("unexpected response to traverse");
+      return output.Records.map((row: Rec) => this.stored(reached, row));
+    });
+  }
+  /** Full-text matches of `text` in a `@@search` index, best first, with their scores. */
+  search(model: string, index: string, text: string, limit: number): Promise<{ record: any; score: number }[]> {
+    return this.exclusive(async () => {
+      const info = this.info(model);
+      if (!info.def.search.some((s) => s.name === index)) throw invalid(`\`${model}\` has no search index \`${index}\``);
+      const operation = { Search: { table: canonical(info), index, query: text, limit: count(limit, "limit") } };
+      const output = await this.client.execute(this.tx, operation);
+      if (!Array.isArray(output?.Search)) throw invalid("unexpected response to search");
+      return output.Search.map((hit: Rec) => ({ record: this.stored(info, hit.row), score: Number(hit.score) }));
+    });
+  }
+  /**
+   * Replaces the value at `path` inside a JSON field, or removes it when `replacement` is
+   * undefined, leaving sibling paths (including ones this session may not read) untouched.
+   */
+  patchJson(model: string, where: unknown, field: string, path: string, replacement?: unknown): Promise<void> {
+    return this.write(async () => {
+      const info = this.info(model);
+      const row = await this.unique(info, this.key(info, where), this.plain());
+      if (!row) throw notFound();
+      const operation = {
+        PatchJson: {
+          table: canonical(info),
+          key: primaryKey(info, row).map(([, value]) => value),
+          field: scalar(info, field).column,
+          path,
+          replacement: replacement === undefined ? null : { Json: replacement },
+        },
+      };
+      await this.client.execute(this.tx, operation);
+    });
+  }
+}
+
+// ---- types generated clients are written in ----
+
+export interface AggregateResult {
+  count?: number;
+  sum?: Record<string, unknown>;
+  avg?: Record<string, unknown>;
+  min?: Record<string, unknown>;
+  max?: Record<string, unknown>;
+}
+/** Comparison operators. `equals: null` and `not: null` test for NULL. */
+export interface Ops<T> {
+  equals?: T;
+  not?: T;
+  in?: NonNullable<T>[];
+  notIn?: NonNullable<T>[];
+  lt?: NonNullable<T>;
+  lte?: NonNullable<T>;
+  gt?: NonNullable<T>;
+  gte?: NonNullable<T>;
+}
+/** A value (equality) or operators. Object-shaped values always go through `equals`. */
+export type Filter<T> = T | Ops<T>;
+export interface TextOps<T> extends Ops<T> {
+  contains?: string;
+  startsWith?: string;
+  endsWith?: string;
+  mode?: "default" | "insensitive";
+}
+export type TextFilter<T> = T | TextOps<T>;
+export interface ManyFilter<W> {
+  /** At least one related record matches. */
+  some?: W;
+  /** No related record fails the condition. */
+  every?: W;
+  /** No related record matches. */
+  none?: W;
+}
+export interface OneFilter<W> {
+  /** The related record exists and matches; `{}` matches any. */
+  is?: W;
+  /** There is no related record that matches. */
+  isNot?: W;
+}
+/** The types of one model, bundled so a delegate needs a single type argument. */
+export interface ModelTypes {
+  model: unknown;
+  where: unknown;
+  unique: unknown;
+  create: unknown;
+  update: unknown;
+  include: unknown;
+  field: string;
+}
+export type OrderBy<F extends string> = { [K in F]?: "asc" | "desc" } | { [K in F]?: "asc" | "desc" }[];
+export interface FindArgs<T extends ModelTypes> {
+  where?: T["where"];
+  /** The primary key breaks ties. */
+  orderBy?: OrderBy<T["field"]>;
+  take?: number;
+  skip?: number;
+  /** Primary-key values to start at, inclusive. Needs ordering by the primary key. */
+  cursor?: T["unique"];
+  include?: T["include"];
+}
+export type IncludeArgs<T extends ModelTypes> = Omit<FindArgs<T>, "cursor">;
+export interface AggregateArgs<T extends ModelTypes> {
+  where?: T["where"];
+  count?: boolean;
+  sum?: T["field"][];
+  avg?: T["field"][];
+  min?: T["field"][];
+  max?: T["field"][];
+}
+
+/** The typed operations of one model. Generated clients hold one per model. */
+export class Delegate<T extends ModelTypes> {
+  private readonly orm: Orm;
+  private readonly model: string;
+  constructor(orm: Orm, model: string) {
+    this.orm = orm;
+    this.model = model;
+  }
+  findMany(args?: FindArgs<T>): Promise<T["model"][]> {
+    return this.orm.findMany(this.model, args);
+  }
+  findFirst(args?: FindArgs<T>): Promise<T["model"] | null> {
+    return this.orm.findFirst(this.model, args);
+  }
+  findUnique(args: { where: T["unique"]; include?: T["include"] }): Promise<T["model"] | null> {
+    return this.orm.findUnique(this.model, args);
+  }
+  create(args: { data: T["create"]; include?: T["include"] }): Promise<T["model"]> {
+    return this.orm.create(this.model, args);
+  }
+  createMany(args: { data: T["create"][] }): Promise<number> {
+    return this.orm.createMany(this.model, args);
+  }
+  update(args: { where: T["unique"]; data: T["update"]; include?: T["include"] }): Promise<T["model"]> {
+    return this.orm.update(this.model, args);
+  }
+  upsert(args: { where: T["unique"]; create: T["create"]; update: T["update"]; include?: T["include"] }): Promise<T["model"]> {
+    return this.orm.upsert(this.model, args);
+  }
+  delete(args: { where: T["unique"]; include?: T["include"] }): Promise<T["model"]> {
+    return this.orm.delete(this.model, args);
+  }
+  /** Changes scalar fields of every matching record and returns how many. */
+  updateMany(args: { where?: T["where"]; data: T["update"] }): Promise<number> {
+    return this.orm.updateMany(this.model, args);
+  }
+  deleteMany(args?: { where?: T["where"] }): Promise<number> {
+    return this.orm.deleteMany(this.model, args);
+  }
+  count(args?: { where?: T["where"] }): Promise<number> {
+    return this.orm.count(this.model, args);
+  }
+  aggregate(args: AggregateArgs<T>): Promise<AggregateResult> {
+    return this.orm.aggregate(this.model, args);
+  }
+  groupBy(args: AggregateArgs<T> & { by: T["field"][] }): Promise<(AggregateResult & { by: Record<string, unknown> })[]> {
+    return this.orm.groupBy(this.model, args);
+  }
+  /** Full-text matches in one of this model's `@@search` indexes, best first. */
+  search(index: string, text: string, limit: number): Promise<{ record: T["model"]; score: number }[]> {
+    return this.orm.search(this.model, index, text, limit);
+  }
+  /** Replaces or (without `replacement`) removes the value at `path` inside a JSON field. */
+  patchJson(where: T["unique"], field: T["field"], path: string, replacement?: unknown): Promise<void> {
+    return this.orm.patchJson(this.model, where, field, path, replacement);
+  }
+  /**
+   * For an `@@edge` model: the records reachable from the record whose primary key is `start`.
+   * `R` is the edge's `to` model, or its `from` model when `inbound`.
+   */
+  traverse<R = unknown>(start: unknown[], args: { hops: number; inbound?: boolean }): Promise<R[]> {
+    return this.orm.traverse(this.model, start, args);
+  }
+}

@@ -188,7 +188,7 @@ impl Transaction {
         for mut policy in access.candidates.into_iter().filter(|p| p.write) {
             self.charge(1)?;
             if let (Some(old), Some(using)) = (old, &policy.using) {
-                let mut row = LabeledRow::input(old.row.clone());
+                let mut row = LabeledRow::input(old.row.as_ref().clone());
                 row.provenance = provenance;
                 for field in row.fields.values_mut() {
                     *field = field.clone().with_provenance(provenance);

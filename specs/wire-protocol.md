@@ -1,10 +1,10 @@
-# Native wire protocol, version 2
+# Native wire protocol, version 3
 
 Experimental. This describes the protocol as implemented in
 `crates/db-core/src/wire.rs` and `crates/db-server/src/lib.rs`; the code is
 authoritative, and the version changes without a compatibility promise. It exists
-so a client can be written in a language other than Rust. Today only `db-client`
-speaks it.
+so a client can be written in a language other than Rust. `db-client` (Rust) and
+`clients/typescript` speak it.
 
 ## Transport
 
@@ -36,14 +36,14 @@ is no pipelining.
 ## Request and response
 
 ```json
-{"version": 2, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
+{"version": 3, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
 ```
 
 ```json
-{"version": 2, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
+{"version": 3, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
 ```
 
-- `version` must be `2`.
+- `version` must be `3` (`wire::VERSION`). Any other value is the error `{"Unsupported": "protocol version"}`.
 - `request_id` is 1 to 256 bytes and is echoed. A client should treat a response with
   a different ID as a protocol failure and drop the connection.
 - `transaction` is `null` or a handle returned by `Begin`.
@@ -146,5 +146,8 @@ transport error or a framing error, the connection is unusable; reconnect.
 3. The value encoding above.
 4. `Begin`, `Commit`, `Rollback`, `Sql`, and `Outcome` for reconciliation.
 
-No test vectors are published yet, and no client other than `db-client` has been
-written against this description.
+No test vectors are published yet. `clients/typescript` was written against this
+description and runs against a started server; doing so caught this document
+stating version 2 after the code had moved to 3. It uses `Begin`, `Commit`,
+`Rollback`, `Sql`, `Outcome`, `Traverse`, `Search` and `PatchJson` only, so the
+other operations here are still unchecked by a second implementation.

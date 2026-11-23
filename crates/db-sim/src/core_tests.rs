@@ -31,6 +31,129 @@ fn row(id: &str, value: i64) -> Row {
     ])
 }
 
+#[test]
+fn primary_foreign_key_appends_preserve_constraints_tenants_and_indexes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path(), [7; 32]).unwrap();
+    let session = db.admin_session("tenant");
+    let mut child = table("children", StoragePolicy::Durable);
+    child.columns.push(Column {
+        name: "parent_id".into(),
+        data_type: DataType::Text,
+        nullable: true,
+    });
+    child.foreign_keys.push(db_core::ForeignKey {
+        on_delete: Default::default(),
+        columns: vec!["parent_id".into()],
+        parent_table: "parents".into(),
+        parent_columns: vec!["id".into()],
+    });
+    child.indexes.push(db_core::OrderedIndex {
+        name: "by_value".into(),
+        columns: vec!["value".into()],
+        unique: false,
+        state: db_core::IndexState::Ready,
+    });
+    let referenced = |id: &str, parent: Value| {
+        let mut record = row(id, 7);
+        record.insert("parent_id".into(), parent);
+        record
+    };
+    let mut setup = db.begin(&session).unwrap();
+    setup
+        .create_table(table("parents", StoragePolicy::Durable))
+        .unwrap();
+    setup.create_table(child).unwrap();
+    setup.insert("parents", row("parent", 1)).unwrap();
+    for n in 0..512 {
+        setup
+            .insert(
+                "children",
+                referenced(&format!("c{n}"), Value::Text("parent".into())),
+            )
+            .unwrap();
+    }
+    setup.commit("append-setup").unwrap();
+    let bounded = db.clone();
+    let mut insert = bounded.begin(&session).unwrap();
+    insert
+        .insert("children", referenced("new", Value::Text("parent".into())))
+        .unwrap();
+    insert
+        .insert("children", referenced("nullable", Value::Null))
+        .unwrap();
+    insert.commit("bounded-appends").unwrap();
+    let mut invalid = bounded.begin(&session).unwrap();
+    assert_eq!(
+        invalid.insert("children", referenced("bad", Value::Text("missing".into()))),
+        Err(Error::Constraint)
+    );
+    assert_eq!(
+        invalid.commit("missing-parent"),
+        Err(Error::TransactionFailed)
+    );
+    let other = db.admin_session("other-tenant");
+    let mut cross_tenant = bounded.begin(&other).unwrap();
+    assert_eq!(
+        cross_tenant.insert("children", referenced("bad", Value::Text("parent".into()))),
+        Err(Error::Constraint)
+    );
+    let mut duplicate = bounded.begin(&session).unwrap();
+    assert_eq!(
+        duplicate.insert("children", referenced("new", Value::Text("parent".into()))),
+        Err(Error::Constraint)
+    );
+    let mut check = db.begin(&session).unwrap();
+    assert!(check.get("children", &key("bad")).unwrap().is_none());
+    assert_eq!(
+        check
+            .lookup_index("children", "by_value", &vec![Value::Int(7)])
+            .unwrap()
+            .rows
+            .len(),
+        514
+    );
+    drop(check);
+    let mut parent = db.begin(&session).unwrap();
+    parent.insert("parents", row("concurrent", 1)).unwrap();
+    parent.commit("new-parent").unwrap();
+    let mut child = db.begin(&session).unwrap();
+    child
+        .insert(
+            "children",
+            referenced("concurrent-child", Value::Text("concurrent".into())),
+        )
+        .unwrap();
+    let mut delete = db.begin(&session).unwrap();
+    assert!(delete.delete("parents", &key("concurrent")).unwrap());
+    delete.commit("delete-parent").unwrap();
+    assert_eq!(child.commit("stale-parent-reference"), Err(Error::Conflict));
+    let mut grant = db.begin(&session).unwrap();
+    grant
+        .grant(
+            "writer",
+            "tenant",
+            "children",
+            db_core::AccessPolicy {
+                read: true,
+                write: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    grant.commit("child-writer").unwrap();
+    let writer = db.session("writer", "tenant");
+    let mut denied = db.begin(&writer).unwrap();
+    assert_eq!(
+        denied.insert(
+            "children",
+            referenced("denied", Value::Text("parent".into()))
+        ),
+        Err(Error::Denied)
+    );
+    db.check_integrity().unwrap();
+}
+
 fn key(id: &str) -> Vec<Value> {
     vec![Value::Text(id.into())]
 }

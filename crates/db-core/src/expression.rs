@@ -47,8 +47,125 @@ impl Expr {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EvaluationRow<'a> {
+    Labeled(&'a LabeledRow),
+    Projected {
+        fields: &'a [String],
+        values: &'a [Datum],
+        provenance: Provenance,
+        check_clocks: bool,
+    },
+}
+impl<'a> EvaluationRow<'a> {
+    fn provenance(self) -> Provenance {
+        match self {
+            Self::Labeled(row) => row.provenance,
+            Self::Projected { provenance, .. } => provenance,
+        }
+    }
+    fn get(self, name: &str) -> Option<&'a Datum> {
+        match self {
+            Self::Labeled(row) => row.fields.get(name),
+            Self::Projected { fields, values, .. } => fields
+                .iter()
+                .position(|field| field == name)
+                .and_then(|index| values.get(index)),
+        }
+    }
+}
+
+/// CPU-only scalar work over already authorized values. It cannot read or write storage.
+/// Cancellation and the exact work limit are checked for every operation; deadlines
+/// bracket the scope. Discard partial local results if the scope returns an error.
+pub struct ScalarWork<'a> {
+    transaction: &'a mut Transaction,
+}
+impl ScalarWork<'_> {
+    pub fn charge(&mut self, work: u64) -> Result<()> {
+        self.transaction.charge_work(work, false)
+    }
+    pub fn observe_control(&mut self, provenance: Provenance) {
+        self.transaction.observe_control(provenance);
+    }
+    pub fn limits(&self) -> &Limits {
+        self.transaction.limits()
+    }
+    pub fn evaluate_projected(
+        &mut self,
+        expr: &Expr,
+        fields: &[String],
+        values: &[Datum],
+        provenance: Provenance,
+        params: &[Datum],
+    ) -> Result<Datum> {
+        self.transaction
+            .evaluate_projection(expr, (fields, values), provenance, params, false)
+    }
+}
+
 impl Transaction {
+    /// Runs one bounded row's CPU-only scalar work, checking deadlines before any
+    /// work and before returning its result. The facade exposes no database effects.
+    pub fn scalar_work<T>(
+        &mut self,
+        evaluate: impl FnOnce(&mut ScalarWork<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.charge(0)?;
+        let result = evaluate(&mut ScalarWork { transaction: self });
+        self.charge(0)?;
+        result
+    }
     pub fn evaluate(&mut self, expr: &Expr, row: &LabeledRow, params: &[Datum]) -> Result<Datum> {
+        self.evaluate_row(expr, EvaluationRow::Labeled(row), params)
+    }
+    /// Evaluates scalar expressions over authorized projected values without a row map.
+    /// Uses the same operators, labels, recursion guard and work/deadline checks as `evaluate`.
+    /// Context-dependent calls require the ordinary labeled-row evaluator.
+    pub fn evaluate_projected(
+        &mut self,
+        expr: &Expr,
+        fields: &[String],
+        values: &[Datum],
+        provenance: Provenance,
+        params: &[Datum],
+    ) -> Result<Datum> {
+        self.evaluate_projection(expr, (fields, values), provenance, params, true)
+    }
+    fn evaluate_projection(
+        &mut self,
+        expr: &Expr,
+        projection: (&[String], &[Datum]),
+        provenance: Provenance,
+        params: &[Datum],
+        check_clocks: bool,
+    ) -> Result<Datum> {
+        let (fields, values) = projection;
+        if fields.len() != values.len() {
+            self.observe_control(
+                values
+                    .iter()
+                    .fold(provenance, |p, v| p.union(v.provenance())),
+            );
+            return Err(Error::Validation("projection arity".into()));
+        }
+        self.evaluate_row(
+            expr,
+            EvaluationRow::Projected {
+                fields,
+                values,
+                provenance,
+                check_clocks,
+            },
+            params,
+        )
+    }
+    fn evaluate_row(
+        &mut self,
+        expr: &Expr,
+        row: EvaluationRow<'_>,
+        params: &[Datum],
+    ) -> Result<Datum> {
         if self.evaluation_depth >= 64 {
             return Err(Error::ResourceLimit("expression/policy recursion".into()));
         }
@@ -57,15 +174,23 @@ impl Transaction {
         self.evaluation_depth -= 1;
         result
     }
-    fn evaluate_inner(&mut self, expr: &Expr, row: &LabeledRow, params: &[Datum]) -> Result<Datum> {
-        self.charge(1)?;
+    fn evaluate_inner(
+        &mut self,
+        expr: &Expr,
+        row: EvaluationRow<'_>,
+        params: &[Datum],
+    ) -> Result<Datum> {
+        match row {
+            EvaluationRow::Projected { check_clocks, .. } => self.charge_work(1, check_clocks)?,
+            EvaluationRow::Labeled(_) => self.charge(1)?,
+        }
         match expr {
             Expr::Literal(v) => Ok(Datum::input(v.clone())),
             Expr::Column(n) => {
-                if let Some(v) = row.fields.get(n) {
-                    Ok(v.clone().with_provenance(row.provenance))
+                if let Some(v) = row.get(n) {
+                    Ok(v.clone().with_provenance(row.provenance()))
                 } else {
-                    self.observe_control(row.provenance);
+                    self.observe_control(row.provenance());
                     Err(Error::Validation("unknown or denied field".into()))
                 }
             }
@@ -74,8 +199,8 @@ impl Transaction {
                 .cloned()
                 .ok_or_else(|| Error::Validation("missing parameter".into())),
             Expr::Binary { left, op, right } => {
-                let a = self.evaluate(left, row, params)?;
-                let b = self.evaluate(right, row, params)?;
+                let a = self.evaluate_row(left, row, params)?;
+                let b = self.evaluate_row(right, row, params)?;
                 let result = binary(*op, a.value(), b.value());
                 if result.is_err() {
                     self.observe_control(a.provenance().union(b.provenance()));
@@ -83,7 +208,7 @@ impl Transaction {
                 Ok(Datum::derived(result?, [a.provenance(), b.provenance()]))
             }
             Expr::Not(e) => {
-                let a = self.evaluate(e, row, params)?;
+                let a = self.evaluate_row(e, row, params)?;
                 let value = if a.value() == &Value::Null {
                     Value::Null
                 } else {
@@ -98,7 +223,7 @@ impl Transaction {
                 Ok(Datum::derived(value, [a.provenance()]))
             }
             Expr::IsNull(e) => {
-                let a = self.evaluate(e, row, params)?;
+                let a = self.evaluate_row(e, row, params)?;
                 Ok(Datum::derived(
                     Value::Bool(a.value() == &Value::Null),
                     [a.provenance()],
@@ -108,13 +233,13 @@ impl Transaction {
             // that would fail is harmless unless taken. Arguments are condition and result
             // pairs followed by the ELSE result.
             Expr::Call { name, args } if name == "CASE" => {
-                let mut control = row.provenance;
+                let mut control = row.provenance();
                 for branch in args.chunks(2) {
                     let chosen = match branch {
                         [condition, result] => {
                             // Whether this condition runs, and so whether it can fail,
                             // depends on the conditions before it.
-                            let test = self.evaluate(condition, row, params);
+                            let test = self.evaluate_row(condition, row, params);
                             if test.is_err() {
                                 self.observe_control(control);
                             }
@@ -135,7 +260,7 @@ impl Transaction {
                     if let Some(result) = chosen {
                         // Which result runs, and so whether it fails, depends on every
                         // condition evaluated so far.
-                        let value = self.evaluate(result, row, params);
+                        let value = self.evaluate_row(result, row, params);
                         if value.is_err() {
                             self.observe_control(control);
                         }
@@ -150,9 +275,9 @@ impl Transaction {
             }
             // COALESCE stops at its first argument that is not NULL; later ones never run.
             Expr::Call { name, args } if name.eq_ignore_ascii_case("COALESCE") => {
-                let mut control = row.provenance;
+                let mut control = row.provenance();
                 for argument in args {
-                    let value = self.evaluate(argument, row, params);
+                    let value = self.evaluate_row(argument, row, params);
                     if value.is_err() {
                         self.observe_control(control);
                     }
@@ -167,12 +292,17 @@ impl Transaction {
             Expr::Call { name, args } => {
                 let values = args
                     .iter()
-                    .map(|a| self.evaluate(a, row, params))
+                    .map(|a| self.evaluate_row(a, row, params))
                     .collect::<Result<Vec<_>>>()?;
                 let p = values
                     .iter()
-                    .fold(row.provenance, |p, v| p.union(v.provenance()));
-                let result = self.call_scalar(name, &values, row);
+                    .fold(row.provenance(), |p, v| p.union(v.provenance()));
+                let result = match row {
+                    EvaluationRow::Labeled(row) => self.call_scalar(name, &values, row),
+                    EvaluationRow::Projected { .. } => {
+                        Err(Error::Unsupported("calls require a labeled row".into()))
+                    }
+                };
                 if result.is_err() {
                     self.observe_control(p);
                 }

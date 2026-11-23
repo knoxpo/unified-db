@@ -1,0 +1,19 @@
+{
+  "name": "unified-db-client",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Experimental TypeScript client and ORM runtime for Unified DB",
+  "type": "module",
+  "exports": "./src/orm.ts",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.ts",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "5.9.3"
+  }
+}

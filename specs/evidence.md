@@ -202,6 +202,54 @@ contributor's uncommitted changes on `83c04e1`, not on a clean checkout:
 `cargo test --locked` for every workspace crate (**494 passed, zero failed,
 four ignored** opt-in gates), run as two invocations.
 
+## TypeScript client runtime and generator: 23 November 2026
+
+`clients/typescript` (runtime, no dependencies) and `generate --lang typescript`
+in `db-schema`/`db-admin` ([schema-language.md](schema-language.md)). No core,
+SQL or server code changed by this work.
+
+- `node --test test/client.test.ts` (Node 24.17), five offline cases: integers
+  beyond 2^53 exact through the JSON layer; every value type round-tripping its
+  wire form and mismatched inputs rejected; a nested condition producing one
+  exact parameterized statement with hostile text only in parameters; 16
+  malformed requests (unknown model, field, operator, option, inherited property
+  name as operator, non-integer `take`, non-unique key, missing required field)
+  rejected before anything is sent; rollback on a failed transaction, concurrent
+  calls not interleaving, and a lost commit response reported as `CommitUnknown`
+  with its request ID and not retried. The last three use a fake executor.
+- `the_typescript_client_works_over_the_native_protocol` (`db-admin` lifecycle,
+  opt-in with `--ignored` because it needs Node): a started local server over
+  mutual TLS, schema pushed, then the checked-in generated client doing nested
+  creates with client-side defaults, relation conditions, includes, cursor
+  paging, bulk writes through a relation condition, aggregates, grouping,
+  nested disconnect and delete, upsert, composite keys, graph traversal in both
+  directions, text search, JSON path patch, a rolled-back transaction that
+  reports `Constraint`, a 2^53+1 integer read back exactly, and a cascade.
+  Rows then read through `unified-db sql`. **Run and passed.**
+- The golden test now also requires `clients/typescript/test/unified_db.ts` to
+  equal generator output; the mutation smoke test also runs the TypeScript
+  generator.
+- Type check: `tsc --noEmit` passed using Studio's installed TypeScript 5.9.3
+  and Node types, because the package's own dev dependencies were not installed.
+
+The first end-to-end run failed: [wire-protocol.md](wire-protocol.md) said
+version 2 while `wire::VERSION` in the working tree was 3. The document and the
+client now say 3.
+
+Executed on the shared working tree while other uncommitted work (search
+settings, a schema language server) was in progress in it: strict all-target
+workspace Clippy with `--locked` passed; `cargo test --workspace --locked`
+**494 passed, zero failed, four ignored** (three existing opt-in gates and the
+one above, which was run separately). `cargo fmt --all -- --check` **did not
+pass**: it reports `crates/db-schema/src/lib.rs`, `lsp.rs` and `lsp/tests.rs`,
+which belong to the other work; the files of this change are clean.
+
+Not done: no run under Bun, Deno or a Node older than 24.17; no test of a frame
+split across reads, a request timeout or a dropped connection against a real
+socket; `CommitUnknown` only against a fake executor; no connection pool or
+reconnect; the package is not published and has no lockfile; no Go client; no
+security review; no benchmark.
+
 ## Schema language, migration planner, client runtime and Rust generator: 23 November 2026
 
 New crates `db-schema` and `db-orm`, and `schema`/`generate` commands in

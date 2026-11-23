@@ -8,7 +8,8 @@ pub const FILE_URL_SECONDS: u64 = 300;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileValue {
     Inline(Vec<u8>),
-    Remote(ObjectReference),
+    // Keep rare metadata out of every primitive Value slot; serde remains unchanged.
+    Remote(Box<ObjectReference>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +20,30 @@ pub struct ObjectReference {
     pub sha256: [u8; 32],
     pub byte_length: u64,
     pub content_type: String,
+}
+
+#[cfg(test)]
+mod value_layout_tests {
+    use super::*;
+
+    #[test]
+    fn remote_file_keeps_values_compact_and_preserves_legacy_serialization() {
+        assert!(std::mem::size_of::<crate::Value>() <= 64);
+        let expected = serde_json::json!({"File":{"Remote":{
+            "connection":"store", "tenant":"tenant", "key":"object",
+            "sha256":vec![7u8;32], "byte_length":42, "content_type":"application/octet-stream"
+        }}});
+        let value: crate::Value = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&value).unwrap(), expected);
+        let mut copy = value.clone();
+        if let crate::Value::File(FileValue::Remote(reference)) = &mut copy {
+            reference.tenant = "other".into();
+        } else {
+            panic!("remote file expected");
+        }
+        assert_ne!(copy, value);
+        assert_eq!(serde_json::to_value(&value).unwrap(), expected);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,16 +13,22 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 mod cache;
 mod dependencies;
+#[cfg(test)]
+mod insert_constraint_tests;
 mod management;
 mod migrations;
 mod namespaces;
 mod object_storage;
 #[cfg(test)]
 mod object_storage_tests;
+#[cfg(test)]
+mod range_tests;
 mod related;
 #[cfg(test)]
 mod related_tests;
 mod roles;
+#[cfg(test)]
+mod scale_invariant_tests;
 mod search;
 #[cfg(test)]
 mod search_tests;
@@ -112,7 +118,7 @@ struct StoredRow {
     table: String,
     tenant: String,
     key: Key,
-    row: Row,
+    row: Shared<Row>,
     version: u64,
     revision: [u8; 16],
     derived: Derived,
@@ -156,6 +162,47 @@ struct State {
     /// Document counts and summed field lengths for search, maintained with `access`.
     #[serde(skip)]
     text_stats: TextStats,
+    /// Running totals over `records`, maintained with `access`.
+    #[serde(skip)]
+    totals: Totals,
+}
+
+/// Totals a commit would otherwise recompute by walking every record.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Totals {
+    /// Admission estimate: `resident_estimate` summed over all records.
+    resident_bytes: usize,
+    /// `(deadline, record key)` of every record that carries an expiry.
+    expiring: imbl::OrdSet<(u64, String)>,
+    /// Record count per table and tenant, for choosing between a scan and lookups.
+    rows: imbl::OrdMap<(String, String), u64>,
+}
+impl Totals {
+    fn count(&mut self, row: &StoredRow, added: bool) {
+        let entry = (row.table.clone(), row.tenant.clone());
+        if added {
+            *self.rows.entry(entry).or_default() += 1;
+        } else if self.rows.get_mut(&entry).is_some_and(|rows| {
+            *rows = rows.saturating_sub(1);
+            *rows == 0
+        }) {
+            self.rows.remove(&entry);
+        }
+    }
+}
+fn resident_estimate(row: &StoredRow) -> usize {
+    crate::model::estimate_row(&row.row).saturating_add(1024)
+}
+fn build_totals(s: &State) -> Totals {
+    let mut totals = Totals::default();
+    for (key, row) in &s.records {
+        totals.resident_bytes = totals.resident_bytes.saturating_add(resident_estimate(row));
+        totals.count(row, true);
+        if let Some(deadline) = row.expires_unix_ms {
+            totals.expiring.insert((deadline, key.clone()));
+        }
+    }
+    totals
 }
 
 /// Read statements and savepoints pin one immutable root; mutation owns a detached state.
@@ -200,6 +247,7 @@ impl Default for State {
             expired_receipts: Default::default(),
             access: Default::default(),
             text_stats: Default::default(),
+            totals: Default::default(),
         }
     }
 }
@@ -246,7 +294,11 @@ struct Inner {
     store: Option<storage::Store>,
     stopped: bool,
     durable_since_checkpoint: usize,
+    /// Log bytes appended since the last checkpoint.
+    wal_since_checkpoint: usize,
     next_expiry: Option<u64>,
+    /// Unix second of the next receipt retention pass; lookups check expiry themselves.
+    receipt_prune_at: u64,
 }
 #[derive(Clone)]
 pub struct Database {
@@ -268,6 +320,7 @@ fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
 }
 
 // Count first so a large checkpoint never doubles a nearly full plaintext Vec.
+#[cfg(test)]
 fn encode_snapshot<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     encode_snapshot_bounded(value, storage::MAX_SNAPSHOT_BYTES)
 }
@@ -343,16 +396,101 @@ fn encode_snapshot_bounded<T: Serialize>(value: &T, limit: u64) -> Result<Vec<u8
     }
     Ok(buffer.bytes)
 }
-fn encode_state_snapshot(state: &State) -> Result<Vec<u8>> {
+fn state_snapshot(state: &State) -> impl Serialize + '_ {
     #[derive(Serialize)]
     struct Snapshot<'a> {
         version: u16,
         state: &'a State,
     }
-    encode_snapshot(&Snapshot {
+    Snapshot {
         version: object_storage::format_version(state),
         state,
-    })
+    }
+}
+
+struct RestoredSnapshot {
+    version: u16,
+    state: State,
+}
+impl<'de> Deserialize<'de> for RestoredSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{
+            Error, MapAccess, Visitor,
+            value::{MapAccessDeserializer, StringDeserializer},
+        };
+        struct Replay<A> {
+            first: Option<String>,
+            inner: A,
+        }
+        impl<'de, A: MapAccess<'de>> MapAccess<'de> for Replay<A> {
+            type Error = A::Error;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> std::result::Result<Option<K::Value>, A::Error> {
+                if let Some(key) = self.first.take() {
+                    seed.deserialize(StringDeserializer::<A::Error>::new(key))
+                        .map(Some)
+                } else {
+                    self.inner.next_key_seed(seed)
+                }
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> std::result::Result<V::Value, A::Error> {
+                self.inner.next_value_seed(seed)
+            }
+        }
+        struct SnapshotVisitor;
+        impl<'de> Visitor<'de> for SnapshotVisitor {
+            type Value = RestoredSnapshot;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a versioned or legacy snapshot")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let first = map
+                    .next_key::<String>()?
+                    .ok_or_else(|| A::Error::custom("empty snapshot"))?;
+                if !matches!(first.as_str(), "version" | "state") {
+                    return Ok(RestoredSnapshot {
+                        version: 1,
+                        state: State::deserialize(MapAccessDeserializer::new(Replay {
+                            first: Some(first),
+                            inner: map,
+                        }))?,
+                    });
+                }
+                let mut version = None;
+                let mut state = None;
+                let mut key = Some(first);
+                while let Some(field) = key {
+                    match field.as_str() {
+                        "version" if version.is_none() => version = Some(map.next_value::<u16>()?),
+                        "state" if state.is_none() => state = Some(map.next_value::<State>()?),
+                        "version" | "state" => {
+                            return Err(A::Error::custom("duplicate snapshot field"));
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    key = map.next_key()?;
+                }
+                let version = version
+                    .filter(|v| matches!(v, 2..=4))
+                    .ok_or_else(|| A::Error::custom("unsupported snapshot version"))?;
+                Ok(RestoredSnapshot {
+                    version,
+                    state: state.ok_or_else(|| A::Error::missing_field("state"))?,
+                })
+            }
+        }
+        decoder.deserialize_map(SnapshotVisitor)
+    }
 }
 fn scope(principal: &str, tenant: &str) -> String {
     format!("{}:{principal}{tenant}", principal.len())
@@ -373,6 +511,29 @@ fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<String> {
     k.extend(key.iter().cloned());
     let bytes = encode_key(&k)?;
     Ok(format!("{:016x}:{}", table.id, hex(&bytes)))
+}
+
+/// Every tenant's records of one table: record keys start with the table's fixed-width id.
+fn table_rows<'a>(
+    records: &'a Records,
+    table: &Table,
+) -> impl Iterator<Item = &'a Arc<StoredRow>> + 'a {
+    let prefix = format!("{:016x}:", table.id);
+    records
+        .range(prefix.clone()..format!("{prefix}g"))
+        .map(|(_, row)| row)
+}
+
+fn materialized_row_bytes(row: &Row) -> usize {
+    // Row maps reserve spare nodes/slots; payload-only accounting misses most scalar storage.
+    let slots = row.len().saturating_mul(3).max(11);
+    crate::model::estimate_row(row)
+        .saturating_add(std::mem::size_of::<LabeledRow>() + 128)
+        .saturating_add(
+            slots.saturating_mul(
+                std::mem::size_of::<(String, Datum)>() + std::mem::size_of::<usize>(),
+            ),
+        )
 }
 fn hex(bytes: &[u8]) -> String {
     const D: &[u8] = b"0123456789abcdef";
@@ -427,7 +588,9 @@ impl Database {
                 store: None,
                 stopped: false,
                 durable_since_checkpoint: 0,
+                wal_since_checkpoint: 0,
                 next_expiry: None,
+                receipt_prune_at: 0,
             })),
             incarnation: random_id()?,
             limits: Limits::default(),
@@ -438,14 +601,20 @@ impl Database {
     }
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let path = path.as_ref();
-        let (mut store, recovery) = storage::Store::open(path, key)?;
+        let (mut store, recovery) =
+            storage::Store::open_with_checkpoint(path, key, |reader, _| {
+                serde_json::from_reader::<_, RestoredSnapshot>(std::io::BufReader::with_capacity(
+                    64 * 1024,
+                    reader,
+                ))
+                .map_err(|_| storage::StorageError::Corruption("snapshot decoding".into()))
+            })?;
         // Preserve the exact old format before this binary can publish upgraded metadata.
         // Verify the encrypted backup by opening and comparing its authenticated recovery image.
-        let legacy_checkpoint = recovery.checkpoint.as_ref().is_some_and(|bytes| {
-            serde_json::from_slice::<serde_json::Value>(bytes)
-                .ok()
-                .is_some_and(|v| v.get("version").and_then(|v| v.as_u64()).unwrap_or(1) < 3)
-        });
+        let legacy_checkpoint = recovery
+            .checkpoint
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.version < 3);
         let upgraded = recovery.batches.iter().any(|bytes| {
             serde_json::from_slice::<serde_json::Value>(bytes)
                 .ok()
@@ -460,28 +629,21 @@ impl Database {
                     .unwrap_or("database")
             ));
             store.backup(&destination)?;
-            let (verification, recovered) = storage::Store::open(&destination, key)?;
-            if recovered.checkpoint != recovery.checkpoint || recovered.batches != recovery.batches
-            {
+            let (verification, recovered) =
+                storage::Store::open_with_checkpoint(&destination, key, |reader, _| {
+                    std::io::copy(reader, &mut std::io::sink())
+                        .map(|_| ())
+                        .map_err(|e| storage::StorageError::Unavailable(e.to_string()))
+                })?;
+            if recovered.metadata != recovery.metadata || recovered.batches != recovery.batches {
                 return Err(Error::Corruption);
             }
             drop(verification);
         }
-        let mut state: State = if let Some(bytes) = recovery.checkpoint {
-            let header: BTreeMap<String, &serde_json::value::RawValue> =
-                serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?;
-            if let Some(version) = header.get("version") {
-                if !["2", "3", "4"].contains(&version.get()) {
-                    return Err(Error::Corruption);
-                }
-                serde_json::from_str(header.get("state").ok_or(Error::Corruption)?.get())
-                    .map_err(|_| Error::Corruption)?
-            } else {
-                serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?
-            }
-        } else {
-            State::default()
-        };
+        let mut state = recovery
+            .checkpoint
+            .map(|snapshot| snapshot.state)
+            .unwrap_or_default();
         for bytes in recovery.batches {
             let batch: PersistentBatch =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?;
@@ -502,6 +664,7 @@ impl Database {
         }
         state.access = build_access(&state);
         state.text_stats = build_text_stats(&state);
+        state.totals = build_totals(&state);
         let db = Self {
             inner: Arc::new(Mutex::new(Inner {
                 snapshots: Vec::new(),
@@ -509,7 +672,9 @@ impl Database {
                 store: Some(store),
                 stopped: false,
                 durable_since_checkpoint: 0,
+                wal_since_checkpoint: 0,
                 next_expiry: None,
+                receipt_prune_at: 0,
             })),
             incarnation: random_id()?,
             limits: Limits::default(),
@@ -582,7 +747,9 @@ impl Database {
             snapshot: inner.state.clone(),
             working: WorkingState(inner.state.clone()),
             read_tables: BTreeSet::new(),
-            writes: BTreeSet::new(),
+            read_records: BTreeSet::new(),
+            read_record_bytes: 0,
+            writes: imbl::OrdSet::new(),
             write_tables: BTreeSet::new(),
             mode: None,
             metadata: false,
@@ -609,6 +776,7 @@ impl Database {
             audit_success: true,
             pending_files: BTreeMap::new(),
             search_memo: None,
+            policy_memo: None,
         })
     }
     pub fn lookup_receipt(&self, session: &Session, id: &str) -> Result<Option<CommitReceipt>> {
@@ -633,9 +801,12 @@ impl Database {
         self.admin(session)?;
         let result = (|| {
             let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
-            let bytes = encode_state_snapshot(&durable_state(&inner.state))?;
+            let state = durable_state(&inner.state);
             if let Some(store) = inner.store.as_mut() {
-                store.checkpoint(&bytes)?;
+                store.checkpoint_with(|writer| {
+                    serde_json::to_writer(writer, &state_snapshot(&state))
+                        .map_err(std::io::Error::other)
+                })?;
             }
             Ok(())
         })();
@@ -650,9 +821,12 @@ impl Database {
         self.admin(session)?;
         let result = (|| {
             let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
-            let bytes = encode_state_snapshot(&durable_state(&inner.state))?;
+            let state = durable_state(&inner.state);
             let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
-            store.checkpoint(&bytes)?;
+            store.checkpoint_with(|writer| {
+                serde_json::to_writer(writer, &state_snapshot(&state))
+                    .map_err(std::io::Error::other)
+            })?;
             store.backup(destination)?;
             Ok(())
         })();
@@ -667,12 +841,15 @@ impl Database {
         self.admin(session)?;
         let result = (|| {
             let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
-            let bytes = encode_state_snapshot(&durable_state(&inner.state))?;
+            let state = durable_state(&inner.state);
             let result = inner
                 .store
                 .as_mut()
                 .ok_or(Error::StorageUnavailable)?
-                .rotate_key(key, &bytes);
+                .rotate_key_with(key, |writer| {
+                    serde_json::to_writer(writer, &state_snapshot(&state))
+                        .map_err(std::io::Error::other)
+                });
             if result.is_err() {
                 inner.stopped = true;
             }
@@ -943,7 +1120,8 @@ fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
 struct Savepoint {
     id: u64,
     working: WorkingState,
-    writes: BTreeSet<String>,
+    /// Persistent set: a savepoint shares it instead of copying every written key.
+    writes: imbl::OrdSet<String>,
     write_tables: BTreeSet<String>,
     mode: Option<StoragePolicy>,
     metadata: bool,
@@ -959,7 +1137,9 @@ pub struct Transaction {
     snapshot: Arc<State>,
     working: WorkingState,
     read_tables: BTreeSet<String>,
-    writes: BTreeSet<String>,
+    read_records: BTreeSet<String>,
+    read_record_bytes: usize,
+    writes: imbl::OrdSet<String>,
     write_tables: BTreeSet<String>,
     mode: Option<StoragePolicy>,
     metadata: bool,
@@ -990,6 +1170,8 @@ pub struct Transaction {
     pending_files: BTreeMap<String, object_storage::PendingFile>,
     /// Scores of the last SQL search query; see `search_score`.
     search_memo: Option<SearchMemo>,
+    /// Row policy of the table the current statement is reading; see `row_policy`.
+    policy_memo: Option<(String, bool, u32, Arc<AccessPolicy>)>,
 }
 impl Transaction {
     pub fn bind_request_digest(&mut self, digest: [u8; 32]) {
@@ -1011,16 +1193,26 @@ impl Transaction {
         &self.database.limits
     }
     pub fn charge(&mut self, work: u64) -> Result<()> {
+        self.charge_work(work, true)
+    }
+    pub(crate) fn charge_work(&mut self, work: u64, check_clocks: bool) -> Result<()> {
         if self.failed {
             return Err(Error::TransactionFailed);
         }
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        if self.started.elapsed() > Duration::from_millis(self.database.limits.transaction_ms) {
+        // Reading the clock costs more than most charged steps: look at explicit checkpoints
+        // (zero work) and whenever the running total crosses a multiple of 1,024.
+        let check_clocks =
+            check_clocks && (work == 0 || self.work >> 10 != self.work.saturating_add(work) >> 10);
+        if check_clocks
+            && self.started.elapsed() > Duration::from_millis(self.database.limits.transaction_ms)
+        {
             return Err(Error::SnapshotExpired);
         }
-        if self.depth > 0
+        if check_clocks
+            && self.depth > 0
             && self.statement_started.elapsed()
                 > Duration::from_millis(self.database.limits.statement_ms)
         {
@@ -1165,6 +1357,7 @@ impl Transaction {
             self.control = Provenance::Durable;
             self.statement_started = Instant::now();
             self.search_memo = None;
+            self.policy_memo = None;
         }
         let point = self.capture(0);
         self.depth += 1;
@@ -1185,6 +1378,7 @@ impl Transaction {
         if outer {
             self.control = Provenance::Durable;
             self.search_memo = None;
+            self.policy_memo = None;
         }
         result
     }
@@ -1204,6 +1398,7 @@ impl Transaction {
     }
     fn restore(&mut self, s: Savepoint) {
         self.working = s.working;
+        self.policy_memo = None;
         self.writes = s.writes;
         self.write_tables = s.write_tables;
         self.mode = s.mode;
@@ -1584,11 +1779,13 @@ impl Transaction {
         for k in keys {
             let mut r = (*self.working.records[&k]).clone();
             r.derived = self.derive_written(&t, &r.tenant, &r.row)?;
+            r.version = self.snapshot.sequence.saturating_add(1);
             self.working.records.insert(k.clone(), Arc::new(r));
             self.writes.insert(k);
         }
         self.working.access = build_access(&self.working);
         self.working.text_stats = build_text_stats(&self.working);
+        self.working.totals = build_totals(&self.working);
         self.metadata = true;
         self.validate_all_constraints()?;
         Ok(())
@@ -1597,12 +1794,47 @@ impl Transaction {
         if r.tenant != self.session.tenant {
             return Ok(None);
         }
-        let p = self.policy(&t.name, write)?;
+        let policy = self.row_policy(&t.name, write)?;
+        self.authorized_projected(t, r, &policy, None)
+    }
+    /// The policy for the rows of one table inside a statement. Grants cannot change under a
+    /// statement that has not edited them, so the policy is resolved once per table; the
+    /// session and security epoch are rechecked every 1,024 rows and when the statement ends.
+    fn row_policy(&mut self, table: &str, write: bool) -> Result<Arc<AccessPolicy>> {
+        if self.depth > 0
+            && !self.security
+            && let Some((name, mode, uses, policy)) = &mut self.policy_memo
+            && name == table
+            && *mode == write
+            && *uses < 1024
+        {
+            *uses += 1;
+            return Ok(policy.clone());
+        }
+        let policy = Arc::new(self.policy(table, write)?);
+        self.policy_memo = Some((table.into(), write, 0, policy.clone()));
+        Ok(policy)
+    }
+    fn authorized_projected(
+        &mut self,
+        t: &Table,
+        r: &StoredRow,
+        p: &AccessPolicy,
+        fields: Option<&BTreeSet<String>>,
+    ) -> Result<Option<LabeledRow>> {
+        if r.tenant != self.session.tenant {
+            return Ok(None);
+        }
         let provenance = t.storage.provenance();
         let mut row = LabeledRow {
             fields: r
                 .row
                 .iter()
+                .filter(|(name, _)| {
+                    p.using.is_some()
+                        || !p.denied_paths.is_empty()
+                        || fields.is_none_or(|fields| fields.contains(*name))
+                })
                 .map(|(k, v)| (k.clone(), Datum::derived(v.clone(), [provenance])))
                 .collect(),
             provenance,
@@ -1631,7 +1863,250 @@ impl Transaction {
                 }
             }
         }
+        if let Some(fields) = fields {
+            row.fields.retain(|name, _| fields.contains(name));
+        }
         Ok(Some(row))
+    }
+    /// Visits the canonical snapshot without materializing a table. Bounds are complete
+    /// primary keys; projection follows policy evaluation and field authorization.
+    /// Returning false stops after the current authorized row. Scans retain a table fence.
+    /// Policy uses this call's snapshot; epoch checks bracket traversal and run in bounded
+    /// intervals. Callers must discard partial output if traversal returns an error.
+    pub fn visit_rows(
+        &mut self,
+        table: &str,
+        fields: Option<&BTreeSet<String>>,
+        lower: Option<(&Key, bool)>,
+        upper: Option<(&Key, bool)>,
+        mut visit: impl FnMut(&mut Self, LabeledRow) -> Result<bool>,
+    ) -> Result<Provenance> {
+        self.visit_record_refs(table, fields, lower, upper, |tx, t, record, policy| {
+            if materialized_row_bytes(&record.row) > tx.limits().transaction_bytes {
+                return Err(Error::ResourceLimit("scan row memory".into()));
+            }
+            match tx.authorized_projected(t, record, policy, fields)? {
+                Some(row) => {
+                    let provenance = row.provenance;
+                    Ok((visit(tx, row)?, provenance))
+                }
+                None => Ok((true, t.storage.provenance())),
+            }
+        })
+    }
+    /// Visits authorized columns in the requested order using one reusable value buffer.
+    /// Policies and JSON masking retain the ordinary row path. No raw stored row escapes.
+    /// Partial results must be discarded on error, as with `visit_rows`.
+    pub fn visit_values(
+        &mut self,
+        table: &str,
+        fields: &[String],
+        lower: Option<(&Key, bool)>,
+        upper: Option<(&Key, bool)>,
+        mut visit: impl FnMut(&mut Self, &[Datum], Provenance) -> Result<bool>,
+    ) -> Result<Provenance> {
+        let provenance = self.table(table)?.storage.provenance();
+        let result = (|| {
+            let plan_bytes = fields.iter().fold(0usize, |n, field| {
+                n.saturating_add(field.len())
+                    .saturating_add(128 + std::mem::size_of::<Datum>())
+            });
+            if plan_bytes > self.limits().transaction_bytes {
+                return Err(Error::ResourceLimit("projection memory".into()));
+            }
+            let projected = fields.iter().cloned().collect::<BTreeSet<_>>();
+            let mut values = Vec::with_capacity(fields.len());
+            let mut scalar_projection = None;
+            self.visit_record_refs(
+                table,
+                Some(&projected),
+                lower,
+                upper,
+                |tx, t, record, policy| {
+                    values.clear();
+                    let mut bytes = plan_bytes;
+                    let scalar = *scalar_projection.get_or_insert_with(|| {
+                        fields.iter().all(|field| {
+                            t.columns.iter().any(|column| {
+                                &column.name == field
+                                    && matches!(
+                                        column.data_type,
+                                        DataType::Int
+                                            | DataType::Decimal { .. }
+                                            | DataType::Float
+                                            | DataType::Bool
+                                            | DataType::Text
+                                            | DataType::Bytes
+                                            | DataType::Uuid
+                                            | DataType::Timestamp
+                                    )
+                            })
+                        })
+                    });
+                    let row_provenance =
+                        if scalar && policy.using.is_none() && policy.denied_paths.is_empty() {
+                            for field in fields {
+                                let value = record.row.get(field).ok_or_else(|| {
+                                    Error::Validation("unknown or denied field".into())
+                                })?;
+                                bytes = bytes.saturating_add(crate::model::estimate_value(value));
+                                if bytes > tx.limits().transaction_bytes {
+                                    return Err(Error::ResourceLimit("projection memory".into()));
+                                }
+                                values.push(Datum::derived(value.clone(), [provenance]));
+                            }
+                            provenance
+                        } else {
+                            let row_bytes = materialized_row_bytes(&record.row);
+                            if row_bytes.saturating_add(plan_bytes) > tx.limits().transaction_bytes
+                            {
+                                return Err(Error::ResourceLimit("scan row memory".into()));
+                            }
+                            let Some(row) =
+                                tx.authorized_projected(t, record, policy, Some(&projected))?
+                            else {
+                                return Ok((true, provenance));
+                            };
+                            for field in fields {
+                                let value = row.fields.get(field).ok_or_else(|| {
+                                    Error::Validation("unknown or denied field".into())
+                                })?;
+                                bytes = bytes
+                                    .saturating_add(crate::model::estimate_value(value.value()));
+                                if row_bytes.saturating_add(bytes) > tx.limits().transaction_bytes {
+                                    return Err(Error::ResourceLimit("projection memory".into()));
+                                }
+                                values.push(value.clone());
+                            }
+                            row.provenance
+                        };
+                    Ok((visit(tx, &values, row_provenance)?, row_provenance))
+                },
+            )
+        })();
+        if result.is_err() {
+            self.observe_control(provenance);
+        }
+        result
+    }
+    fn visit_record_refs(
+        &mut self,
+        table: &str,
+        fields: Option<&BTreeSet<String>>,
+        lower: Option<(&Key, bool)>,
+        upper: Option<(&Key, bool)>,
+        mut visit: impl FnMut(
+            &mut Self,
+            &Table,
+            &StoredRow,
+            &AccessPolicy,
+        ) -> Result<(bool, Provenance)>,
+    ) -> Result<Provenance> {
+        use std::ops::Bound;
+        let t = self.table(table)?;
+        let mut provenance = t.storage.provenance();
+        let result = (|| {
+            self.charge(1)?;
+            let policy = self.policy(table, false)?;
+            for field in fields.into_iter().flatten() {
+                self.check_field(table, field)?;
+            }
+            if lower.is_some() || upper.is_some() {
+                for field in &t.primary_key {
+                    self.check_field(table, field)?;
+                }
+            }
+            self.read_tables.insert(table.into());
+            let prefix = record_key(&t, &self.session.tenant, &vec![])?;
+            let bound = |key: &Key| {
+                if key.len() != t.primary_key.len() {
+                    return Err(Error::Validation("primary key arity".into()));
+                }
+                record_key(&t, &self.session.tenant, key)
+            };
+            let lo = match lower {
+                Some((key, true)) => Bound::Included(bound(key)?),
+                Some((key, false)) => Bound::Excluded(bound(key)?),
+                None => Bound::Included(prefix.clone()),
+            };
+            let hi = match upper {
+                Some((key, true)) => Bound::Included(bound(key)?),
+                Some((key, false)) => Bound::Excluded(bound(key)?),
+                None => Bound::Excluded(format!("{prefix}g")),
+            };
+            fn value(b: &Bound<String>) -> &String {
+                match b {
+                    Bound::Included(v) | Bound::Excluded(v) => v,
+                    Bound::Unbounded => unreachable!(),
+                }
+            }
+            if value(&lo) > value(&hi)
+                || (value(&lo) == value(&hi)
+                    && (!matches!(lo, Bound::Included(_)) || !matches!(hi, Bound::Included(_))))
+            {
+                return Ok(provenance.union(self.control));
+            }
+            let records = self.working.records.clone();
+            for (n, (_, record)) in records.range((lo, hi)).enumerate() {
+                self.charge(1)?;
+                if n.is_multiple_of(1024) {
+                    self.check_epoch()?;
+                }
+                if n >= self.limits().rows {
+                    return Err(Error::ResourceLimit("scan rows".into()));
+                }
+                if record.tenant != self.session.tenant {
+                    continue;
+                }
+                let (keep_going, row_provenance) = visit(self, &t, record, &policy)?;
+                provenance = provenance.union(row_provenance).union(self.control);
+                if !keep_going {
+                    break;
+                }
+            }
+            self.check_epoch()?;
+            Ok(provenance.union(self.control))
+        })();
+        if result.is_err() {
+            self.observe_control(provenance);
+        }
+        result
+    }
+    fn read_record(&mut self, table: &str, key: &str) {
+        if self.read_tables.contains(table) {
+            return;
+        }
+        if !self.read_records.contains(key) {
+            let bytes = self
+                .read_record_bytes
+                .saturating_add(key.len())
+                .saturating_add(128);
+            if bytes.saturating_add(self.bytes) > self.limits().transaction_bytes {
+                // Promote to the existing conservative fence instead of growing the set.
+                self.read_tables.insert(table.into());
+                return;
+            }
+            self.read_records.insert(key.into());
+            self.read_record_bytes = bytes;
+        }
+    }
+    fn reads_conflict(&self, state: &State) -> bool {
+        self.read_tables.iter().any(|table| {
+            state.table_versions.get(table).copied().unwrap_or(0) > self.snapshot.sequence
+        }) || self.read_records.iter().any(|key| {
+            let version = |state: &State| state.records.get(key).map(|r| (r.version, r.revision));
+            version(state) != version(&self.snapshot)
+        })
+    }
+    /// Rows of `table` held for this session's tenant, visible or not. A planning estimate:
+    /// it is not an authorized read and creates no conflict fence.
+    pub fn estimated_rows(&self, table: &str) -> u64 {
+        self.working
+            .totals
+            .rows
+            .get(&(table.to_owned(), self.session.tenant.clone()))
+            .copied()
+            .unwrap_or(0)
     }
     pub fn scan(&mut self, table: &str) -> Result<Relation> {
         let p = self.table(table)?.storage.provenance();
@@ -1646,22 +2121,24 @@ impl Transaction {
         let t = self.table(table)?;
         self.policy(table, false)?;
         self.read_tables.insert(table.into());
+        let prefix = record_key(&t, &self.session.tenant, &vec![])?;
         let records = self
             .working
             .records
-            .values()
-            .filter(|r| r.table == table && r.tenant == self.session.tenant)
-            .cloned()
+            .range(prefix.clone()..format!("{prefix}g"))
+            .map(|(_, r)| r.clone())
             .collect::<Vec<_>>();
         if records.len() > self.database.limits.rows {
             return Err(Error::ResourceLimit("scan rows".into()));
         }
         let mut rows = Vec::new();
-        let mut bytes = 0usize;
+        let mut bytes = records
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Arc<StoredRow>>());
         let mut provenance = t.storage.provenance();
         for r in records {
             self.charge(1)?;
-            bytes = bytes.saturating_add(crate::model::estimate_row(&r.row));
+            bytes = bytes.saturating_add(materialized_row_bytes(&r.row));
             if bytes > self.database.limits.transaction_bytes {
                 return Err(Error::ResourceLimit("scan memory".into()));
             }
@@ -1712,8 +2189,8 @@ impl Transaction {
         self.charge(1)?;
         let t = self.table(table)?;
         self.policy(table, false)?;
-        self.read_tables.insert(table.into());
         let k = record_key(&t, &self.session.tenant, key)?;
+        self.read_record(table, &k);
         if let Some(r) = self.working.records.get(&k).cloned() {
             Ok(self.authorized(&t, &r, false)?.map(|row| VersionedRow {
                 row,
@@ -1741,27 +2218,57 @@ impl Transaction {
         end: Option<&Key>,
         limit: usize,
     ) -> Result<Relation> {
-        let t = self.table(table)?;
-        for field in &t.primary_key {
-            self.check_field(table, field)?;
+        let provenance = self.table(table)?.storage.provenance();
+        let result = (|| {
+            self.charge(1)?;
+            let t = self.table(table)?;
+            for field in &t.primary_key {
+                self.check_field(table, field)?;
+            }
+            self.policy(table, false)?;
+            self.read_tables.insert(table.into());
+            let prefix = record_key(&t, &self.session.tenant, &vec![])?;
+            let lower = start
+                .map(|key| record_key(&t, &self.session.tenant, key))
+                .transpose()?
+                .unwrap_or_else(|| prefix.clone());
+            // The canonical key encoding is prefix-free; 'g' follows every hex digit.
+            let upper = end
+                .map(|key| record_key(&t, &self.session.tenant, key))
+                .transpose()?
+                .unwrap_or_else(|| format!("{prefix}g"));
+            let mut relation = Relation {
+                rows: Vec::new(),
+                provenance,
+            };
+            if lower < upper && limit > 0 {
+                let records = self.working.records.clone();
+                let mut bytes = 0usize;
+                for (visited, (_, record)) in records.range(lower..upper).enumerate() {
+                    self.charge(1)?;
+                    if visited >= self.database.limits.rows {
+                        return Err(Error::ResourceLimit("range rows".into()));
+                    }
+                    bytes = bytes.saturating_add(materialized_row_bytes(&record.row));
+                    if bytes > self.database.limits.transaction_bytes {
+                        return Err(Error::ResourceLimit("range memory".into()));
+                    }
+                    if let Some(row) = self.authorized(&t, record, false)? {
+                        relation.provenance = relation.provenance.union(row.provenance);
+                        relation.rows.push(row);
+                        if relation.rows.len() == limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            relation.provenance = relation.provenance.union(self.control);
+            Ok(relation)
+        })();
+        if result.is_err() {
+            self.observe_control(provenance);
         }
-        let mut r = self.scan(table)?;
-        let a = start.map(encode_key).transpose()?;
-        let b = end.map(encode_key).transpose()?;
-        r.rows.retain(|r| {
-            t.key(&r.values())
-                .and_then(|k| encode_key(&k))
-                .is_ok_and(|k| {
-                    a.as_ref().is_none_or(|a| &k >= a) && b.as_ref().is_none_or(|b| &k < b)
-                })
-        });
-        r.rows.sort_by_cached_key(|r| {
-            t.key(&r.values())
-                .and_then(|k| encode_key(&k))
-                .unwrap_or_default()
-        });
-        r.rows.truncate(limit);
-        Ok(r)
+        result
     }
     pub fn put(&mut self, table: &str, row: Row) -> Result<()> {
         self.put_labeled(table, LabeledRow::input(row))
@@ -1786,13 +2293,13 @@ impl Transaction {
             let t = tx.table(table)?;
             tx.policy(table, true)?;
             tx.check_write_targets(table, changes.fields.keys())?;
-            tx.read_tables.insert(table.into());
             let k = record_key(&t, &tx.session.tenant, key)?;
+            tx.read_record(table, &k);
             let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
             if tx.authorized(&t, &old, true)?.is_none() {
                 return Err(Error::NotFound);
             }
-            let mut merged = LabeledRow::input(old.row.clone());
+            let mut merged = LabeledRow::input(old.row.as_ref().clone());
             merged.provenance = changes.provenance;
             for (k, v) in changes.fields {
                 merged.fields.insert(k, v);
@@ -1855,8 +2362,8 @@ impl Transaction {
                     }
                 }
             }
-            tx.read_tables.insert(table.into());
             let k = record_key(&t, &tx.session.tenant, key)?;
+            tx.read_record(table, &k);
             let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
             if tx.authorized(&t, &old, true)?.is_none() {
                 return Err(Error::NotFound);
@@ -1879,7 +2386,7 @@ impl Transaction {
                 })
                 .transpose()?;
             set_json_path(&mut value, &parts, replacement)?;
-            let mut row = LabeledRow::input(old.row.clone());
+            let mut row = LabeledRow::input(old.row.as_ref().clone());
             row.fields.insert(
                 field.into(),
                 Datum::derived(Value::Json(value), [provenance]),
@@ -1900,7 +2407,7 @@ impl Transaction {
         }
         let key = t.key(&values)?;
         let k = record_key(&t, &self.session.tenant, &key)?;
-        self.read_tables.insert(table.into());
+        self.read_record(table, &k);
         let old = self.working.records.get(&k).cloned();
         if insert_only && old.is_some() {
             return Err(Error::Constraint);
@@ -1944,7 +2451,7 @@ impl Transaction {
             table,
             event,
             TriggerTiming::Before,
-            old.as_ref().map(|r| r.row.clone()),
+            old.as_ref().map(|r| r.row.as_ref().clone()),
             &mut row,
         )?;
         self.durable_effect(row.provenance(), t.storage)?;
@@ -1969,7 +2476,7 @@ impl Transaction {
         {
             return Err(Error::Denied);
         }
-        check_hidden_paths(&policy, old.as_ref().map(|r| &r.row), &values)?;
+        check_hidden_paths(&policy, old.as_ref().map(|r| r.row.as_ref()), &values)?;
         self.mutation_policy(&t, old.as_deref(), Some(&row))?;
         for check in &t.checks {
             let v = self.evaluate(check, &row, &[])?;
@@ -1985,7 +2492,7 @@ impl Transaction {
             table: table.into(),
             tenant: self.session.tenant.clone(),
             key,
-            row: values,
+            row: values.into(),
             version: self.snapshot.sequence + 1,
             revision: random_id()?,
             derived,
@@ -1995,20 +2502,27 @@ impl Transaction {
             .bytes
             .checked_add(encode(&r)?.len())
             .ok_or_else(|| Error::ResourceLimit("transaction bytes".into()))?;
-        if self.bytes > self.database.limits.transaction_bytes {
+        if self.bytes.saturating_add(self.read_record_bytes)
+            > self.database.limits.transaction_bytes
+        {
             return Err(Error::ResourceLimit("transaction bytes".into()));
         }
         let candidate = Arc::new(r);
         replace_record(&mut self.working, k.clone(), Some(candidate.clone()));
         self.writes.insert(k);
         self.write_tables.insert(table.into());
-        self.validate_constraints_for(table)?;
+        if !self.validate_insert_constraints(table, &candidate)? {
+            self.validate_constraints_for(table)?;
+        }
+        if let Some(old) = &old {
+            self.restrict_referenced_key_update(&t, old, &candidate)?;
+        }
         self.refresh_related(&t, old.as_deref(), Some(&candidate))?;
         self.fire_triggers(
             table,
             event,
             TriggerTiming::After,
-            old.map(|r| r.row.clone()),
+            old.map(|r| r.row.as_ref().clone()),
             &mut row,
         )?;
         self.durable_effect(row.provenance(), t.storage)?;
@@ -2037,7 +2551,19 @@ impl Transaction {
                 tx.deferred_constraints = false;
             }
             let deleted = deleted?;
-            if deleted && outer {
+            let has_dependents = tx.working.tables.values().any(|child| {
+                child.foreign_keys.iter().any(|fk| fk.parent_table == table)
+                    || child
+                        .edge
+                        .as_ref()
+                        .is_some_and(|edge| edge.from_table == table || edge.to_table == table)
+            });
+            let has_triggers = tx
+                .working
+                .triggers
+                .iter()
+                .any(|trigger| trigger.table == table);
+            if deleted && outer && (has_dependents || has_triggers) {
                 tx.validate_all_constraints()?;
             }
             Ok(deleted)
@@ -2054,8 +2580,8 @@ impl Transaction {
         let t = self.table(table)?;
         self.policy(table, true)?;
         self.durable_effect(p, t.storage)?;
-        self.read_tables.insert(table.into());
         let k = record_key(&t, &self.session.tenant, key)?;
+        self.read_record(table, &k);
         let Some(r) = self.working.records.get(&k).cloned() else {
             return Ok(false);
         };
@@ -2068,12 +2594,12 @@ impl Transaction {
             };
         }
         self.mutation_policy(&t, Some(&r), None)?;
-        let mut row = LabeledRow::input(r.row.clone());
+        let mut row = LabeledRow::input(r.row.as_ref().clone());
         self.fire_triggers(
             table,
             TriggerEvent::Delete,
             TriggerTiming::Before,
-            Some(r.row.clone()),
+            Some(r.row.as_ref().clone()),
             &mut row,
         )?;
         replace_record(&mut self.working, k.clone(), None);
@@ -2085,7 +2611,7 @@ impl Transaction {
             table,
             TriggerEvent::Delete,
             TriggerTiming::After,
-            Some(r.row.clone()),
+            Some(r.row.as_ref().clone()),
             &mut row,
         )?;
         self.durable_effect(p, t.storage)?;
@@ -2136,14 +2662,14 @@ impl Transaction {
         for (child, columns, key, action) in targets {
             let t = self.table(&child)?;
             self.read_tables.insert(child.clone());
-            // ponytail: full scan of the referencing collection per deleted row, like the
-            // constraint pass; use an ordered index or adjacency lookup if cascades get hot.
+            // ponytail: scans the referencing collection's tenant range per deleted row;
+            // use an ordered index or adjacency lookup if cascades get hot.
+            let prefix = record_key(&t, &deleted.tenant, &vec![])?;
             let rows = self
                 .working
                 .records
-                .values()
-                .filter(|r| r.table == child && r.tenant == deleted.tenant)
-                .cloned()
+                .range(prefix.clone()..format!("{prefix}g"))
+                .map(|(_, r)| r.clone())
                 .collect::<Vec<_>>();
             for candidate in rows {
                 self.charge(1)?;
@@ -2162,7 +2688,7 @@ impl Transaction {
                 if action == ReferentialAction::Cascade {
                     pending.push((child.clone(), current.key.clone()));
                 } else {
-                    let mut next = current.row.clone();
+                    let mut next = current.row.as_ref().clone();
                     for c in &columns {
                         next.insert(c.clone(), Value::Null);
                     }
@@ -2193,16 +2719,172 @@ impl Transaction {
             Ok(true)
         })
     }
+    fn validate_insert_constraints(&mut self, table: &str, row: &StoredRow) -> Result<bool> {
+        if self.deferred_constraints {
+            return Ok(true);
+        }
+        let table = self.table(table)?;
+        // Schema edits in this transaction leave alternate-key entries to the commit rebuild.
+        if self.metadata {
+            return Ok(false);
+        }
+        let parents = table
+            .foreign_keys
+            .iter()
+            .map(|foreign| self.table(&foreign.parent_table))
+            .collect::<Result<Vec<_>>>()?;
+        if table
+            .foreign_keys
+            .iter()
+            .zip(&parents)
+            .any(|(foreign, parent)| {
+                foreign.parent_columns != parent.primary_key
+                    && !parent.unique.contains(&foreign.parent_columns)
+            })
+        {
+            return Ok(false);
+        }
+        // The table held its constraints before this write, and a write keeps its primary
+        // key, so only this row's alternate keys and references can newly fail. Fences stay
+        // table-wide: a concurrent writer of the same key or parent must still conflict.
+        if !table.unique.is_empty() || table.edge.is_some() {
+            self.read_tables.insert(table.name.clone());
+        }
+        let identity = record_key(&table, &row.tenant, &row.key)?;
+        for columns in &table.unique {
+            self.charge(1)?;
+            let Some(entry) = unique_entry(columns, &row.row)? else {
+                continue;
+            };
+            let entry = format!("{}{entry}", access_prefix(&table, &row.tenant, "unique"));
+            if self
+                .working
+                .access
+                .get(&entry)
+                .is_some_and(|holders| holders.iter().any(|holder| *holder != identity))
+            {
+                return Err(Error::Constraint);
+            }
+        }
+        for (foreign, parent) in table.foreign_keys.iter().zip(&parents) {
+            self.read_tables.insert(foreign.parent_table.clone());
+            self.charge(1)?;
+            let key = foreign
+                .columns
+                .iter()
+                .map(|column| row.row.get(column).cloned().unwrap_or(Value::Null))
+                .collect::<Vec<_>>();
+            if key.contains(&Value::Null) {
+                continue;
+            }
+            let found = if foreign.parent_columns == parent.primary_key {
+                self.working
+                    .records
+                    .contains_key(&record_key(parent, &row.tenant, &key)?)
+            } else {
+                let entry = format!(
+                    "{}{}:{}",
+                    access_prefix(parent, &row.tenant, "unique"),
+                    foreign.parent_columns.join(","),
+                    hex(&encode_key(&key)?)
+                );
+                self.working.access.contains_key(&entry)
+            };
+            if !found {
+                return Err(Error::Constraint);
+            }
+        }
+        if let Some(edge) = &table.edge {
+            for (parent, columns) in [
+                (&edge.from_table, &edge.from_columns),
+                (&edge.to_table, &edge.to_columns),
+            ] {
+                let parent_table = self.table(parent)?;
+                if parent_table.storage != table.storage {
+                    return Err(Error::Constraint);
+                }
+                self.read_tables.insert(parent.clone());
+                self.charge(1)?;
+                let key = columns
+                    .iter()
+                    .map(|c| row.row.get(c).cloned().ok_or(Error::Constraint))
+                    .collect::<Result<Vec<_>>>()?;
+                if !self.working.records.contains_key(&record_key(
+                    &parent_table,
+                    &row.tenant,
+                    &key,
+                )?) {
+                    return Err(Error::Constraint);
+                }
+            }
+        }
+        Ok(true)
+    }
+    /// An update may not change an alternate key that a row of another table references.
+    /// The primary key cannot change, and deletes apply their own referential action.
+    fn restrict_referenced_key_update(
+        &mut self,
+        parent: &Table,
+        old: &StoredRow,
+        new: &StoredRow,
+    ) -> Result<()> {
+        if parent.unique.is_empty() {
+            return Ok(());
+        }
+        let value = |row: &StoredRow, columns: &[String]| -> Vec<Value> {
+            columns
+                .iter()
+                .map(|c| row.row.get(c).cloned().unwrap_or(Value::Null))
+                .collect()
+        };
+        let children = self
+            .working
+            .tables
+            .values()
+            .filter(|child| {
+                child.foreign_keys.iter().any(|foreign| {
+                    foreign.parent_table == parent.name
+                        && foreign.parent_columns != parent.primary_key
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for child in children {
+            for foreign in child.foreign_keys.iter().filter(|foreign| {
+                foreign.parent_table == parent.name && foreign.parent_columns != parent.primary_key
+            }) {
+                let before = value(old, &foreign.parent_columns);
+                if before.contains(&Value::Null) || before == value(new, &foreign.parent_columns) {
+                    continue;
+                }
+                let before = encode_key(&before)?;
+                self.read_tables.insert(child.name.clone());
+                // ponytail: scans the referencing table's tenant range, only when a referenced
+                // alternate key actually changes; index the referencing columns if that gets hot.
+                let prefix = record_key(&child, &old.tenant, &vec![])?;
+                let rows = self
+                    .working
+                    .records
+                    .range(prefix.clone()..format!("{prefix}g"))
+                    .map(|(_, row)| row.clone())
+                    .collect::<Vec<_>>();
+                for row in rows {
+                    self.charge(1)?;
+                    let key = value(&row, &foreign.columns);
+                    if !key.contains(&Value::Null) && encode_key(&key)? == before {
+                        return Err(Error::Constraint);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     fn validate_constraints_for(&mut self, table: &str) -> Result<()> {
         if self.deferred_constraints {
             return Ok(());
         }
         let t = self.table(table)?;
-        let rows = self
-            .working
-            .records
-            .values()
-            .filter(|r| r.table == table)
+        let rows = table_rows(&self.working.records, &t)
             .cloned()
             .collect::<Vec<_>>();
         self.read_tables.insert(table.into());
@@ -2226,12 +2908,8 @@ impl Transaction {
         for fk in &t.foreign_keys {
             self.read_tables.insert(fk.parent_table.clone());
             let mut parents = BTreeSet::new();
-            for r in self
-                .working
-                .records
-                .values()
-                .filter(|r| r.table == fk.parent_table)
-            {
+            let parent = self.table(&fk.parent_table)?;
+            for r in table_rows(&self.working.records, &parent) {
                 let key = fk
                     .parent_columns
                     .iter()
@@ -2418,11 +3096,8 @@ impl Transaction {
         {
             return Err(Error::Conflict);
         }
-        for table in &self.read_tables {
-            if inner.state.table_versions.get(table).copied().unwrap_or(0) > self.snapshot.sequence
-            {
-                return Err(Error::Conflict);
-            }
+        if self.reads_conflict(&inner.state) {
+            return Err(Error::Conflict);
         }
         if self.security && inner.state.security_epoch != self.snapshot.security_epoch {
             return Err(Error::Conflict);
@@ -2475,11 +3150,24 @@ impl Transaction {
         let mut writes = Vec::new();
         for k in &self.writes {
             let r = self.working.records.get(k).map(|r| {
-                let mut r = (**r).clone();
-                r.version = seq;
-                Arc::new(r)
+                if r.version == seq {
+                    r.clone()
+                } else {
+                    let mut r = (**r).clone();
+                    r.version = seq;
+                    Arc::new(r)
+                }
             });
-            replace_record(&mut next, k.clone(), r.clone());
+            if self.metadata {
+                // Canonical access roots are rebuilt below before any publication.
+                if let Some(row) = &r {
+                    next.records.insert(k.clone(), row.clone());
+                } else {
+                    next.records.remove(k);
+                }
+            } else {
+                replace_record(&mut next, k.clone(), r.clone());
+            }
             writes.push((k.clone(), r));
         }
         for t in &self.write_tables {
@@ -2506,38 +3194,73 @@ impl Transaction {
         }];
         next.receipts.insert(scope_id.clone(), receipt.clone());
         next.audit.extend(audit.clone());
-        let expired = next
-            .receipts
-            .iter()
-            .filter(|(_, r)| r.durable && r.expires_unix <= now())
-            .map(|(k, _)| k.clone())
-            .collect::<Vec<_>>();
-        for key in expired {
-            mark_expired(&mut next.expired_receipts, &key);
+        // Retention walks every receipt, so it runs when the earliest one falls due rather
+        // than on each commit. Readers already treat a receipt past its expiry as expired.
+        let receipt_prune_at = if now() >= inner.receipt_prune_at {
+            let expired = next
+                .receipts
+                .iter()
+                .filter(|(_, r)| r.durable && r.expires_unix <= now())
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>();
+            for key in expired {
+                mark_expired(&mut next.expired_receipts, &key);
+            }
+            retain_map(&mut next.receipts, |_, r| r.expires_unix > now());
+            // A clock that stepped back can leave an expired event behind a live one.
+            retain_audit(&mut next.audit, |e| {
+                e.timestamp_unix
+                    .saturating_add(self.database.limits.audit_retention_seconds)
+                    > now()
+            });
+            next.receipts
+                .values()
+                .map(|r| r.expires_unix)
+                .min()
+                .unwrap_or(u64::MAX)
+                .max(now().saturating_add(1))
+        } else {
+            inner.receipt_prune_at.min(receipt.expires_unix)
+        };
+        // Events are appended in commit order, so the expired ones are at the front.
+        let retention = self.database.limits.audit_retention_seconds;
+        while next
+            .audit
+            .front()
+            .is_some_and(|e| e.timestamp_unix.saturating_add(retention) <= now())
+        {
+            next.audit.pop_front();
         }
-        retain_map(&mut next.receipts, |_, r| r.expires_unix > now());
-        retain_audit(&mut next.audit, |e| {
-            e.timestamp_unix
-                .saturating_add(self.database.limits.audit_retention_seconds)
-                > now()
-        });
         if next.audit.len() > self.database.limits.audit_events {
             return Err(Error::ResourceLimit("audit retention capacity".into()));
         }
-        let memory = next.records.values().fold(0usize, |n, r| {
-            n.saturating_add(crate::model::estimate_row(&r.row))
-                .saturating_add(1024)
-        });
-        if memory > self.database.limits.instance_bytes {
+        if self.metadata {
+            // Metadata commits bypass `replace_record` above; totals follow the final records.
+            next.totals = build_totals(&next);
+        }
+        if next.totals.resident_bytes > self.database.limits.instance_bytes {
             return Err(Error::ResourceLimit("instance memory".into()));
         }
         if self.metadata {
             // Schema changes can replace table identities and every row's derived entries.
+            // The consumed transaction no longer needs its intermediate index roots.
+            self.savepoints.clear();
+            self.working.records = Records::new();
+            self.writes.clear();
+            self.working.access = Access::new();
+            self.working.text_stats = TextStats::new();
             next.access = build_access(&next);
             next.text_stats = build_text_stats(&next);
         }
         let next = Arc::new(next);
-        cache::expiry_compatible(&next)?;
+        if self.metadata || self.routine_metadata {
+            cache::expiry_compatible(&next)?;
+        } else {
+            // Without a schema or trigger edit, only this commit's rows can break the rule.
+            cache::expiry_compatible_rows(&next, self.writes.iter())?;
+        }
+        let mut checkpointed = false;
+        let mut appended = 0;
         if durable {
             writes.retain(|(k, r)| {
                 r.as_ref()
@@ -2584,35 +3307,67 @@ impl Transaction {
                 audit,
                 expired_receipts: next.expired_receipts.as_ref().clone(),
             };
-            let bytes = encode(&batch)?;
-            let result = inner
-                .store
-                .as_mut()
-                .ok_or(Error::StorageUnavailable)?
-                .append(&bytes);
+            // Index metadata may rederive more rows than one WAL record permits.
+            // Publish that canonical state through the same atomic snapshot boundary.
+            let bytes = if self.metadata {
+                match encode_snapshot_bounded(&batch, storage::MAX_BATCH_BYTES as u64) {
+                    Ok(bytes) => Some(bytes),
+                    Err(Error::ResourceLimit(reason)) if reason == "snapshot bytes" => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                Some(encode(&batch)?)
+            };
+            let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+            let result = if let Some(bytes) = bytes {
+                appended = bytes.len();
+                store.append(&bytes)
+            } else {
+                checkpointed = true;
+                let state = durable_state(&next);
+                store.checkpoint_with(|writer| {
+                    serde_json::to_writer(writer, &state_snapshot(&state))
+                        .map_err(std::io::Error::other)
+                })
+            };
             if let Err(e) = result {
                 inner.stopped = true;
                 return Err(e.into());
             }
         }
         inner.next_expiry = cache::next_expiry(&next);
+        inner.receipt_prune_at = receipt_prune_at;
         inner.state = next;
         if durable {
-            inner.durable_since_checkpoint += 1;
-            if inner.durable_since_checkpoint >= 64 {
-                let result =
-                    encode_state_snapshot(&durable_state(&inner.state)).and_then(|snapshot| {
-                        inner
-                            .store
-                            .as_mut()
-                            .ok_or(Error::StorageUnavailable)?
-                            .checkpoint(&snapshot)
-                            .map_err(Into::into)
+            if checkpointed {
+                inner.durable_since_checkpoint = 0;
+                inner.wal_since_checkpoint = 0;
+            } else {
+                inner.durable_since_checkpoint += 1;
+                inner.wal_since_checkpoint = inner.wal_since_checkpoint.saturating_add(appended);
+            }
+            // A checkpoint rewrites every durable row, so it waits until the log has grown as
+            // large as the data it would replace: the rewrite is then paid for by the bytes
+            // already logged, and replay stays within about one snapshot's worth of log.
+            // ponytail: still synchronous under the commit lock; a background writer over
+            // the immutable state root is the upgrade if the stall matters.
+            if inner.durable_since_checkpoint >= 64
+                && inner.wal_since_checkpoint >= inner.state.totals.resident_bytes
+            {
+                let state = durable_state(&inner.state);
+                let result = inner
+                    .store
+                    .as_mut()
+                    .ok_or(Error::StorageUnavailable)?
+                    .checkpoint_with(|writer| {
+                        serde_json::to_writer(writer, &state_snapshot(&state))
+                            .map_err(std::io::Error::other)
                     });
                 if result.is_err() {
                     inner.stopped = true;
                 } else {
                     inner.durable_since_checkpoint = 0;
+                    inner.wal_since_checkpoint = 0;
                 }
             }
         }
@@ -2623,6 +3378,123 @@ impl Transaction {
 #[cfg(test)]
 mod snapshot_allocation_tests {
     use super::*;
+
+    #[test]
+    fn large_index_commit_shares_values_and_recovers_atomic_snapshot_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::open(directory.path(), [7; 32]).unwrap();
+        let session = db.admin_session("tenant");
+        let mut setup = db.begin(&session).unwrap();
+        setup
+            .create_table(Table::new(
+                "large",
+                vec![
+                    Column {
+                        name: "id".into(),
+                        data_type: DataType::Int,
+                        nullable: false,
+                    },
+                    Column {
+                        name: "payload".into(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                vec!["id".into()],
+                StoragePolicy::Durable,
+            ))
+            .unwrap();
+        setup.commit("large-schema").unwrap();
+        // Derived-row rewrites exceed the unchanged 64 MiB WAL-record limit.
+        for batch in 0..14 {
+            let mut tx = db.begin(&session).unwrap();
+            for id in batch * 5..batch * 5 + 5 {
+                tx.insert(
+                    "large",
+                    Row::from([
+                        ("id".into(), Value::Int(id)),
+                        ("payload".into(), Value::Text("x".repeat(1024 * 1024))),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit(format!("large-load-{batch}")).unwrap();
+        }
+        let mut tx = db.begin(&session).unwrap();
+        let values = tx.snapshot.records.values().next().unwrap().row.clone();
+        let index = |name: &str| OrderedIndex {
+            name: name.into(),
+            columns: vec!["id".into()],
+            unique: false,
+            state: IndexState::Ready,
+        };
+        tx.create_index("large", index("first")).unwrap();
+        assert!(values.ptr_eq(&tx.working.records.values().next().unwrap().row));
+        assert!(tx.commit("large-index").unwrap().durable);
+        db.inner
+            .lock()
+            .unwrap()
+            .store
+            .as_mut()
+            .unwrap()
+            .set_fault(Some(storage::FaultPoint::AfterManifestInstall));
+        let mut tx = db.begin(&session).unwrap();
+        tx.create_index("large", index("uncertain")).unwrap();
+        assert_eq!(tx.commit("uncertain-index"), Err(Error::CommitUnknown));
+        drop(db);
+        let db = Database::open(directory.path(), [7; 32]).unwrap();
+        let session = db.admin_session("tenant");
+        assert!(
+            db.lookup_receipt(&session, "large-index")
+                .unwrap()
+                .unwrap()
+                .durable
+        );
+        assert!(
+            db.lookup_receipt(&session, "uncertain-index")
+                .unwrap()
+                .unwrap()
+                .durable
+        );
+        let mut tx = db.begin(&session).unwrap();
+        for name in ["first", "uncertain"] {
+            assert_eq!(
+                tx.lookup_index("large", name, &vec![Value::Int(69)])
+                    .unwrap()
+                    .rows
+                    .len(),
+                1
+            );
+        }
+        drop(tx);
+        db.check_integrity().unwrap();
+    }
+
+    #[test]
+    fn streamed_state_decoder_supports_legacy_and_both_envelope_field_orders() {
+        let state = State {
+            sequence: 42,
+            ..State::default()
+        };
+        let legacy = String::from_utf8(encode(&state).unwrap()).unwrap();
+        let restored: RestoredSnapshot = serde_json::from_str(&legacy).unwrap();
+        assert_eq!((restored.version, restored.state.sequence), (1, 42));
+        for version in [2, 3, 4] {
+            for bytes in [
+                format!("{{\"version\":{version},\"state\":{legacy}}}"),
+                format!("{{\"state\":{legacy},\"version\":{version}}}"),
+            ] {
+                let restored: RestoredSnapshot = serde_json::from_reader(bytes.as_bytes()).unwrap();
+                assert_eq!((restored.version, restored.state.sequence), (version, 42));
+            }
+        }
+        assert!(
+            serde_json::from_str::<RestoredSnapshot>(&format!(
+                "{{\"version\":99,\"state\":{legacy}}}"
+            ))
+            .is_err()
+        );
+    }
 
     #[test]
     fn legacy_metadata_is_backed_up_and_verified_before_upgraded_writes() {
@@ -2671,6 +3543,16 @@ mod snapshot_allocation_tests {
         let encoded = encode_snapshot(&payload).unwrap();
         assert_eq!(encoded, expected);
         assert_eq!(encoded.capacity(), encoded.len());
+        let directory = tempfile::tempdir().unwrap();
+        let (mut store, _) = storage::Store::open(directory.path(), [7; 32]).unwrap();
+        store
+            .checkpoint_with(|writer| {
+                serde_json::to_writer(writer, &payload).map_err(std::io::Error::other)
+            })
+            .unwrap();
+        drop(store);
+        let (_, recovered) = storage::Store::open(directory.path(), [7; 32]).unwrap();
+        assert_eq!(recovered.checkpoint.unwrap(), expected);
     }
 
     #[test]
@@ -3399,6 +4281,22 @@ fn derive(t: &Table, row: &Row) -> Result<Derived> {
 fn access_prefix(t: &Table, tenant: &str, family: &str) -> String {
     format!("{}:{}:{family}:", t.id, hex(tenant.as_bytes()))
 }
+/// Entry of one alternate key: its column list and encoded values; `None` when any is NULL.
+/// Column names are ASCII identifiers, so the separators cannot occur in them.
+fn unique_entry(columns: &[String], row: &Row) -> Result<Option<String>> {
+    let Some(key) = columns
+        .iter()
+        .map(|c| row.get(c).filter(|v| **v != Value::Null).cloned())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "{}:{}",
+        columns.join(","),
+        hex(&encode_key(&key)?)
+    )))
+}
 fn build_access(s: &State) -> Access {
     let mut access = Access::new();
     for (k, r) in &s.records {
@@ -3413,6 +4311,12 @@ fn build_access(s: &State) -> Access {
 }
 
 fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
+    for columns in &t.unique {
+        // A key that cannot be encoded was already refused by the write's own probe.
+        if let Ok(Some(key)) = unique_entry(columns, &r.row) {
+            visit(format!("{}{key}", access_prefix(t, &r.tenant, "unique")));
+        }
+    }
     for key in &r.derived.ordered {
         visit(format!("{}{key}", access_prefix(t, &r.tenant, "ordered")));
     }
@@ -3459,6 +4363,26 @@ fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
     } else {
         state.records.remove(&key)
     };
+    if let Some(old) = &old {
+        state.totals.count(old, false);
+        state.totals.resident_bytes = state
+            .totals
+            .resident_bytes
+            .saturating_sub(resident_estimate(old));
+        if let Some(deadline) = old.expires_unix_ms {
+            state.totals.expiring.remove(&(deadline, key.clone()));
+        }
+    }
+    if let Some(row) = &row {
+        state.totals.count(row, true);
+        state.totals.resident_bytes = state
+            .totals
+            .resident_bytes
+            .saturating_add(resident_estimate(row));
+        if let Some(deadline) = row.expires_unix_ms {
+            state.totals.expiring.insert((deadline, key.clone()));
+        }
+    }
     if let Some(old) = old
         && let Some(table) = state.tables.get(&old.table)
     {

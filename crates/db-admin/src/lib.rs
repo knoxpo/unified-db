@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "usage:\n  db-admin keygen KEY_FILE\n  db-admin check|inspect|checkpoint DATA_DIR KEY_FILE\n  db-admin backup DATA_DIR KEY_FILE DESTINATION\n  db-admin restore BACKUP_DIR KEY_FILE DESTINATION\n  db-admin rotate-key DATA_DIR OLD_KEY_FILE NEW_KEY_FILE\n  db-admin status CLIENT.json\n  db-admin outcome CLIENT.json REQUEST_ID\n  db-admin sql CLIENT.json SQL [PARAMETERS_JSON]\n  db-admin copy CLIENT.json SOURCE DESTINATION [CHUNK_ROWS]\n  db-admin tui [--client CLIENT.json] [--server SERVER.json]\n  db-admin studio --client CLIENT.json [--web-port PORT] [--no-open]\n  db-admin studio --hosted\n  db-admin schema validate|format FILE\n  db-admin schema pull|diff|push CLIENT.json [FILE] [--accept-data-loss] [--prune]\n  db-admin generate FILE --out DIR [--emit-ir]";
+const USAGE: &str = "usage:\n  db-admin keygen KEY_FILE\n  db-admin check|inspect|checkpoint DATA_DIR KEY_FILE\n  db-admin backup DATA_DIR KEY_FILE DESTINATION\n  db-admin restore BACKUP_DIR KEY_FILE DESTINATION\n  db-admin rotate-key DATA_DIR OLD_KEY_FILE NEW_KEY_FILE\n  db-admin status CLIENT.json\n  db-admin outcome CLIENT.json REQUEST_ID\n  db-admin sql CLIENT.json SQL [PARAMETERS_JSON]\n  db-admin copy CLIENT.json SOURCE DESTINATION [CHUNK_ROWS]\n  db-admin tui [--client CLIENT.json] [--server SERVER.json]\n  db-admin studio --client CLIENT.json [--web-port PORT] [--no-open]\n  db-admin studio --hosted\n  db-admin schema validate|format FILE\n  db-admin schema pull|diff|push CLIENT.json [FILE] [--accept-data-loss] [--prune]\n  db-admin generate FILE --out DIR [--lang rust|typescript] [--emit-ir]";
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|arg| arg == "_studio-host") {

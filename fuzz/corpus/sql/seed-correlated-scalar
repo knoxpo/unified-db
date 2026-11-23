@@ -1,0 +1,1 @@
+SELECT r.id, (SELECT COUNT(*) FROM records x WHERE x.text = r.text) FROM records r ORDER BY (SELECT MAX(x.n) FROM records x WHERE x.id < r.id)

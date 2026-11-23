@@ -313,6 +313,7 @@ impl Database {
         )?;
         tx.working.access = build_access(&tx.working);
         tx.working.text_stats = build_text_stats(&tx.working);
+        tx.working.totals = build_totals(&tx.working);
         tx.validate_all_constraints()?;
         tx.commit("system-catalog-build")?;
         database.read_only = true;
@@ -359,7 +360,7 @@ fn add(
         tenant: tx.tenant().into(),
         key,
         derived: derive(&definition, &row)?,
-        row,
+        row: row.into(),
         version: tx.snapshot.sequence + 1,
         revision: random_id()?,
         expires_unix_ms: None,

@@ -165,3 +165,83 @@ configured lease; it proves that each group gets a new transaction.
 The full 10 GiB run still needs execution on a qualifying Linux x86_64 host.
 Neither a small companion pass nor resource preflight certifies complete A11,
 physical power-loss durability, RPO/RTO targets, or all-model restore coverage.
+
+## Scale probe (2026-11-23)
+
+`crates/db-sim/examples/scale_probe.rs` measures how per-operation cost moves with
+database size: embedded API, one thread, warm, release build, macOS ARM64, non-admin
+tenant session, no network or TLS. Loads commit 1,000 rows per transaction. Raw output is
+in [scale-probe-2026-11-23](evidence/scale-probe-2026-11-23/). One run per size; this is
+development evidence, not a PostgreSQL or Redis comparison and not a performance promise.
+
+```sh
+cargo run --release --locked -p db-sim --example scale_probe -- 1000,10000,100000
+```
+
+"Before" is the tree prior to the changes below; it was not run at 100,000 rows because a
+1,000-row transaction into a table with an alternate key then exceeds the work limit.
+
+| Operation (median) | Before, 1k rows | Before, 10k | After, 1k | After, 10k | After, 100k |
+|---|---|---|---|---|---|
+| Load, plain table (rows/s) | 27,182 | 27,535 | 49,797 | 47,867 | 45,413 |
+| Load, table with UNIQUE (rows/s) | 4,796 | 421 | 47,328 | 43,873 | 41,356 |
+| Load, memory-only table (rows/s) | 39,596 | 34,704 | 93,285 | 84,801 | 77,739 |
+| Memory-only put + commit | 218 µs | 2,518 µs | 19 µs | 22 µs | 26 µs |
+| Memory-only get | 1.7 µs | 2.4 µs | 1.7 µs | 2.1 µs | 3.0 µs |
+| Durable put + commit | 4.1 ms | 7.1 ms | 3.9 ms | 3.9 ms | 3.9 ms |
+| SQL primary-key select | 19 µs | 20 µs | 19 µs | 19 µs | 20 µs |
+| SQL `IN` list of 10 keys | 3.6 ms | 37.4 ms | 63 µs | 67 µs | 73 µs |
+| SQL join, first table by key | 2.1 ms | 21.6 ms | 33 µs | 35 µs | 37 µs |
+| SQL `ORDER BY id LIMIT 10` | 2.0 ms | 23.3 ms | 22 µs | 22 µs | 22 µs |
+| SQL filter scan of a 100-row table | 152 µs | 343 µs | 86 µs | 87 µs | 90 µs |
+
+What changed: table scans and constraint passes read one table's key range instead of
+filtering every record; a write probes its own alternate keys, references and edge endpoints
+instead of revalidating the table; the admission estimate, expiry deadlines and per-table
+row counts are running totals; receipt retention runs when the earliest receipt falls due;
+savepoints share the write set; row policy is resolved once per table per statement; clock
+reads are batched; checkpoints wait for the log to grow as large as the data; `IN` lists,
+first-table join predicates and unfiltered `LIMIT` use lookups.
+
+Still open: a durable commit is one synchronous `F_FULLFSYNC` (about 3.9 ms here) with no
+group commit; a checkpoint rewrites all durable rows under the commit lock; rows are copied
+several times per read; statements are re-parsed; graph traversal reads the whole edge
+table; nothing here was measured through the server, under concurrency, or against
+PostgreSQL or Redis on the same host.
+
+### Same-host reference: PostgreSQL and Redis (2026-11-23)
+
+`crates/db-client/examples/server_probe.rs` runs the workload through the ordinary server:
+release build, native macOS, one mutual-TLS loopback connection, one request at a time, an
+administrative identity, 100,000 rows in `plain` and 20,000 in the other tables. PostgreSQL
+17.10 and Redis 7 ran the same statements from stock container images in the Docker Desktop
+Linux VM with default settings, driven by `pgbench -c 1 -M prepared` over a unix socket and
+`redis-benchmark -c 1` over loopback. Raw output:
+[server-probe.json](evidence/scale-probe-2026-11-23/server-probe.json),
+[postgres-redis-reference.txt](evidence/scale-probe-2026-11-23/postgres-redis-reference.txt).
+
+| Operation | Unified DB | PostgreSQL | Redis |
+|---|---|---|---|
+| Load, 1,000 single-row inserts per transaction (rows/s) | 23,708 | 34,281 | |
+| Load, table with UNIQUE (rows/s) | 23,608 | 29,988 | |
+| Load, table with a foreign key (rows/s) | 25,675 | 31,076 | |
+| Load, memory-only / UNLOGGED table (rows/s) | 29,484 | 35,509 | |
+| Memory-only put, one per request | 46 µs | 36 µs (UNLOGGED upsert) | 25 µs (SET) |
+| Memory-only get | 28 µs | 32 µs (UNLOGGED select) | 24 µs (GET) |
+| Select by primary key | 40 µs | 32 µs | |
+| Select 10 rows by index | 51 µs | 33 µs | |
+| Select `IN` list of 10 keys | 80 µs | 37 µs | |
+| Join, first table by key | 45 µs | 39 µs | |
+| `ORDER BY id LIMIT 10` | 49 µs | 34 µs | |
+| Durable single-row update, autocommit | 4,062 µs | 101 µs (not comparable) | |
+
+Read this narrowly. It is one run, one connection and no concurrency; Unified DB serializes
+commits behind one lock and was not measured with parallel clients. The systems did not run
+on the same kernel or transport: Unified DB ran natively with TLS, the others inside a VM
+without it. The durable row is not a like-for-like result: Unified DB waits for
+`F_FULLFSYNC` on the host disk, while `fdatasync` inside the VM does not force the physical
+device, so that PostgreSQL figure does not measure the same guarantee. One request carrying
+1,000 inserts (`atomic_batch`) loaded 70,265 rows/s; PostgreSQL's 1,181,474 rows/s for one
+`INSERT ... SELECT generate_series` statement generates its rows inside the server and is
+not the equivalent of shipping 1,000 rows. No native PostgreSQL or Redis was available on
+this host, so nothing here supports a durability or capacity comparison.

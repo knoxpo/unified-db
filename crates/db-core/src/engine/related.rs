@@ -397,6 +397,7 @@ impl Transaction {
         }
         self.working.access = build_access(&self.working);
         self.working.text_stats = build_text_stats(&self.working);
+        self.working.totals = build_totals(&self.working);
         Ok(())
     }
 }

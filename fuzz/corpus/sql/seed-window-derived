@@ -1,0 +1,1 @@
+SELECT t.id FROM (SELECT id, RANK() OVER (ORDER BY n DESC) AS r FROM records) AS t WHERE t.r = 1 AND EXISTS (SELECT 1 FROM records x WHERE x.id = t.id)

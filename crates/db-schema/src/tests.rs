@@ -507,6 +507,7 @@ fn mutated_schema_sources_never_panic_and_accepted_ones_round_trip() {
                 );
                 assert_eq!(lower(&schema).unwrap().len(), schema.models.len());
                 let _ = crate::generate::rust(&schema);
+                let _ = crate::generate::typescript(&schema);
             }
             Err(error) => {
                 rejected += 1;

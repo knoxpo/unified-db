@@ -170,20 +170,23 @@ pub fn run(args: &[String], connect: &dyn Fn() -> Result<Client>) -> Result<()> 
     Ok(())
 }
 
-pub const GENERATE_USAGE: &str = "usage: generate FILE --out DIR [--emit-ir]
-  Writes DIR/unified_db.rs, a typed Rust client for the schema in FILE. Add it to a crate
-  that depends on db-orm with `mod unified_db;`. --emit-ir also writes DIR/schema.json,
-  the language-neutral schema model other generators consume.";
+pub const GENERATE_USAGE: &str =
+    "usage: generate FILE --out DIR [--lang rust|typescript] [--emit-ir]
+  Writes a typed client for the schema in FILE. Rust (the default): DIR/unified_db.rs, for a
+  crate that depends on db-orm (`mod unified_db;`). TypeScript: DIR/unified_db.ts, for a
+  project that depends on the unified-db-client package. --emit-ir also writes
+  DIR/schema.json, the language-neutral schema model every generator consumes.";
 
 const MARKER: &str = "// @generated";
 
-/// `generate FILE --out DIR [--emit-ir]`: offline, reads only the schema file.
+/// `generate FILE --out DIR [--lang LANG] [--emit-ir]`: offline, reads only the schema file.
 pub fn generate(args: &[String]) -> Result<()> {
-    let (mut file, mut out, mut emit_ir) = (None, None, false);
+    let (mut file, mut out, mut lang, mut emit_ir) = (None, None, "rust", false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => out = Some(args.next().ok_or(GENERATE_USAGE)?),
+            "--lang" => lang = args.next().ok_or(GENERATE_USAGE)?,
             "--emit-ir" => emit_ir = true,
             value if !value.starts_with("--") && file.is_none() => file = Some(value),
             _ => return Err(GENERATE_USAGE.into()),
@@ -194,9 +197,14 @@ pub fn generate(args: &[String]) -> Result<()> {
         Path::new(out.ok_or(GENERATE_USAGE)?),
     );
     let schema = load(file)?;
-    let source = db_schema::generate::rust(&schema).map_err(|error| format!("{file}: {error}"))?;
+    let (name, source) = match lang {
+        "rust" => ("unified_db.rs", db_schema::generate::rust(&schema)),
+        "typescript" | "ts" => ("unified_db.ts", db_schema::generate::typescript(&schema)),
+        _ => return Err(GENERATE_USAGE.into()),
+    };
+    let source = source.map_err(|error| format!("{file}: {error}"))?;
     fs::create_dir_all(out)?;
-    let target = out.join("unified_db.rs");
+    let target = out.join(name);
     // Only a file this command wrote is replaced.
     if target.exists() && !fs::read_to_string(&target)?.starts_with(MARKER) {
         return Err(format!(

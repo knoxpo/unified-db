@@ -1,0 +1,1 @@
+SELECT r.id FROM records r WHERE EXISTS (SELECT 1 FROM records x WHERE x.n = r.n AND x.id <> r.id)

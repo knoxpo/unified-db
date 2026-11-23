@@ -863,12 +863,24 @@ fn authorization_is_the_cores() {
     ));
 }
 
-/// The checked-in client is exactly what the generator emits for the test schema, so the
+/// The checked-in clients are exactly what the generators emit for the test schema, so the
 /// workspace build compiles generator output. Set `UPDATE_GENERATED=1` to refresh it.
 #[test]
 fn the_checked_in_client_is_current_generator_output() {
     let generated = db_schema::generate::rust(&db_schema::parse(SHOP).unwrap()).unwrap();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/generated_shop.rs");
+    if std::env::var_os("UPDATE_GENERATED").is_some() {
+        std::fs::write(path, &generated).unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(path).unwrap() == generated,
+        "run with UPDATE_GENERATED=1"
+    );
+    let generated = db_schema::generate::typescript(&db_schema::parse(SHOP).unwrap()).unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../clients/typescript/test/unified_db.ts"
+    );
     if std::env::var_os("UPDATE_GENERATED").is_some() {
         std::fs::write(path, &generated).unwrap();
     }

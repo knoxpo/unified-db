@@ -1,0 +1,1 @@
+SELECT REGEXP_REPLACE(text, '(a+)b', '\1-\&', 'gi'), text LIKE ANY ('a%', '%b'), TO_CHAR(DATE '2026-11-23', 'Dy DD Mon') FROM records

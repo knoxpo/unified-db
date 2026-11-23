@@ -1,0 +1,1 @@
+SELECT id, text ~ '^c.t+on$', text ~* 'DEN(im)?', text !~ '[0-9]+', REGEXP_LIKE(text, '(a|b)+c', 'i'), text SIMILAR TO '(cot|den)%[a-m]_' ESCAPE '!', text NOT SIMILAR TO '%!%%' ESCAPE '!' FROM records
