@@ -950,6 +950,7 @@ impl Database {
                 | "restore"
                 | "checkpoint"
                 | "key_rotation"
+                | "login"
                 | "startup"
         ) {
             return Err(Error::Validation("audit operation".into()));

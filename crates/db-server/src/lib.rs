@@ -4,7 +4,11 @@
 //! bounded pool of worker threads, several at once per connection.
 mod databases;
 mod object_storage;
+pub mod password;
 mod telemetry;
+mod users;
+
+pub use users::{User, UserAccess, UserProof};
 
 use db_core::{
     CopyJob, Database, Datum, Error, LabeledRow, OperationUsage, ResourceSample, Session,
@@ -80,6 +84,9 @@ pub struct ServerConfig {
     pub limits: db_core::Limits,
     #[serde(default = "inflight_default")]
     pub max_inflight_bytes: usize,
+    /// A second listener for people; absent, only certificate identities connect.
+    #[serde(default)]
+    pub user_access: Option<UserAccess>,
 }
 
 struct Cancellation {
@@ -97,6 +104,7 @@ struct Core {
     tls: Arc<TlsConfig>,
     verifier: Arc<dyn ClientCertVerifier>,
     identities: RwLock<BTreeMap<String, Identity>>,
+    users: Option<users::Door>,
     cancellations: Mutex<BTreeMap<u64, Cancellation>>,
     next: AtomicU64,
     active: AtomicUsize,
@@ -122,6 +130,7 @@ struct Core {
 
 pub struct Server {
     listener: TcpListener,
+    user_listener: Option<TcpListener>,
     core: Arc<Core>,
 }
 
@@ -138,11 +147,39 @@ impl ServerHandle {
 
     pub fn replace_identities(&self, identities: BTreeMap<String, Identity>) -> io::Result<()> {
         validate_identities(&identities)?;
+        if let Some(door) = &self.core.users {
+            let users = door
+                .users
+                .read()
+                .map_err(|_| io::Error::other("user lock unavailable"))?;
+            users::validate(&users, &identities)?;
+        }
         *self
             .core
             .identities
             .write()
             .map_err(|_| io::Error::other("identity lock unavailable"))? = identities;
+        Ok(())
+    }
+
+    /// Replaces the people who may log in. A session whose user is gone, disabled or changed
+    /// is refused at its next request.
+    pub fn replace_users(&self, users: BTreeMap<String, User>) -> io::Result<()> {
+        let door = self
+            .core
+            .users
+            .as_ref()
+            .ok_or_else(|| configuration("user access is not configured"))?;
+        let identities = self
+            .core
+            .identities
+            .read()
+            .map_err(|_| io::Error::other("identity lock unavailable"))?;
+        users::validate(&users, &identities)?;
+        *door
+            .users
+            .write()
+            .map_err(|_| io::Error::other("user lock unavailable"))? = users;
         Ok(())
     }
 
@@ -224,10 +261,24 @@ impl Server {
             data_dir.clone(),
             config.limits.clone(),
         )?;
+        let (users, user_listener) = match &config.user_access {
+            Some(access) => {
+                let (door, listener) = users::Door::open(
+                    access,
+                    &config.identities,
+                    verifier.clone(),
+                    &config.tls_cert,
+                    &config.tls_key,
+                )?;
+                (Some(door), Some(listener))
+            }
+            None => (None, None),
+        };
         let listener = TcpListener::bind(&config.listen)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            user_listener,
             core: Arc::new(Core {
                 database,
                 lifecycle_gate: Mutex::new(()),
@@ -236,6 +287,7 @@ impl Server {
                 tls: Arc::new(tls),
                 verifier,
                 identities: RwLock::new(config.identities),
+                users,
                 cancellations: Mutex::new(BTreeMap::new()),
                 next: AtomicU64::new(1),
                 active: AtomicUsize::new(0),
@@ -263,6 +315,10 @@ impl Server {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+    /// Where people log in, when user access is configured.
+    pub fn user_addr(&self) -> Option<SocketAddr> {
+        self.user_listener.as_ref()?.local_addr().ok()
     }
     pub fn handle(&self) -> ServerHandle {
         ServerHandle {
@@ -324,7 +380,22 @@ impl Server {
             .build();
         // Leaving this arm drops the runtime, which joins request workers still finishing.
         let result = match runtime {
-            Ok(runtime) => runtime.block_on(accept(self.listener, self.core.clone(), shutdown)),
+            Ok(runtime) => runtime.block_on(async {
+                let core = self.core.clone();
+                let users = self.user_listener.map(|listener| {
+                    tokio::spawn(accept(
+                        listener,
+                        core.clone(),
+                        shutdown.clone(),
+                        Entrance::Users,
+                    ))
+                });
+                let result = accept(self.listener, core, shutdown, Entrance::Apps).await;
+                if let Some(users) = users {
+                    let _ = users.await;
+                }
+                result
+            }),
             Err(error) => Err(error),
         };
         self.core.stopping.store(true, Ordering::Relaxed);
@@ -360,11 +431,32 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
         .map_err(io::Error::other)
 }
 
+/// The two ways in. Each has its own connection limit.
+#[derive(Clone, Copy)]
+enum Entrance {
+    Apps,
+    Users,
+}
+
+fn occupancy(core: &Core, entrance: Entrance) -> Option<(&AtomicUsize, usize)> {
+    match entrance {
+        Entrance::Apps => Some((&core.active, core.max_connections)),
+        Entrance::Users => core
+            .users
+            .as_ref()
+            .map(|door| (&door.active, door.max_connections)),
+    }
+}
+
 async fn accept(
     listener: TcpListener,
     core: Arc<Core>,
     shutdown: Arc<AtomicBool>,
+    entrance: Entrance,
 ) -> io::Result<()> {
+    let Some((active, limit)) = occupancy(&core, entrance) else {
+        return Ok(());
+    };
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let (stop, stopped) = watch::channel(false);
     let mut connections = JoinSet::new();
@@ -372,9 +464,9 @@ async fn accept(
         while connections.try_join_next().is_some() {}
         // The wait only bounds how late shutdown is noticed; a connection is accepted at once.
         let accepted = tokio::time::timeout(Duration::from_millis(5), listener.accept()).await;
-        let socket = match accepted {
+        let (socket, peer) = match accepted {
             Err(_) => continue,
-            Ok(Ok((socket, _))) => socket,
+            Ok(Ok(accepted)) => accepted,
             Ok(Err(_)) => {
                 // Out of descriptors, or a peer that already left: neither ends the server.
                 core.rejected_connections.fetch_add(1, Ordering::Relaxed);
@@ -382,10 +474,9 @@ async fn accept(
                 continue;
             }
         };
-        if core
-            .active
+        if active
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-                (n < core.max_connections).then_some(n + 1)
+                (n < limit).then_some(n + 1)
             })
             .is_err()
         {
@@ -394,9 +485,18 @@ async fn accept(
         }
         let (core, stopped) = (core.clone(), stopped.clone());
         connections.spawn(async move {
-            let _guard = ConnectionGuard { core: core.clone() };
+            let _guard = ConnectionGuard {
+                core: core.clone(),
+                entrance,
+            };
+            let served = match entrance {
+                Entrance::Apps => connection(core.clone(), socket, stopped).await,
+                Entrance::Users => {
+                    users::connection(core.clone(), socket, peer.ip(), stopped).await
+                }
+            };
             // Errors are deliberately metadata-only; never log request values.
-            if connection(core.clone(), socket, stopped).await.is_err() {
+            if served.is_err() {
                 core.connection_errors.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -414,10 +514,13 @@ async fn accept(
 
 struct ConnectionGuard {
     core: Arc<Core>,
+    entrance: Entrance,
 }
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.core.active.fetch_sub(1, Ordering::AcqRel);
+        if let Some((active, _)) = occupancy(&self.core, self.entrance) {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -484,6 +587,29 @@ async fn connection(
     serve_connection(core, state, Arc::new(gate), stream, stopped).await
 }
 
+/// Whether the certificate chain is valid now, checked at most once per second.
+fn chain_valid(
+    core: &Core,
+    chain: &[CertificateDer<'static>],
+    cache: &Mutex<Option<(u64, bool)>>,
+) -> bool {
+    cache.lock().is_ok_and(|mut cache| {
+        let now = UnixTime::now();
+        if let Some((second, valid)) = *cache
+            && second == now.as_secs()
+        {
+            return valid;
+        }
+        let valid = core
+            .verifier
+            .verify_client_cert(&chain[0], &chain[1..], now)
+            .is_ok();
+        // X.509 validity has second precision; mapping revocation is checked every time.
+        *cache = Some((now.as_secs(), valid));
+        valid
+    })
+}
+
 /// Maps the verified certificate to an identity and records the admission durably.
 fn admit(
     core: Arc<Core>,
@@ -498,27 +624,13 @@ fn admit(
     };
     let auth_core = core.clone();
     let auth_identity = identity.clone();
-    let auth_cache = Mutex::new(None::<(u64, bool)>);
+    let auth_cache = Mutex::new(None);
     let revalidator: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         auth_core
             .identities
             .read()
             .is_ok_and(|identities| identities.get(&fingerprint) == Some(&auth_identity))
-            && auth_cache.lock().is_ok_and(|mut cache| {
-                let now = UnixTime::now();
-                if let Some((second, valid)) = *cache
-                    && second == now.as_secs()
-                {
-                    return valid;
-                }
-                let valid = auth_core
-                    .verifier
-                    .verify_client_cert(&chain[0], &chain[1..], now)
-                    .is_ok();
-                // X.509 validity has second precision; mapping revocation is checked every time.
-                *cache = Some((now.as_secs(), valid));
-                valid
-            })
+            && chain_valid(&auth_core, &chain, &auth_cache)
     });
     let session = database_session(&core.database, &identity, revalidator.clone());
     // Authentication is certificate/mapping metadata, never a data-dependent outcome.
@@ -644,6 +756,7 @@ fn context_operation(operation: &Operation) -> bool {
             | Operation::CopyBegin { .. }
             | Operation::CopyNext { .. }
             | Operation::CopyCancel { .. }
+            | Operation::Login { .. }
     )
 }
 
@@ -739,7 +852,7 @@ impl Reading<'_> {
                 Ok(Err(error)) if gone(&error) => return Ok(()),
                 Ok(Err(error)) => return Err(error),
             }
-            let frame = read_request(self.core, reader);
+            let frame = read_request(self.core, reader, self.core.max_request_bytes);
             let (request, input) = match tokio::time::timeout(self.core.timeout, frame).await {
                 Ok(Ok(read)) => read,
                 Ok(Err(error)) if gone(&error) => return Ok(()),
@@ -1547,6 +1660,8 @@ fn dispatch(state: &mut ConnectionState, request: &Request) -> db_core::Result<O
                 .unwrap_or_else(|| Err(Error::Unsupported("telemetry sample warming".into())))
                 .map(Output::Telemetry)
         }
+        // A login is the first request on user access and nothing else, anywhere.
+        Operation::Login { .. } => Err(Error::Denied),
         Operation::Checkpoint => {
             require_no_transaction(id)?;
             state.database.checkpoint(&state.session)?;
@@ -2203,7 +2318,8 @@ fn operation_family(operation: &Operation) -> &'static str {
         | Operation::RebuildIndexes { .. }
         | Operation::PreviewMigration(_)
         | Operation::ApplyMigration(_) => "schema",
-        Operation::RoleChange(_)
+        Operation::Login { .. }
+        | Operation::RoleChange(_)
         | Operation::EffectiveAccess { .. }
         | Operation::CheckPolicy { .. }
         | Operation::Grant { .. } => "access",
@@ -2250,6 +2366,12 @@ fn metrics(core: &Core) -> BTreeMap<String, u64> {
         (
             "active_connections".into(),
             core.active.load(Ordering::Relaxed) as u64,
+        ),
+        (
+            "refused_logins".into(),
+            core.users
+                .as_ref()
+                .map_or(0, |door| door.refused_logins.load(Ordering::Relaxed)),
         ),
         (
             "active_transactions".into(),
@@ -2413,11 +2535,12 @@ fn reserve_frame(core: &Arc<Core>, bytes: usize) -> io::Result<FrameReservation>
 async fn read_request(
     core: &Arc<Core>,
     reader: &mut (impl AsyncRead + Unpin),
+    limit: usize,
 ) -> io::Result<(Request, FrameReservation)> {
     let mut header = [0; 4];
     reader.read_exact(&mut header).await?;
     let length = u32::from_be_bytes(header) as usize;
-    if length == 0 || length > core.max_request_bytes {
+    if length == 0 || length > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "request frame limit",

@@ -1,6 +1,5 @@
 //! Hosted Studio control plane. Replies never contain password hashes or uploaded PEM.
 use super::{Result, profiles};
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -149,24 +148,10 @@ fn atomic_sync(
     Ok(())
 }
 fn password_hash(password: &str) -> Result<String> {
-    if !(12..=256).contains(&password.len()) {
-        return Err("Passwords must contain 12..256 bytes".into());
-    }
-    let mut salt = [0; 16];
-    getrandom::getrandom(&mut salt).map_err(|_| "OS entropy unavailable")?;
-    let salt = SaltString::encode_b64(&salt).map_err(|_| "Password salt failed")?;
-    Ok(Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|_| "Password hashing failed")?
-        .to_string())
+    Ok(db_server::password::hash(password)?)
 }
 fn verify(hash: &str, password: &str) -> bool {
-    password.len() <= 256
-        && PasswordHash::new(hash).is_ok_and(|parsed| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &parsed)
-                .is_ok()
-        })
+    db_server::password::verify(hash, password)
 }
 fn username(text: &str) -> Result<String> {
     if !(1..=64).contains(&text.len())
@@ -346,7 +331,7 @@ impl Host {
                 || username(&user.username)? != user.username
                 || !identities.insert(&user.id)
                 || !names.insert(&user.username)
-                || PasswordHash::new(&user.hash).is_err()
+                || !db_server::password::well_formed(&user.hash)
             {
                 return Err("Invalid Studio account metadata".into());
             }

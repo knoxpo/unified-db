@@ -1,4 +1,4 @@
-# Native wire protocol, version 4
+# Native wire protocol, version 5
 
 Experimental. This describes the protocol as implemented in
 `crates/db-core/src/wire.rs` and `crates/db-server/src/lib.rs`; the code is
@@ -15,6 +15,35 @@ so a client can be written in a language other than Rust. `db-client` (Rust) and
   every request.
 - After the TLS handshake there is no further handshake. Each request carries the
   protocol version.
+
+## User access
+
+A server may open a second listener for people (`user_access` in the server configuration).
+It is off unless configured, has its own connection limit, and uses the same TLS server
+certificate.
+
+- `require: "password"`: no client certificate. `require: "certificate_and_password"`: the
+  device must present a certificate signed by the client CA that is not a service identity.
+- The first request must be `{"Login": {"username": "…", "password": "…"}}`, at most 4096
+  bytes, answered with `"Ok"`. The password travels only inside TLS; a client must verify the
+  server certificate before sending it. Anything else first, or a failed login, is answered
+  with `"Denied"` and the connection is closed.
+- `"Denied"` does not say why: unknown name, wrong password, disabled user, a name locked
+  after 5 failures in a row (for 60 seconds), or more than 10 attempts from one address in 60
+  seconds.
+- After login the connection is an ordinary one. Its principal is the user name, with the
+  tenant and administrator flag from the user record; tables, roles and grants apply as to
+  any principal. The record is rechecked on every request, so disabling or changing a user
+  ends its sessions.
+- Users are host configuration (name, tenant, Argon2 password hash, administrator flag,
+  disabled flag). No request creates or changes one. A user may not share a name and tenant
+  with a certificate identity.
+- Every checked login is written to the audit record as `login`, and a login that cannot be
+  recorded is refused. Refusals by the lock or the per-address limit are counted
+  (`refused_logins`) but not recorded one by one.
+- `Login` on the application listener, or after the first request, is `"Denied"`.
+
+`db-client` connects this way with `Client::connect_user`. `clients/typescript` does not yet.
 
 ## Framing
 
@@ -55,14 +84,14 @@ several at once through `Client::pipeline`; `clients/typescript` still sends one
 ## Request and response
 
 ```json
-{"version": 4, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
+{"version": 5, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
 ```
 
 ```json
-{"version": 4, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
+{"version": 5, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
 ```
 
-- `version` must be `4` (`wire::VERSION`). Any other value is the error `{"Unsupported": "protocol version"}`.
+- `version` must be `5` (`wire::VERSION`). Any other value is the error `{"Unsupported": "protocol version"}`.
 - `request_id` is 1 to 256 bytes and is echoed. A client should treat a response whose ID
   matches no request it is waiting on as a protocol failure and drop the connection.
 - `transaction` is `null` or a handle returned by `Begin`.

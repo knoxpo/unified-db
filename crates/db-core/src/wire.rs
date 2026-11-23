@@ -2,7 +2,7 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// Requests one connection may have in flight. The server stops reading past this many, so a
 /// client that writes more before reading replies can stall.
 pub const MAX_IN_FLIGHT: usize = 32;
@@ -11,6 +11,24 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub fn parse_protocol_json(text: &str) -> Result<serde_json::Value> {
     crate::json::parse_json_bounded(text, MAX_FRAME)
 }
+/// A value that must not reach logs or panic messages: it prints as `[redacted]`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub version: u16,
@@ -20,6 +38,11 @@ pub struct Request {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Operation {
+    /// The first request on a user-access connection, and valid nowhere else.
+    Login {
+        username: String,
+        password: Secret,
+    },
     PreviewStorageCleanup {
         connection: String,
     },

@@ -17,6 +17,7 @@ ctrlc = { version = "3.4", features = ["termination"] }
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system", "disk"] }
 aws-sdk-s3 = { version = "=1.137.0", default-features = false, features = ["rt-tokio", "rustls", "default-https-client", "behavior-version-latest"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync"] }
+argon2 = "=0.5.3"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 [dev-dependencies]
 db-client = { path = "../db-client" }

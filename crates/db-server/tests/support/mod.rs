@@ -86,6 +86,8 @@ pub(crate) struct Running {
     pub(crate) handle: ServerHandle,
     max_inflight_bytes: usize,
     limits: db_core::Limits,
+    user_access: Option<db_server::UserAccess>,
+    pub(crate) user_address: Option<String>,
 }
 impl Running {
     pub(crate) fn new() -> Self {
@@ -95,12 +97,26 @@ impl Running {
         Self::configured(max_inflight_bytes, db_core::Limits::default())
     }
     pub(crate) fn configured(max_inflight_bytes: usize, limits: db_core::Limits) -> Self {
-        Self::in_directory(TempDir::new().unwrap(), max_inflight_bytes, limits)
+        Self::in_directory(TempDir::new().unwrap(), max_inflight_bytes, limits, None)
+    }
+    /// With the listener for people as well. `listen` is replaced by a free local port.
+    pub(crate) fn with_user_access(limits: db_core::Limits, access: db_server::UserAccess) -> Self {
+        let access = db_server::UserAccess {
+            listen: "127.0.0.1:0".into(),
+            ..access
+        };
+        Self::in_directory(
+            TempDir::new().unwrap(),
+            64 * 1024 * 1024,
+            limits,
+            Some(access),
+        )
     }
     fn in_directory(
         directory: TempDir,
         max_inflight_bytes: usize,
         limits: db_core::Limits,
+        user_access: Option<db_server::UserAccess>,
     ) -> Self {
         let database_key = directory.path().join("database.key");
         if !database_key.exists() {
@@ -124,10 +140,12 @@ impl Running {
             backup_root: Some(directory.path().join("backups")),
             limits: limits.clone(),
             max_inflight_bytes,
+            user_access: user_access.clone(),
         })
         .unwrap();
         let handle = server.handle();
         let address = server.local_addr().unwrap().to_string();
+        let user_address = server.user_addr().map(|address| address.to_string());
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let worker = std::thread::spawn(move || server.run(flag));
@@ -139,6 +157,22 @@ impl Running {
             handle,
             max_inflight_bytes,
             limits,
+            user_access,
+            user_address,
+        }
+    }
+    /// For the user access listener, with the named device certificate when one is required.
+    pub(crate) fn user_config(&self, device: Option<&str>) -> db_client::UserConfig {
+        db_client::UserConfig {
+            address: self
+                .user_address
+                .clone()
+                .expect("user access is configured"),
+            server_name: "localhost".into(),
+            ca_cert: certificate("ca"),
+            client_cert: device.map(certificate),
+            client_key: device.map(key),
+            timeout_ms: 3000,
         }
     }
     pub(crate) fn data_path(&self) -> PathBuf {
@@ -162,8 +196,9 @@ impl Running {
         let directory = std::mem::replace(&mut self._directory, TempDir::new().unwrap());
         let max_inflight_bytes = self.max_inflight_bytes;
         let limits = self.limits.clone();
+        let user_access = self.user_access.clone();
         drop(self);
-        Self::in_directory(directory, max_inflight_bytes, limits)
+        Self::in_directory(directory, max_inflight_bytes, limits, user_access)
     }
     fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -213,26 +248,43 @@ pub(crate) fn receipt(output: Output) -> db_core::CommitReceipt {
 pub(crate) fn raw_stream(
     config: &ClientConfig,
 ) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+    raw_tls(
+        &config.address,
+        &config.server_name,
+        Some((&config.client_cert, &config.client_key)),
+    )
+}
+
+/// The same, with or without a client certificate.
+pub(crate) fn raw_tls(
+    address: &str,
+    server_name: &str,
+    client: Option<(&Path, &Path)>,
+) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
     use rustls::pki_types::{PrivateKeyDer, ServerName};
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in CertificateDer::pem_file_iter(&config.ca_cert).unwrap() {
+    for certificate in CertificateDer::pem_file_iter(certificate("ca")).unwrap() {
         roots.add(certificate.unwrap()).unwrap();
     }
-    let chain = CertificateDer::pem_file_iter(&config.client_cert)
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let key = PrivateKeyDer::from_pem_file(&config.client_key).unwrap();
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
-    .with_root_certificates(roots)
-    .with_client_auth_cert(chain, key)
-    .unwrap();
-    let socket = std::net::TcpStream::connect(&config.address).unwrap();
-    let name = ServerName::try_from(config.server_name.clone()).unwrap();
+    .with_root_certificates(roots);
+    let tls = match client {
+        Some((certificate, key)) => {
+            let chain = CertificateDer::pem_file_iter(certificate)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            tls.with_client_auth_cert(chain, PrivateKeyDer::from_pem_file(key).unwrap())
+                .unwrap()
+        }
+        None => tls.with_no_client_auth(),
+    };
+    let socket = std::net::TcpStream::connect(address).unwrap();
+    let name = ServerName::try_from(server_name.to_string()).unwrap();
     rustls::StreamOwned::new(
         rustls::ClientConnection::new(Arc::new(tls), name).unwrap(),
         socket,

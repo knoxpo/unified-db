@@ -43,6 +43,30 @@ pub struct ClientConfig {
     pub timeout_ms: u64,
 }
 
+/// The user access listener: a password, and a device certificate where the server asks for one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    pub address: String,
+    pub server_name: String,
+    pub ca_cert: PathBuf,
+    #[serde(default)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub client_key: Option<PathBuf>,
+    #[serde(default = "default_timeout")]
+    pub timeout_ms: u64,
+}
+
+struct Endpoint {
+    address: String,
+    server_name: String,
+    ca_cert: PathBuf,
+    client: Option<(PathBuf, PathBuf)>,
+    timeout_ms: u64,
+    login: Option<(String, wire::Secret)>,
+}
+
 #[derive(Debug)]
 pub enum ClientError {
     Configuration(&'static str),
@@ -83,7 +107,7 @@ const RETRIES: u32 = 2;
 pub struct Client {
     stream: Stream,
     usable: bool,
-    config: ClientConfig,
+    config: Endpoint,
     /// Connection context to restore after a reconnect, so a resent request cannot land in
     /// another database or namespace.
     database: Option<String>,
@@ -135,10 +159,44 @@ impl Client {
         }
     }
     pub fn connect(config: &ClientConfig) -> Result<Self> {
+        Self::through(Endpoint {
+            address: config.address.clone(),
+            server_name: config.server_name.clone(),
+            ca_cert: config.ca_cert.clone(),
+            client: Some((config.client_cert.clone(), config.client_key.clone())),
+            timeout_ms: config.timeout_ms,
+            login: None,
+        })
+    }
+
+    /// Connects to the server's user access listener and logs in. A refused login is
+    /// `Database(Denied)` whatever the reason. The password is kept in memory for the life of
+    /// the client, so a reconnect can log in again.
+    pub fn connect_user(config: &UserConfig, username: &str, password: &str) -> Result<Self> {
+        let client = match (&config.client_cert, &config.client_key) {
+            (Some(certificate), Some(key)) => Some((certificate.clone(), key.clone())),
+            (None, None) => None,
+            _ => {
+                return Err(ClientError::Configuration(
+                    "client_cert and client_key go together",
+                ));
+            }
+        };
+        Self::through(Endpoint {
+            address: config.address.clone(),
+            server_name: config.server_name.clone(),
+            ca_cert: config.ca_cert.clone(),
+            client,
+            timeout_ms: config.timeout_ms,
+            login: Some((username.into(), wire::Secret::new(password))),
+        })
+    }
+
+    fn through(config: Endpoint) -> Result<Self> {
         Ok(Self {
-            stream: open(config)?,
+            stream: open(&config)?,
             usable: true,
-            config: config.clone(),
+            config,
             database: None,
             namespace: None,
             handles: BTreeSet::new(),
@@ -180,7 +238,7 @@ impl Client {
     }
 }
 
-fn open(config: &ClientConfig) -> Result<Stream> {
+fn open(config: &Endpoint) -> Result<Stream> {
     if config.timeout_ms == 0 || config.timeout_ms > 600_000 {
         return Err(ClientError::Configuration(
             "timeout_ms must be between 1 and 600000",
@@ -195,19 +253,24 @@ fn open(config: &ClientConfig) -> Result<Stream> {
     if roots.is_empty() {
         return Err(ClientError::Configuration("empty CA certificate file"));
     }
-    let certificates = certificates(&config.client_cert)?;
-    if certificates.is_empty() {
-        return Err(ClientError::Configuration("empty client certificate file"));
-    }
-    let private_key = PrivateKeyDer::from_pem_file(&config.client_key)
-        .map_err(|_| ClientError::Configuration("invalid or missing client private key"))?;
     // Dependencies may enable another provider; native TLS always uses Ring.
     let tls = TlsConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|_| ClientError::Configuration("TLS protocol versions"))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(certificates, private_key)
-        .map_err(|_| ClientError::Configuration("client certificate/key mismatch"))?;
+        .with_root_certificates(roots);
+    let tls = match &config.client {
+        Some((certificate, key)) => {
+            let certificates = certificates(certificate)?;
+            if certificates.is_empty() {
+                return Err(ClientError::Configuration("empty client certificate file"));
+            }
+            let private_key = PrivateKeyDer::from_pem_file(key)
+                .map_err(|_| ClientError::Configuration("invalid or missing client private key"))?;
+            tls.with_client_auth_cert(certificates, private_key)
+                .map_err(|_| ClientError::Configuration("client certificate/key mismatch"))?
+        }
+        None => tls.with_no_client_auth(),
+    };
     let name = ServerName::try_from(config.server_name.clone())
         .map_err(|_| ClientError::Configuration("invalid server_name"))?;
     let addresses = config
@@ -247,7 +310,28 @@ fn open(config: &ClientConfig) -> Result<Stream> {
             .complete_io(&mut socket)
             .map_err(connection_error)?;
     }
-    Ok(StreamOwned::new(connection, socket))
+    let mut stream = StreamOwned::new(connection, socket);
+    // The server certificate is verified by now, so the password goes only to that server.
+    if let Some((username, password)) = &config.login {
+        let login = Request {
+            version: wire::VERSION,
+            request_id: request_id(),
+            transaction: None,
+            operation: Operation::Login {
+                username: username.clone(),
+                password: password.clone(),
+            },
+        };
+        wire::write_frame(&mut stream, &login).map_err(connection_error)?;
+        let reply: Response = wire::read_frame(&mut stream).map_err(connection_error)?;
+        if reply.version != wire::VERSION || reply.request_id != login.request_id {
+            return Err(ClientError::Protocol(
+                "response version or request ID mismatch",
+            ));
+        }
+        reply.result.map_err(ClientError::Database)?;
+    }
+    Ok(stream)
 }
 
 impl Client {
