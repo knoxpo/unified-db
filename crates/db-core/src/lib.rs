@@ -13,6 +13,7 @@ pub mod storage;
 pub mod wire;
 
 pub use admin::*;
+pub use cast::cast_text;
 pub use engine::*;
 pub use error::*;
 pub use expression::*;

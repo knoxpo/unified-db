@@ -307,9 +307,16 @@ fn cell(value: &Value) -> Json {
                 .as_object()
                 .and_then(|object| object.iter().next())
                 .expect("tagged value");
+            // Times are shown as SQL text shows them; `raw` keeps the exact integers.
+            let readable = match value {
+                Value::Timestamp(_) | Value::Date(_) | Value::Time(_) | Value::Interval { .. } => {
+                    db_core::cast_text(value).ok()
+                }
+                _ => None,
+            };
             (
                 kind.clone(),
-                serde_json::to_string(data).expect("valid value"),
+                readable.unwrap_or_else(|| serde_json::to_string(data).expect("valid value")),
             )
         }
     };
@@ -726,6 +733,21 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains(&i128::MAX.to_string())
+        );
+        // Times read as SQL text; the exact integers stay in `raw`, and a value with
+        // no text form falls back to its integers.
+        let at = cell(&Value::Timestamp(1_795_428_000_250_000));
+        assert_eq!(at["kind"], "Timestamp");
+        assert_eq!(at["text"], "2026-11-23T10:00:00.250000Z");
+        assert_eq!(at["raw"], "{\"Timestamp\":1795428000250000}");
+        assert_eq!(cell(&Value::Date(20780))["text"], "2026-11-23");
+        assert_eq!(
+            cell(&Value::Time(36_930_300_000))["text"],
+            "10:15:30.300000"
+        );
+        assert_eq!(
+            cell(&Value::Timestamp(i64::MAX))["text"],
+            i64::MAX.to_string()
         );
         let object = db_core::parse_json(
             r#"{"$serde_json::private::Number":"literal", "n":9007199254740993}"#,

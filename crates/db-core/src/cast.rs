@@ -437,6 +437,14 @@ fn uuid_text(uuid: &[u8; 16]) -> String {
 }
 
 /// Converts `value` to `target`. NULL converts to NULL of any type.
+/// The text `CAST(value AS TEXT)` gives, for interfaces that show a value as SQL does.
+pub fn cast_text(value: &Value) -> Result<String> {
+    match cast(value, &DataType::Text)? {
+        Value::Text(text) => Ok(text),
+        _ => Err(Error::Validation("value has no text form".into())),
+    }
+}
+
 pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
     if value == &Value::Null {
         return Ok(Value::Null);

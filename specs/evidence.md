@@ -2,6 +2,41 @@
 
 Results below describe executed checks, not release certification.
 
+## Studio shows and takes times as text: 23 November 2026
+
+Studio's result and data grids show a timestamp, date, time of day and
+interval as `CAST(value AS TEXT)` does, through one new public core function
+(`cast_text`); the cell's raw value still carries the exact integers and a
+value with no text form falls back to them. The record form takes and shows a
+timestamp as `YYYY-MM-DDTHH:MM:SS[.ffffff]Z` (a space for `T` and a missing
+`Z` are accepted; whole microseconds still are), converted exactly with
+integer arithmetic over years 0001 to 9999; outside them it shows the integer.
+Tests: one more block in `exact_values_are_displayed_without_javascript_rounding`
+(`db-admin`) and `timestamps round-trip exactly between UTC text and
+microseconds` (Studio).
+
+Checked in a browser against a throwaway profile built from this tree, dark
+theme: the grid listed `2026-11-23T10:00:01Z`, `10:15:30.300000`,
+`2026-11-23` and `1 month`; editing an existing record showed the timestamp
+as text, and saving `2026-11-24 08:30:15.7` into a `TIMESTAMP(0)` column
+listed `2026-11-24T08:30:16Z`. A tab left open from before the rebuild kept
+showing integers until reloaded. Not checked: light theme, the interval input
+with a changed value, the SQL console grid. Time zones are not offered: text
+is UTC only.
+
+Search extras (phrase slop, per-field analyzers, index-time synonyms,
+aggregations, vector search) were not built here: newer search work (stored
+search settings, a Studio search tab) is in progress on the
+`schema-and-typed-client` branch, which another writer owns, and search
+changes on this branch would collide with it.
+
+Executed on a clean checkout of `60abaed` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted), the `db-sql` catalog example, all offline; Studio `tsc
+--noEmit`, `bun test` (145 passed) and Prettier on the two changed files.
+Not fuzzed.
+
 ## `sql` fuzz campaign: 23 November 2026 (seventh)
 
 On a clean checkout of `8c84bf1`, so the two sections below (precision change
