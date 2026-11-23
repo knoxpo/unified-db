@@ -28,6 +28,10 @@ pub enum Value {
         months: i32,
         micros: i64,
     },
+    /// A calendar day: days since 1970-01-01, within years 0001 to 9999.
+    Date(i32),
+    /// A time of day: microseconds since midnight, below 24 hours.
+    Time(i64),
 }
 impl Serialize for Value {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -61,6 +65,8 @@ impl Serialize for Value {
                 v.serialize_field("micros", micros)?;
                 v.end()
             }
+            Self::Date(v) => s.serialize_newtype_variant("Value", 13, "Date", v),
+            Self::Time(v) => s.serialize_newtype_variant("Value", 14, "Time", v),
         }
     }
 }
@@ -120,6 +126,8 @@ impl Value {
             (Self::Bytes(a), Self::Bytes(b)) => Ok(a.cmp(b)),
             (Self::Uuid(a), Self::Uuid(b)) => Ok(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Ok(a.cmp(b)),
+            (Self::Date(a), Self::Date(b)) => Ok(a.cmp(b)),
+            (Self::Time(a), Self::Time(b)) => Ok(a.cmp(b)),
             // A month has no fixed length, so two intervals order only when one part
             // decides: equal months, or equal time parts.
             (
@@ -236,7 +244,9 @@ impl DataType {
         match (self, value) {
             (DataType::Int, Value::Int(_))
             | (DataType::Text, Value::Text(_))
-            | (DataType::Timestamp, Value::Timestamp(_)) => true,
+            | (DataType::Timestamp, Value::Timestamp(_))
+            | (DataType::Date, Value::Date(_))
+            | (DataType::Time, Value::Time(_)) => true,
             (DataType::Bool, Value::Bool(_))
             | (DataType::Bytes, Value::Bytes(_))
             | (DataType::Uuid, Value::Uuid(_)) => !ordering,
@@ -280,6 +290,8 @@ pub enum DataType {
         check: Option<Box<Expr>>,
     },
     Interval,
+    Date,
+    Time,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Column {
@@ -482,6 +494,9 @@ pub fn validate_value(t: &DataType, v: &Value) -> Result<()> {
         | (DataType::Uuid, Value::Uuid(_))
         | (DataType::Timestamp, Value::Timestamp(_))
         | (DataType::Interval, Value::Interval { .. }) => Ok(()),
+        // Years 0001 to 9999, and less than a day.
+        (DataType::Date, Value::Date(days)) if (-719_162..=2_932_896).contains(days) => Ok(()),
+        (DataType::Time, Value::Time(micros)) if (0..86_400_000_000).contains(micros) => Ok(()),
         (DataType::Float, Value::Float(v)) if v.is_finite() => Ok(()),
         (
             DataType::Decimal { precision, scale },
@@ -558,6 +573,28 @@ pub(crate) fn domain_expression(e: &Expr, value: &Value, depth: usize) -> Result
         Expr::IsNull(e) => Ok(Value::Bool(
             domain_expression(e, value, depth + 1)? == Value::Null,
         )),
+        // A check runs on every write without a work budget, so it may call only
+        // functions whose cost is at most linear in the value being checked.
+        Expr::Call { name, args }
+            if matches!(
+                name.to_ascii_uppercase().as_str(),
+                "LENGTH" | "CHAR_LENGTH" | "ABS" | "SIGN"
+            ) =>
+        {
+            let values = args
+                .iter()
+                .map(|argument| domain_expression(argument, value, depth + 1))
+                .collect::<Result<Vec<_>>>()?;
+            crate::scalar::call(
+                &name.to_ascii_uppercase(),
+                &values.iter().collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|| {
+                Err(Error::Unsupported(
+                    "domain CHECK must be a pure expression over VALUE".into(),
+                ))
+            })
+        }
         _ => Err(Error::Unsupported(
             "domain CHECK must be a pure expression over VALUE".into(),
         )),
@@ -613,6 +650,14 @@ pub fn encode_key(key: &Key) -> Result<Vec<u8>> {
             }
             Value::Timestamp(v) => {
                 out.push(8);
+                out.extend_from_slice(&((*v as u64) ^ (1 << 63)).to_be_bytes());
+            }
+            Value::Date(v) => {
+                out.push(9);
+                out.extend_from_slice(&((*v as u32) ^ (1 << 31)).to_be_bytes());
+            }
+            Value::Time(v) => {
+                out.push(10);
                 out.extend_from_slice(&((*v as u64) ^ (1 << 63)).to_be_bytes());
             }
             _ => {

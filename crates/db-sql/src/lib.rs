@@ -17,7 +17,8 @@
 //! lists and ORDER BY; in a grouped query they run over the groups.
 //! CAST and `::` convert between INTEGER, TEXT, BOOLEAN, DOUBLE and DECIMAL,
 //! between UUID and its canonical text, and between TIMESTAMP and INTEGER.
-//! INTERVAL values move timestamps on the UTC calendar.
+//! INTERVAL values move timestamps on the UTC calendar; DATE, TIME, VARCHAR(n)
+//! and hex text for bytes are supported.
 //! CASE, LIKE/ILIKE, SIMILAR TO, regular expressions, `||`, NOW() and common
 //! text and numeric functions are supported.
 //! Unsupported syntax is rejected explicitly, including LATERAL,

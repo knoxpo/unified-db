@@ -4967,8 +4967,9 @@ fn casts_convert_exactly_round_half_away_or_fail() {
         "EXTRACT(YEAR FROM n)",
         "DATE_TRUNC('decade', CAST(n AS TIMESTAMP))",
         "CAST(t AS BYTEA)",
-        "CAST(n AS VARCHAR(5))",
-        "TRY_CAST(t AS BYTEA)",
+        "CAST(n AS CHAR(5))",
+        "CAST(n AS VARCHAR(1))",
+        "CAST(n AS BYTEA)",
         "TRY_CAST(t AS JSON)",
         "TRY_CAST(nope AS INTEGER)",
         "CAST(t AS INTEGER FORMAT '999')",
@@ -6819,11 +6820,153 @@ fn intervals_store_compare_and_move_timestamps_on_the_calendar() {
     ] {
         fails(sql);
     }
-    // An interval has no key encoding. As for the other types without one, the table can
-    // be declared but no row can be written to it.
-    run(&db, "CREATE TABLE keyed (d INTERVAL PRIMARY KEY)", &[]);
+    // An interval has no order to key by, so it cannot be a primary key either.
     assert!(matches!(
-        fails("INSERT INTO keyed VALUES (INTERVAL '1 day')"),
+        fails("CREATE TABLE keyed (d INTERVAL PRIMARY KEY)"),
         Error::Validation(_)
     ));
+}
+
+#[test]
+fn dates_times_bytes_text_and_limited_text_work_as_column_types_and_casts() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE visit (day DATE, slot TIME, id INTEGER, code VARCHAR(4), raw BYTEA, \
+         PRIMARY KEY (day, slot))",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO visit VALUES (DATE '2026-11-23', TIME '10:15:30', 1, 'ab', CAST('\\x00ff' AS BYTEA)), \
+         ('2026-11-23'::DATE, '08:00:00'::TIME, 2, 'abcd', NULL), \
+         (CAST(TIMESTAMP '2024-02-29T23:59:59.5Z' AS DATE), CAST(TIMESTAMP '2024-02-29T23:59:59.5Z' AS TIME), 3, NULL, NULL)",
+        &[],
+    );
+    let rows = |sql: &str| run(&db, sql, &[]).rows;
+    let text = |value: &str| Value::Text(value.into());
+    let int = Value::Int;
+
+    // Dates and times are key columns: stored, ordered and found by key.
+    assert_eq!(
+        rows(
+            "SELECT id, CAST(day AS TEXT) AS d, CAST(slot AS TEXT) AS s FROM visit ORDER BY day, slot"
+        ),
+        [
+            [int(3), text("2024-02-29"), text("23:59:59.500000")],
+            [int(2), text("2026-11-23"), text("08:00:00")],
+            [int(1), text("2026-11-23"), text("10:15:30")],
+        ]
+    );
+    assert_eq!(
+        rows("SELECT id FROM visit WHERE day = DATE '2026-11-23' AND slot = TIME '08:00:00'"),
+        [[int(2)]]
+    );
+    assert_eq!(
+        rows("SELECT id FROM visit WHERE day > DATE '2025-01-01' AND slot < TIME '09:00:00'"),
+        [[int(2)]]
+    );
+    run(&db, "CREATE INDEX visit_slot ON visit (slot)", &[]);
+    assert_eq!(
+        rows("SELECT id FROM visit WHERE slot = TIME '10:15:30'"),
+        [[int(1)]]
+    );
+    // Arithmetic: days on a date, dates apart, date and time into a timestamp.
+    assert_eq!(
+        rows(
+            "SELECT CAST(day + 7 AS TEXT) AS a, day - DATE '2026-11-01' AS b, \
+             CAST(day + slot AS TEXT) AS c, CAST(day + INTERVAL '1 month' AS TEXT) AS d, \
+             CAST(day - 1 AS TEXT) AS e FROM visit WHERE id = 1"
+        ),
+        [[
+            text("2026-11-30"),
+            int(22),
+            text("2026-11-23T10:15:30Z"),
+            text("2026-12-23T00:00:00Z"),
+            text("2026-11-22"),
+        ]]
+    );
+    assert_eq!(
+        rows(
+            "SELECT EXTRACT(YEAR FROM day) AS y, EXTRACT(DOW FROM day) AS w, \
+             EXTRACT(HOUR FROM slot) AS h, EXTRACT(MICROSECONDS FROM slot) AS u FROM visit WHERE id = 3"
+        ),
+        [[int(2024), int(4), int(23), int(500_000)]]
+    );
+    assert_eq!(
+        rows(
+            "SELECT TO_CHAR(day, 'DD/MM/YYYY') AS a, TO_CHAR(slot, 'HH24\"h\"MI') AS b, \
+             TO_CHAR(day + slot, 'YYYY-MM-DD HH24:MI:SS.MS') AS c FROM visit WHERE id = 1"
+        ),
+        [[
+            text("23/11/2026"),
+            text("10h15"),
+            text("2026-11-23 10:15:30.000")
+        ]]
+    );
+    let today = rows("SELECT CURRENT_DATE AS d, CAST(NOW() AS DATE) AS n FROM visit WHERE id = 1");
+    assert_eq!(today[0][0], today[0][1]);
+    assert!(matches!(today[0][0], Value::Date(days) if days > 20_000));
+
+    // Bytes read back as hex text; limited text keeps its limit on every write.
+    assert_eq!(
+        rows(
+            "SELECT CAST(raw AS TEXT) AS t, CAST(CAST(raw AS TEXT) AS BYTEA) = raw AS same FROM visit WHERE id = 1"
+        ),
+        [[text("\\x00ff"), Value::Bool(true)]]
+    );
+    assert_eq!(
+        rows(
+            "SELECT CAST(id AS VARCHAR(3)) AS a, CAST('héé' AS VARCHAR(3)) AS b FROM visit WHERE id = 1"
+        ),
+        [[text("1"), text("héé")]]
+    );
+    let fails = |sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let result = execute(&mut tx, sql, &[]);
+        tx.rollback().unwrap();
+        result.unwrap_err()
+    };
+    assert_eq!(
+        fails("INSERT INTO visit VALUES (DATE '2026-01-01', TIME '00:00:00', 9, 'abcde', NULL)"),
+        Error::Constraint
+    );
+    assert_eq!(
+        fails("UPDATE visit SET code = 'toolong' WHERE id = 1"),
+        Error::Constraint
+    );
+    for sql in [
+        "SELECT CAST('abcd' AS VARCHAR(3))",
+        "SELECT DATE '2026-02-30'",
+        "SELECT TIME '24:00:00'",
+        "SELECT CAST('00ff' AS BYTEA)",
+        "SELECT day + slot + slot FROM visit",
+        "SELECT slot + 1 FROM visit",
+        "SELECT day > slot FROM visit",
+        "SELECT EXTRACT(HOUR FROM day) FROM visit",
+        "SELECT EXTRACT(YEAR FROM slot) FROM visit",
+        "SELECT TO_CHAR(day, 'HH24') FROM visit",
+        "SELECT TO_CHAR(day, '\"open') FROM visit",
+        "SELECT DATE '9999-12-31' + 1",
+    ] {
+        assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
+    }
+    for sql in [
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, c CHAR(3))",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, c VARCHAR(0))",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME WITH TIME ZONE)",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME(3))",
+    ] {
+        fails(sql);
+    }
+
+    // A server that has these types says so.
+    let tx = db.begin(&db.admin_session("catalog")).unwrap();
+    let capabilities = tx.capabilities().unwrap();
+    for feature in ["interval", "date_time"] {
+        assert!(
+            capabilities.features.iter().any(|name| name == feature),
+            "{feature}"
+        );
+    }
 }

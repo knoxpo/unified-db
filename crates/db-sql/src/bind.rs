@@ -643,6 +643,10 @@ impl<'a> Binder<'a> {
                         | db_core::DataType::Uuid
                         | db_core::DataType::Timestamp
                         | db_core::DataType::Interval
+                        | db_core::DataType::Date
+                        | db_core::DataType::Time
+                        | db_core::DataType::Bytes
+                        | db_core::DataType::Domain { .. }
                 ) {
                     return Err(unsupported(
                         "CAST to this type; INTEGER, TEXT, BOOLEAN, DOUBLE, DECIMAL, UUID, TIMESTAMP and JSON are supported",
@@ -744,12 +748,17 @@ impl<'a> Binder<'a> {
             }),
             // `TIMESTAMP '...'` is the cast of that text, checked when it is evaluated.
             ast::Expr::TypedString(value)
-                if matches!(value.data_type, ast::DataType::Timestamp(None, _)) =>
+                if matches!(
+                    value.data_type,
+                    ast::DataType::Timestamp(None, _)
+                        | ast::DataType::Date
+                        | ast::DataType::Time(None, ast::TimezoneInfo::None)
+                ) =>
             {
                 let ast::Value::SingleQuotedString(text) = &value.value.value else {
                     return Err(unsupported("TIMESTAMP typed literal"));
                 };
-                let target = serde_json::to_string(&db_core::DataType::Timestamp)
+                let target = serde_json::to_string(&crate::ddl::data_type(&value.data_type)?)
                     .map_err(|_| Error::Validation("cast target".into()))?;
                 Ok(Expr::Call {
                     name: "CAST".into(),
@@ -1217,9 +1226,16 @@ impl<'a> Binder<'a> {
         let function_name = object_name(&function.name)?;
         let name = function_name.to_uppercase();
         // CURRENT_TIMESTAMP is written without parentheses.
-        if name == "CURRENT_TIMESTAMP" && matches!(function.args, FunctionArguments::None) {
+        if matches!(name.as_str(), "CURRENT_TIMESTAMP" | "CURRENT_DATE")
+            && matches!(function.args, FunctionArguments::None)
+        {
             return Ok(Expr::Call {
-                name: "NOW".into(),
+                name: if name == "CURRENT_DATE" {
+                    "CURRENT_DATE"
+                } else {
+                    "NOW"
+                }
+                .into(),
                 args: vec![],
             });
         }

@@ -1128,6 +1128,8 @@ impl Transaction {
                             DataType::Json { .. } => "Json".into(),
                             DataType::Domain { .. } => "Domain".into(),
                             DataType::Interval => "Interval".into(),
+                            DataType::Date => "Date".into(),
+                            DataType::Time => "Time".into(),
                         },
                         nullable: column.nullable,
                     })
@@ -3183,7 +3185,10 @@ fn index_exists(t: &Table, name: &str) -> bool {
 }
 fn orderable(t: &DataType) -> bool {
     match t {
-        DataType::Array(_) | DataType::Json { .. } | DataType::ObjectStorage { .. } => false,
+        DataType::Array(_)
+        | DataType::Json { .. }
+        | DataType::ObjectStorage { .. }
+        | DataType::Interval => false,
         DataType::Domain { base, .. } => orderable(base),
         _ => true,
     }

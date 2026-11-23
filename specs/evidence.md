@@ -2,6 +2,53 @@
 
 Results below describe executed checks, not release certification.
 
+## DATE, TIME, hex bytes, VARCHAR(n), TO_CHAR, capability flags: 23 November 2026
+
+DATE and TIME are new core value and column types with key encodings, text
+forms, casts to and from timestamps, date arithmetic, EXTRACT, `CURRENT_DATE`
+and `TO_CHAR`. Bytes cast to and from `\x` hex text. `VARCHAR(n)` is text with
+a character limit, represented as a domain whose check calls `LENGTH`; domain
+checks may now call `LENGTH`, `CHAR_LENGTH`, `ABS` and `SIGN`, and casts
+accept domain targets. A review before commit found that the first version let
+a check call any scalar function, including pattern matching, outside the work
+budget; the list was narrowed to those four. The server lists `interval` and `date_time` among its capabilities.
+Like INTERVAL, the two new types add value and type variants earlier builds
+cannot read; no format version was bumped.
+
+`dates_times_and_hex_bytes_convert_through_their_exact_text` (core) checks six
+dates and four times through text both ways including both ends of the date
+range and a leap day, twelve malformed texts, splitting a timestamp before and
+after 1970, range errors, six refused pairs, hex text with seven malformed
+forms, and a domain cast inside and beyond its limit.
+`dates_times_bytes_text_and_limited_text_work_as_column_types_and_casts` checks
+a table keyed by date and time (ordering, key lookup, a range filter, a
+secondary index on the time), date arithmetic, EXTRACT, TO_CHAR, CURRENT_DATE
+against NOW(), bytes through hex text, the VARCHAR limit on INSERT, UPDATE and
+CAST, twelve failing expressions, four refused declarations, and the two
+capability names. While writing it, `DATE '9999-12-31' + 1` returned a date
+outside the type's range; date arithmetic now fails there. Making intervals
+unorderable for the index check also refuses them as primary keys at CREATE
+TABLE, where before the table was created and no row could be written; that
+assertion was updated. Three earlier rejection cases these changes make valid
+were replaced with cases that are still refused.
+
+Not done: TIME WITH TIME ZONE, TIME(p), CHAR(n), time arithmetic, month and
+day names in TO_CHAR, Studio forms and rendering for the three new types
+(not checked), a format version bump. No timing; no fuzz campaign since these
+changes. Executed on a clean checkout of `1f583f1` plus only these changes:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy, `cargo test
+--workspace --locked` (**431 passed, zero failed, three ignored** opt-in gates,
+no test binary aborted) and the `db-sql` catalog example, all offline.
+
+## `sql` fuzz campaign: 23 November 2026 (third)
+
+On a clean checkout of `a22eb32` (regular expressions on the new `regex`
+dependency, NOW(), INTERVAL, grouped correlated subqueries and the earlier
+review fixes included; the regular expression compile cache, DATE, TIME,
+TO_CHAR, bytes casts and VARCHAR(n) not): 1,801 s, seed 20261126, 4,609,796
+inputs, no crash, timeout or out-of-memory; peak memory 1760 MB. Three seeds
+for those features were added to the local corpus.
+
 ## Review fix for regular expression compilation: 23 November 2026
 
 A review of `a22eb32` found that a regular expression was compiled on every

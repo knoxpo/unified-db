@@ -24,6 +24,9 @@ fn refused(from: &Value, to: &str) -> Error {
         Value::Uuid(_) => "UUID",
         Value::Timestamp(_) => "TIMESTAMP",
         Value::Interval { .. } => "INTERVAL",
+        Value::Date(_) => "DATE",
+        Value::Time(_) => "TIME",
+        Value::Bytes(_) => "BYTES",
         _ => "this value",
     };
     Error::Validation(format!("cannot cast {kind} to {to}"))
@@ -258,6 +261,61 @@ fn timestamp_text(micros: i64) -> Result<String> {
     Ok(text)
 }
 
+/// `YYYY-MM-DD` as days since 1970-01-01.
+fn parse_date(text: &str) -> Option<i32> {
+    (text.len() == 10)
+        .then(|| parse_timestamp(text))
+        .flatten()
+        .and_then(|micros| i32::try_from(micros.div_euclid(MICROS_PER_DAY)).ok())
+}
+
+fn date_text(days: i32) -> Result<String> {
+    let (year, month, day) = civil_from_days(i64::from(days));
+    if !(1..=9999).contains(&year) {
+        return Err(overflow());
+    }
+    Ok(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// `HH:MM:SS` with up to six fractional digits and no zone, as microseconds of the day.
+fn parse_time(text: &str) -> Option<i64> {
+    let fraction = text.get(8..)?;
+    if !(fraction.is_empty()
+        || fraction.starts_with('.') && fraction[1..].bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    parse_timestamp(&format!("1970-01-01T{text}"))
+}
+
+fn time_text(micros: i64) -> String {
+    let (seconds, fraction) = (micros / MICROS_PER_SECOND, micros % MICROS_PER_SECOND);
+    let mut text = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    if fraction != 0 {
+        text.push_str(&format!(".{fraction:06}"));
+    }
+    text
+}
+
+/// Bytes as text: `\x` followed by two hexadecimal digits per byte.
+fn parse_hex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.strip_prefix("\\x")?.as_bytes();
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            Some((char::from(pair[0]).to_digit(16)? << 4 | char::from(pair[1]).to_digit(16)?) as u8)
+        })
+        .collect()
+}
+
 /// Units of interval text: the name, then how many months or microseconds one is.
 const INTERVAL_UNITS: [(&str, i64, i64); 9] = [
     ("year", 12, 0),
@@ -393,6 +451,16 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
             Value::Uuid(uuid) => uuid_text(uuid),
             Value::Timestamp(micros) => timestamp_text(*micros)?,
             Value::Interval { months, micros } => interval_text(*months, *micros),
+            Value::Date(days) => date_text(*days)?,
+            Value::Time(micros) => time_text(*micros),
+            Value::Bytes(bytes) => {
+                let mut text = String::with_capacity(2 + bytes.len() * 2);
+                text.push_str("\\x");
+                for byte in bytes {
+                    text.push_str(&format!("{byte:02x}"));
+                }
+                text
+            }
             _ => return Err(refused(value, "TEXT")),
         }),
         DataType::Int => Value::Int(match value {
@@ -418,10 +486,40 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
         }),
         DataType::Timestamp => Value::Timestamp(match value {
             Value::Timestamp(raw) | Value::Int(raw) => *raw,
+            // Midnight UTC of the day.
+            Value::Date(days) => i64::from(*days)
+                .checked_mul(MICROS_PER_DAY)
+                .ok_or_else(overflow)?,
             Value::Text(text) => parse_timestamp(text)
                 .ok_or_else(|| Error::Validation("text is not an RFC 3339 timestamp".into()))?,
             _ => return Err(refused(value, "TIMESTAMP")),
         }),
+        // The calendar day and the time of day of a timestamp are its UTC ones.
+        DataType::Date => Value::Date(match value {
+            Value::Date(days) => *days,
+            Value::Timestamp(micros) => {
+                i32::try_from(micros.div_euclid(MICROS_PER_DAY)).map_err(|_| overflow())?
+            }
+            Value::Text(text) => parse_date(text)
+                .ok_or_else(|| Error::Validation("text is not a YYYY-MM-DD date".into()))?,
+            _ => return Err(refused(value, "DATE")),
+        }),
+        DataType::Time => Value::Time(match value {
+            Value::Time(micros) => *micros,
+            Value::Timestamp(micros) => micros.rem_euclid(MICROS_PER_DAY),
+            Value::Text(text) => parse_time(text)
+                .ok_or_else(|| Error::Validation("text is not an HH:MM:SS time".into()))?,
+            _ => return Err(refused(value, "TIME")),
+        }),
+        DataType::Bytes => Value::Bytes(match value {
+            Value::Bytes(bytes) => bytes.clone(),
+            Value::Text(text) => parse_hex(text).ok_or_else(|| {
+                Error::Validation("text is not \\x followed by hex digits".into())
+            })?,
+            _ => return Err(refused(value, "BYTES")),
+        }),
+        // A domain is its base type plus a check, applied below like any stored value.
+        DataType::Domain { base, .. } => cast(value, base)?,
         DataType::Interval => match value {
             Value::Interval { .. } => value.clone(),
             Value::Text(text) => {
@@ -913,16 +1011,11 @@ mod tests {
         fails(text("1e2"), &dec(10, 2));
         fails(Value::Bool(true), &dec(10, 2));
 
-        // Bytes convert to nothing; a UUID only to text and a timestamp only to integer.
+        // Bytes and a UUID convert only to text, a timestamp not to boolean or double.
         for (value, targets) in [
             (
                 Value::Bytes(vec![1]),
-                vec![
-                    DataType::Int,
-                    DataType::Text,
-                    DataType::Bool,
-                    DataType::Float,
-                ],
+                vec![DataType::Int, DataType::Bool, DataType::Float],
             ),
             (
                 Value::Uuid([0; 16]),
@@ -936,6 +1029,155 @@ mod tests {
         }
         assert!(matches!(
             cast(&Value::Int(1), &DataType::Bytes),
+            Err(Error::Validation(_))
+        ));
+        assert!(matches!(
+            cast(&Value::Int(1), &DataType::Array(Box::new(DataType::Int))),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn dates_times_and_hex_bytes_convert_through_their_exact_text() {
+        let text = |s: &str| Value::Text(s.into());
+        for (written, days) in [
+            ("1970-01-01", 0),
+            ("1969-12-31", -1),
+            ("2026-11-23", 20_780),
+            ("2024-02-29", 19_782),
+            ("0001-01-01", -719_162),
+            ("9999-12-31", 2_932_896),
+        ] {
+            assert_eq!(
+                cast(&text(written), &DataType::Date).unwrap(),
+                Value::Date(days)
+            );
+            assert_eq!(
+                cast(&Value::Date(days), &DataType::Text).unwrap(),
+                text(written)
+            );
+        }
+        for (written, micros) in [
+            ("00:00:00", 0),
+            ("10:15:30", 36_930_000_000),
+            ("23:59:59.999999", 86_399_999_999),
+            ("00:00:00.500000", 500_000),
+        ] {
+            assert_eq!(
+                cast(&text(written), &DataType::Time).unwrap(),
+                Value::Time(micros)
+            );
+            assert_eq!(
+                cast(&Value::Time(micros), &DataType::Text).unwrap(),
+                text(written)
+            );
+        }
+        assert_eq!(
+            cast(&text("10:15:30.5"), &DataType::Time).unwrap(),
+            Value::Time(36_930_500_000)
+        );
+        for (bad, target) in [
+            ("2026-02-30", DataType::Date),
+            ("2026-11-23T00:00:00Z", DataType::Date),
+            ("2026-11-23 ", DataType::Date),
+            ("26-11-23", DataType::Date),
+            ("0000-01-01", DataType::Date),
+            ("24:00:00", DataType::Time),
+            ("10:15", DataType::Time),
+            ("10:15:30Z", DataType::Time),
+            ("10:15:30+01:00", DataType::Time),
+            ("10:15:30.", DataType::Time),
+            ("10:15:30.1234567", DataType::Time),
+            ("", DataType::Time),
+        ] {
+            assert!(
+                matches!(cast(&text(bad), &target), Err(Error::Validation(_))),
+                "{bad:?} to {target:?}"
+            );
+        }
+        // A timestamp splits into its UTC day and time of day, also before 1970.
+        let at = Value::Timestamp(1_795_428_930_250_000);
+        assert_eq!(cast(&at, &DataType::Date).unwrap(), Value::Date(20_780));
+        assert_eq!(
+            cast(&at, &DataType::Time).unwrap(),
+            Value::Time(36_930_250_000)
+        );
+        assert_eq!(
+            cast(&Value::Timestamp(-1), &DataType::Date).unwrap(),
+            Value::Date(-1)
+        );
+        assert_eq!(
+            cast(&Value::Timestamp(-1), &DataType::Time).unwrap(),
+            Value::Time(86_399_999_999)
+        );
+        assert_eq!(
+            cast(&Value::Date(20_780), &DataType::Timestamp).unwrap(),
+            Value::Timestamp(1_795_392_000_000_000)
+        );
+        // A day or time outside the type's range is not a value of it.
+        assert!(cast(&Value::Timestamp(i64::MAX), &DataType::Date).is_err());
+        assert!(cast(&Value::Date(i32::MAX), &DataType::Text).is_err());
+        for (value, target) in [
+            (Value::Int(1), DataType::Date),
+            (Value::Int(1), DataType::Time),
+            (Value::Date(0), DataType::Time),
+            (Value::Time(0), DataType::Date),
+            (Value::Time(0), DataType::Timestamp),
+            (Value::Date(0), DataType::Int),
+        ] {
+            assert!(
+                matches!(cast(&value, &target), Err(Error::Validation(_))),
+                "{value:?} to {target:?}"
+            );
+        }
+        // Bytes are `\x` and two hexadecimal digits per byte.
+        let bytes = Value::Bytes(vec![0, 1, 0xab, 0xff]);
+        assert_eq!(cast(&bytes, &DataType::Text).unwrap(), text("\\x0001abff"));
+        assert_eq!(cast(&text("\\x0001ABff"), &DataType::Bytes).unwrap(), bytes);
+        assert_eq!(
+            cast(&text("\\x"), &DataType::Bytes).unwrap(),
+            Value::Bytes(vec![])
+        );
+        for bad in ["", "0001", "\\x0", "\\x0g", "\\X00", " \\x00", "\\x00 "] {
+            assert!(
+                matches!(
+                    cast(&text(bad), &DataType::Bytes),
+                    Err(Error::Validation(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        // A domain casts as its base type and then applies its check.
+        let limited = DataType::Domain {
+            name: "varchar_3".into(),
+            base: Box::new(DataType::Text),
+            check: Some(Box::new(crate::Expr::Binary {
+                left: Box::new(crate::Expr::Call {
+                    name: "LENGTH".into(),
+                    args: vec![crate::Expr::Column("value".into())],
+                }),
+                op: crate::BinaryOp::Le,
+                right: Box::new(crate::Expr::Literal(Value::Int(3))),
+            })),
+        };
+        assert_eq!(cast(&text("héé"), &limited).unwrap(), text("héé"));
+        assert_eq!(cast(&Value::Int(123), &limited).unwrap(), text("123"));
+        assert!(cast(&text("héél"), &limited).is_err());
+        assert!(cast(&Value::Int(1234), &limited).is_err());
+        // A check may not call a function whose cost depends on a pattern.
+        let matching = DataType::Domain {
+            name: "matching".into(),
+            base: Box::new(DataType::Text),
+            check: Some(Box::new(crate::Expr::Call {
+                name: "regexp_like".into(),
+                args: vec![
+                    crate::Expr::Column("value".into()),
+                    crate::Expr::Literal(text("a")),
+                ],
+            })),
+        };
+        assert!(matches!(
+            crate::model::validate_value(&matching, &text("a")),
             Err(Error::Unsupported(_))
         ));
     }

@@ -37,6 +37,8 @@ impl Transaction {
                 "search",
                 "search_request",
                 "search_suggest",
+                "interval",
+                "date_time",
                 "json",
                 "routines",
                 "indexes",

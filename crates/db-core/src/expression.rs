@@ -201,6 +201,16 @@ impl Transaction {
             });
             return Ok(Datum::derived(Value::Timestamp(micros), [p]));
         }
+        // The UTC day of that same instant.
+        if n == "CURRENT_DATE" && args.is_empty() {
+            let now = self.call_scalar("NOW", &[], row)?;
+            let Value::Timestamp(micros) = now.value() else {
+                return Err(Error::Corruption);
+            };
+            let days = i32::try_from(micros.div_euclid(86_400_000_000))
+                .map_err(|_| Error::Validation("cast result out of range".into()))?;
+            return Ok(Datum::derived(Value::Date(days), [p]));
+        }
         let plain: Vec<&Value> = args.iter().map(Datum::value).collect();
         // Text functions do work in proportion to their input, and LIKE in proportion to
         // text times pattern; charge it before doing it.
@@ -642,6 +652,12 @@ fn temporal(op: BinaryOp, a: &Value, b: &Value) -> Option<Option<Value>> {
             micros: micros?,
         })
     };
+    let midnight = |day: i32| i64::from(day).checked_mul(86_400_000_000);
+    // A date stays within the years the type holds.
+    let date = |day: Option<i32>| {
+        day.filter(|day| (-719_162..=2_932_896).contains(day))
+            .map(Value::Date)
+    };
     let shift = |at: i64, months: Option<i32>, micros: Option<i64>| {
         crate::cast::add_months(at, months?)?
             .checked_add(micros?)
@@ -656,6 +672,33 @@ fn temporal(op: BinaryOp, a: &Value, b: &Value) -> Option<Option<Value>> {
             shift(*at, months.checked_neg(), micros.checked_neg())
         }
         (Sub, Value::Timestamp(a), Value::Timestamp(b)) => interval(Some(0), a.checked_sub(*b)),
+        // A date moves by whole days, and with a time or an interval becomes a timestamp
+        // starting from its midnight.
+        (Add, Value::Date(day), Value::Int(days)) | (Add, Value::Int(days), Value::Date(day)) => {
+            date(
+                i32::try_from(*days)
+                    .ok()
+                    .and_then(|days| day.checked_add(days)),
+            )
+        }
+        (Sub, Value::Date(day), Value::Int(days)) => date(
+            i32::try_from(*days)
+                .ok()
+                .and_then(|days| day.checked_sub(days)),
+        ),
+        (Sub, Value::Date(a), Value::Date(b)) => Some(Value::Int(i64::from(*a) - i64::from(*b))),
+        (Add, Value::Date(day), Value::Time(time)) | (Add, Value::Time(time), Value::Date(day)) => {
+            midnight(*day)
+                .and_then(|at| at.checked_add(*time))
+                .map(Value::Timestamp)
+        }
+        (Add, Value::Date(day), Value::Interval { months, micros })
+        | (Add, Value::Interval { months, micros }, Value::Date(day)) => {
+            midnight(*day).and_then(|at| shift(at, Some(*months), Some(*micros)))
+        }
+        (Sub, Value::Date(day), Value::Interval { months, micros }) => {
+            midnight(*day).and_then(|at| shift(at, months.checked_neg(), micros.checked_neg()))
+        }
         (
             Add,
             Value::Interval {

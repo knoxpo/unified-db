@@ -101,15 +101,36 @@ difference of two timestamps is an interval of microseconds; intervals add,
 subtract and multiply by an integer. Two intervals are equal when both parts
 are, and order only when the months or the time parts are equal, since a
 month has no fixed length; otherwise comparing them is an error. Intervals
-have no key encoding, so they cannot be a primary key or index column, and
-the Studio forms do not offer the type. There is no fractional or `HH:MM:SS`
-interval text, no `YEAR TO MONTH` qualifier, no EXTRACT from an interval, no
-DATE or TIME type, no time zones other than a
-numeric offset on input, and no leap seconds. `TRY_CAST` and `SAFE_CAST` return NULL where the value
+have no order to key by, so declaring one as a primary key or index column is
+refused. There is no fractional or `HH:MM:SS` interval text, no `YEAR TO MONTH`
+qualifier and no EXTRACT from an interval. A DATE is a calendar day of years
+0001 to 9999, written `YYYY-MM-DD`; a TIME is a time of day below 24 hours,
+written `HH:MM:SS[.ffffff]`. Both are column types, key and index columns, and
+are written `DATE '...'`, `TIME '...'` or as casts of that text; a timestamp
+casts to its UTC day and time of day and a date to its midnight. A date plus
+or minus an integer moves by days and stays within its range, two dates
+subtract to a number of days, a date plus a time is a timestamp, and a date
+plus or minus an interval is a timestamp. EXTRACT reads the calendar fields
+of a date and the clock fields of a time; `CURRENT_DATE` is the UTC day of
+`NOW()`. `TO_CHAR(value, pattern)` writes a timestamp, date or time with
+`YYYY`, `MM`, `DD`, `HH24`, `MI`, `SS`, `MS`, `US`, quoted text and literal
+characters, and fails for a part the value lacks. There is no TIME WITH TIME
+ZONE or TIME(p), no arithmetic on times, no month or day names in TO_CHAR, no
+time zones other than a numeric offset on timestamp input, and no leap
+seconds. The Studio forms do not offer INTERVAL, DATE or TIME. Servers with
+these types list the features `interval` and `date_time` in their capabilities;
+data containing such values is not readable by earlier builds. `TRY_CAST` and `SAFE_CAST` return NULL where the value
 does not convert; an error in the operand or an unsupported target still
 fails. `DECIMAL` or `NUMERIC` without precision converts to a decimal that
-keeps the digits the value has. `FORMAT`, length-limited VARCHAR, and casts to
-or from bytes, arrays and files are not provided: supply those native types
+keeps the digits the value has. Bytes cast to text as `\x` followed by two
+lower-case hexadecimal digits per byte, and that text (digits in either case)
+casts back. `VARCHAR(n)` is text limited to n characters: as a column type a
+longer value fails the write with a constraint error, and as a cast target a
+longer result is an error, never a truncation; `CHAR(n)` is not provided.
+A cast to a domain converts to its base type and applies its check. Domain
+checks may call `LENGTH`, `CHAR_LENGTH`, `ABS` and `SIGN` and no other
+function, since they run on every write outside the work budget. `FORMAT` and casts to
+or from arrays and files are not provided: supply those native types
 through typed parameters.
 
 Single-table SELECT chooses an exact lookup when its WHERE clause is a

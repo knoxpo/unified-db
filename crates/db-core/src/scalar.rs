@@ -307,6 +307,71 @@ fn extract(field: &str, micros: i64) -> Result<i64> {
     })
 }
 
+/// A date, time or timestamp written with a pattern: `YYYY`, `MM`, `DD`, `HH24`, `MI`,
+/// `SS`, `MS` and `US` are replaced by the zero-padded part, text in double quotes is
+/// copied, and any other character stands for itself. A part the value does not have
+/// (a time's year, a date's hour) is an error.
+fn to_char(value: &Value, pattern: &str) -> Result<String> {
+    let (date, time) = match value {
+        Value::Timestamp(micros) => (
+            Some(micros.div_euclid(MICROS_PER_DAY)),
+            Some(micros.rem_euclid(MICROS_PER_DAY)),
+        ),
+        Value::Date(days) => (Some(i64::from(*days)), None),
+        Value::Time(micros) => (None, Some(*micros)),
+        _ => return Err(invalid("TO_CHAR requires a timestamp, date or time")),
+    };
+    let civil = date.map(civil_from_days);
+    let missing = || invalid("TO_CHAR pattern names a part the value does not have");
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(character) = rest.chars().next() {
+        let (token, part): (&str, Option<String>) = if rest.starts_with("YYYY") {
+            ("YYYY", civil.map(|(year, ..)| format!("{year:04}")))
+        } else if rest.starts_with("MM") {
+            ("MM", civil.map(|(_, month, _)| format!("{month:02}")))
+        } else if rest.starts_with("DD") {
+            ("DD", civil.map(|(.., day)| format!("{day:02}")))
+        } else if rest.starts_with("HH24") {
+            (
+                "HH24",
+                time.map(|t| format!("{:02}", t / (3_600 * MICROS_PER_SECOND))),
+            )
+        } else if rest.starts_with("MI") {
+            (
+                "MI",
+                time.map(|t| format!("{:02}", t / (60 * MICROS_PER_SECOND) % 60)),
+            )
+        } else if rest.starts_with("SS") {
+            (
+                "SS",
+                time.map(|t| format!("{:02}", t / MICROS_PER_SECOND % 60)),
+            )
+        } else if rest.starts_with("MS") {
+            (
+                "MS",
+                time.map(|t| format!("{:03}", t % MICROS_PER_SECOND / 1_000)),
+            )
+        } else if rest.starts_with("US") {
+            ("US", time.map(|t| format!("{:06}", t % MICROS_PER_SECOND)))
+        } else if character == '"' {
+            let end = rest[1..]
+                .find('"')
+                .ok_or_else(|| invalid("TO_CHAR pattern has an unclosed quote"))?;
+            out.push_str(&rest[1..=end]);
+            rest = &rest[end + 2..];
+            continue;
+        } else {
+            out.push(character);
+            rest = &rest[character.len_utf8()..];
+            continue;
+        };
+        out.push_str(&part.ok_or_else(missing)?);
+        rest = &rest[token.len()..];
+    }
+    Ok(out)
+}
+
 /// The start of the calendar unit that contains a UTC timestamp. Weeks start on Monday.
 fn date_trunc(unit: &str, micros: i64) -> Result<i64> {
     let days = micros.div_euclid(MICROS_PER_DAY);
@@ -408,11 +473,11 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 Value::Text(text)
             }
             (
-                "REGEXP_LIKE" | "SIMILAR" | "LEFT" | "RIGHT" | "LPAD" | "RPAD" | "REVERSE"
-                | "SPLIT_PART" | "POWER" | "POW" | "SQRT" | "LN" | "EXP" | "EXTRACT" | "DATE_TRUNC"
-                | "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "POSITION"
-                | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING"
-                | "SIGN",
+                "LENGTH" | "CHAR_LENGTH" | "TO_CHAR" | "REGEXP_LIKE" | "SIMILAR" | "LEFT" | "RIGHT"
+                | "LPAD" | "RPAD" | "REVERSE" | "SPLIT_PART" | "POWER" | "POW" | "SQRT" | "LN"
+                | "EXP" | "EXTRACT" | "DATE_TRUNC" | "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM"
+                | "RTRIM" | "REPLACE" | "POSITION" | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND"
+                | "FLOOR" | "CEIL" | "CEILING" | "SIGN",
                 _,
             ) if null => Value::Null,
             // A match anywhere in the text; flags: `i` ignores case.
@@ -477,6 +542,32 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 finite(value.ln())?
             }
             ("EXP", [value]) => finite(float(value)?.exp())?,
+            ("LENGTH" | "CHAR_LENGTH", [text]) => Value::Int(
+                i64::try_from(text.text()?.chars().count())
+                    .map_err(|_| Error::ResourceLimit("text length".into()))?,
+            ),
+            ("TO_CHAR", [value, pattern]) => bounded(to_char(value, pattern.text()?)?)?,
+            // A date has the calendar fields and a time the clock fields.
+            ("EXTRACT", [field, Value::Date(days)]) => {
+                let field = field.text()?.to_ascii_uppercase();
+                if matches!(
+                    field.as_str(),
+                    "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" | "MICROSECONDS"
+                ) {
+                    return Err(invalid("a date has no time fields"));
+                }
+                Value::Int(extract(&field, i64::from(*days) * MICROS_PER_DAY)?)
+            }
+            ("EXTRACT", [field, Value::Time(micros)]) => {
+                let field = field.text()?.to_ascii_uppercase();
+                if !matches!(
+                    field.as_str(),
+                    "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" | "MICROSECONDS"
+                ) {
+                    return Err(invalid("a time has only time fields"));
+                }
+                Value::Int(extract(&field, *micros)?)
+            }
             ("EXTRACT", [field, Value::Timestamp(micros)]) => {
                 Value::Int(extract(&field.text()?.to_ascii_uppercase(), *micros)?)
             }

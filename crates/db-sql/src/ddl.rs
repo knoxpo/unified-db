@@ -350,6 +350,29 @@ pub(crate) fn data_type(kind: &ast::DataType) -> Result<DataType> {
         | S::Float(ExactNumberInfo::None)
         | S::Real => DataType::Float,
         S::Text | S::Varchar(None) => DataType::Text,
+        // A length limit is text with a check, counted in characters.
+        S::Varchar(Some(ast::CharacterLength::IntegerLength { length, unit: None }))
+        | S::CharacterVarying(Some(ast::CharacterLength::IntegerLength { length, unit: None }))
+        | S::CharVarying(Some(ast::CharacterLength::IntegerLength { length, unit: None })) => {
+            let limit = i64::try_from(*length)
+                .ok()
+                .filter(|limit| *limit >= 1)
+                .ok_or_else(|| Error::Validation("VARCHAR length".into()))?;
+            DataType::Domain {
+                name: format!("varchar_{limit}"),
+                base: Box::new(DataType::Text),
+                check: Some(Box::new(Expr::Binary {
+                    left: Box::new(Expr::Call {
+                        name: "LENGTH".into(),
+                        args: vec![Expr::Column("value".into())],
+                    }),
+                    op: db_core::BinaryOp::Le,
+                    right: Box::new(Expr::Literal(Value::Int(limit))),
+                })),
+            }
+        }
+        S::Date => DataType::Date,
+        S::Time(None, ast::TimezoneInfo::None) => DataType::Time,
         S::Bytea | S::Binary(None) => DataType::Bytes,
         S::Uuid => DataType::Uuid,
         S::Timestamp(None, _) => DataType::Timestamp,
