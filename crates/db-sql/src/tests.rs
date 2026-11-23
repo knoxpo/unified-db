@@ -8276,3 +8276,133 @@ fn pruned_lookups_still_apply_row_policies_and_field_denials() {
         ]]
     );
 }
+
+/// `ORDER BY ... LIMIT` may keep only the rows that can still be returned. Whatever it
+/// keeps, the result must be the same prefix of the full stable sort.
+#[test]
+fn limited_ordering_returns_the_same_rows_as_the_full_sort() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE ranked (id INTEGER PRIMARY KEY, score INTEGER, label TEXT, flag BOOLEAN NOT NULL, weight DECIMAL(10,2) NOT NULL)",
+        &[],
+    );
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for id in 0..700i64 {
+        execute(
+            &mut tx,
+            "INSERT INTO ranked VALUES ($1,$2,$3,$4,$5)",
+            &[
+                Value::Int(id),
+                // Many ties and some NULLs, so tie order and NULL placement both matter.
+                if id % 13 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int((id * 7919) % 23)
+                },
+                if id % 17 == 0 {
+                    Value::Null
+                } else {
+                    Value::Text(format!("l{}", (id * 31) % 11))
+                },
+                Value::Bool(id % 3 == 0),
+                Value::Decimal {
+                    coefficient: i128::from((id * 37) % 500),
+                    scale: 2,
+                },
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit("ranked-rows").unwrap();
+    let rows = |sql: &str| run(&db, sql, &[]).rows;
+    for ordering in [
+        "score DESC, id",
+        "score, id DESC",
+        "score",
+        "label, score DESC",
+        "label DESC NULLS LAST, flag, id",
+        "flag DESC, label NULLS FIRST",
+        "score DESC NULLS LAST",
+        // Not plain Int, Text or Bool keys: these take the general path.
+        "weight DESC, id",
+        "score + 0 DESC, id",
+        "id",
+    ] {
+        let full = rows(&format!(
+            "SELECT id, score, label FROM ranked ORDER BY {ordering}"
+        ));
+        assert_eq!(full.len(), 700);
+        for (limit, offset) in [
+            (1, 0),
+            (20, 0),
+            (20, 5),
+            (64, 0),
+            (200, 150),
+            (699, 0),
+            (5000, 0),
+            (0, 3),
+        ] {
+            let expected: Vec<_> = full.iter().skip(offset).take(limit).cloned().collect();
+            let limited = rows(&format!(
+                "SELECT id, score, label FROM ranked ORDER BY {ordering} LIMIT {limit} OFFSET {offset}"
+            ));
+            assert_eq!(
+                limited, expected,
+                "ORDER BY {ordering} LIMIT {limit} OFFSET {offset}"
+            );
+        }
+        // A key that is not projected, and a filter that leaves the general path in charge.
+        let ids: Vec<_> = full.iter().map(|row| vec![row[0].clone()]).collect();
+        assert_eq!(
+            rows(&format!(
+                "SELECT id FROM ranked ORDER BY {ordering} LIMIT 30"
+            )),
+            ids[..30],
+            "{ordering}"
+        );
+        let filtered = rows(&format!(
+            "SELECT id, score, label FROM ranked WHERE flag ORDER BY {ordering}"
+        ));
+        assert_eq!(
+            rows(&format!(
+                "SELECT id, score, label FROM ranked WHERE flag ORDER BY {ordering} LIMIT 25"
+            )),
+            filtered[..25],
+            "filtered {ordering}"
+        );
+    }
+
+    // A session that sees only some rows, with a field it may not read.
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "viewer",
+            "catalog",
+            "ranked",
+            AccessPolicy {
+                read: true,
+                using: Some(db_core::Expr::eq(
+                    db_core::Expr::column("flag"),
+                    db_core::Expr::Literal(Value::Bool(true)),
+                )),
+                denied_fields: ["weight".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("ranked-grant").unwrap();
+    let viewer = db.session("viewer", "catalog");
+    let as_viewer = |sql: &str| {
+        let mut tx = db.begin(&viewer).unwrap();
+        execute(&mut tx, sql, &[]).map(|result| result.rows)
+    };
+    let visible = as_viewer("SELECT id, score FROM ranked ORDER BY score DESC, id").unwrap();
+    assert_eq!(visible.len(), 234);
+    assert_eq!(
+        as_viewer("SELECT id, score FROM ranked ORDER BY score DESC, id LIMIT 40").unwrap(),
+        visible[..40]
+    );
+    assert!(as_viewer("SELECT id FROM ranked ORDER BY weight LIMIT 5").is_err());
+    assert!(as_viewer("SELECT id, weight FROM ranked ORDER BY score LIMIT 5").is_err());
+}

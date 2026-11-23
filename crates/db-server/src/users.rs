@@ -55,6 +55,9 @@ const SOURCES: usize = 4096;
 /// Nobody is known yet when the login is read, so it may hold only a small buffer.
 const LOGIN_BYTES: usize = 4096;
 
+/// When a window started, and the attempts counted in it.
+type Count = (Instant, u32);
+
 pub(crate) struct Door {
     tls: Arc<TlsConfig>,
     certificate: bool,
@@ -65,7 +68,8 @@ pub(crate) struct Door {
     /// Verified for an unknown name, so a missing user costs the same time as a wrong password.
     dummy: String,
     failures: Mutex<BTreeMap<String, (Instant, u32)>>,
-    sources: Mutex<BTreeMap<IpAddr, (Instant, u32)>>,
+    /// Attempts by address, and one shared count for addresses that do not fit.
+    sources: Mutex<(BTreeMap<IpAddr, Count>, Count)>,
     pub(crate) refused_logins: AtomicU64,
 }
 
@@ -140,7 +144,7 @@ impl Door {
                 verifying: AtomicUsize::new(0),
                 dummy: password::hash(&unguessable).map_err(io::Error::other)?,
                 failures: Mutex::new(BTreeMap::new()),
-                sources: Mutex::new(BTreeMap::new()),
+                sources: Mutex::new((BTreeMap::new(), (Instant::now(), 0))),
                 refused_logins: AtomicU64::new(0),
             },
             listener,
@@ -149,28 +153,27 @@ impl Door {
 
     /// Counts the attempt against where it came from. This refusal says nothing about a name.
     fn source_allowed(&self, peer: IpAddr) -> bool {
-        // One IPv6 network is one source: its holder has all of its addresses.
-        let peer = match peer {
+        // An IPv4 address carried inside IPv6 is that IPv4 address. A real IPv6 network is
+        // one source: its holder has all of its addresses.
+        let peer = match peer.to_canonical() {
             IpAddr::V6(address) => IpAddr::V6((u128::from(address) & !u128::from(u64::MAX)).into()),
             address => address,
         };
         let now = Instant::now();
-        let Ok(mut sources) = self.sources.lock() else {
+        let Ok(mut guard) = self.sources.lock() else {
             return false;
         };
+        let (sources, overflow) = &mut *guard;
         if sources.len() >= SOURCES && !sources.contains_key(&peer) {
             sources.retain(|_, (at, _)| now.duration_since(*at) < WINDOW);
-            // Still full: the oldest entry makes room, so new sources are never shut out.
-            if sources.len() >= SOURCES
-                && let Some(oldest) = sources
-                    .iter()
-                    .min_by_key(|(_, (at, _))| *at)
-                    .map(|(address, _)| *address)
-            {
-                sources.remove(&oldest);
-            }
         }
-        let seen = sources.entry(peer).or_insert((now, 0));
+        // Still full of live entries: none is evicted, since that would hand its owner fresh
+        // attempts. Sources that do not fit share one allowance instead.
+        let seen = if sources.len() >= SOURCES && !sources.contains_key(&peer) {
+            overflow
+        } else {
+            sources.entry(peer).or_insert((now, 0))
+        };
         if now.duration_since(seen.0) >= WINDOW {
             *seen = (now, 0);
         }

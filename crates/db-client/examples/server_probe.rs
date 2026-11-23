@@ -266,6 +266,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             "SELECT id FROM plain ORDER BY id LIMIT 10",
             0,
         ),
+        (
+            "select_range_100_rows",
+            2000,
+            "SELECT id, grp FROM plain WHERE id >= $1 AND id < $1 + 100 ORDER BY id",
+            1,
+        ),
+        (
+            "sort_100k_rows_limit_20",
+            100,
+            "SELECT id, grp FROM plain ORDER BY grp DESC, id LIMIT 20",
+            0,
+        ),
+        (
+            "group_20k_rows_100_groups",
+            100,
+            "SELECT small, COUNT(*), SUM(small * id) FROM child GROUP BY small ORDER BY small",
+            0,
+        ),
     ] {
         let rows = match name {
             "select_join_by_key" => SIDE_ROWS,

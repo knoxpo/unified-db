@@ -42,7 +42,7 @@ certificate.
   recorded is refused. An attempt on a locked name is checked and recorded like any wrong
   password, so it costs and looks the same as an unknown name. Refusals by the per-address
   limit are counted (`refused_logins`) but not recorded one by one; an IPv6 /64 network
-  counts as one address.
+  counts as one address, and addresses beyond the 4096 tracked share one allowance.
 - `Login` on the application listener, or after the first request, is `"Denied"`.
 
 `db-client` connects this way with `Client::connect_user`. `clients/typescript` does not yet.

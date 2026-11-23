@@ -1367,6 +1367,16 @@ fn load_sources(
                     lower.as_ref().map(|(value, inclusive)| (value, *inclusive)),
                     upper.as_ref().map(|(value, inclusive)| (value, *inclusive)),
                 )?,
+                // A scan that knows which columns the query names leaves the others out.
+                None if fields.is_some() => {
+                    let mut rows = Vec::new();
+                    let mut bytes = 0;
+                    let provenance = tx.visit_rows(table, fields, None, None, |tx, row| {
+                        push_row(tx, &mut rows, row, &mut bytes)?;
+                        Ok(true)
+                    })?;
+                    Relation { rows, provenance }
+                }
                 None => tx.scan(table)?,
             }
         };
@@ -2502,7 +2512,7 @@ fn select_body(
         && predicate.is_none()
         && select.distinct.is_none()
     {
-        streaming::ordered_join(
+        match streaming::ordered_join(
             tx,
             &sources,
             &projections,
@@ -2510,7 +2520,18 @@ fn select_body(
             limit.as_ref(),
             offset.as_ref(),
             params,
-        )?
+        )? {
+            Some(relation) => Some(relation),
+            None => streaming::top_rows(
+                tx,
+                &sources,
+                &projections,
+                &order,
+                limit.as_ref(),
+                offset.as_ref(),
+                params,
+            )?,
+        }
     } else {
         None
     };
@@ -2539,6 +2560,16 @@ fn select_body(
         } else {
             None
         };
+    // Rows of one table read by primary key, a primary-key range or a scan arrive in
+    // primary-key order, so an ascending ORDER BY on that key has nothing to do.
+    let arrives_ordered = streamed.is_none()
+        && !grouped
+        && windows.is_empty()
+        && matches!(
+            point,
+            None | Some(Access::Primary(_) | Access::PrimaryAny(_) | Access::PrimaryRange { .. })
+        )
+        && matches!(sources.as_slice(), [source] if ordered_by_primary_key(source, &order));
     // Only rows read here by the chosen lookup, with no subquery value in the predicate.
     let rows_are_lookup_rows = streamed.is_none() && before.is_empty();
     let mut relation = match streamed {
@@ -2683,7 +2714,27 @@ fn select_body(
         if output_bytes.saturating_add(scratch_bytes) > tx.limits().transaction_bytes {
             return Err(Error::ResourceLimit("SQL sort memory".into()));
         }
-        sort_results(tx, &mut evaluated, &order)?;
+        // With a LIMIT only the first rows are wanted: select them, then order just those.
+        let wanted = if select.distinct.is_none()
+            && limit
+                .iter()
+                .chain(offset.iter())
+                .all(|expr| matches!(expr, Expr::Literal(_) | Expr::Param(_)))
+        {
+            let empty = LabeledRow::default();
+            let limit = bound_count(tx, limit.as_ref(), &empty, params, usize::MAX)?.0;
+            let offset = bound_count(tx, offset.as_ref(), &empty, params, 0)?.0;
+            limit.checked_add(offset)
+        } else {
+            None
+        };
+        match wanted {
+            _ if arrives_ordered => {}
+            Some(wanted) if wanted < evaluated.len() && keys_always_compare(&evaluated) => {
+                keep_first(tx, &mut evaluated, &order, wanted)?
+            }
+            _ => sort_results(tx, &mut evaluated, &order)?,
+        }
     }
     let names: Vec<_> = projections
         .iter()
@@ -2931,6 +2982,84 @@ fn compare_order(left: &Value, right: &Value, spec: &OrderingSpec) -> Result<Ord
             }
         }
     })
+}
+
+/// Whether `order` is exactly the table's primary key, ascending, over key types whose
+/// stored order is their SQL order.
+fn ordered_by_primary_key(source: &Source, order: &[OrderingSpec]) -> bool {
+    let SourceKind::Table(table) = &source.kind else {
+        return false;
+    };
+    !order.is_empty()
+        && order.len() == table.primary_key.len()
+        && order.iter().zip(&table.primary_key).all(|(spec, key)| {
+            !spec.descending
+                && matches!(&spec.expression, Expr::Column(name)
+                    if name.strip_prefix(&source.alias).and_then(|rest| rest.strip_prefix('.'))
+                        == Some(key.as_str()))
+                && table.columns.iter().any(|column| {
+                    &column.name == key
+                        && matches!(
+                            column.data_type,
+                            DataType::Int | DataType::Text | DataType::Timestamp
+                        )
+                })
+        })
+}
+
+/// Whether no comparison between two rows' ordering keys can fail: every key column holds
+/// one plain scalar type, apart from NULLs. A partial selection compares fewer pairs than
+/// the full sort, so it is used only when no pair could have raised an error.
+fn keys_always_compare(rows: &[(LabeledRow, Vec<Datum>)]) -> bool {
+    let Some((_, first)) = rows.first() else {
+        return true;
+    };
+    (0..first.len()).all(|column| {
+        let mut kind = None;
+        rows.iter().all(|(_, keys)| match keys[column].value() {
+            Value::Null => true,
+            value @ (Value::Int(_) | Value::Text(_) | Value::Bool(_)) => {
+                let this = std::mem::discriminant(value);
+                *kind.get_or_insert(this) == this
+            }
+            _ => false,
+        })
+    })
+}
+
+/// Leaves the first `wanted` rows of the stable ordering, in order, and drops the rest.
+fn keep_first(
+    tx: &mut Transaction,
+    rows: &mut Vec<(LabeledRow, Vec<Datum>)>,
+    order: &[OrderingSpec],
+    wanted: usize,
+) -> Result<()> {
+    // One unit per row for the selection and per kept row for its ordering.
+    tx.charge(rows.len() as u64 + wanted as u64)?;
+    if wanted == 0 {
+        rows.clear();
+        return Ok(());
+    }
+    // Ties keep their input order, as the full stable sort does.
+    let compare = |a: &usize, b: &usize| {
+        for ((x, y), spec) in rows[*a].1.iter().zip(&rows[*b].1).zip(order) {
+            match compare_order(x.value(), y.value(), spec) {
+                Ok(Ordering::Equal) | Err(_) => {}
+                Ok(decided) => return decided,
+            }
+        }
+        a.cmp(b)
+    };
+    let mut indices: Vec<usize> = (0..rows.len()).collect();
+    indices.select_nth_unstable_by(wanted - 1, compare);
+    indices.truncate(wanted);
+    indices.sort_unstable_by(compare);
+    let mut slots: Vec<_> = std::mem::take(rows).into_iter().map(Some).collect();
+    *rows = indices
+        .into_iter()
+        .map(|index| slots[index].take().ok_or(Error::Corruption))
+        .collect::<Result<_>>()?;
+    Ok(())
 }
 
 fn sort_results(

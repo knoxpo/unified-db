@@ -574,3 +574,141 @@ pub(super) fn ordered_join(
         provenance: provenance.union(scanned),
     }))
 }
+
+/// `ORDER BY` plain scalar columns with a `LIMIT` over one whole table: reads only the named
+/// columns and keeps just the rows that can still be among the first `limit + offset`,
+/// instead of building and sorting every row. The caller orders and cuts the survivors.
+///
+/// Key columns are declared Int, Text or Bool, so no comparison between two rows can fail
+/// and skipping a row hides no error. Ties keep scan order, as the stable sort does.
+pub(super) fn top_rows(
+    tx: &mut Transaction,
+    sources: &[Source],
+    projections: &[Projection],
+    order: &[OrderingSpec],
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+    params: &[Datum],
+) -> Result<Option<Relation>> {
+    let [source] = sources else {
+        return Ok(None);
+    };
+    let SourceKind::Table(table) = &source.kind else {
+        return Ok(None);
+    };
+    if order.is_empty()
+        || limit.is_none()
+        || limit
+            .into_iter()
+            .chain(offset)
+            .any(|expr| !matches!(expr, Expr::Literal(_) | Expr::Param(_)))
+    {
+        return Ok(None);
+    }
+    let prefix = format!("{}.", source.alias);
+    let column = |expr: &Expr| {
+        let Expr::Column(name) = expr else {
+            return None;
+        };
+        let name = name.strip_prefix(&prefix)?;
+        table.columns.iter().find(|column| column.name == name)
+    };
+    // Key columns first, then the other projected columns, each once.
+    let mut fields: Vec<String> = Vec::new();
+    for spec in order {
+        let Some(key) = column(&spec.expression) else {
+            return Ok(None);
+        };
+        if !matches!(
+            key.data_type,
+            DataType::Int | DataType::Text | DataType::Bool
+        ) || fields.contains(&key.name)
+        {
+            return Ok(None);
+        }
+        fields.push(key.name.clone());
+    }
+    for projection in projections {
+        let Some(projected) = column(&projection.expression) else {
+            return Ok(None);
+        };
+        if !fields.contains(&projected.name) {
+            fields.push(projected.name.clone());
+        }
+    }
+    let empty = LabeledRow::default();
+    let limit = bound_count(tx, limit, &empty, params, usize::MAX)?;
+    let offset = bound_count(tx, offset, &empty, params, 0)?;
+    let Some(wanted) = limit.0.checked_add(offset.0) else {
+        return Ok(None);
+    };
+    if wanted == 0 || wanted > tx.limits().rows / 2 {
+        return Ok(None);
+    }
+    struct Kept {
+        position: usize,
+        values: Vec<Datum>,
+        provenance: Provenance,
+    }
+    let before = |a: (&[Datum], usize), b: (&[Datum], usize)| {
+        for ((x, y), spec) in a.0.iter().zip(b.0).zip(order) {
+            match compare_order(x.value(), y.value(), spec) {
+                Ok(Ordering::Equal) | Err(_) => {}
+                Ok(decided) => return decided,
+            }
+        }
+        a.1.cmp(&b.1)
+    };
+    let mut kept: Vec<Kept> = Vec::new();
+    // Once `wanted` rows are held, the last of them in order: later rows must beat it.
+    let mut bar: Option<(Vec<Datum>, usize)> = None;
+    let mut position = 0usize;
+    let prune = |kept: &mut Vec<Kept>, bar: &mut Option<(Vec<Datum>, usize)>| {
+        if kept.len() > wanted {
+            kept.select_nth_unstable_by(wanted - 1, |a, b| {
+                before((&a.values, a.position), (&b.values, b.position))
+            });
+            kept.truncate(wanted);
+        }
+        if kept.len() == wanted {
+            let last = &kept[wanted - 1];
+            *bar = Some((last.values.clone(), last.position));
+        }
+    };
+    let scanned = tx.visit_values(&table.name, &fields, None, None, |_, values, provenance| {
+        position += 1;
+        if let Some((bar, bar_position)) = &bar
+            && before((values, position), (bar, *bar_position)) != Ordering::Less
+        {
+            return Ok(true);
+        }
+        kept.push(Kept {
+            position,
+            values: values.to_vec(),
+            provenance,
+        });
+        if kept.len() >= wanted.saturating_mul(2).max(64) {
+            prune(&mut kept, &mut bar);
+        }
+        Ok(true)
+    })?;
+    prune(&mut kept, &mut bar);
+    // Selection leaves the survivors in no particular order. Hand them on in their final
+    // order, ties by scan position, so the caller's stable sort has nothing left to decide.
+    kept.sort_unstable_by(|a, b| before((&a.values, a.position), (&b.values, b.position)));
+    let names: Vec<String> = fields
+        .iter()
+        .map(|field| format!("{prefix}{field}"))
+        .collect();
+    let rows = kept
+        .into_iter()
+        .map(|row| LabeledRow {
+            fields: names.iter().cloned().zip(row.values).collect(),
+            provenance: row.provenance,
+        })
+        .collect();
+    Ok(Some(Relation {
+        rows,
+        provenance: scanned.union(limit.1).union(offset.1),
+    }))
+}

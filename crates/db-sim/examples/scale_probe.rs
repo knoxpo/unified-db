@@ -238,6 +238,30 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
                     )?;
                     tx.commit(format!("spin-{count}"))?;
                 }
+                "sort" => {
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(
+                        &mut tx,
+                        "SELECT id, grp FROM plain ORDER BY grp DESC, id LIMIT 20",
+                        &[],
+                    )?;
+                }
+                "group" => {
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(
+                        &mut tx,
+                        "SELECT small, COUNT(*), SUM(small * id) FROM child GROUP BY small ORDER BY small",
+                        &[],
+                    )?;
+                }
+                "range" => {
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(
+                        &mut tx,
+                        "SELECT id, grp FROM plain WHERE id >= $1 AND id < $2 ORDER BY id",
+                        &[int(id), int(id + 100)],
+                    )?;
+                }
                 "put" => {
                     // One memory-only row replaced and committed, as a key-value write.
                     let mut tx = db.begin(&admin)?;

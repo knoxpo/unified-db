@@ -494,7 +494,7 @@ async fn accept(
         };
         let apps = matches!(entrance, Entrance::Apps);
         // Too many admissions in progress is treated like a full server: each costs a
-        // handshake and a durable audit record.
+        // durable audit record.
         let storm = apps && core.admitting.load(Ordering::Relaxed) >= request_workers();
         if storm
             || active
@@ -674,10 +674,7 @@ async fn connection(
     socket: tokio::net::TcpStream,
     stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    core.admitting.fetch_add(1, Ordering::AcqRel);
-    let admitted = admission(&core, socket).await;
-    core.admitting.fetch_sub(1, Ordering::AcqRel);
-    let (stream, state, gate) = admitted?;
+    let (stream, state, gate) = admission(&core, socket).await?;
     serve_connection(core, state, Arc::new(gate), stream, stopped).await
 }
 
@@ -706,7 +703,12 @@ async fn admission(
     };
     let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
     let admission = core.clone();
-    let (state, gate) = blocking(move || admit(admission, chain)).await??;
+    // Counted only from here: the certificate is verified, and what follows is the costly
+    // part. A peer that merely stalls its handshake holds no place in the count.
+    core.admitting.fetch_add(1, Ordering::AcqRel);
+    let admitted = blocking(move || admit(admission, chain)).await;
+    core.admitting.fetch_sub(1, Ordering::AcqRel);
+    let (state, gate) = admitted??;
     Ok((stream, state, gate))
 }
 

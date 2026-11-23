@@ -94,6 +94,10 @@ pub struct Store {
     wal_len: u64,
     sequence: u64,
     poisoned: bool,
+    /// Records written since the last sync. Their outcome is unknown until `sync` returns.
+    unsynced: bool,
+    /// Completed log syncs.
+    syncs: u64,
     fault: Option<FaultPoint>,
 }
 
@@ -215,6 +219,8 @@ impl Store {
             wal_len,
             sequence,
             poisoned: false,
+            unsynced: false,
+            syncs: 0,
             fault: None,
         };
         store.clean_obsolete_files();
@@ -230,7 +236,40 @@ impl Store {
         self.poisoned
     }
 
+    /// Writes one record and makes it durable.
     pub fn append(&mut self, payload: &[u8]) -> Result<(), StorageError> {
+        self.append_unsynced(payload)?;
+        self.sync()
+    }
+
+    pub fn syncs(&self) -> u64 {
+        self.syncs
+    }
+
+    /// Makes every record written so far durable, with one sync for all of them.
+    pub fn sync(&mut self) -> Result<(), StorageError> {
+        self.require_healthy()?;
+        if !self.unsynced {
+            return Ok(());
+        }
+        if self.take_fault(FaultPoint::BeforeSync) {
+            return self.unknown();
+        }
+        // Data and the length needed to read it back; timestamps are not part of recovery.
+        if self.wal.sync_data().is_err() {
+            return self.unknown();
+        }
+        self.unsynced = false;
+        self.syncs += 1;
+        if self.take_fault(FaultPoint::AfterSync) {
+            return self.unknown();
+        }
+        Ok(())
+    }
+
+    /// Writes one record without making it durable. It is on stable storage only once `sync`
+    /// returns; a caller must not report success before then.
+    pub fn append_unsynced(&mut self, payload: &[u8]) -> Result<(), StorageError> {
         self.require_healthy()?;
         if payload.len() > MAX_BATCH_BYTES {
             return Err(unavailable_message("batch exceeds storage limit"));
@@ -299,17 +338,8 @@ impl Store {
         if self.wal.write_all(&record).is_err() {
             return self.unknown();
         }
-        if self.take_fault(FaultPoint::BeforeSync) {
-            return self.unknown();
-        }
-        // Data and the length needed to read it back; timestamps are not part of recovery.
-        if self.wal.sync_data().is_err() {
-            return self.unknown();
-        }
         self.wal_end += length;
-        if self.take_fault(FaultPoint::AfterSync) {
-            return self.unknown();
-        }
+        self.unsynced = true;
         Ok(())
     }
 
@@ -435,6 +465,8 @@ impl Store {
         self.wal_end = wal_end;
         self.wal_len = wal_len;
         self.sequence = 0;
+        // The snapshot holds everything the old log did, written or not yet synced.
+        self.unsynced = false;
         self.manifest = manifest;
         self.key = key;
         self.clean_obsolete_files();

@@ -483,3 +483,45 @@ of by column name, and bound statements kept across executions.
 Every commit adds an audit event and the default retains 100,000 for 24 hours, after which
 commits are refused. That limit was left unchanged and is now stated in the README; the
 embedded probe raises it for its own loops.
+
+### Search against Elasticsearch and Meilisearch (2026-11-24)
+
+`crates/db-client/examples/search_probe.rs` loads the same 100,000 generated documents
+(a four-word title, a thirty-word body, one of twenty categories, a price; 5,000-word
+vocabulary with a long tail) into each engine and runs nine query shapes 300 times each,
+asking for 20 hits. Same Docker VM, each engine alone in a container with 2 CPUs and 6 GiB,
+client in the same container, one connection, one run. Elasticsearch 8.17.0 (2 GiB heap,
+one shard, security off) and Meilisearch 1.12 ran with defaults over plain HTTP; Unified DB
+ran its server with mutual TLS. Hosted Algolia was left out: it cannot run on this host.
+Output: [compare.txt](evidence/search-probe-2026-11-24/compare.txt).
+
+Load of 100,000 documents: Unified DB 13.5 s (durable, index maintained inside each
+1,000-row transaction), Elasticsearch 3.3 s (bulk, then one refresh), Meilisearch 13.8 s
+(asynchronous indexing, timed until the last task finished).
+
+Median latency in µs, and agreement with Unified DB's answer for the same query:
+
+| Query shape | Unified DB | Elasticsearch | Meilisearch | ES same total | ES shared top 10 |
+|---|---|---|---|---|---|
+| Common term (about 15,000 matches) | 44,463 | 981 | 438 | 100% | 59% |
+| Rare term | 668 | 785 | 376 | 100% | 99% |
+| Two terms, both required | 1,965 | 912 | 616 | 100% | 92% |
+| Two terms, either | 26,114 | 1,047 | not supported | 100% | 55% |
+| Prefix | 2,369 | 857 | 341 | 100% | 94% |
+| One typo | 9,831 | 1,002 | 325 | 100% | 94% |
+| Phrase | 6,399 | 1,026 | 313 | 100% | 61% |
+| Term with a category filter | 6,080 | 976 | 389 | 100% | 35% |
+| Term with category counts | 45,821 | 1,390 | 841 | 100% | 59% |
+
+Unified DB and Elasticsearch reported the same total for every one of the 2,700 queries,
+so the two agree on which documents match. Their first ten differ where many documents
+score alike, as expected from different field weighting and tie order. Meilisearch ranks by
+rules rather than BM25, reports estimated totals, and applies prefix and typo tolerance by
+default rather than as operators, so its agreement columns are not meaningful and are left
+out of the table.
+
+Unified DB is at parity only when few documents match. Its latency grows with the number
+of matches, about 3 µs each: it scores, orders and accounts for every match before keeping
+twenty, where the other two stop early. That, not the transport, is the gap: 45 to 60
+times slower than Elasticsearch on a common term and about 100 times slower than
+Meilisearch.

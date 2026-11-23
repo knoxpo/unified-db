@@ -407,7 +407,7 @@ fn elastic(host: &str) -> Outcome<()> {
             return Err("bulk load reported errors".into());
         }
     }
-    http.json("POST", "/docs/_refresh", &json!({}))?;
+    http.call("POST", "/docs/_refresh", "application/json", b"")?;
     report.load_seconds = started.elapsed().as_secs_f64();
     for query in queries() {
         let text = json!({"query_string": {

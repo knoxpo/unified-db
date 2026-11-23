@@ -105,13 +105,15 @@ impl ScalarWork<'_> {
 }
 
 impl Transaction {
-    /// Runs one bounded row's CPU-only scalar work, checking deadlines before any
-    /// work and before returning its result. The facade exposes no database effects.
+    /// Runs one bounded row's CPU-only scalar work. Failure, cancellation and both deadlines
+    /// are checked before its result is returned, so a late result is never accepted. On
+    /// entry the deadlines are rechecked only if 1,024 units of work have passed since the
+    /// clocks were last read, which the previous row's return did. The facade exposes no database effects.
     pub fn scalar_work<T>(
         &mut self,
         evaluate: impl FnOnce(&mut ScalarWork<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.charge(0)?;
+        self.deadline_checkpoint()?;
         let result = evaluate(&mut ScalarWork { transaction: self });
         self.charge(0)?;
         result
@@ -199,6 +201,39 @@ impl Transaction {
                 .cloned()
                 .ok_or_else(|| Error::Validation("missing parameter".into())),
             Expr::Binary { left, op, right } => {
+                // An operand that is a column, parameter or literal is read in place rather
+                // than copied. Each is still charged as the general path charges it.
+                fn leaf<'a>(
+                    expr: &'a Expr,
+                    row: EvaluationRow<'a>,
+                    params: &'a [Datum],
+                ) -> Option<(&'a Value, Provenance)> {
+                    match expr {
+                        Expr::Literal(value) => Some((value, Provenance::Durable)),
+                        Expr::Column(name) => row
+                            .get(name)
+                            .map(|v| (v.value(), v.provenance().union(row.provenance()))),
+                        Expr::Param(index) => {
+                            params.get(*index).map(|v| (v.value(), v.provenance()))
+                        }
+                        _ => None,
+                    }
+                }
+                if let (Some((a, a_label)), Some((b, b_label))) =
+                    (leaf(left, row, params), leaf(right, row, params))
+                {
+                    match row {
+                        EvaluationRow::Projected { check_clocks, .. } => {
+                            self.charge_work(2, check_clocks)?
+                        }
+                        EvaluationRow::Labeled(_) => self.charge(2)?,
+                    }
+                    let result = binary(*op, a, b);
+                    if result.is_err() {
+                        self.observe_control(a_label.union(b_label));
+                    }
+                    return Ok(Datum::derived(result?, [a_label, b_label]));
+                }
                 let a = self.evaluate_row(left, row, params)?;
                 let b = self.evaluate_row(right, row, params)?;
                 let result = binary(*op, a.value(), b.value());

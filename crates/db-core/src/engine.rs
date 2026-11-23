@@ -329,6 +329,56 @@ pub struct Database {
     read_only: bool,
     object_storage: Option<Arc<dyn ObjectStorage>>,
     file_gate: Arc<Mutex<()>>,
+    /// Commits waiting for the commit lock. Whoever holds it runs them all.
+    commits: Arc<Mutex<VecDeque<Pending>>>,
+}
+
+/// A commit ready to run under the commit lock, and where its outcome goes.
+struct Pending {
+    run: Box<dyn FnOnce(&mut Inner) -> Result<CommitReceipt> + Send>,
+    reply: std::sync::mpsc::SyncSender<Result<CommitReceipt>>,
+}
+
+/// Runs every waiting commit under the one lock, then makes the batch durable with a single
+/// sync. No commit is reported successful, and none of the batch is visible to a reader,
+/// before that sync returns. If it fails the outcome of the whole batch is unknown: writes
+/// stop and readers keep the last state known to be durable.
+fn lead(database: &Database, inner: &mut Inner) {
+    let Ok(mut waiting) = database.commits.lock().map(|mut queue| std::mem::take(&mut *queue))
+    else {
+        return;
+    };
+    let before = (
+        inner.state.clone(),
+        inner.next_expiry,
+        inner.receipt_prune_at,
+        inner.durable_since_checkpoint,
+        inner.wal_since_checkpoint,
+    );
+    let outcomes: Vec<_> = waiting
+        .drain(..)
+        .map(|pending| ((pending.run)(inner), pending.reply))
+        .collect();
+    let durable = inner
+        .store
+        .as_mut()
+        .is_none_or(|store| store.sync().is_ok());
+    if !durable {
+        inner.stopped = true;
+        (
+            inner.state,
+            inner.next_expiry,
+            inner.receipt_prune_at,
+            inner.durable_since_checkpoint,
+            inner.wal_since_checkpoint,
+        ) = before;
+    }
+    for (outcome, reply) in outcomes {
+        let _ = reply.send(match outcome {
+            Ok(_) if !durable => Err(Error::CommitUnknown),
+            settled => settled,
+        });
+    }
 }
 
 /// Operating-system entropy, drawn 64 identifiers at a time: one system call per written
@@ -646,6 +696,7 @@ impl Database {
             read_only: false,
             object_storage: None,
             file_gate: Arc::new(Mutex::new(())),
+            commits: Arc::default(),
         })
     }
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
@@ -730,6 +781,7 @@ impl Database {
             read_only: false,
             object_storage: None,
             file_gate: Arc::new(Mutex::new(())),
+            commits: Arc::default(),
         };
         db.check_integrity()?;
         Ok(db)
@@ -812,6 +864,7 @@ impl Database {
             started: Instant::now(),
             statement_started: Instant::now(),
             work: 0,
+            clocks_read_at: 0,
             bytes: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
             active_triggers: vec![],
@@ -1203,6 +1256,8 @@ pub struct Transaction {
     started: Instant,
     statement_started: Instant,
     work: u64,
+    /// `work` when the clocks were last read; see `deadline_checkpoint`.
+    clocks_read_at: u64,
     bytes: usize,
     cancelled: Arc<AtomicBool>,
     active_triggers: Vec<String>,
@@ -1246,6 +1301,13 @@ impl Transaction {
     pub fn charge(&mut self, work: u64) -> Result<()> {
         self.charge_work(work, true)
     }
+    /// The check on entering a scope that runs once per row. Failure and cancellation are
+    /// always seen; the clocks are read only once 1,024 units of work have been charged
+    /// since they were last read, because the previous scope read them as it returned.
+    pub(crate) fn deadline_checkpoint(&mut self) -> Result<()> {
+        let due = self.work.wrapping_sub(self.clocks_read_at) >= 1024;
+        self.charge_work(0, due)
+    }
     pub(crate) fn charge_work(&mut self, work: u64, check_clocks: bool) -> Result<()> {
         if self.failed {
             return Err(Error::TransactionFailed);
@@ -1257,17 +1319,21 @@ impl Transaction {
         // (zero work) and whenever the running total crosses a multiple of 1,024.
         let check_clocks =
             check_clocks && (work == 0 || self.work >> 10 != self.work.saturating_add(work) >> 10);
-        if check_clocks
-            && self.started.elapsed() > Duration::from_millis(self.database.limits.transaction_ms)
-        {
-            return Err(Error::SnapshotExpired);
-        }
-        if check_clocks
-            && self.depth > 0
-            && self.statement_started.elapsed()
-                > Duration::from_millis(self.database.limits.statement_ms)
-        {
-            return Err(Error::ResourceLimit("statement deadline".into()));
+        if check_clocks {
+            // One reading serves both deadlines.
+            let now = Instant::now();
+            self.clocks_read_at = self.work;
+            if now.duration_since(self.started)
+                > Duration::from_millis(self.database.limits.transaction_ms)
+            {
+                return Err(Error::SnapshotExpired);
+            }
+            if self.depth > 0
+                && now.duration_since(self.statement_started)
+                    > Duration::from_millis(self.database.limits.statement_ms)
+            {
+                return Err(Error::ResourceLimit("statement deadline".into()));
+            }
         }
         self.work = self
             .work
@@ -3176,18 +3242,45 @@ impl Transaction {
         let scope_id = receipt_key(&self.session, &id);
         self.validate_final_files()?;
         self.upload_files(&scope_id, digest)?;
-        let mut inner = self
-            .database
+        let database = self.database.clone();
+        let (reply, outcome) = std::sync::mpsc::sync_channel(1);
+        database
+            .commits
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?
+            .push_back(Pending {
+                run: Box::new(move |inner| self.commit_locked(inner, id, digest, scope_id)),
+                reply,
+            });
+        let mut inner = database
             .inner
             .lock()
             .map_err(|_| Error::StorageUnavailable)?;
+        // Whoever held the lock before may already have run this commit with its own.
+        if let Ok(settled) = outcome.try_recv() {
+            return settled;
+        }
+        lead(&database, &mut inner);
+        drop(inner);
+        outcome.recv().map_err(|_| Error::StorageUnavailable)?
+    }
+
+    /// Validates and applies one commit under the commit lock. Its log record is written but
+    /// not yet synced: the caller reports the outcome only after the sync.
+    fn commit_locked(
+        mut self,
+        inner: &mut Inner,
+        id: String,
+        digest: [u8; 32],
+        scope_id: Identity,
+    ) -> Result<CommitReceipt> {
         if !self.session.valid() {
             return Err(Error::Denied);
         }
         if inner.stopped {
             return Err(Error::StorageUnavailable);
         }
-        cache::purge_expired(&mut inner, cache::now_ms()?)?;
+        cache::purge_expired(inner, cache::now_ms()?)?;
         if inner.state.security_epoch != self.snapshot.security_epoch {
             return Err(Error::Denied);
         }
@@ -3443,7 +3536,7 @@ impl Transaction {
             let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
             let result = if let Some(bytes) = bytes {
                 appended = bytes.len();
-                store.append(&bytes)
+                store.append_unsynced(&bytes)
             } else {
                 checkpointed = true;
                 let state = durable_state(&next);
