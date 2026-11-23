@@ -166,15 +166,17 @@ fn repeated_failures_lock_the_name_and_a_source_is_limited() {
     for _ in 0..5 {
         denied(Client::connect_user(&config, "ann", "not the password!"));
     }
-    // Locked: even the right password is refused, without being checked or recorded.
+    // Locked: even the right password is refused, at the same cost and with the same record
+    // as any wrong one, so the lock does not show that the name exists.
     denied(Client::connect_user(&config, "ann", PASSWORD));
-    assert_eq!(logins(&running).len(), 5);
+    assert_eq!(logins(&running), vec![("ann".to_string(), false); 6]);
     // Another user from the same address is unaffected until the address runs out of attempts.
     for _ in 0..4 {
         Client::connect_user(&config, "bob", PASSWORD).unwrap();
     }
     denied(Client::connect_user(&config, "bob", PASSWORD));
-    assert_eq!(running.handle.metrics()["refused_logins"], 2);
+    assert_eq!(running.handle.metrics()["refused_logins"], 1);
+    assert_eq!(logins(&running).len(), 10);
 }
 
 #[test]

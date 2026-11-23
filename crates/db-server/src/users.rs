@@ -147,51 +147,58 @@ impl Door {
         ))
     }
 
-    /// Counts the attempt against its source, and refuses a locked name. Fails closed.
-    fn attempt_allowed(&self, peer: IpAddr, username: &str) -> bool {
+    /// Counts the attempt against where it came from. This refusal says nothing about a name.
+    fn source_allowed(&self, peer: IpAddr) -> bool {
+        // One IPv6 network is one source: its holder has all of its addresses.
+        let peer = match peer {
+            IpAddr::V6(address) => IpAddr::V6((u128::from(address) & !u128::from(u64::MAX)).into()),
+            address => address,
+        };
         let now = Instant::now();
         let Ok(mut sources) = self.sources.lock() else {
             return false;
         };
-        if sources.len() >= SOURCES {
-            sources.retain(|_, (at, _)| now.duration_since(*at) < WINDOW);
-        }
         if sources.len() >= SOURCES && !sources.contains_key(&peer) {
-            return false;
+            sources.retain(|_, (at, _)| now.duration_since(*at) < WINDOW);
+            // Still full: the oldest entry makes room, so new sources are never shut out.
+            if sources.len() >= SOURCES
+                && let Some(oldest) = sources
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(address, _)| *address)
+            {
+                sources.remove(&oldest);
+            }
         }
         let seen = sources.entry(peer).or_insert((now, 0));
         if now.duration_since(seen.0) >= WINDOW {
             *seen = (now, 0);
         }
         seen.1 += 1;
-        if seen.1 > ATTEMPTS {
-            return false;
-        }
-        drop(sources);
+        seen.1 <= ATTEMPTS
+    }
+
+    /// Counts an attempt on an existing user before its password is checked, so attempts made
+    /// at the same moment cannot all slip under the limit. False when the name is locked.
+    /// Only existing users are tracked, so the record is bounded by the user list.
+    fn reserve(&self, username: &str) -> bool {
+        let now = Instant::now();
         self.failures.lock().is_ok_and(|mut failures| {
-            if failures
-                .get(username)
-                .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
-            {
-                failures.remove(username);
+            let failure = failures.entry(username.into()).or_insert((now, 0));
+            if now.duration_since(failure.0) >= WINDOW {
+                *failure = (now, 0);
             }
-            failures
-                .get(username)
-                .is_none_or(|(_, count)| *count < FAILURES)
+            if failure.1 >= FAILURES {
+                return false;
+            }
+            *failure = (now, failure.1 + 1);
+            true
         })
     }
 
-    /// Only existing users are tracked, so the record is bounded by the user list.
-    fn settle(&self, username: &str, valid: bool) {
+    fn succeeded(&self, username: &str) {
         if let Ok(mut failures) = self.failures.lock() {
-            if valid {
-                failures.remove(username);
-            } else {
-                let failure = failures
-                    .entry(username.into())
-                    .or_insert((Instant::now(), 0));
-                *failure = (Instant::now(), failure.1 + 1);
-            }
+            failures.remove(username);
         }
     }
 }
@@ -250,7 +257,8 @@ pub(crate) async fn connection(
 }
 
 /// Every refusal is the same `Denied`: it does not say whether the name exists, the password
-/// was wrong, the name is locked, or the source sent too many attempts.
+/// was wrong, the name is locked, or the source sent too many attempts. The first three also
+/// cost the same: one password check and one audit record.
 fn login(
     core: &Arc<Core>,
     chain: Option<Vec<CertificateDer<'static>>>,
@@ -290,7 +298,7 @@ fn login(
         }
         _ => return Err(refused()),
     };
-    if !door.attempt_allowed(peer, username) {
+    if !door.source_allowed(peer) {
         return Err(refused());
     }
     if door
@@ -307,10 +315,15 @@ fn login(
         .read()
         .ok()
         .and_then(|users| users.get(username).cloned());
+    // A locked name is checked against the dummy and recorded like any wrong password, so it
+    // costs and looks the same as a name that does not exist.
+    let open = record.is_some() && door.reserve(username);
     let stored = record
         .as_ref()
+        .filter(|_| open)
         .map_or(&door.dummy, |user| &user.password_hash);
     let valid = password::verify(stored, password.expose())
+        && open
         && record.as_ref().is_some_and(|user| !user.disabled);
     door.verifying.fetch_sub(1, Ordering::AcqRel);
     // An unknown name is the caller's text, so it is not written into the audit record.
@@ -323,13 +336,10 @@ fn login(
         "login",
         valid,
     )?;
-    let Some(record) = record else {
+    let Some(record) = record.filter(|_| valid) else {
         return Err(Error::Denied);
     };
-    door.settle(username, valid);
-    if !valid {
-        return Err(Error::Denied);
-    }
+    door.succeeded(username);
     let identity = Identity {
         principal: username.clone(),
         tenant: record.tenant.clone(),
