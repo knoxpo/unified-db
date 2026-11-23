@@ -68,6 +68,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let table = "spin".into();
                     client.execute(None, request_id(), Operation::Put { table, row })?;
                 }
+                "in" => {
+                    let keys = (0..10).map(|n| int((count + n * 31) % 1000)).collect();
+                    client.sql(
+                        None,
+                        "SELECT id FROM spin WHERE id IN ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+                        keys,
+                    )?;
+                }
                 _ => {
                     client.sql(None, "SELECT id, v FROM spin WHERE id = $1", vec![id])?;
                 }

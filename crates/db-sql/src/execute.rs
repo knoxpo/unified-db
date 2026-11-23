@@ -1287,9 +1287,7 @@ fn load_sources(
             let table = &source.table()?.name;
             match access {
                 Some(Access::Primary(key)) => tx.lookup_primary(table, key)?,
-                Some(Access::PrimaryAny(keys)) => {
-                    lookup_each(tx, keys, |tx, key| tx.lookup_primary(table, key))?
-                }
+                Some(Access::PrimaryAny(keys)) => tx.lookup_primary_any(table, keys)?,
                 Some(Access::IndexAny { name, keys }) => {
                     let mut found =
                         lookup_each(tx, keys, |tx, key| tx.lookup_index(table, name, key))?;
@@ -1350,6 +1348,15 @@ fn load_sources(
                 .into_iter()
                 .map(|(name, value)| (format!("{}.{}", source.alias, name), value))
                 .collect();
+        }
+        if position == 0 && source.join.is_none() {
+            // Joining the first table to the empty seed row only relabels its rows.
+            for row in &mut right.rows {
+                row.provenance = row.provenance.union(right.provenance);
+            }
+            result = right;
+            left_fields.extend(source.scope.fields.iter().cloned());
+            continue;
         }
         let (kind, condition) = source
             .join
