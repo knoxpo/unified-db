@@ -455,3 +455,31 @@ over a unix socket without encryption; Unified DB's only listener is mutual TLS 
 Part of each remaining per-request gap is that transport and not the engine, and this run
 does not separate the two. Raw output: `write-path-*` in
 [scale-probe-2026-11-23](evidence/scale-probe-2026-11-23/).
+
+### Log extension faults and what bounds a durable update (2026-11-24)
+
+Two storage fault points cover the log extension added with preallocation. `ExtensionFull`
+stops the zero-fill partway as a full device would: the commit is refused as unavailable,
+the writer is not poisoned, its offsets and sequence are unchanged, and a retry or a reopen
+finds every acknowledged record. `AfterExtension` stops after the new extent is synced and
+before the record is written: the caller sees an unknown outcome and the record is absent
+after reopen. Both are exercised in the storage tests; the simulator's crash cycles write
+records far smaller than an extent and do not reach them.
+
+The durable single-row update was looked at again because it stayed at about 1.5 times
+PostgreSQL. In the VM, writing 700 bytes into preallocated space and calling `fdatasync`
+took 66 to 106 µs at the median, the same whether the write was unaligned, a block-aligned
+8 KiB page, or a rewritten page as PostgreSQL does it, and the same on the container's
+layered filesystem as on a volume. The sync is therefore about 70 µs for either engine and
+is not the difference. Embedded and without any log, the same `UPDATE` on a memory-only
+table costs about 1.8 times a native put and commit, spread across binding the statement,
+resolving the table, the lookup, building the patched row, the per-statement path copy of
+the persistent maps, the receipt and audit entries, and releasing the previous versions.
+No single part exceeds a few percent of the request. Closing this gap, and the per-returned-
+row gap on `IN` and index lookups, needs structural work rather than further trimming:
+statement rollback that does not pin a snapshot of the maps, rows held by position instead
+of by column name, and bound statements kept across executions.
+
+Every commit adds an audit event and the default retains 100,000 for 24 hours, after which
+commits are refused. That limit was left unchanged and is now stated in the README; the
+embedded probe raises it for its own loops.

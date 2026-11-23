@@ -160,6 +160,8 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     // The default 256 MiB admission estimate (payload plus 1 KiB per row) is below 100k-row runs.
     let db = Database::open(directory.path().join("db"), [83; 32])?.with_limits(db_core::Limits {
         instance_bytes: 4 << 30,
+        // Every commit is audited; the default 100,000 retained events end a put loop early.
+        audit_events: 50_000_000,
         ..Default::default()
     });
     let mut tx = db.begin(&db.admin_session("probe"))?;
@@ -215,6 +217,26 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
                     let text = "SELECT id FROM plain WHERE id IN ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)";
                     let mut tx = db.begin(&admin)?;
                     db_sql::execute(&mut tx, text, &keys)?;
+                }
+                "update" => {
+                    // One durable row changed by SQL and committed.
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(
+                        &mut tx,
+                        "UPDATE plain SET body = $2 WHERE id = $1",
+                        &[int(id), Value::Text(format!("changed {count}"))],
+                    )?;
+                    tx.commit(format!("spin-{count}"))?;
+                }
+                "sqlupdate" => {
+                    // The same statement shape on a memory-only table: no log, no sync.
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(
+                        &mut tx,
+                        "UPDATE kv SET v = $2 WHERE id = $1",
+                        &[int(id), Value::Text(format!("changed {count}"))],
+                    )?;
+                    tx.commit(format!("spin-{count}"))?;
                 }
                 "put" => {
                     // One memory-only row replaced and committed, as a key-value write.

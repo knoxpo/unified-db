@@ -68,6 +68,10 @@ pub enum FaultPoint {
     MidFrame,
     BeforeSync,
     AfterSync,
+    /// The log runs out of space partway through zero-filling a new extent.
+    ExtensionFull,
+    /// The process stops after a new extent is synced and before the record is written.
+    AfterExtension,
     BeforeManifestInstall,
     AfterManifestInstall,
 }
@@ -267,8 +271,22 @@ impl Store {
         if self.wal_end + length > self.wal_len {
             // No byte of this record has been written: running out of space here is a
             // refused commit, not an unknown one.
-            match extend_log(&mut self.wal, self.wal_end, self.wal_len, length) {
-                Ok(extended) => self.wal_len = extended,
+            let extended = if self.take_fault(FaultPoint::ExtensionFull) {
+                // Part of the extent is written, then the device refuses the rest.
+                self.wal
+                    .seek(SeekFrom::Start(self.wal_len))
+                    .and_then(|_| self.wal.write_all(&[0; 4096]))
+                    .and_then(|()| Err(io::Error::other("injected full device")))
+            } else {
+                extend_log(&mut self.wal, self.wal_end, self.wal_len, length)
+            };
+            match extended {
+                Ok(extended) => {
+                    self.wal_len = extended;
+                    if self.take_fault(FaultPoint::AfterExtension) {
+                        return self.unknown();
+                    }
+                }
                 Err(error) => {
                     self.sequence = first_sequence;
                     if self.wal.seek(SeekFrom::Start(self.wal_end)).is_err() {
@@ -1350,6 +1368,71 @@ mod tests {
         assert_eq!(batches.len(), 301);
         assert!(batches[..300].iter().all(|batch| *batch == block));
         assert_eq!(batches[300], large);
+    }
+
+    #[test]
+    fn a_full_device_or_a_stop_while_extending_the_log_loses_nothing_acknowledged() {
+        // Records large enough that the fourth no longer fits the first extent.
+        let block = vec![5; 300 * 1024];
+        let fill = |store: &mut Store| {
+            for _ in 0..3 {
+                store.append(&block).unwrap();
+            }
+            assert!(store.wal_end + block.len() as u64 > store.wal_len);
+        };
+
+        // The device fills up partway through the zero-fill: the commit is refused, the
+        // writer stays usable, and a retry extends the log and commits.
+        let directory = TempDir::new().unwrap();
+        let (mut store, _) = open(&directory);
+        fill(&mut store);
+        let (end, length, sequence) = (store.wal_end, store.wal_len, store.sequence);
+        store.set_fault(Some(FaultPoint::ExtensionFull));
+        assert!(matches!(
+            store.append(&block),
+            Err(StorageError::Unavailable(_))
+        ));
+        assert!(!store.is_poisoned());
+        assert_eq!(
+            (store.wal_end, store.wal_len, store.sequence),
+            (end, length, sequence)
+        );
+        store.append(&block).unwrap();
+        store.append(b"after").unwrap();
+        drop(store);
+        let batches = reopen(&directory).unwrap();
+        assert_eq!(batches.len(), 5);
+        assert!(batches[..4].iter().all(|batch| *batch == block));
+        assert_eq!(batches[4], b"after");
+
+        // The same refusal followed by a restart instead of a retry.
+        let directory = TempDir::new().unwrap();
+        let (mut store, _) = open(&directory);
+        fill(&mut store);
+        store.set_fault(Some(FaultPoint::ExtensionFull));
+        assert!(store.append(&block).is_err());
+        drop(store);
+        assert_eq!(reopen(&directory).unwrap().len(), 3);
+
+        // The process stops after the new extent is synced and before the record is
+        // written: the outcome is unknown to the caller and the record is absent.
+        let directory = TempDir::new().unwrap();
+        let (mut store, _) = open(&directory);
+        fill(&mut store);
+        store.set_fault(Some(FaultPoint::AfterExtension));
+        assert!(matches!(
+            store.append(&block),
+            Err(StorageError::CommitUnknown)
+        ));
+        assert!(store.is_poisoned());
+        assert!(matches!(
+            store.append(b"forbidden"),
+            Err(StorageError::CommitUnknown)
+        ));
+        drop(store);
+        let batches = reopen(&directory).unwrap();
+        assert_eq!(batches.len(), 3);
+        assert!(batches.iter().all(|batch| *batch == block));
     }
 
     #[test]

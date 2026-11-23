@@ -271,6 +271,11 @@ fn cycle(path: &Path, fault: Option<FaultPoint>, seed: u64) {
             verify(&mut read(&db), true, seed);
             Some(receipt)
         }
+        // These cycles write records far smaller than a log extent; the storage tests drive
+        // the extension faults directly.
+        Some(FaultPoint::ExtensionFull | FaultPoint::AfterExtension) => {
+            unreachable!("extension faults are not part of these cycles")
+        }
         Some(FaultPoint::BeforeAppend) => {
             assert_eq!(outcome, Err(Error::StorageUnavailable));
             None
@@ -332,6 +337,9 @@ fn cycle(path: &Path, fault: Option<FaultPoint>, seed: u64) {
         ) => assert!(recovered.is_some()),
         Some(FaultPoint::BeforeAppend | FaultPoint::MidFrame) => assert!(recovered.is_none()),
         Some(FaultPoint::BeforeSync) => {}
+        Some(FaultPoint::ExtensionFull | FaultPoint::AfterExtension) => {
+            unreachable!("extension faults are not part of these cycles")
+        }
     }
     // Unknown persistence is reconciled from recovery; it never counts as an acknowledgment.
     verify(&mut read(&db), recovered.is_some(), seed);
