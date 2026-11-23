@@ -425,6 +425,16 @@ impl Server {
 /// Requests in flight on one connection before the server stops reading more from it.
 const CONNECTION_REQUESTS: usize = wire::MAX_IN_FLIGHT;
 
+/// A request that finished within this is taken as a sign the connection's next one will too.
+const QUICK_REQUEST: Duration = Duration::from_millis(1);
+
+/// Whether the calling task may run blocking work where it stands. A worker of the
+/// multi-thread runtime can give its queue to another thread first; nothing else can.
+fn may_block_in_place() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
 /// Threads that execute requests. Connections themselves hold none while idle.
 fn request_workers() -> usize {
     // ponytail: fixed bound from the core count; make it a setting when a deployment needs one.
@@ -924,7 +934,9 @@ where
         close.clone(),
     ));
     let permits = Arc::new(Semaphore::new(CONNECTION_REQUESTS));
+    let quick = Arc::new(AtomicBool::new(false));
     let connection = Reading {
+        quick: &quick,
         core: &core,
         gate: &gate,
         state: &state,
@@ -949,6 +961,8 @@ where
 }
 
 struct Reading<'a> {
+    /// Whether the last request served on this connection finished within `QUICK_REQUEST`.
+    quick: &'a Arc<AtomicBool>,
     core: &'a Arc<Core>,
     gate: &'a Arc<Gate>,
     state: &'a Arc<Mutex<ConnectionState>>,
@@ -1027,14 +1041,47 @@ impl Reading<'_> {
                 }
                 continue;
             };
-            let (core, gate, outbox) = (self.core.clone(), self.gate.clone(), self.outbox.clone());
-            let unanswered = Unanswered {
+            let mut unanswered = Unanswered {
                 close: self.close.clone(),
                 answered: false,
             };
+            // A request with nothing beside it, on a connection whose last one was quick, runs
+            // right here: handing it to a worker and its reply to the writer costs two thread
+            // wake-ups, more than most requests take. Nothing else is read meanwhile, so a
+            // request that arrives while it runs waits for it; one already received, or a slow
+            // predecessor, sends requests to the workers as before.
+            if self.quick.load(Ordering::Relaxed)
+                && self.permits.available_permits() + 1 == CONNECTION_REQUESTS
+                && reader.buffer().is_empty()
+                && may_block_in_place()
+            {
+                let begun = Instant::now();
+                let reply = tokio::task::block_in_place(|| {
+                    serve(
+                        self.core,
+                        self.gate,
+                        request,
+                        input,
+                        received,
+                        Target::Detached(Box::new(snapshot)),
+                    )
+                });
+                self.quick
+                    .store(begun.elapsed() < QUICK_REQUEST, Ordering::Relaxed);
+                unanswered.answered = true;
+                drop(admitted);
+                if self.outbox.send(reply).await.is_err() {
+                    return Ok(());
+                }
+                drop(permit);
+                continue;
+            }
+            let (core, gate, outbox) = (self.core.clone(), self.gate.clone(), self.outbox.clone());
+            let quick = self.quick.clone();
             tokio::task::spawn_blocking(move || {
                 // Moved whole, so it is dropped here and not when this loop turns.
                 let mut unanswered = unanswered;
+                let begun = Instant::now();
                 let reply = serve(
                     &core,
                     &gate,
@@ -1043,6 +1090,7 @@ impl Reading<'_> {
                     received,
                     Target::Detached(Box::new(snapshot)),
                 );
+                quick.store(begun.elapsed() < QUICK_REQUEST, Ordering::Relaxed);
                 unanswered.answered = true;
                 drop(admitted);
                 let _ = outbox.blocking_send(reply);
@@ -1063,7 +1111,7 @@ async fn serve_in_order(
 ) {
     while let Some((request, input, permit, received, admitted)) = queued.recv().await {
         let (core, gate, state) = (core.clone(), gate.clone(), state.clone());
-        let reply = blocking(move || {
+        let work = move || {
             let reply = serve(
                 &core,
                 &gate,
@@ -1074,8 +1122,17 @@ async fn serve_in_order(
             );
             drop(admitted);
             reply
-        })
-        .await;
+        };
+        // These run one at a time in any case, so nothing is gained by sending each to a
+        // worker and waiting for it to come back: this task runs it where it stands.
+        let reply = if may_block_in_place() {
+            tokio::task::block_in_place(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .map_err(|_| io::Error::other("request worker panicked"))
+            })
+        } else {
+            blocking(work).await
+        };
         waiting.fetch_sub(1, Ordering::AcqRel);
         let Ok(reply) = reply else {
             close.notify_one();

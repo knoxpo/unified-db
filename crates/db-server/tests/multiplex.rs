@@ -90,6 +90,70 @@ fn a_slow_request_does_not_hold_up_a_fast_one_on_the_same_connection() {
     assert!(waited.elapsed() > std::time::Duration::from_millis(20));
 }
 
+/// A connection whose requests have been quick runs a lone request without handing it to a
+/// worker. That shortcut must not be taken for a request that has another right behind it.
+#[test]
+fn a_connection_that_has_been_quick_still_answers_a_lookup_ahead_of_a_scan_sent_with_it() {
+    use std::io::Write;
+    let running = started();
+    let mut client = running.client("admin");
+    let filler = "x".repeat(2_000);
+    for batch in 0..3 {
+        let operations = (0..1_000)
+            .map(|n| Operation::Insert {
+                table: "records".into(),
+                row: row(&format!("row-{batch}-{n}"), &filler),
+            })
+            .collect();
+        client.atomic_batch(request_id(), operations).unwrap();
+    }
+    let mut stream = raw_stream(&running.config("admin"));
+    // Lone quick requests, one at a time: each is answered before the next is sent.
+    for _ in 0..8 {
+        let lookup = request(None, get("row-0-0"));
+        wire::write_frame(&mut stream, &lookup).unwrap();
+        let reply: Response = wire::read_frame(&mut stream).unwrap();
+        assert_eq!(reply.request_id, lookup.request_id);
+        assert!(matches!(
+            reply.result,
+            Ok(Output::Record { row: Some(_), .. })
+        ));
+    }
+    let slow = request(
+        None,
+        Operation::Scan {
+            table: "records".into(),
+        },
+    );
+    let fast = request(None, get("row-1-1"));
+    // One write, so the lookup has arrived by the time the scan is looked at.
+    let mut both = Vec::new();
+    wire::write_frame(&mut both, &slow).unwrap();
+    wire::write_frame(&mut both, &fast).unwrap();
+    stream.write_all(&both).unwrap();
+    stream.flush().unwrap();
+    let first: Response = wire::read_frame(&mut stream).unwrap();
+    assert_eq!(first.request_id, fast.request_id, "the lookup waited");
+    let second: Response = wire::read_frame(&mut stream).unwrap();
+    assert_eq!(second.request_id, slow.request_id);
+    assert!(second.result.is_ok(), "{:?}", second.result);
+    // The scan was slow, so the connection is no longer taken to be quick: a scan sent on
+    // its own is followed by a lookup that overtakes it, as on a fresh connection.
+    let slow = request(
+        None,
+        Operation::Scan {
+            table: "records".into(),
+        },
+    );
+    let fast = request(None, get("row-2-2"));
+    wire::write_frame(&mut stream, &slow).unwrap();
+    wire::write_frame(&mut stream, &fast).unwrap();
+    let first: Response = wire::read_frame(&mut stream).unwrap();
+    assert_eq!(first.request_id, fast.request_id, "the lookup waited");
+    let second: Response = wire::read_frame(&mut stream).unwrap();
+    assert_eq!(second.request_id, slow.request_id);
+}
+
 #[test]
 fn requests_in_one_transaction_run_in_the_order_sent() {
     let running = started();
