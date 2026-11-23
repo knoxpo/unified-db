@@ -20,6 +20,8 @@ import {
   Monitor,
   Moon,
   Sun,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   Play,
   Plus,
@@ -101,6 +103,25 @@ function storedTheme(): Theme {
   }
 }
 if (typeof document !== "undefined") applyTheme(storedTheme());
+// Sidebar width in px; dragging below COLLAPSE_AT folds it to the icon rail.
+const SIDEBAR_MIN = 200;
+const SIDEBAR_MAX = 420;
+const COLLAPSE_AT = 120;
+type SidebarLayout = { width?: number; collapsed: boolean };
+function storedSidebar(): SidebarLayout {
+  try {
+    const saved = JSON.parse(localStorage.getItem("studio-sidebar") ?? "{}");
+    const width = Number(saved.width);
+    return {
+      width: Number.isFinite(width)
+        ? Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, width))
+        : undefined,
+      collapsed: saved.collapsed === true,
+    };
+  } catch {
+    return { collapsed: false };
+  }
+}
 type Workspace =
   | "relational"
   | "memory"
@@ -244,6 +265,25 @@ function App() {
     } catch {
       // Storage blocked: the choice lasts for this page only.
     }
+  }
+  const [sidebar, setSidebar] = useState<SidebarLayout>(storedSidebar);
+  useEffect(() => {
+    try {
+      localStorage.setItem("studio-sidebar", JSON.stringify(sidebar));
+    } catch {
+      // Storage blocked: the layout lasts for this page only.
+    }
+  }, [sidebar]);
+  // `restore` is the width to reopen at when this resize collapses the rail.
+  function resizeSidebar(width: number, restore?: number) {
+    setSidebar((current) =>
+      width < COLLAPSE_AT
+        ? { collapsed: true, width: restore ?? current.width }
+        : {
+            collapsed: false,
+            width: Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, width)),
+          },
+    );
   }
   const [graphDefinitions, setGraphDefinitions] = useState<any[]>([]);
   const [managementError, setManagementError] = useState("");
@@ -1002,8 +1042,74 @@ function App() {
     );
   }
   return (
-    <div className="app">
+    <div
+      className={`app${sidebar.collapsed ? " sidebar-collapsed" : ""}`}
+      style={
+        sidebar.width
+          ? ({ "--sidebar-width": `${sidebar.width}px` } as React.CSSProperties)
+          : undefined
+      }
+    >
       <aside className="sidebar">
+        <div
+          className="sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          aria-valuemin={0}
+          aria-valuemax={SIDEBAR_MAX}
+          aria-valuenow={sidebar.collapsed ? 0 : (sidebar.width ?? 224)}
+          tabIndex={0}
+          title="Drag to resize, double-click to collapse"
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            // Stops the drag from selecting text across the page.
+            event.preventDefault();
+            const left =
+              event.currentTarget.parentElement!.getBoundingClientRect().left;
+            const handle = event.currentTarget;
+            const restore = sidebar.collapsed
+              ? sidebar.width
+              : (sidebar.width ?? 224);
+            handle.setPointerCapture(event.pointerId);
+            document.body.classList.add("sidebar-resizing");
+            const move = (moved: PointerEvent) =>
+              resizeSidebar(moved.clientX - left, restore);
+            const end = () => {
+              document.body.classList.remove("sidebar-resizing");
+              handle.removeEventListener("pointermove", move);
+              handle.removeEventListener("pointerup", end);
+              handle.removeEventListener("pointercancel", end);
+            };
+            handle.addEventListener("pointermove", move);
+            handle.addEventListener("pointerup", end);
+            handle.addEventListener("pointercancel", end);
+          }}
+          onDoubleClick={() =>
+            setSidebar((current) => ({
+              ...current,
+              collapsed: !current.collapsed,
+            }))
+          }
+          onKeyDown={(event) => {
+            const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+            if (step) {
+              event.preventDefault();
+              resizeSidebar(
+                sidebar.collapsed
+                  ? step > 0
+                    ? SIDEBAR_MIN
+                    : 0
+                  : (sidebar.width ?? 224) + step,
+              );
+            } else if (event.key === "Enter") {
+              setSidebar((current) => ({
+                ...current,
+                collapsed: !current.collapsed,
+              }));
+            }
+          }}
+        />
         <a
           className="brand"
           aria-label="Unified Studio home"
@@ -1154,6 +1260,27 @@ function App() {
       </aside>
       <div className="workspace-main">
         <header className="topbar">
+          <button
+            type="button"
+            className="icon sidebar-toggle"
+            aria-label={
+              sidebar.collapsed ? "Expand sidebar" : "Collapse sidebar"
+            }
+            title={sidebar.collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!sidebar.collapsed}
+            onClick={() =>
+              setSidebar((current) => ({
+                ...current,
+                collapsed: !current.collapsed,
+              }))
+            }
+          >
+            {sidebar.collapsed ? (
+              <PanelLeftOpen size={16} />
+            ) : (
+              <PanelLeftClose size={16} />
+            )}
+          </button>
           <div className="breadcrumb">
             <Database size={15} />
             <span title={connectionContext.connection}>

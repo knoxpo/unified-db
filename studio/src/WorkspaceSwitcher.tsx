@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
   Database,
   Folder,
   Plus,
@@ -315,6 +316,7 @@ export function WorkspaceSwitcher({
     "connections" | "database" | "namespace"
   >();
   const [editing, setEditing] = useState<ConnectionProfile>();
+  const [expanded, setExpanded] = useState(false);
   const [credentials, setCredentials] = useState<
     Partial<Record<"ca_cert" | "client_cert" | "client_key", string>>
   >({});
@@ -745,141 +747,180 @@ export function WorkspaceSwitcher({
       className="workspace-switcher"
       aria-label="Connection, database and namespace"
     >
-      <div className="ws-level">
-        <span className="ws-level-label">
-          <ShieldCheck size={12} />
-          Connection
+      <button
+        type="button"
+        className="ws-summary"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        <span className="ws-summary-icon">
+          <Database size={15} />
         </span>
-        <div>
-          <Select
-            searchable
-            label="Connection"
-            value={context.connection}
-            placeholder="Choose connection"
-            options={profiles.map((profile) => ({
-              value: profile.id,
-              label: `${profile.name} · ${profile.config.address}`,
-            }))}
-            onChange={(id) => {
-              const profile = profiles.find((profile) => profile.id === id);
-              if (profile) selectConnection(profile);
-            }}
-            disabled={locked}
-          />
-          <button
-            type="button"
-            className="icon"
-            aria-label="Manage connections"
-            title="Manage connections"
-            disabled={locked}
-            onClick={openConnections}
-          >
-            <Settings2 size={15} />
-          </button>
-        </div>
-      </div>
-      <div className="ws-level ws-level--nested">
-        <span className="ws-level-label">
-          <Database size={12} />
-          Database
+        <span className="ws-summary-text">
+          <strong>
+            {profiles.find((profile) => profile.id === context.connection)
+              ?.name ?? "No connection"}
+          </strong>
+          <small>
+            <span>{context.database || "—"}</span>
+            <span aria-hidden="true">/</span>
+            <span>{context.namespace || "public"}</span>
+          </small>
         </span>
-        <div>
-          <Select
-            searchable
-            label="Database"
-            value={context.database}
-            placeholder={context.database || "Choose database"}
-            options={databases.map((database) => ({
-              value: database.name,
-              label: `${database.name}${database.name === "unified" ? " (system · read-only)" : database.is_default ? " (default)" : ""}`,
-            }))}
-            onChange={(database) =>
-              onSelect({ ...context, database, namespace: "public" })
-            }
-            disabled={locked}
-          />
-          {admin && (
-            <>
-              {manageHierarchy && (
+        <ChevronDown size={15} className="ws-summary-chevron" />
+      </button>
+      {/* ponytail: visibility (not inert) hides the closed panel, so the
+          narrow top-bar layout can force it visible with CSS alone. */}
+      <div className="ws-panel" data-open={expanded || undefined}>
+        <div className="ws-panel-clip">
+          <div className="ws-panel-body">
+            <div className="ws-level">
+              <span className="ws-level-label">
+                <ShieldCheck size={12} />
+                Connection
+              </span>
+              <div>
+                <Select
+                  searchable
+                  label="Connection"
+                  value={context.connection}
+                  placeholder="Choose connection"
+                  options={profiles.map((profile) => ({
+                    value: profile.id,
+                    label: `${profile.name} · ${profile.config.address}`,
+                  }))}
+                  onChange={(id) => {
+                    const profile = profiles.find(
+                      (profile) => profile.id === id,
+                    );
+                    if (profile) selectConnection(profile);
+                    setExpanded(false);
+                  }}
+                  disabled={locked}
+                />
                 <button
                   type="button"
                   className="icon"
-                  aria-label="Manage database"
-                  title="Manage database"
-                  disabled={
-                    locked ||
-                    !context.database ||
-                    context.database === "unified"
-                  }
-                  onClick={() => manageHierarchy("database")}
+                  aria-label="Manage connections"
+                  title="Manage connections"
+                  disabled={locked}
+                  onClick={openConnections}
                 >
-                  <Settings2 size={14} />
+                  <Settings2 size={15} />
                 </button>
-              )}
-              <button
-                type="button"
-                className="icon"
-                aria-label="Create database"
-                title="Create database"
-                disabled={locked || context.database === "unified"}
-                onClick={() => openCreate("database")}
-              >
-                <Plus size={14} />
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-      <div className="ws-level ws-level--nested">
-        <span className="ws-level-label">
-          <Folder size={12} />
-          Namespace
-        </span>
-        <div>
-          <Select
-            searchable
-            label="Namespace"
-            value={context.namespace || "public"}
-            placeholder={context.namespace || "public"}
-            options={[...new Set(namespaces)].map((namespace) => ({
-              value: namespace,
-              label: namespace,
-            }))}
-            onChange={(namespace) => onSelect({ ...context, namespace })}
-            disabled={locked}
-          />
-          {admin && (
-            <>
-              {manageHierarchy && (
-                <button
-                  type="button"
-                  className="icon"
-                  aria-label="Manage namespace"
-                  title="Manage namespace"
-                  disabled={
-                    locked ||
-                    !context.namespace ||
-                    context.database === "unified"
-                  }
-                  onClick={() => manageHierarchy("namespace")}
-                >
-                  <Settings2 size={14} />
-                </button>
-              )}
-              <button
-                type="button"
-                className="icon"
-                aria-label="Create namespace"
-                title="Create namespace"
-                disabled={
-                  locked || !context.database || context.database === "unified"
-                }
-                onClick={() => openCreate("namespace")}
-              >
-                <Plus size={14} />
-              </button>
-            </>
-          )}
+              </div>
+            </div>
+            <div className="ws-level ws-level--nested">
+              <span className="ws-level-label">
+                <Database size={12} />
+                Database
+              </span>
+              <div>
+                <Select
+                  searchable
+                  label="Database"
+                  value={context.database}
+                  placeholder={context.database || "Choose database"}
+                  options={databases.map((database) => ({
+                    value: database.name,
+                    label: `${database.name}${database.name === "unified" ? " (system · read-only)" : database.is_default ? " (default)" : ""}`,
+                  }))}
+                  onChange={(database) => {
+                    onSelect({ ...context, database, namespace: "public" });
+                    setExpanded(false);
+                  }}
+                  disabled={locked}
+                />
+                {admin && (
+                  <>
+                    {manageHierarchy && (
+                      <button
+                        type="button"
+                        className="icon"
+                        aria-label="Manage database"
+                        title="Manage database"
+                        disabled={
+                          locked ||
+                          !context.database ||
+                          context.database === "unified"
+                        }
+                        onClick={() => manageHierarchy("database")}
+                      >
+                        <Settings2 size={14} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="icon"
+                      aria-label="Create database"
+                      title="Create database"
+                      disabled={locked || context.database === "unified"}
+                      onClick={() => openCreate("database")}
+                    >
+                      <Plus size={14} />
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="ws-level ws-level--nested">
+              <span className="ws-level-label">
+                <Folder size={12} />
+                Namespace
+              </span>
+              <div>
+                <Select
+                  searchable
+                  label="Namespace"
+                  value={context.namespace || "public"}
+                  placeholder={context.namespace || "public"}
+                  options={[...new Set(namespaces)].map((namespace) => ({
+                    value: namespace,
+                    label: namespace,
+                  }))}
+                  onChange={(namespace) => {
+                    onSelect({ ...context, namespace });
+                    setExpanded(false);
+                  }}
+                  disabled={locked}
+                />
+                {admin && (
+                  <>
+                    {manageHierarchy && (
+                      <button
+                        type="button"
+                        className="icon"
+                        aria-label="Manage namespace"
+                        title="Manage namespace"
+                        disabled={
+                          locked ||
+                          !context.namespace ||
+                          context.database === "unified"
+                        }
+                        onClick={() => manageHierarchy("namespace")}
+                      >
+                        <Settings2 size={14} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="icon"
+                      aria-label="Create namespace"
+                      title="Create namespace"
+                      disabled={
+                        locked ||
+                        !context.database ||
+                        context.database === "unified"
+                      }
+                      onClick={() => openCreate("namespace")}
+                    >
+                      <Plus size={14} />
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
       </div>
       {dialog === "connections" && (

@@ -244,7 +244,7 @@
     height: 33px;
     justify-content: center;
   }
-  .sidebar > .select {
+  .sidebar > .select-trigger {
     display: none;
   }
   .workbench-nav {
@@ -476,6 +476,7 @@
 }
 .sidebar > .workspace-switcher {
   margin: 0 -12px 9px;
+  padding: 10px 12px;
   flex-shrink: 0;
 }
 .sidebar > .workspace-switcher .ws-level-label {
@@ -515,6 +516,17 @@
     gap: 7px;
     padding: 6px 8px;
     border-top: 0;
+  }
+  /* Top-bar switcher shows all three pickers; no summary accordion. */
+  .mobile-workspace-switcher .ws-summary {
+    display: none;
+  }
+  .mobile-workspace-switcher .ws-panel,
+  .mobile-workspace-switcher .ws-panel-clip,
+  .mobile-workspace-switcher .ws-panel-body {
+    display: contents;
+    visibility: visible;
+    opacity: 1;
   }
   .mobile-workspace-switcher .ws-level--nested {
     margin: 0;

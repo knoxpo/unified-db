@@ -1,13 +1,157 @@
 .workspace-switcher {
   display: flex;
   flex-direction: column;
-  gap: 10px;
   padding: 12px 14px;
   border-block: 1px solid var(--line);
   min-width: 0;
 }
 .ws-level {
   min-width: 0;
+}
+/* Collapsed summary card: connection on top, database / namespace below. */
+.ws-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px 7px 7px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 1px 2px var(--shadow);
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    border-radius 0.2s ease;
+}
+.ws-summary:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+  box-shadow: 0 3px 10px var(--shadow);
+}
+.ws-summary:active {
+  transform: translateY(0.5px);
+}
+.ws-summary:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+  border-color: var(--green);
+}
+.ws-summary[aria-expanded="true"] {
+  border-color: var(--line-strong);
+  border-radius: 10px 10px 0 0;
+  box-shadow: none;
+}
+.ws-summary-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--green-soft);
+  color: var(--green-text);
+  transition: background-color 0.15s ease;
+}
+.ws-summary:hover .ws-summary-icon {
+  background: var(--green);
+  color: var(--on-accent);
+}
+.ws-summary-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.ws-summary-text strong,
+.ws-summary-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-summary-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.1px;
+}
+.ws-summary-text small {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.ws-summary-text small > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-summary-text small > span[aria-hidden] {
+  flex: none;
+  color: var(--faint);
+}
+.ws-summary-chevron {
+  flex: none;
+  color: var(--faint);
+  transition:
+    transform 0.2s ease,
+    color 0.15s ease;
+}
+.ws-summary:hover .ws-summary-chevron {
+  color: var(--ink);
+}
+.ws-summary[aria-expanded="true"] .ws-summary-chevron {
+  transform: rotate(180deg);
+}
+/* Expanding panel: grid rows animate 0fr -> 1fr; visibility drops it from
+   focus and the accessibility tree once the close transition ends. */
+.ws-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows 0.22s ease,
+    opacity 0.16s ease,
+    visibility 0s linear 0.22s;
+}
+.ws-panel[data-open] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    grid-template-rows 0.22s ease,
+    opacity 0.2s ease 0.04s;
+}
+.ws-panel-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+.ws-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-top: 0;
+  border-radius: 0 0 10px 10px;
+  background: var(--surface-2);
+  box-shadow: inset 0 1px 0 var(--line);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ws-summary,
+  .ws-summary-chevron,
+  .ws-panel,
+  .ws-panel[data-open] {
+    transition: none;
+  }
 }
 .ws-level-label {
   display: flex;

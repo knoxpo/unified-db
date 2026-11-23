@@ -74,6 +74,8 @@ async function verifyInputGroups(page) {
   }
   await page.getByText("Connected over mTLS", { exact: true }).waitFor();
   await check(page.locator(".sidebar-search input"), "Sidebar search");
+  // The switcher starts collapsed to a summary; expand it before using its selects.
+  await page.locator(".ws-summary[aria-expanded=false]").click();
   for (const name of ["Connection", "Database", "Namespace"]) {
     await page.getByRole("combobox", { name, exact: true }).click();
     const search = page.getByRole("combobox", {
