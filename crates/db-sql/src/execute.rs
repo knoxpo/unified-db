@@ -631,6 +631,7 @@ fn query_factor(
             probe: true,
             used: Cell::new(false),
             fields: Default::default(),
+            parent: ctes.outer.clone(),
         }));
         let shape = select_with(tx, subquery, params, false, &probing)?;
         let alias = ident(&alias.name);
@@ -1174,6 +1175,7 @@ fn expand_lateral(
         probe: false,
         used: Cell::new(false),
         fields: Default::default(),
+        parent: ctes.outer.clone(),
     }));
     let mut provenance = source.provenance;
     let mut rows = Vec::new();
@@ -1612,6 +1614,7 @@ fn resolve_subqueries(
                 probe: true,
                 used: Cell::new(false),
                 fields: Default::default(),
+                parent: ctes.outer.clone(),
             });
             let mut probing = ctes.clone();
             probing.outer = Some(probe.clone());
@@ -1706,6 +1709,7 @@ fn correlate(
         probe: false,
         used: Cell::new(false),
         fields: Default::default(),
+        parent: ctes.outer.clone(),
     }));
     for row in rows {
         let mut extended = params.to_vec();
@@ -1930,7 +1934,21 @@ fn select_body(
     let correlated = std::mem::take(&mut binder.correlated);
     let mut windows = std::mem::take(&mut binder.windows);
     drop(binder);
-    if ctes.outer.as_ref().is_some_and(|outer| outer.probe) {
+    if ctes.outer.as_ref().is_some_and(|outer| outer.probing()) {
+        // Nested subqueries are bound too: one may read a row further out, which makes
+        // this query correlated with it, and its unknown names are reported now.
+        for nested in &missing {
+            let mut probing = ctes.clone();
+            probing.outer = Some(Rc::new(Outer {
+                scope: scope.clone(),
+                base: params.len(),
+                probe: true,
+                used: Cell::new(false),
+                fields: Default::default(),
+                parent: ctes.outer.clone(),
+            }));
+            select_with(tx, nested, params, false, &probing)?;
+        }
         return Ok(LabeledResult {
             columns: projections.into_iter().map(|p| p.name).collect(),
             relation: Relation {

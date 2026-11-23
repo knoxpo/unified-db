@@ -788,6 +788,13 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                     "MINUTE" => micros / (60 * MICROS_PER_SECOND) % 60,
                     "SECOND" => micros / MICROS_PER_SECOND % 60,
                     "MICROSECOND" | "MICROSECONDS" => micros % MICROS_PER_SECOND,
+                    // Whole seconds, a year counted as 365.25 days and a further month as
+                    // 30, as PostgreSQL does; rounded toward the past like a timestamp's.
+                    "EPOCH" => {
+                        (months / 12) * 31_557_600
+                            + (months % 12) * 2_592_000
+                            + micros.div_euclid(MICROS_PER_SECOND)
+                    }
                     _ => return Err(Error::Unsupported("EXTRACT field".into())),
                 })
             }

@@ -7,7 +7,7 @@
 //! ORDER BY, LIMIT/OFFSET, JSON/search/graph core functions, EXPLAIN,
 //! column-only RETURNING, primary-key ON CONFLICT, CTEs including WITH RECURSIVE,
 //! uncorrelated derived tables, IN/EXISTS/scalar subqueries (uncorrelated or
-//! correlated with the directly enclosing query),
+//! correlated with any enclosing query),
 //! UNION [ALL]/INTERSECT/EXCEPT, DROP TABLE/INDEX/FUNCTION/PROCEDURE/TRIGGER,
 //! ALTER TABLE column and name changes, and table-level GRANT/REVOKE.
 //! Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD,

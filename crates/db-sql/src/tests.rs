@@ -3910,6 +3910,31 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
             "SELECT e.id FROM nobody e WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = e.id)",
             vec![],
         ),
+        // Two levels up: the innermost query reads the outermost row, alone, ...
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
+             (SELECT 1 FROM orders x WHERE x.cid = c.id)) ORDER BY c.id",
+            vec![vec![1], vec![2], vec![4]],
+        ),
+        // ... together with the row between them (orders no other of the customer beats), ...
+        (
+            "SELECT c.id, (SELECT COUNT(*) FROM orders o WHERE o.cid = c.id AND NOT EXISTS \
+             (SELECT 1 FROM orders x WHERE x.cid = c.id AND x.amount > o.amount)) AS n \
+             FROM customers c ORDER BY c.id",
+            vec![vec![1, 1], vec![2, 1], vec![3, 0], vec![4, 1]],
+        ),
+        // ... and from a LATERAL subquery inside the correlated one.
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o, LATERAL \
+             (SELECT x.id AS id FROM orders x WHERE x.cid = c.id AND x.id > o.id) t WHERE o.cid = c.id)",
+            vec![vec![1]],
+        ),
+        // The nearest enclosing row wins a name both have: `amount` is o's, not c's.
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id AND EXISTS \
+             (SELECT 1 FROM customers k WHERE k.id = c.id AND amount > 60))",
+            vec![vec![1]],
+        ),
     ] {
         assert_eq!(ids(sql, &[]), expected, "{sql}");
     }
@@ -3942,10 +3967,10 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
             "SELECT c.id FROM customers c WHERE c.id IN (SELECT o.id, o.cid FROM orders o WHERE o.cid = c.id)",
             false,
         ),
-        // Only the directly enclosing query is in reach.
+        // A name no enclosing query has, however deep the reference sits.
         (
             "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
-             (SELECT 1 FROM orders x WHERE x.cid = c.id))",
+             (SELECT 1 FROM orders x WHERE x.cid = c.nope))",
             false,
         ),
         (
@@ -4000,6 +4025,18 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
         execute(
             &mut tx,
             "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount = c.secret)",
+            &[]
+        )
+        .unwrap_err(),
+        Error::Denied
+    );
+    // The same from two levels down: the field's own query refuses it.
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
+             (SELECT 1 FROM orders x WHERE x.amount = c.secret))",
             &[]
         )
         .unwrap_err(),
@@ -7046,7 +7083,19 @@ fn time_arithmetic_interval_fields_regex_replace_and_names_are_exact() {
         value("EXTRACT(DAY FROM INTERVAL '-25 hours')"),
         Value::Int(-1)
     );
-    assert!(fails("EXTRACT(EPOCH FROM INTERVAL '1 day')"));
+    // A year is 365.25 days and a further month 30, as in PostgreSQL.
+    for (interval, seconds) in [
+        ("1 day", 86_400),
+        ("14 months 1 second", 31_557_600 + 2 * 2_592_000 + 1),
+        ("-1500 milliseconds", -2),
+    ] {
+        assert_eq!(
+            value(&format!("EXTRACT(EPOCH FROM INTERVAL '{interval}')")),
+            Value::Int(seconds),
+            "{interval}"
+        );
+    }
+    assert!(fails("EXTRACT(WEEK FROM INTERVAL '1 day')"));
 
     // The first match unless `g`; groups, the whole match and escapes in the replacement.
     for (expression, expected) in [
@@ -7143,6 +7192,65 @@ fn like_any_and_fixed_offset_time_zones_follow_their_rules() {
         );
     }
     assert_eq!(ids(&format!("{nested} = 'true'")), [int(1)]);
+
+    // The patterns may be a subquery's rows, the same for every row or per row.
+    run(
+        &db,
+        "CREATE TABLE pat (id INTEGER PRIMARY KEY, p TEXT, owner INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO pat VALUES (1, 'a%', 1), (2, '%rry', 1), (3, 'x%', 2)",
+        &[],
+    );
+    assert_eq!(ids("word LIKE ANY (SELECT p FROM pat)"), [int(1), int(2)]);
+    assert_eq!(
+        ids("word ILIKE ANY (SELECT UPPER(p) FROM pat WHERE id = 2)"),
+        [int(2)]
+    );
+    assert_eq!(
+        ids("word NOT LIKE ANY (SELECT p FROM pat WHERE id < 3)"),
+        [int(1), int(2)]
+    );
+    assert_eq!(
+        ids("word LIKE ANY (SELECT p FROM pat WHERE pat.owner = w.id)"),
+        [int(1)]
+    );
+    // No pattern: neither form holds for any row.
+    for form in ["LIKE", "NOT LIKE"] {
+        assert_eq!(
+            ids(&format!("word {form} ANY (SELECT p FROM pat WHERE id < 0)")),
+            Vec::<Value>::new()
+        );
+    }
+    // The pattern bound of a written list holds for a subquery's rows too.
+    for id in 4..=66 {
+        run(&db, &format!("INSERT INTO pat VALUES ({id}, 'q', 9)"), &[]);
+    }
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for (sql, limit) in [
+        (
+            "SELECT id FROM w WHERE word LIKE ANY (SELECT p FROM pat)",
+            true,
+        ),
+        (
+            "SELECT id FROM w WHERE word LIKE ANY (SELECT p, id FROM pat)",
+            false,
+        ),
+        (
+            "SELECT id FROM w WHERE word LIKE ANY ('a', (SELECT p FROM pat))",
+            false,
+        ),
+    ] {
+        let error = execute(&mut tx, sql, &[]).unwrap_err();
+        assert_eq!(
+            matches!(error, Error::ResourceLimit(_)),
+            limit,
+            "{sql}: {error:?}"
+        );
+    }
+    tx.rollback().unwrap();
 
     let at = |zone: &str| {
         run(

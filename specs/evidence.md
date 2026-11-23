@@ -2,6 +2,47 @@
 
 Results below describe executed checks, not release certification.
 
+## Enclosing rows at any depth, LIKE ANY over a subquery, interval EPOCH: 23 November 2026
+
+A correlated subquery or LATERAL subquery may now name a column of any query
+around it, not only the directly enclosing one: a name resolves in its own
+query, then outward to the nearest query that has it. The bind-only pass that
+classifies a subquery now also binds the subqueries nested in it, so a query
+that only passes a reference inward is still run once per row of the query
+referenced, and unknown names are reported before any row is read. `LIKE ANY`
+and `ILIKE ANY` accept a one-column subquery whose rows are the patterns (at
+most 64 per evaluation; none is false for both forms). `EXTRACT(EPOCH FROM
+interval)` returns whole seconds with a year as 365.25 days and a further
+month as 30.
+
+New cases in `correlated_subqueries_run_per_outer_row_under_scoping_and_authorization`
+(two-level reference alone, with the middle row, from a LATERAL subquery,
+nearest-name shadowing, unknown name three levels down, denied field two
+levels up), `like_any_and_fixed_offset_time_zones_follow_their_rules`
+(uncorrelated, correlated, negated, empty, 65 rows refused, two columns
+refused) and `time_arithmetic_interval_fields_regex_replace_and_names_are_exact`.
+
+Executed on a clean checkout of `2f902a0` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**435 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted) and the `db-sql` catalog example, all offline. A first gate
+run failed Clippy (`large_enum_variant`); the escape expression was boxed and
+the whole gate run again. Not fuzzed.
+
+`sql` fuzz campaign (fifth) on a clean checkout of `2f902a0`, so LATERAL,
+LIKE ANY over a list, REGEXP_REPLACE, AT TIME ZONE and time arithmetic
+included and this change not: 1,801 s, seed 20261124, 3,072,638 inputs, no
+crash, timeout or out-of-memory; peak memory 1319 MB. Builds and the gate
+shared the machine for most of the run.
+
+Not built: `CHAR(n)` and `TIME`/`TIMESTAMP` precisions below 6 stay refused.
+Both need values changed on assignment (padding, rounding), including column
+defaults and native writes, which belongs in the core write path and its
+record model rather than in the SQL adapter; a checked-only form would refuse
+`NOW()` into `TIMESTAMP(3)` and compare CHAR values differently from SQL.
+Window `EXCLUDE` is not parsed by the pinned sqlparser. A nested subquery's
+column count is checked when it first runs, not during the bind-only pass.
+
 ## Review fix for REGEXP_REPLACE result size: 23 November 2026
 
 A review of `00e6d99` found that `REGEXP_REPLACE` checked its result against
