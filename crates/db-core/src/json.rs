@@ -715,6 +715,7 @@ mod tests {
                 version: wire::VERSION,
                 request_id: "reserved-key".into(),
                 transaction: None,
+                deadline_ms: None,
                 operation,
             };
             let mut bytes = Vec::new();

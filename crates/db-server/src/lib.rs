@@ -87,6 +87,11 @@ pub struct ServerConfig {
     /// A second listener for people; absent, only certificate identities connect.
     #[serde(default)]
     pub user_access: Option<UserAccess>,
+    /// Requests admitted at once, running or waiting for a worker. Past it a new request is
+    /// answered `Busy` at once; requests in a transaction and those on connection state get
+    /// twice this. Absent, four per worker thread.
+    #[serde(default)]
+    pub request_capacity: Option<usize>,
 }
 
 struct Cancellation {
@@ -105,6 +110,11 @@ struct Core {
     verifier: Arc<dyn ClientCertVerifier>,
     identities: RwLock<BTreeMap<String, Identity>>,
     users: Option<users::Door>,
+    running: AtomicUsize,
+    request_capacity: usize,
+    shed_requests: AtomicU64,
+    admitting: AtomicUsize,
+    turned_away: AtomicUsize,
     cancellations: Mutex<BTreeMap<u64, Cancellation>>,
     next: AtomicU64,
     active: AtomicUsize,
@@ -198,6 +208,7 @@ impl Server {
             || !(1..=600_000).contains(&config.socket_timeout_ms)
             || config.max_inflight_bytes < 1024
             || config.limits.request_bytes == 0
+            || config.request_capacity == Some(0)
         {
             return Err(configuration("invalid connection or socket timeout limit"));
         }
@@ -288,6 +299,13 @@ impl Server {
                 verifier,
                 identities: RwLock::new(config.identities),
                 users,
+                running: AtomicUsize::new(0),
+                request_capacity: config
+                    .request_capacity
+                    .unwrap_or_else(|| request_workers() * 4),
+                shed_requests: AtomicU64::new(0),
+                admitting: AtomicUsize::new(0),
+                turned_away: AtomicUsize::new(0),
                 cancellations: Mutex::new(BTreeMap::new()),
                 next: AtomicU64::new(1),
                 active: AtomicUsize::new(0),
@@ -474,13 +492,33 @@ async fn accept(
                 continue;
             }
         };
-        if active
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .is_err()
+        let apps = matches!(entrance, Entrance::Apps);
+        // Too many admissions in progress is treated like a full server: each costs a
+        // handshake and a durable audit record.
+        let storm = apps && core.admitting.load(Ordering::Relaxed) >= request_workers();
+        if storm
+            || active
+                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                    (n < limit).then_some(n + 1)
+                })
+                .is_err()
         {
             core.rejected_connections.fetch_add(1, Ordering::Relaxed);
+            // A bounded number are told to come back; past that the socket is just closed.
+            if apps
+                && core
+                    .turned_away
+                    .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                        (n < TURNED_AWAY).then_some(n + 1)
+                    })
+                    .is_ok()
+            {
+                let core = core.clone();
+                connections.spawn(async move {
+                    let _ = turn_away(&core, socket).await;
+                    core.turned_away.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
             continue;
         }
         let (core, stopped) = (core.clone(), stopped.clone());
@@ -561,11 +599,96 @@ struct Gate {
     identity: Identity,
 }
 
+/// Connections over the limit that may be answered `Busy` at one time.
+const TURNED_AWAY: usize = 32;
+
+/// `Busy`, with a wait estimated from recent request times and the work already admitted.
+fn busy(core: &Core) -> Error {
+    let requests = core.requests.load(Ordering::Relaxed).max(1);
+    let average = core.request_micros.load(Ordering::Relaxed) / requests;
+    let waiting = core.running.load(Ordering::Relaxed) as u64;
+    Error::Busy {
+        retry_after_ms: (average * waiting / request_workers() as u64 / 1000).clamp(10, 5000),
+    }
+}
+
+/// A reply that refuses a request before any of it ran.
+fn refusal(core: &Core, request_id: String, input: FrameReservation) -> Outgoing {
+    let mut frame = Vec::new();
+    let response = Response {
+        version: wire::VERSION,
+        request_id,
+        result: Err(busy(core)),
+    };
+    let frame = wire::write_frame(&mut frame, &response)
+        .is_ok()
+        .then_some(frame);
+    Outgoing {
+        close: frame.is_none(),
+        frame,
+        _buffers: (input, None),
+    }
+}
+
+/// Tells a client the server is full: its first request is answered `Busy` and nothing runs.
+/// The certificate was verified by TLS; no identity is needed to say this much.
+async fn turn_away(core: &Arc<Core>, socket: tokio::net::TcpStream) -> io::Result<()> {
+    let told = async {
+        let mut stream = tokio_rustls::TlsAcceptor::from(core.tls.clone())
+            .accept(socket)
+            .await?;
+        let (request, input) = read_request(core, &mut stream, 4096).await?;
+        if let Some(frame) = refusal(core, request.request_id, input).frame {
+            stream.write_all(&frame).await?;
+            stream.flush().await?;
+        }
+        stream.shutdown().await
+    };
+    tokio::time::timeout(core.timeout.min(Duration::from_secs(5)), told)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+/// A place among the requests the server has taken on, given back when the request ends.
+struct Admitted(Arc<Core>);
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Ordinary requests are refused first. Requests that finish work already begun, or act on
+/// the connection itself, keep a reserve: refusing a commit or rollback frees nothing.
+fn admit_request(core: &Arc<Core>, priority: bool) -> Option<Admitted> {
+    let limit = core.request_capacity * if priority { 2 } else { 1 };
+    core.running
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Admitted(core.clone()))
+}
+
 async fn connection(
     core: Arc<Core>,
     socket: tokio::net::TcpStream,
     stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    core.admitting.fetch_add(1, Ordering::AcqRel);
+    let admitted = admission(&core, socket).await;
+    core.admitting.fetch_sub(1, Ordering::AcqRel);
+    let (stream, state, gate) = admitted?;
+    serve_connection(core, state, Arc::new(gate), stream, stopped).await
+}
+
+async fn admission(
+    core: &Arc<Core>,
+    socket: tokio::net::TcpStream,
+) -> io::Result<(
+    tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    ConnectionState,
+    Gate,
+)> {
     socket.set_nodelay(true)?;
     let handshake = tokio_rustls::TlsAcceptor::from(core.tls.clone()).accept(socket);
     let stream = match tokio::time::timeout(core.timeout, handshake).await {
@@ -584,7 +707,7 @@ async fn connection(
     let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
     let admission = core.clone();
     let (state, gate) = blocking(move || admit(admission, chain)).await??;
-    serve_connection(core, state, Arc::new(gate), stream, stopped).await
+    Ok((stream, state, gate))
 }
 
 /// Whether the certificate chain is valid now, checked at most once per second.
@@ -710,7 +833,13 @@ enum Target {
     Connection(Arc<Mutex<ConnectionState>>),
 }
 
-type Queued = (Request, FrameReservation, OwnedSemaphorePermit);
+type Queued = (
+    Request,
+    FrameReservation,
+    OwnedSemaphorePermit,
+    Instant,
+    Admitted,
+);
 
 /// Closes the connection if a request ends without a reply, as a panic would.
 struct Unanswered {
@@ -859,6 +988,17 @@ impl Reading<'_> {
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Err(io::ErrorKind::TimedOut.into()),
             };
+            let received = Instant::now();
+            let priority = request.transaction.is_some() || context_operation(&request.operation);
+            let Some(admitted) = admit_request(self.core, priority) else {
+                // Answered from here: saying no must not need a worker.
+                self.core.shed_requests.fetch_add(1, Ordering::Relaxed);
+                let reply = refusal(self.core, request.request_id, input);
+                if self.outbox.send(reply).await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            };
             // A snapshot is only sound once every earlier ordered request has finished: one of
             // them may select another database or namespace.
             let snapshot = (request.transaction.is_none()
@@ -876,7 +1016,11 @@ impl Reading<'_> {
                 });
             let Some(snapshot) = snapshot else {
                 self.waiting.fetch_add(1, Ordering::AcqRel);
-                if self.lane.send((request, input, permit)).is_err() {
+                if self
+                    .lane
+                    .send((request, input, permit, received, admitted))
+                    .is_err()
+                {
                     return Ok(());
                 }
                 continue;
@@ -894,9 +1038,11 @@ impl Reading<'_> {
                     &gate,
                     request,
                     input,
+                    received,
                     Target::Detached(Box::new(snapshot)),
                 );
                 unanswered.answered = true;
+                drop(admitted);
                 let _ = outbox.blocking_send(reply);
                 drop(permit);
             });
@@ -913,10 +1059,21 @@ async fn serve_in_order(
     outbox: mpsc::Sender<Outgoing>,
     close: Arc<Notify>,
 ) {
-    while let Some((request, input, permit)) = queued.recv().await {
+    while let Some((request, input, permit, received, admitted)) = queued.recv().await {
         let (core, gate, state) = (core.clone(), gate.clone(), state.clone());
-        let reply =
-            blocking(move || serve(&core, &gate, request, input, Target::Connection(state))).await;
+        let reply = blocking(move || {
+            let reply = serve(
+                &core,
+                &gate,
+                request,
+                input,
+                received,
+                Target::Connection(state),
+            );
+            drop(admitted);
+            reply
+        })
+        .await;
         waiting.fetch_sub(1, Ordering::AcqRel);
         let Ok(reply) = reply else {
             close.notify_one();
@@ -959,6 +1116,7 @@ fn serve(
     gate: &Gate,
     request: Request,
     input: FrameReservation,
+    received: Instant,
     target: Target,
 ) -> Outgoing {
     // The revalidator checks the identity mapping on every call and the certificate chain
@@ -980,6 +1138,12 @@ fn serve(
         Err(Error::Unsupported("protocol version".into()))
     } else if request.request_id.is_empty() || request.request_id.len() > 256 {
         Err(Error::Validation("request ID length".into()))
+    } else if request
+        .deadline_ms
+        .is_some_and(|limit| received.elapsed() >= Duration::from_millis(limit))
+    {
+        // Too late to start: refused whole, never run late.
+        Err(busy(core))
     } else {
         match target {
             Target::Detached(snapshot) => {
@@ -2366,6 +2530,10 @@ fn metrics(core: &Core) -> BTreeMap<String, u64> {
         (
             "active_connections".into(),
             core.active.load(Ordering::Relaxed) as u64,
+        ),
+        (
+            "shed_requests".into(),
+            core.shed_requests.load(Ordering::Relaxed),
         ),
         (
             "refused_logins".into(),

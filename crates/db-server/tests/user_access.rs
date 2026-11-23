@@ -140,6 +140,7 @@ fn nothing_but_a_login_is_accepted_first() {
         version: wire::VERSION,
         request_id: request_id(),
         transaction: None,
+        deadline_ms: None,
         operation: Operation::Capabilities,
     };
     wire::write_frame(&mut stream, &first).unwrap();

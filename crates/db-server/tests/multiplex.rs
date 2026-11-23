@@ -14,6 +14,7 @@ fn request(transaction: Option<u64>, operation: Operation) -> Request {
         version: wire::VERSION,
         request_id: request_id(),
         transaction,
+        deadline_ms: None,
         operation,
     }
 }

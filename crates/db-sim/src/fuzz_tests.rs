@@ -106,6 +106,7 @@ fn framed_protocol_fuzz_smoke_4096_seeded_frames_are_bounded() {
         version: wire::VERSION,
         request_id: "valid".into(),
         transaction: None,
+        deadline_ms: None,
         operation: wire::Operation::Begin,
     };
     let mut bytes = Vec::new();

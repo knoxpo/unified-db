@@ -226,6 +226,7 @@ impl Client {
                 version: wire::VERSION,
                 request_id: request_id(),
                 transaction: None,
+                deadline_ms: None,
                 operation,
             });
             if let Err(error) = restored {
@@ -317,6 +318,7 @@ fn open(config: &Endpoint) -> Result<Stream> {
             version: wire::VERSION,
             request_id: request_id(),
             transaction: None,
+            deadline_ms: None,
             operation: Operation::Login {
                 username: username.clone(),
                 password: password.clone(),
@@ -346,12 +348,26 @@ impl Client {
             version: wire::VERSION,
             request_id: request_id.into(),
             transaction,
+            deadline_ms: None,
             operation,
         })
     }
 
     pub fn request(&mut self, request: Request) -> Result<Output> {
-        let mut error = match self.send(&request) {
+        // `Busy` means none of it ran, so any request may be sent again after the wait.
+        for _ in 0..RETRIES {
+            match self.attempt(&request) {
+                Err(ClientError::Database(Error::Busy { retry_after_ms })) => {
+                    std::thread::sleep(Duration::from_millis(retry_after_ms.min(1000)));
+                }
+                settled => return settled,
+            }
+        }
+        self.attempt(&request)
+    }
+
+    fn attempt(&mut self, request: &Request) -> Result<Output> {
+        let mut error = match self.send(request) {
             Err(
                 error @ ClientError::Transport {
                     request_id: Some(_),
@@ -370,6 +386,7 @@ impl Client {
                     version: wire::VERSION,
                     request_id: request_id(),
                     transaction: None,
+                    deadline_ms: None,
                     operation: Operation::Outcome {
                         id: request.request_id.clone(),
                     },
@@ -388,7 +405,7 @@ impl Client {
             if self.reconnect().is_err() {
                 continue;
             }
-            match self.send(&request) {
+            match self.send(request) {
                 Err(
                     again @ ClientError::Transport {
                         request_id: Some(_),

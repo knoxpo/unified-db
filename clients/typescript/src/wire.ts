@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as tls from "node:tls";
 
-const VERSION = 5;
+const VERSION = 6;
 const MAX_FRAME = 16 * 1024 * 1024;
 
 /** Every failure this package raises. `code` is a database error name or one of ours. */
@@ -16,6 +16,8 @@ export class UnifiedDbError extends Error {
   readonly code: string;
   /** Set when the request's outcome is unknown; reconcile it, never replay it blind. */
   readonly requestId?: string;
+  /** Set on `Busy`: the server ran none of the request and suggests this wait. */
+  readonly retryAfterMs?: number;
   constructor(code: string, message?: string, requestId?: string) {
     super(message ? `${code}: ${message}` : code);
     this.name = "UnifiedDbError";
@@ -355,11 +357,20 @@ export class Client implements Executor {
   execute(transaction: unknown, operation: unknown, id: string = requestId()): Promise<any> {
     const run = this.queue.then(async () => {
       let lost: unknown;
-      try {
-        return await this.send(transaction, operation, id);
-      } catch (error) {
-        if (!(error instanceof UnifiedDbError) || error.code !== "Transport") throw error;
-        lost = error;
+      for (let busy = 0; ; busy += 1) {
+        try {
+          return await this.send(transaction, operation, id);
+        } catch (error) {
+          if (!(error instanceof UnifiedDbError)) throw error;
+          // `Busy` means none of it ran, so any request may be sent again after the wait.
+          if (error.code === "Busy" && busy < RETRY_PAUSES_MS.length) {
+            await new Promise((resolve) => setTimeout(resolve, Math.min(error.retryAfterMs ?? 50, 1000)));
+            continue;
+          }
+          if (error.code !== "Transport") throw error;
+          lost = error;
+          break;
+        }
       }
       const idle = this.handles.size === 0;
       this.handles.clear();
@@ -443,6 +454,10 @@ export class Client implements Executor {
     const error = result?.Err;
     if (typeof error === "string") throw new UnifiedDbError(error);
     const [code, message] = Object.entries(error ?? { Protocol: "malformed response" })[0];
+    if (code === "Busy") {
+      const wait = Number((message as any)?.retry_after_ms ?? 0);
+      throw Object.assign(new UnifiedDbError("Busy", `retry after ${wait} ms`), { retryAfterMs: wait });
+    }
     throw new UnifiedDbError(code, String(message));
   }
 

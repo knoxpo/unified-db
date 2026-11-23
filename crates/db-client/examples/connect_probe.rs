@@ -79,6 +79,7 @@ fn handshakes(config: &ClientConfig, tls: Arc<TlsConfig>) -> Res<(Vec<f64>, Vec<
                 version: wire::VERSION,
                 request_id: id.clone(),
                 transaction: None,
+                deadline_ms: None,
                 operation: Operation::Capabilities,
             },
         )?;

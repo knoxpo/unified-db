@@ -88,6 +88,7 @@ pub(crate) struct Running {
     limits: db_core::Limits,
     user_access: Option<db_server::UserAccess>,
     pub(crate) user_address: Option<String>,
+    request_capacity: Option<usize>,
 }
 impl Running {
     pub(crate) fn new() -> Self {
@@ -97,7 +98,23 @@ impl Running {
         Self::configured(max_inflight_bytes, db_core::Limits::default())
     }
     pub(crate) fn configured(max_inflight_bytes: usize, limits: db_core::Limits) -> Self {
-        Self::in_directory(TempDir::new().unwrap(), max_inflight_bytes, limits, None)
+        Self::in_directory(
+            TempDir::new().unwrap(),
+            max_inflight_bytes,
+            limits,
+            None,
+            None,
+        )
+    }
+    /// Admits only this many requests at once, so tests can fill the server.
+    pub(crate) fn with_request_capacity(requests: usize) -> Self {
+        Self::in_directory(
+            TempDir::new().unwrap(),
+            64 * 1024 * 1024,
+            db_core::Limits::default(),
+            None,
+            Some(requests),
+        )
     }
     /// With the listener for people as well. `listen` is replaced by a free local port.
     pub(crate) fn with_user_access(limits: db_core::Limits, access: db_server::UserAccess) -> Self {
@@ -110,6 +127,7 @@ impl Running {
             64 * 1024 * 1024,
             limits,
             Some(access),
+            None,
         )
     }
     fn in_directory(
@@ -117,6 +135,7 @@ impl Running {
         max_inflight_bytes: usize,
         limits: db_core::Limits,
         user_access: Option<db_server::UserAccess>,
+        request_capacity: Option<usize>,
     ) -> Self {
         let database_key = directory.path().join("database.key");
         if !database_key.exists() {
@@ -141,6 +160,7 @@ impl Running {
             limits: limits.clone(),
             max_inflight_bytes,
             user_access: user_access.clone(),
+            request_capacity,
         })
         .unwrap();
         let handle = server.handle();
@@ -159,6 +179,7 @@ impl Running {
             limits,
             user_access,
             user_address,
+            request_capacity,
         }
     }
     /// For the user access listener, with the named device certificate when one is required.
@@ -197,8 +218,15 @@ impl Running {
         let max_inflight_bytes = self.max_inflight_bytes;
         let limits = self.limits.clone();
         let user_access = self.user_access.clone();
+        let request_capacity = self.request_capacity;
         drop(self);
-        Self::in_directory(directory, max_inflight_bytes, limits, user_access)
+        Self::in_directory(
+            directory,
+            max_inflight_bytes,
+            limits,
+            user_access,
+            request_capacity,
+        )
     }
     fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);

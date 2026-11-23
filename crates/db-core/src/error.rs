@@ -8,6 +8,9 @@ pub enum Error {
     Validation(String),
     #[error("denied")]
     Denied,
+    /// Refused before any of it ran, so sending it again is safe.
+    #[error("busy; retry after {retry_after_ms} ms")]
+    Busy { retry_after_ms: u64 },
     #[error("not found")]
     NotFound,
     #[error("constraint violation")]

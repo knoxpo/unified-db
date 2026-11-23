@@ -196,6 +196,7 @@ impl Profile {
             socket_timeout_ms: 30_000,
             max_inflight_bytes: 64 * 1024 * 1024,
             user_access: None,
+            request_capacity: None,
             backup_root: Some(self.root.join("backups")),
             limits: db_core::Limits::default(),
         };

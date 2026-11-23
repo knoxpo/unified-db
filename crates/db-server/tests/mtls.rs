@@ -300,6 +300,7 @@ fn plaintext_missing_certificates_and_unmapped_certificates_are_rejected() {
         version: db_core::wire::VERSION,
         request_id: "no-client-cert".into(),
         transaction: None,
+        deadline_ms: None,
         operation: Operation::Status,
     };
     let no_certificate = db_core::wire::write_frame(&mut stream, &request)

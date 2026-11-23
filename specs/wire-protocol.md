@@ -1,4 +1,4 @@
-# Native wire protocol, version 5
+# Native wire protocol, version 6
 
 Experimental. This describes the protocol as implemented in
 `crates/db-core/src/wire.rs` and `crates/db-server/src/lib.rs`; the code is
@@ -86,22 +86,44 @@ several at once through `Client::pipeline`; `clients/typescript` still sends one
 ## Request and response
 
 ```json
-{"version": 5, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
+{"version": 6, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
 ```
 
 ```json
-{"version": 5, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
+{"version": 6, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
 ```
 
-- `version` must be `5` (`wire::VERSION`). Any other value is the error `{"Unsupported": "protocol version"}`.
+- `version` must be `6` (`wire::VERSION`). Any other value is the error `{"Unsupported": "protocol version"}`.
 - `request_id` is 1 to 256 bytes and is echoed. A client should treat a response whose ID
   matches no request it is waiting on as a protocol failure and drop the connection.
 - `transaction` is `null` or a handle returned by `Begin`.
+- `deadline_ms` is optional: how long after the server receives the request it may still be
+  started. Past that the request is refused with `Busy` and none of it runs. Work that has
+  started is not interrupted by it.
 - `result` is `{"Ok": output}` or `{"Err": error}`.
 
 Enumerations use one JSON shape throughout: a variant without data is a string
 (`"Begin"`), a variant with data is a single-key object (`{"Sql": {"query": "…",
 "params": []}}`).
+
+## A busy server
+
+`{"Busy": {"retry_after_ms": n}}` means the request was refused before any of it ran, so
+sending it again, with the same `request_id`, is always safe. `retry_after_ms` (10 to 5000) is
+an estimate from recent request times. It is the answer when:
+
+- The server has admitted as many requests as it takes on at once (`request_capacity`, by
+  default four per worker thread). Ordinary requests are refused first. Requests naming a
+  transaction, and those on connection state such as `Begin`, `Commit` and maintenance, are
+  admitted up to twice that, so work already begun can finish.
+- A request's `deadline_ms` passed before a worker started it.
+- The application listener is at its connection limit, or too many connections are being
+  admitted at once. The handshake completes, the first request (at most 4096 bytes) is
+  answered `Busy`, and the connection is closed. At most 32 connections are answered this way
+  at a time; beyond that a connection is closed without an answer, as before.
+
+`db-client` and `clients/typescript` wait `retry_after_ms` (at most one second) and send the
+request again, twice, before reporting `Busy`.
 
 ## Values
 
@@ -190,7 +212,8 @@ The supported SQL is in [operator-matrix.md](operator-matrix.md).
 `"MixedDurability"`, `"VolatilePersistence"`, `"TransactionFailed"`,
 `"StorageUnavailable"`, `"Corruption"`, `"CommitUnknown"`, `"UploadUnknown"`,
 `"RequestMismatch"`, `"ReceiptExpired"`, `"Cancelled"`, and with a message
-`{"Validation": "…"}`, `{"ResourceLimit": "…"}`, `{"Unsupported": "…"}`.
+`{"Validation": "…"}`, `{"ResourceLimit": "…"}`, `{"Unsupported": "…"}`. `{"Busy":
+{"retry_after_ms": n}}` is described above.
 
 After `"TransactionFailed"`, roll the transaction back before continuing. After a
 transport error or a framing error, the connection is unusable; reconnect.

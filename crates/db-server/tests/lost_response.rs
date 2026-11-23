@@ -84,6 +84,7 @@ fn lost_responses_reconcile_through_receipts_and_replay_applies_once() {
                 version: wire::VERSION,
                 request_id: request_id.clone(),
                 transaction: None,
+                deadline_ms: None,
                 operation: Operation::AtomicBatch {
                     operations: operations.clone(),
                 },

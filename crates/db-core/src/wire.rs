@@ -2,7 +2,7 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// Requests one connection may have in flight. The server stops reading past this many, so a
 /// client that writes more before reading replies can stall.
 pub const MAX_IN_FLIGHT: usize = 32;
@@ -34,6 +34,10 @@ pub struct Request {
     pub version: u16,
     pub request_id: String,
     pub transaction: Option<u64>,
+    /// How long after the server receives the request it may still be started. Past that it
+    /// is refused with `Busy` and none of it runs. Work already started is not interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
     pub operation: Operation,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
