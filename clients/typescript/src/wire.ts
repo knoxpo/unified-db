@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as tls from "node:tls";
 
-const VERSION = 3;
+const VERSION = 4;
 const MAX_FRAME = 16 * 1024 * 1024;
 
 /** Every failure this package raises. `code` is a database error name or one of ours. */

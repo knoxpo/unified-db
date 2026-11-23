@@ -349,7 +349,71 @@ impl Client {
             ));
         }
         let output = response.result.map_err(ClientError::Database)?;
-        match (&request.operation, &output, request.transaction) {
+        self.observe(request, &output);
+        Ok(output)
+    }
+
+    /// Sends every request before reading a reply, so the server can run them at once. Replies
+    /// arrive in any order and are returned in the order the requests were given. Requests in
+    /// one transaction still run in the order sent. At most `wire::MAX_IN_FLIGHT` requests,
+    /// each with its own request ID. Nothing is resent: after a transport failure the outcome
+    /// of every request is unknown.
+    pub fn pipeline(
+        &mut self,
+        requests: Vec<Request>,
+    ) -> Result<Vec<std::result::Result<Output, Error>>> {
+        if !self.usable {
+            return Err(ClientError::Protocol(
+                "reconnect after a transport or framing failure",
+            ));
+        }
+        let ids: BTreeSet<&str> = requests.iter().map(|r| r.request_id.as_str()).collect();
+        if requests.len() > wire::MAX_IN_FLIGHT || ids.len() != requests.len() {
+            return Err(ClientError::Configuration(
+                "a pipeline takes at most 32 requests with distinct request IDs",
+            ));
+        }
+        let lost = |client: &mut Self, source| {
+            client.usable = false;
+            client.handles.clear();
+            ClientError::Transport {
+                request_id: requests.first().map(|r| r.request_id.clone()),
+                source,
+            }
+        };
+        for request in &requests {
+            if let Err(source) = wire::write_frame(&mut self.stream, request) {
+                return Err(lost(self, source));
+            }
+        }
+        let mut results: Vec<Option<std::result::Result<Output, Error>>> =
+            requests.iter().map(|_| None).collect();
+        for _ in &requests {
+            let response: Response = match wire::read_frame(&mut self.stream) {
+                Ok(response) => response,
+                Err(source) => return Err(lost(self, source)),
+            };
+            let slot = requests
+                .iter()
+                .position(|r| r.request_id == response.request_id)
+                .filter(|at| response.version == wire::VERSION && results[*at].is_none());
+            let Some(at) = slot else {
+                self.usable = false;
+                return Err(ClientError::Protocol(
+                    "response version or request ID mismatch",
+                ));
+            };
+            if let Ok(output) = &response.result {
+                self.observe(&requests[at], output);
+            }
+            results[at] = Some(response.result);
+        }
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Tracks what the connection now holds, for reconnects.
+    fn observe(&mut self, request: &Request, output: &Output) {
+        match (&request.operation, output, request.transaction) {
             (_, Output::Transaction(id) | Output::CopyStarted(id), _) => {
                 self.handles.insert(*id);
             }
@@ -371,7 +435,6 @@ impl Client {
             (Operation::NamespaceSelect { name }, _, _) => self.namespace = Some(name.clone()),
             _ => {}
         }
-        Ok(output)
     }
 
     /// Text search with filters, facet counts, ordering, paging and highlights.

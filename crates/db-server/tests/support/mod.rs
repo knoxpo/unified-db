@@ -209,3 +209,32 @@ pub(crate) fn receipt(output: Output) -> db_core::CommitReceipt {
         panic!("expected receipt, got {output:?}");
     }
 }
+/// A handshaken connection for tests that write and read protocol frames themselves.
+pub(crate) fn raw_stream(
+    config: &ClientConfig,
+) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+    use rustls::pki_types::{PrivateKeyDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(&config.ca_cert).unwrap() {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let chain = CertificateDer::pem_file_iter(&config.client_cert)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let key = PrivateKeyDer::from_pem_file(&config.client_key).unwrap();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(chain, key)
+    .unwrap();
+    let socket = std::net::TcpStream::connect(&config.address).unwrap();
+    let name = ServerName::try_from(config.server_name.clone()).unwrap();
+    rustls::StreamOwned::new(
+        rustls::ClientConnection::new(Arc::new(tls), name).unwrap(),
+        socket,
+    )
+}

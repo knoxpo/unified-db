@@ -1,4 +1,4 @@
-# Native wire protocol, version 3
+# Native wire protocol, version 4
 
 Experimental. This describes the protocol as implemented in
 `crates/db-core/src/wire.rs` and `crates/db-server/src/lib.rs`; the code is
@@ -30,22 +30,41 @@ an object and may nest at most 64 levels. Numbers are exact: 64-bit and 128-bit
 integers travel as plain JSON numbers of arbitrary precision, so a client must parse
 them without converting to binary floating point.
 
-A connection carries one request at a time: send a request, read its response. There
-is no pipelining.
+A connection carries up to 32 requests at once (`wire::MAX_IN_FLIGHT`). A client may send a
+request before earlier ones are answered, and matches each response to its request by
+`request_id`: responses arrive as requests finish, not in the order sent. Past 32 in flight the
+server stops reading until one finishes, so a client that keeps writing without reading can
+stall.
+
+What a client may rely on when it does not wait for responses:
+
+- Requests naming a transaction, and requests that touch what the connection holds (`Begin`,
+  `Commit`, `Rollback`, savepoints, database and namespace selection, copy jobs, `Outcome`,
+  `Capabilities`, maintenance), run one at a time in the order sent. This includes requests of
+  different transactions on one connection: use separate connections to run transactions side
+  by side.
+- Any other request outside a transaction may run alongside the others. It uses the database
+  and namespace selected by the requests sent before it.
+- There is no order between two independent requests outside a transaction. A client that
+  needs one to see the other waits for the first response.
+
+A client that sends one request and reads its response before the next sees no difference from
+version 3. An idle connection is closed after the server's socket timeout. `db-client` sends
+several at once through `Client::pipeline`; `clients/typescript` still sends one at a time.
 
 ## Request and response
 
 ```json
-{"version": 3, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
+{"version": 4, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
 ```
 
 ```json
-{"version": 3, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
+{"version": 4, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
 ```
 
-- `version` must be `3` (`wire::VERSION`). Any other value is the error `{"Unsupported": "protocol version"}`.
-- `request_id` is 1 to 256 bytes and is echoed. A client should treat a response with
-  a different ID as a protocol failure and drop the connection.
+- `version` must be `4` (`wire::VERSION`). Any other value is the error `{"Unsupported": "protocol version"}`.
+- `request_id` is 1 to 256 bytes and is echoed. A client should treat a response whose ID
+  matches no request it is waiting on as a protocol failure and drop the connection.
 - `transaction` is `null` or a handle returned by `Begin`.
 - `result` is `{"Ok": output}` or `{"Err": error}`.
 

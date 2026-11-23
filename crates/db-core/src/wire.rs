@@ -2,7 +2,10 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
+/// Requests one connection may have in flight. The server stops reading past this many, so a
+/// client that writes more before reading replies can stall.
+pub const MAX_IN_FLIGHT: usize = 32;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Transport envelopes have their own bound; typed JSON values still use 1 MiB.
 pub fn parse_protocol_json(text: &str) -> Result<serde_json::Value> {

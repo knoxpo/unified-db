@@ -1,4 +1,7 @@
 //! A bounded native-protocol listener. Every connection requires mutual TLS.
+//!
+//! Connections are tasks on an I/O runtime and hold no thread while idle. Requests run on a
+//! bounded pool of worker threads, several at once per connection.
 mod databases;
 mod object_storage;
 mod telemetry;
@@ -9,7 +12,7 @@ use db_core::{
     wire::{self, Operation, Output, Request, Response, WireSearchHit},
 };
 use rustls::{
-    RootCertStore, ServerConfig as TlsConfig, ServerConnection, StreamOwned,
+    RootCertStore, ServerConfig as TlsConfig,
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
     server::{WebPkiClientVerifier, danger::ClientCertVerifier},
 };
@@ -18,15 +21,23 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    future::Future,
+    io::{self, Write},
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
+    pin::pin,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    task::Poll,
     thread,
     time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    task::JoinSet,
 };
 
 fn connections_default() -> usize {
@@ -87,7 +98,6 @@ struct Core {
     verifier: Arc<dyn ClientCertVerifier>,
     identities: RwLock<BTreeMap<String, Identity>>,
     cancellations: Mutex<BTreeMap<u64, Cancellation>>,
-    sockets: Mutex<BTreeMap<u64, TcpStream>>,
     next: AtomicU64,
     active: AtomicUsize,
     stopping: AtomicBool,
@@ -227,7 +237,6 @@ impl Server {
                 verifier,
                 identities: RwLock::new(config.identities),
                 cancellations: Mutex::new(BTreeMap::new()),
-                sockets: Mutex::new(BTreeMap::new()),
                 next: AtomicU64::new(1),
                 active: AtomicUsize::new(0),
                 stopping: AtomicBool::new(false),
@@ -261,7 +270,7 @@ impl Server {
         }
     }
 
-    /// Stop admission, cancel uncommitted work, close idle sockets, and join workers.
+    /// Stop admission, cancel uncommitted work, close connections, and join workers.
     pub fn run(self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         let sampling_core = self.core.clone();
         let sampler = thread::Builder::new()
@@ -307,108 +316,108 @@ impl Server {
                     }
                 }
             })?;
-        let mut workers = Vec::new();
-        let mut result = Ok(());
-        while !shutdown.load(Ordering::Relaxed) {
-            let mut index = 0;
-            while index < workers.len() {
-                if std::thread::JoinHandle::is_finished(&workers[index]) {
-                    let worker = workers.swap_remove(index);
-                    let _ = worker.join();
-                } else {
-                    index += 1;
-                }
-            }
-            match self.listener.accept() {
-                Ok((socket, _)) => {
-                    if self
-                        .core
-                        .active
-                        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-                            (n < self.core.max_connections).then_some(n + 1)
-                        })
-                        .is_err()
-                    {
-                        self.core
-                            .rejected_connections
-                            .fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let core = self.core.clone();
-                    let id = core.next.fetch_add(1, Ordering::Relaxed);
-                    let clone = match socket.try_clone() {
-                        Ok(clone) => clone,
-                        Err(_) => {
-                            core.active.fetch_sub(1, Ordering::AcqRel);
-                            continue;
-                        }
-                    };
-                    if let Ok(mut sockets) = core.sockets.lock() {
-                        sockets.insert(id, clone);
-                    } else {
-                        core.active.fetch_sub(1, Ordering::AcqRel);
-                        continue;
-                    }
-                    match thread::Builder::new()
-                        .name("db-connection".into())
-                        .spawn(move || {
-                            let _guard = ConnectionGuard {
-                                core: core.clone(),
-                                id,
-                            };
-                            // Errors are deliberately metadata-only; never log request values.
-                            if connection(core.clone(), socket).is_err() {
-                                core.connection_errors.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }) {
-                        Ok(worker) => workers.push(worker),
-                        Err(_) => {
-                            self.core.active.fetch_sub(1, Ordering::AcqRel);
-                            if let Ok(mut sockets) = self.core.sockets.lock() {
-                                sockets.remove(&id);
-                            }
-                        }
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
-            }
-        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .enable_time()
+            .thread_name("db-server")
+            .max_blocking_threads(request_workers())
+            .build();
+        // Leaving this arm drops the runtime, which joins request workers still finishing.
+        let result = match runtime {
+            Ok(runtime) => runtime.block_on(accept(self.listener, self.core.clone(), shutdown)),
+            Err(error) => Err(error),
+        };
         self.core.stopping.store(true, Ordering::Relaxed);
-        if let Ok(cancellations) = self.core.cancellations.lock() {
-            for cancellation in cancellations.values() {
-                cancellation.token.store(true, Ordering::Relaxed);
-            }
-        }
-        if let Ok(sockets) = self.core.sockets.lock() {
-            for socket in sockets.values() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        }
-        for worker in workers {
-            let _ = worker.join();
-        }
         let _ = sampler.join();
         result
     }
 }
 
+/// Requests in flight on one connection before the server stops reading more from it.
+const CONNECTION_REQUESTS: usize = wire::MAX_IN_FLIGHT;
+
+/// Threads that execute requests. Connections themselves hold none while idle.
+fn request_workers() -> usize {
+    // ponytail: fixed bound from the core count; make it a setting when a deployment needs one.
+    thread::available_parallelism().map_or(16, |cores| (cores.get() * 4).clamp(16, 256))
+}
+
+/// `work`, unless `stop` finishes first. The abandoned future is dropped.
+async fn until<T>(stop: impl Future, work: impl Future<Output = T>) -> Option<T> {
+    let (mut stop, mut work) = (pin!(stop), pin!(work));
+    std::future::poll_fn(|context| {
+        if let Poll::Ready(done) = work.as_mut().poll(context) {
+            return Poll::Ready(Some(done));
+        }
+        stop.as_mut().poll(context).map(|_| None)
+    })
+    .await
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)
+}
+
+async fn accept(
+    listener: TcpListener,
+    core: Arc<Core>,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let (stop, stopped) = watch::channel(false);
+    let mut connections = JoinSet::new();
+    while !shutdown.load(Ordering::Relaxed) {
+        while connections.try_join_next().is_some() {}
+        // The wait only bounds how late shutdown is noticed; a connection is accepted at once.
+        let accepted = tokio::time::timeout(Duration::from_millis(5), listener.accept()).await;
+        let socket = match accepted {
+            Err(_) => continue,
+            Ok(Ok((socket, _))) => socket,
+            Ok(Err(_)) => {
+                // Out of descriptors, or a peer that already left: neither ends the server.
+                core.rejected_connections.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+        };
+        if core
+            .active
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < core.max_connections).then_some(n + 1)
+            })
+            .is_err()
+        {
+            core.rejected_connections.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let (core, stopped) = (core.clone(), stopped.clone());
+        connections.spawn(async move {
+            let _guard = ConnectionGuard { core: core.clone() };
+            // Errors are deliberately metadata-only; never log request values.
+            if connection(core.clone(), socket, stopped).await.is_err() {
+                core.connection_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+    core.stopping.store(true, Ordering::Relaxed);
+    if let Ok(cancellations) = core.cancellations.lock() {
+        for cancellation in cancellations.values() {
+            cancellation.token.store(true, Ordering::Relaxed);
+        }
+    }
+    let _ = stop.send(true);
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
 struct ConnectionGuard {
     core: Arc<Core>,
-    id: u64,
 }
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.core.active.fetch_sub(1, Ordering::AcqRel);
-        if let Ok(mut sockets) = self.core.sockets.lock() {
-            sockets.remove(&self.id);
-        }
     }
 }
 
@@ -443,29 +452,58 @@ impl Drop for ConnectionState {
     }
 }
 
-fn connection(core: Arc<Core>, mut socket: TcpStream) -> io::Result<()> {
-    let Authenticated {
-        tls,
-        chain,
-        fingerprint,
-        identity,
-    } = match authenticate(&core, &mut socket) {
-        Ok(authenticated) => authenticated,
+/// What every request on a connection is checked against before it runs.
+struct Gate {
+    revalidator: Arc<dyn Fn() -> bool + Send + Sync>,
+    identity: Identity,
+}
+
+async fn connection(
+    core: Arc<Core>,
+    socket: tokio::net::TcpStream,
+    stopped: watch::Receiver<bool>,
+) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    let handshake = tokio_rustls::TlsAcceptor::from(core.tls.clone()).accept(socket);
+    let stream = match tokio::time::timeout(core.timeout, handshake).await {
+        Ok(Ok(stream)) => stream,
+        failed => {
+            let audit = core.clone();
+            blocking(move || record_failed_authentication(&audit, None))
+                .await?
+                .map_err(io::Error::other)?;
+            return Err(failed
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                .err()
+                .unwrap_or_else(|| io::ErrorKind::Other.into()));
+        }
+    };
+    let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
+    let admission = core.clone();
+    let (state, gate) = blocking(move || admit(admission, chain)).await??;
+    serve_connection(core, state, Arc::new(gate), stream, stopped).await
+}
+
+/// Maps the verified certificate to an identity and records the admission durably.
+fn admit(
+    core: Arc<Core>,
+    chain: Option<Vec<CertificateDer<'static>>>,
+) -> io::Result<(ConnectionState, Gate)> {
+    let (chain, fingerprint, identity) = match identify(&core, chain) {
+        Ok(identified) => identified,
         Err(error) => {
             record_failed_authentication(&core, None).map_err(io::Error::other)?;
             return Err(error);
         }
     };
     let auth_core = core.clone();
-    let auth_fingerprint = fingerprint.clone();
     let auth_identity = identity.clone();
-    let auth_chain = chain.clone();
     let auth_cache = Mutex::new(None::<(u64, bool)>);
     let revalidator: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         auth_core
             .identities
             .read()
-            .is_ok_and(|identities| identities.get(&auth_fingerprint) == Some(&auth_identity))
+            .is_ok_and(|identities| identities.get(&fingerprint) == Some(&auth_identity))
             && auth_cache.lock().is_ok_and(|mut cache| {
                 let now = UnixTime::now();
                 if let Some((second, valid)) = *cache
@@ -475,7 +513,7 @@ fn connection(core: Arc<Core>, mut socket: TcpStream) -> io::Result<()> {
                 }
                 let valid = auth_core
                     .verifier
-                    .verify_client_cert(&auth_chain[0], &auth_chain[1..], now)
+                    .verify_client_cert(&chain[0], &chain[1..], now)
                     .is_ok();
                 // X.509 validity has second precision; mapping revocation is checked every time.
                 *cache = Some((now.as_secs(), valid));
@@ -488,9 +526,13 @@ fn connection(core: Arc<Core>, mut socket: TcpStream) -> io::Result<()> {
     core.database
         .record_event(&session, "authentication", true)
         .map_err(io::Error::other)?;
-    let mut state = ConnectionState {
-        core: core.clone(),
+    let gate = Gate {
+        revalidator: revalidator.clone(),
+        identity: identity.clone(),
+    };
+    let state = ConnectionState {
         database: core.database.clone(),
+        core,
         database_name: "default".into(),
         namespace: "public".into(),
         revalidator,
@@ -500,31 +542,14 @@ fn connection(core: Arc<Core>, mut socket: TcpStream) -> io::Result<()> {
         copies: BTreeMap::new(),
         response_reservation: None,
     };
-    let mut stream = StreamOwned::new(tls, socket);
-    serve_requests(core, &mut state, &mut stream)
+    Ok((state, gate))
 }
 
-struct Authenticated {
-    tls: ServerConnection,
-    chain: Vec<CertificateDer<'static>>,
-    fingerprint: String,
-    identity: Identity,
-}
-
-fn authenticate(core: &Core, socket: &mut TcpStream) -> io::Result<Authenticated> {
-    // BSD systems inherit the listener's nonblocking flag on accepted sockets.
-    socket.set_nonblocking(false)?;
-    socket.set_read_timeout(Some(core.timeout))?;
-    socket.set_write_timeout(Some(core.timeout))?;
-    socket.set_nodelay(true)?;
-    let mut tls = ServerConnection::new(core.tls.clone()).map_err(io::Error::other)?;
-    while tls.is_handshaking() {
-        tls.complete_io(socket)?;
-    }
-    let chain = tls
-        .peer_certificates()
-        .ok_or_else(|| configuration("client certificate required"))?
-        .to_vec();
+fn identify(
+    core: &Core,
+    chain: Option<Vec<CertificateDer<'static>>>,
+) -> io::Result<(Vec<CertificateDer<'static>>, String, Identity)> {
+    let chain = chain.ok_or_else(|| configuration("client certificate required"))?;
     let leaf = chain
         .first()
         .ok_or_else(|| configuration("empty client certificate chain"))?;
@@ -536,12 +561,7 @@ fn authenticate(core: &Core, socket: &mut TcpStream) -> io::Result<Authenticated
         .get(&fingerprint)
         .cloned()
         .ok_or_else(|| configuration("unmapped client certificate"))?;
-    Ok(Authenticated {
-        tls,
-        chain,
-        fingerprint,
-        identity,
-    })
+    Ok((chain, fingerprint, identity))
 }
 
 fn record_failed_authentication(core: &Core, identity: Option<&Identity>) -> db_core::Result<()> {
@@ -557,83 +577,411 @@ fn record_failed_authentication(core: &Core, identity: Option<&Identity>) -> db_
         .record_event(&session, "authentication", false)
 }
 
-fn serve_requests(
+/// One reply on its way to the client, with the buffer budget it holds until written.
+struct Outgoing {
+    /// `None` closes the connection without a reply: a refusal that could not be audited.
+    frame: Option<Vec<u8>>,
+    close: bool,
+    _buffers: (FrameReservation, Option<FrameReservation>),
+}
+
+/// The selected context of a connection, copied for a request that needs nothing else from it.
+struct Snapshot {
+    database: Database,
+    database_name: String,
+    session: Session,
+    namespace: String,
+}
+
+enum Target {
+    Detached(Box<Snapshot>),
+    Connection(Arc<Mutex<ConnectionState>>),
+}
+
+type Queued = (Request, FrameReservation, OwnedSemaphorePermit);
+
+/// Closes the connection if a request ends without a reply, as a panic would.
+struct Unanswered {
+    close: Arc<Notify>,
+    answered: bool,
+}
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.close.notify_one();
+        }
+    }
+}
+
+/// Operations that read or change what the connection holds: its database, namespace,
+/// transactions and copy jobs. Any other request outside a transaction depends only on the
+/// selected database and namespace. An operation with its own arm in `dispatch` belongs here.
+fn context_operation(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::PreviewDatabaseChange { .. }
+            | Operation::ApplyDatabaseChange { .. }
+            | Operation::DatabaseList
+            | Operation::DatabaseCreate { .. }
+            | Operation::DatabaseSelect { .. }
+            | Operation::NamespaceSelect { .. }
+            | Operation::ApplyNamespaceChange { .. }
+            | Operation::Capabilities
+            | Operation::Begin
+            | Operation::Cancel
+            | Operation::Commit
+            | Operation::Rollback
+            | Operation::Savepoint
+            | Operation::RollbackTo { .. }
+            | Operation::Outcome { .. }
+            | Operation::DatabaseOutcome { .. }
+            | Operation::Status
+            | Operation::Metrics
+            | Operation::Telemetry
+            | Operation::Checkpoint
+            | Operation::Backup { .. }
+            | Operation::RotateKey { .. }
+            | Operation::CopyBegin { .. }
+            | Operation::CopyNext { .. }
+            | Operation::CopyCancel { .. }
+    )
+}
+
+/// Reads requests until the peer leaves, the server stops, or a reply closes the connection.
+///
+/// Requests in a transaction, and those that touch the connection's own context, run one at a
+/// time in arrival order. Other requests run at once and are answered as each finishes, so the
+/// client matches replies by request ID.
+async fn serve_connection<S>(
     core: Arc<Core>,
-    state: &mut ConnectionState,
-    stream: &mut StreamOwned<ServerConnection, TcpStream>,
-) -> io::Result<()> {
-    while !core.stopping.load(Ordering::Relaxed) {
-        let (request, _input_reservation) = match read_request(&core, stream) {
-            Ok(request) => request,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                ) =>
-            {
-                break;
+    state: ConnectionState,
+    gate: Arc<Gate>,
+    stream: S,
+    mut stopped: watch::Receiver<bool>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (reader, writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let (outbox, inbox) = mpsc::channel(CONNECTION_REQUESTS);
+    let close = Arc::new(Notify::new());
+    let writer = tokio::spawn(write_replies(writer, inbox, core.timeout, close.clone()));
+    let state = Arc::new(Mutex::new(state));
+    let (lane, queued) = mpsc::unbounded_channel();
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let ordered = tokio::spawn(serve_in_order(
+        core.clone(),
+        gate.clone(),
+        state.clone(),
+        queued,
+        waiting.clone(),
+        outbox.clone(),
+        close.clone(),
+    ));
+    let permits = Arc::new(Semaphore::new(CONNECTION_REQUESTS));
+    let connection = Reading {
+        core: &core,
+        gate: &gate,
+        state: &state,
+        lane: &lane,
+        waiting: &waiting,
+        outbox: &outbox,
+        permits: &permits,
+        close: &close,
+    };
+    // Reading is abandoned mid-frame here only when the connection is closing anyway.
+    let closed = until(stopped.changed(), close.notified());
+    let result = until(closed, connection.read(&mut reader))
+        .await
+        .unwrap_or(Ok(()));
+    // Requests already accepted finish and are answered before the connection goes away.
+    drop(lane);
+    let _ = ordered.await;
+    let _ = permits.acquire_many(CONNECTION_REQUESTS as u32).await;
+    drop(outbox);
+    let written = writer.await.unwrap_or(Ok(()));
+    result.and(written)
+}
+
+struct Reading<'a> {
+    core: &'a Arc<Core>,
+    gate: &'a Arc<Gate>,
+    state: &'a Arc<Mutex<ConnectionState>>,
+    lane: &'a mpsc::UnboundedSender<Queued>,
+    waiting: &'a Arc<AtomicUsize>,
+    outbox: &'a mpsc::Sender<Outgoing>,
+    permits: &'a Arc<Semaphore>,
+    close: &'a Arc<Notify>,
+}
+
+impl Reading<'_> {
+    async fn read(&self, reader: &mut BufReader<impl AsyncRead + Unpin>) -> io::Result<()> {
+        let gone = |error: &io::Error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            )
+        };
+        loop {
+            let Ok(permit) = self.permits.clone().acquire_owned().await else {
+                return Ok(());
+            };
+            // Waiting for the first byte can be abandoned without losing input.
+            match tokio::time::timeout(self.core.timeout, reader.fill_buf()).await {
+                // The idle limit applies only while nothing is in flight.
+                Err(_) if self.permits.available_permits() + 1 < CONNECTION_REQUESTS => continue,
+                Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(Ok([])) => return Ok(()),
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) if gone(&error) => return Ok(()),
+                Ok(Err(error)) => return Err(error),
             }
-            Err(error) => return Err(error),
-        };
-        // The connection's revalidator checks the identity mapping on every call and the
-        // certificate chain once per second, the precision of X.509 validity.
-        let authorized = (state.revalidator)();
-        let started = Instant::now();
-        core.requests.fetch_add(1, Ordering::Relaxed);
-        let result = if !authorized {
-            record_failed_authentication(&core, Some(&state.identity)).map_err(io::Error::other)?;
-            Err(Error::Denied)
-        } else if request.version != wire::VERSION {
-            Err(Error::Unsupported("protocol version".into()))
-        } else if request.request_id.is_empty() || request.request_id.len() > 256 {
-            Err(Error::Validation("request ID length".into()))
-        } else {
-            dispatch(state, &request)
-        };
-        record_operation(
-            &core,
-            &request.operation,
-            result.is_err(),
-            started.elapsed(),
-        );
-        core.request_micros.fetch_add(
-            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        if result.is_err() {
-            core.request_errors.fetch_add(1, Ordering::Relaxed);
-        }
-        if matches!(&result, Err(Error::Denied)) {
-            core.authorization_denials.fetch_add(1, Ordering::Relaxed);
-        }
-        let mut response = Response {
-            version: wire::VERSION,
-            request_id: request.request_id,
-            result,
-        };
-        let mut count = BoundedCount(0);
-        let mut output_reservation = state.response_reservation.take();
-        if serde_json::to_writer(&mut count, &response).is_err() {
-            response.result = Err(Error::ResourceLimit(
-                "response frame bytes; narrow the query".into(),
-            ));
-        } else if output_reservation.is_none() {
-            match reserve_frame(&core, count.0) {
-                Ok(reservation) => output_reservation = Some(reservation),
-                Err(_) => {
-                    response.result = Err(Error::ResourceLimit("in-flight response buffers".into()))
+            let frame = read_request(self.core, reader);
+            let (request, input) = match tokio::time::timeout(self.core.timeout, frame).await {
+                Ok(Ok(read)) => read,
+                Ok(Err(error)) if gone(&error) => return Ok(()),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+            };
+            // A snapshot is only sound once every earlier ordered request has finished: one of
+            // them may select another database or namespace.
+            let snapshot = (request.transaction.is_none()
+                && !context_operation(&request.operation)
+                && self.waiting.load(Ordering::Acquire) == 0)
+                .then(|| self.state.try_lock().ok())
+                .flatten()
+                // The system catalog is rebuilt per request from connection state.
+                .filter(|state| state.database_name != "unified")
+                .map(|state| Snapshot {
+                    database: state.database.clone(),
+                    database_name: state.database_name.clone(),
+                    session: state.session.clone(),
+                    namespace: state.namespace.clone(),
+                });
+            let Some(snapshot) = snapshot else {
+                self.waiting.fetch_add(1, Ordering::AcqRel);
+                if self.lane.send((request, input, permit)).is_err() {
+                    return Ok(());
                 }
-            }
+                continue;
+            };
+            let (core, gate, outbox) = (self.core.clone(), self.gate.clone(), self.outbox.clone());
+            let unanswered = Unanswered {
+                close: self.close.clone(),
+                answered: false,
+            };
+            tokio::task::spawn_blocking(move || {
+                // Moved whole, so it is dropped here and not when this loop turns.
+                let mut unanswered = unanswered;
+                let reply = serve(
+                    &core,
+                    &gate,
+                    request,
+                    input,
+                    Target::Detached(Box::new(snapshot)),
+                );
+                unanswered.answered = true;
+                let _ = outbox.blocking_send(reply);
+                drop(permit);
+            });
         }
-        wire::write_frame(stream, &response)?;
-        drop(output_reservation);
-        if !authorized {
+    }
+}
+
+async fn serve_in_order(
+    core: Arc<Core>,
+    gate: Arc<Gate>,
+    state: Arc<Mutex<ConnectionState>>,
+    mut queued: mpsc::UnboundedReceiver<Queued>,
+    waiting: Arc<AtomicUsize>,
+    outbox: mpsc::Sender<Outgoing>,
+    close: Arc<Notify>,
+) {
+    while let Some((request, input, permit)) = queued.recv().await {
+        let (core, gate, state) = (core.clone(), gate.clone(), state.clone());
+        let reply =
+            blocking(move || serve(&core, &gate, request, input, Target::Connection(state))).await;
+        waiting.fetch_sub(1, Ordering::AcqRel);
+        let Ok(reply) = reply else {
+            close.notify_one();
+            break;
+        };
+        let _ = outbox.send(reply).await;
+        drop(permit);
+    }
+}
+
+async fn write_replies(
+    mut writer: impl AsyncWrite + Unpin,
+    mut inbox: mpsc::Receiver<Outgoing>,
+    limit: Duration,
+    close: Arc<Notify>,
+) -> io::Result<()> {
+    let mut result = Ok(());
+    while let Some(reply) = inbox.recv().await {
+        if let Some(frame) = &reply.frame {
+            let write = async {
+                writer.write_all(frame).await?;
+                writer.flush().await
+            };
+            result = tokio::time::timeout(limit, write)
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        }
+        if reply.close || result.is_err() {
             break;
         }
     }
-    Ok(())
+    close.notify_one();
+    let _ = writer.shutdown().await;
+    result
+}
+
+/// Runs one request and encodes its reply. Called on a request worker, never on an I/O thread.
+fn serve(
+    core: &Arc<Core>,
+    gate: &Gate,
+    request: Request,
+    input: FrameReservation,
+    target: Target,
+) -> Outgoing {
+    // The revalidator checks the identity mapping on every call and the certificate chain
+    // once per second, the precision of X.509 validity.
+    let authorized = (gate.revalidator)();
+    let started = Instant::now();
+    core.requests.fetch_add(1, Ordering::Relaxed);
+    let mut output_reservation = None;
+    let result = if !authorized {
+        if record_failed_authentication(core, Some(&gate.identity)).is_err() {
+            return Outgoing {
+                frame: None,
+                close: true,
+                _buffers: (input, None),
+            };
+        }
+        Err(Error::Denied)
+    } else if request.version != wire::VERSION {
+        Err(Error::Unsupported("protocol version".into()))
+    } else if request.request_id.is_empty() || request.request_id.len() > 256 {
+        Err(Error::Validation("request ID length".into()))
+    } else {
+        match target {
+            Target::Detached(snapshot) => {
+                same_hosted_instance(core, &snapshot.database_name, &snapshot.database)
+                    .and_then(|()| {
+                        autocommit(
+                            core,
+                            &snapshot.database,
+                            &snapshot.session,
+                            &snapshot.namespace,
+                            &request,
+                        )
+                    })
+                    .map(|(output, reservation)| {
+                        output_reservation = reservation;
+                        output
+                    })
+            }
+            Target::Connection(state) => match state.lock() {
+                Ok(mut state) => {
+                    let result = dispatch(&mut state, &request);
+                    output_reservation = state.response_reservation.take();
+                    result
+                }
+                Err(_) => Err(Error::StorageUnavailable),
+            },
+        }
+    };
+    record_operation(core, &request.operation, result.is_err(), started.elapsed());
+    core.request_micros.fetch_add(
+        started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        Ordering::Relaxed,
+    );
+    if result.is_err() {
+        core.request_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    if matches!(&result, Err(Error::Denied)) {
+        core.authorization_denials.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut response = Response {
+        version: wire::VERSION,
+        request_id: request.request_id,
+        result,
+    };
+    let mut count = BoundedCount(0);
+    if serde_json::to_writer(&mut count, &response).is_err() {
+        response.result = Err(Error::ResourceLimit(
+            "response frame bytes; narrow the query".into(),
+        ));
+    } else if output_reservation.is_none() {
+        match reserve_frame(core, count.0) {
+            Ok(reservation) => output_reservation = Some(reservation),
+            Err(_) => {
+                response.result = Err(Error::ResourceLimit("in-flight response buffers".into()))
+            }
+        }
+    }
+    let mut frame = Vec::new();
+    let frame = wire::write_frame(&mut frame, &response)
+        .is_ok()
+        .then_some(frame);
+    Outgoing {
+        close: !authorized || frame.is_none(),
+        frame,
+        _buffers: (input, output_reservation),
+    }
+}
+
+/// A hosted database that was replaced since the connection selected it is a conflict.
+fn same_hosted_instance(core: &Core, name: &str, database: &Database) -> db_core::Result<()> {
+    if name == "default" || name == "unified" {
+        return Ok(());
+    }
+    let hosted = core
+        .databases
+        .lock()
+        .map_err(|_| Error::StorageUnavailable)?
+        .get(name)?;
+    if hosted.database.same_instance(database) {
+        Ok(())
+    } else {
+        Err(Error::Conflict)
+    }
+}
+
+/// One request outside a transaction: replayed by its receipt, or run and committed alone.
+fn autocommit(
+    core: &Arc<Core>,
+    database: &Database,
+    session: &Session,
+    namespace: &str,
+    request: &Request,
+) -> db_core::Result<(Output, Option<FrameReservation>)> {
+    let operation = &request.operation;
+    let digest: [u8; 32] = Sha256::digest(
+        serde_json::to_vec(&(namespace, operation))
+            .map_err(|_| Error::Validation("request encoding".into()))?,
+    )
+    .into();
+    let mut held = None;
+    let output = replay_or_execute(database, session, &request.request_id, digest, || {
+        let mut transaction = database.begin(session)?;
+        transaction.set_namespace(namespace)?;
+        transaction.bind_request_digest(digest);
+        let (output, reservation) = execute_checked(&mut transaction, operation, core)?;
+        if transaction.has_writes() {
+            drop(reservation);
+            transaction.commit(&request.request_id).map(Output::Receipt)
+        } else {
+            transaction.rollback()?;
+            held = Some(reservation);
+            Ok(output)
+        }
+    })?;
+    Ok((output, held))
 }
 
 fn database_session(
@@ -821,22 +1169,11 @@ fn dispatch(state: &mut ConnectionState, request: &Request) -> db_core::Result<O
         require_admin(state, id)?;
         require_idle_context(state, id)?;
     }
-    if state.database_name != "default"
-        && state.database_name != "unified"
-        && !matches!(
-            request.operation,
-            Operation::DatabaseSelect { .. } | Operation::DatabaseOutcome { .. }
-        )
-    {
-        let hosted = state
-            .core
-            .databases
-            .lock()
-            .map_err(|_| Error::StorageUnavailable)?
-            .get(&state.database_name)?;
-        if !hosted.database.same_instance(&state.database) {
-            return Err(Error::Conflict);
-        }
+    if !matches!(
+        request.operation,
+        Operation::DatabaseSelect { .. } | Operation::DatabaseOutcome { .. }
+    ) {
+        same_hosted_instance(&state.core, &state.database_name, &state.database)?;
     }
     match &request.operation {
         Operation::PreviewDatabaseChange { name, action } => {
@@ -1299,28 +1636,15 @@ fn dispatch(state: &mut ConnectionState, request: &Request) -> db_core::Result<O
                 state.response_reservation = Some(reservation);
                 Ok(output)
             } else {
-                let digest: [u8; 32] = Sha256::digest(
-                    serde_json::to_vec(&(&state.namespace, operation))
-                        .map_err(|_| Error::Validation("request encoding".into()))?,
-                )
-                .into();
-                let database = state.database.clone();
-                let session = state.session.clone();
-                replay_or_execute(&database, &session, &request.request_id, digest, || {
-                    let mut transaction = database.begin(&session)?;
-                    transaction.set_namespace(&state.namespace)?;
-                    transaction.bind_request_digest(digest);
-                    let (output, reservation) =
-                        execute_checked(&mut transaction, operation, &state.core)?;
-                    if transaction.has_writes() {
-                        drop(reservation);
-                        transaction.commit(&request.request_id).map(Output::Receipt)
-                    } else {
-                        transaction.rollback()?;
-                        state.response_reservation = Some(reservation);
-                        Ok(output)
-                    }
-                })
+                let (output, reservation) = autocommit(
+                    &state.core,
+                    &state.database,
+                    &state.session,
+                    &state.namespace,
+                    request,
+                )?;
+                state.response_reservation = reservation;
+                Ok(output)
             }
         }
     }
@@ -2086,12 +2410,12 @@ fn reserve_frame(core: &Arc<Core>, bytes: usize) -> io::Result<FrameReservation>
     })
 }
 
-fn read_request(
+async fn read_request(
     core: &Arc<Core>,
-    reader: &mut impl Read,
+    reader: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<(Request, FrameReservation)> {
     let mut header = [0; 4];
-    reader.read_exact(&mut header)?;
+    reader.read_exact(&mut header).await?;
     let length = u32::from_be_bytes(header) as usize;
     if length == 0 || length > core.max_request_bytes {
         return Err(io::Error::new(
@@ -2105,7 +2429,7 @@ fn read_request(
         .try_reserve_exact(length)
         .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "request frame allocation"))?;
     payload.resize(length, 0);
-    reader.read_exact(&mut payload)?;
+    reader.read_exact(&mut payload).await?;
     let request = serde_json::from_slice(&payload)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid protocol frame"))?;
     Ok((request, reservation))
