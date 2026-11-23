@@ -392,3 +392,10 @@ fn deadlines_are_still_enforced_between_batched_clock_reads() {
         Err(Error::ResourceLimit("statement deadline".into()))
     );
 }
+
+#[test]
+fn pooled_entropy_never_repeats_an_identifier_and_spans_refills() {
+    let ids: BTreeSet<_> = (0..1000).map(|_| random_id().unwrap()).collect();
+    assert_eq!(ids.len(), 1000);
+    assert!(!ids.contains(&[0; 16]));
+}

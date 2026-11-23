@@ -243,16 +243,43 @@ pub fn execute_in_scope(
     sql: &str,
     params: &[Datum],
 ) -> Result<LabeledResult> {
-    if let Some(result) = procedural::try_execute(tx, sql)? {
-        return Ok(result);
-    }
-    let (statement, highest) = parse_counted(sql)?;
+    let parsed = match PARSED.with(|cache| cache.borrow().get(sql).cloned()) {
+        Some(parsed) => parsed,
+        None => {
+            if let Some(result) = procedural::try_execute(tx, sql)? {
+                return Ok(result);
+            }
+            let parsed = std::rc::Rc::new(parse_counted(sql)?);
+            if sql.len() <= PARSED_SQL_BYTES {
+                PARSED.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    // ponytail: full cache starts over; use LRU if statement sets churn.
+                    if cache.len() >= PARSED_STATEMENTS {
+                        cache.clear();
+                    }
+                    cache.insert(sql.to_owned(), parsed.clone());
+                });
+            }
+            parsed
+        }
+    };
+    let (statement, highest) = parsed.as_ref();
     // Execution appends internal values (subquery results, the outer row of a correlated
     // subquery) after the caller's parameters; a caller's number must never reach them.
-    if highest > params.len() {
+    if *highest > params.len() {
         return Err(Error::Validation("missing prepared parameter".into()));
     }
-    execute::run(tx, &statement, params)
+    execute::run(tx, statement, params)
+}
+
+const PARSED_STATEMENTS: usize = 256;
+const PARSED_SQL_BYTES: usize = 8 * 1024;
+thread_local! {
+    /// Parsed non-procedural statements by exact SQL text, per thread. Whether a text is
+    /// procedural and how it parses depend on the text alone; names, types, grants and
+    /// parameters are resolved on every execution, so a cached parse is never stale.
+    static PARSED: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<(Statement, usize)>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 fn singleton(

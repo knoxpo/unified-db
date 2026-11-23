@@ -232,8 +232,10 @@ impl Store {
             let _ = self.wal.sync_all();
             return self.unknown();
         }
+        // The record's frames leave in one write; a failure anywhere is an unknown outcome.
+        let mut record = Vec::with_capacity(payload.len() + 512);
         if write_record(
-            &mut self.wal,
+            &mut record,
             WAL_MAGIC,
             self.manifest.wal,
             &self.key,
@@ -241,13 +243,15 @@ impl Store {
             payload,
         )
         .is_err()
+            || self.wal.write_all(&record).is_err()
         {
             return self.unknown();
         }
         if self.take_fault(FaultPoint::BeforeSync) {
             return self.unknown();
         }
-        if self.wal.sync_all().is_err() {
+        // Data and the length needed to read it back; timestamps are not part of recovery.
+        if self.wal.sync_data().is_err() {
             return self.unknown();
         }
         if self.take_fault(FaultPoint::AfterSync) {
@@ -622,7 +626,7 @@ fn encode_frame(
 }
 
 fn write_frame(
-    file: &mut File,
+    file: &mut impl Write,
     magic: &[u8; 8],
     id: FileId,
     key: &[u8; 32],
@@ -640,7 +644,7 @@ fn write_frame(
 }
 
 fn write_record(
-    file: &mut File,
+    file: &mut impl Write,
     magic: &[u8; 8],
     id: FileId,
     key: &[u8; 32],

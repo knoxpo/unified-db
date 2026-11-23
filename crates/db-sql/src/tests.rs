@@ -7701,3 +7701,46 @@ fn lookup_plans_for_in_lists_joins_and_limits_match_the_scan() {
     );
     db.check_integrity().unwrap();
 }
+
+/// A cached parse holds syntax only: names, types and parameters are resolved again on
+/// every execution, so the same text follows schema changes and still checks its arguments.
+#[test]
+fn a_repeated_statement_text_follows_schema_changes_and_rechecks_parameters() {
+    let (_directory, db) = database();
+    let text = "SELECT * FROM cached_shape WHERE id = $1";
+    run(
+        &db,
+        "CREATE TABLE cached_shape (id INTEGER PRIMARY KEY, a TEXT NOT NULL)",
+        &[],
+    );
+    run(&db, "INSERT INTO cached_shape VALUES (1, 'first')", &[]);
+    for _ in 0..3 {
+        let result = run(&db, text, &[Value::Int(1)]);
+        assert_eq!(result.columns, ["id", "a"]);
+        assert_eq!(result.rows, [[Value::Int(1), Value::Text("first".into())]]);
+    }
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(&mut tx, text, &[]),
+        Err(Error::Validation(_))
+    ));
+    run(&db, "DROP TABLE cached_shape", &[]);
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, text, &[Value::Int(1)]).is_err());
+    run(
+        &db,
+        "CREATE TABLE cached_shape (id INTEGER PRIMARY KEY, b INTEGER NOT NULL, c INTEGER NOT NULL)",
+        &[],
+    );
+    run(&db, "INSERT INTO cached_shape VALUES (1, 2, 3)", &[]);
+    let result = run(&db, text, &[Value::Int(1)]);
+    assert_eq!(result.columns, ["id", "b", "c"]);
+    assert_eq!(result.rows, [[Value::Int(1), Value::Int(2), Value::Int(3)]]);
+    // A session without a grant gets no help from another session's cached parse.
+    let stranger = db.session("stranger", "catalog");
+    let mut tx = db.begin(&stranger).unwrap();
+    assert!(matches!(
+        execute(&mut tx, text, &[Value::Int(1)]),
+        Err(Error::Denied)
+    ));
+}

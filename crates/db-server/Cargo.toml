@@ -23,3 +23,7 @@ db-sim = { path = "../db-sim" }
 tempfile.workspace = true
 [lints]
 workspace = true
+
+# musl's allocator costs several times more per small allocation; static builds use this one.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true

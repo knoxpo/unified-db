@@ -28,3 +28,7 @@ db-orm = { path = "../db-orm" }
 
 [lints]
 workspace = true
+
+# musl's allocator costs several times more per small allocation; static builds use this one.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true

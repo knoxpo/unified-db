@@ -245,3 +245,65 @@ device, so that PostgreSQL figure does not measure the same guarantee. One reque
 `INSERT ... SELECT generate_series` statement generates its rows inside the server and is
 not the equivalent of shipping 1,000 rows. No native PostgreSQL or Redis was available on
 this host, so nothing here supports a durability or capacity comparison.
+
+### Same VM, same limits (2026-11-23)
+
+The earlier reference ran Unified DB natively and the others in a VM. This run puts all
+three in the same Docker Desktop Linux VM, each alone in a container limited to 2 CPUs and
+6 GiB, default configuration, client in the same container, one connection. Unified DB is
+the static musl build from this tree with mutual TLS over loopback. Raw output:
+[same-vm-unified.json](evidence/scale-probe-2026-11-23/same-vm-unified.json),
+[same-vm-postgres-redis.txt](evidence/scale-probe-2026-11-23/same-vm-postgres-redis.txt).
+
+| Operation | Unified DB | PostgreSQL 17 | Redis 7 |
+|---|---|---|---|
+| Load, 1,000 single-row inserts per transaction (rows/s) | 14,584 | 16,140 | |
+| Load, table with UNIQUE (rows/s) | 14,783 | 19,707 | |
+| Load, table with a foreign key (rows/s) | 15,955 | 23,423 | |
+| Load, memory-only / UNLOGGED table (rows/s) | 17,684 | 34,084 | |
+| Memory-only put, one per request | 70 µs | 37 µs | 25 µs |
+| Memory-only get | 36 µs | 30 µs | 24 µs |
+| Select by primary key | 64 µs | 33 µs | |
+| Select 10 rows by index | 90 µs | 33 µs | |
+| Select `IN` list of 10 keys | 135 µs | 37 µs | |
+| Join, first table by key | 93 µs | 39 µs | |
+| `ORDER BY id LIMIT 10` | 68 µs | 33 µs | |
+| Durable single-row update, autocommit | 587 µs | 118 µs | |
+
+One run, one connection, no concurrency. Unified DB is 1.1–2.3 times slower on loads,
+1.2–3.6 times slower on reads and 5 times slower on a durable single-row update. A round
+trip to Redis in this VM costs about 24 µs, so that is the floor any request-per-operation
+figure here can approach. The separate benchmark lab's smoke profile passed against this
+tree but is too small (262 KB) to compare speeds; its 1 GiB profile was not run because the
+Docker volume had 38.5 GB free of the 40 GB it requires.
+
+### Per-request cost after the same-VM run (2026-11-23)
+
+Profiling the server under one-request-at-a-time load showed the connection thread waiting
+on the socket for about three quarters of a memory-only get: the round trip, not the engine,
+bounds that figure. The engine-side costs that did show were removed:
+
+- parsed statements are cached per thread by exact SQL text (names, types, grants and
+  parameters are still resolved on every execution);
+- row revisions draw operating-system entropy 64 at a time instead of one system call per row;
+- a log record leaves in one write and is synced with `sync_data`;
+- static musl builds of `db-server`, `db-admin` and `unified-db` use mimalloc. musl's
+  allocator measured 93 ns per small allocation and release in the VM against 14 ns natively.
+
+Embedded probe, native macOS, 10,000 rows, before → after these four changes: SQL
+primary-key select 19 → 8.7 µs, index lookup of 10 rows 29 → 16 µs, join by key 35 → 15 µs,
+`IN` list of 10 keys 67 → 38 µs, `ORDER BY id LIMIT 10` 22 → 10 µs, memory-only put and
+commit 22 → 14 µs, load 48,000 → 68,000 rows/s, memory-only load 85,000 → 144,000 rows/s.
+
+In the VM the host was busy with unrelated compilation (load average about 7), so only a
+paired comparison under the same load is reported, two runs each, 2 CPUs: with musl's
+allocator a memory-only get took 43 and 43 µs and a primary-key select 61 and 72 µs; with
+mimalloc 34 and 41 µs and 41 and 39 µs. The full same-VM table above was not re-measured on
+a quiet host and still describes the tree before these changes.
+
+Not done: a durable commit in the VM is dominated by syncing a log file that grows on every
+append. A probe measured 535 µs for append plus `fdatasync` against 156–178 µs for writing
+into a preallocated file. Preallocating the log changes how recovery tells a zero-filled
+tail and a torn final record from corruption, so it needs its own design and crash tests.
+Every memory-only commit also still writes an audit event, and the default limit of 100,000
+retained events stops a key-value workload after 100,000 commits in a day.

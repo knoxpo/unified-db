@@ -39,6 +39,47 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("usage: server_probe CLIENT_JSON")?;
     let config: ClientConfig = serde_json::from_slice(&std::fs::read(path)?)?;
     let mut client = Client::connect(&config)?;
+    // `server_probe CLIENT_JSON get|select|put SECONDS`: a steady load for a profiler.
+    if let (Some(mode), Some(seconds)) = (std::env::args().nth(2), std::env::args().nth(3)) {
+        let _ = client.sql(
+            None,
+            "CREATE TABLE spin (id INTEGER PRIMARY KEY, v TEXT NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
+            vec![],
+        );
+        for id in 0..1000 {
+            let row = Row::from([
+                ("id".into(), int(id)),
+                ("v".into(), Value::Text("v".into())),
+            ]);
+            let table = "spin".into();
+            client.execute(None, request_id(), Operation::Put { table, row })?;
+        }
+        let started = Instant::now();
+        let mut count = 0usize;
+        while started.elapsed().as_secs_f64() < seconds.parse::<f64>()? {
+            let id = int(count % 1000);
+            match mode.as_str() {
+                "get" => {
+                    let (table, key) = ("spin".into(), vec![id]);
+                    client.execute(None, request_id(), Operation::Get { table, key })?;
+                }
+                "put" => {
+                    let row = Row::from([("id".into(), id), ("v".into(), Value::Text("w".into()))]);
+                    let table = "spin".into();
+                    client.execute(None, request_id(), Operation::Put { table, row })?;
+                }
+                _ => {
+                    client.sql(None, "SELECT id, v FROM spin WHERE id = $1", vec![id])?;
+                }
+            }
+            count += 1;
+        }
+        println!(
+            "{mode}: {:.1} us mean",
+            started.elapsed().as_secs_f64() * 1e6 / count as f64
+        );
+        return Ok(());
+    }
     for ddl in [
         "CREATE TABLE plain (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, body TEXT NOT NULL)",
         "CREATE INDEX plain_grp ON plain (grp)",

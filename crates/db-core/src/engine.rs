@@ -310,10 +310,26 @@ pub struct Database {
     file_gate: Arc<Mutex<()>>,
 }
 
+/// Operating-system entropy, drawn 64 identifiers at a time: one system call per written
+/// row was a measurable share of an insert. Handed-out bytes are erased from the pool.
 fn random_id() -> Result<[u8; 16]> {
-    let mut b = [0; 16];
-    getrandom::getrandom(&mut b).map_err(|_| Error::StorageUnavailable)?;
-    Ok(b)
+    const POOL: usize = 1024;
+    thread_local! {
+        static ENTROPY: std::cell::RefCell<([u8; POOL], usize)> =
+            const { std::cell::RefCell::new(([0; POOL], POOL)) };
+    }
+    ENTROPY.with(|pool| {
+        let (bytes, used) = &mut *pool.borrow_mut();
+        if *used == POOL {
+            getrandom::getrandom(bytes).map_err(|_| Error::StorageUnavailable)?;
+            *used = 0;
+        }
+        let mut id = [0; 16];
+        id.copy_from_slice(&bytes[*used..*used + 16]);
+        bytes[*used..*used + 16].fill(0);
+        *used += 16;
+        Ok(id)
+    })
 }
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(|_| Error::Validation("encoding".into()))

@@ -24,6 +24,7 @@ unicode-normalization = "0.1.26"
 rust-stemmers = "1.2.0"
 tempfile = "3"
 imbl = { version = "=7.0.2", features = ["serde"] }
+mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]
 overflow-checks = true
