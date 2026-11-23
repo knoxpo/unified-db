@@ -484,8 +484,12 @@ pub(crate) fn regex_replace(
                 Some(other) => out.push(other),
                 None => out.push('\\'),
             }
+            // Every reference can add the whole match again; stop as soon as the
+            // bound is passed, not once the replacement is complete.
+            if out.len() > MAX_TEXT {
+                return Err(Error::ResourceLimit("text function result".into()));
+            }
         }
-        // Each match can add a whole replacement; stop as soon as the bound is passed.
         if out.len() > MAX_TEXT {
             return Err(Error::ResourceLimit("text function result".into()));
         }
@@ -1383,6 +1387,17 @@ mod bound_tests {
                     .is_err()
             );
         }
+        // A replacement that repeats a large match stops at the text bound.
+        let big = "a".repeat(MAX_TEXT / 2);
+        let pattern = regex("a+", false).unwrap();
+        assert!(matches!(
+            regex_replace(&pattern, &big, &"\\&".repeat(1 << 16), false),
+            Err(Error::ResourceLimit(_))
+        ));
+        assert_eq!(
+            regex_replace(&pattern, "aa-a", "\\&\\&", true).unwrap(),
+            Value::Text("aaaa-aa".into())
+        );
         // Hex text is two characters a byte and must still fit a text.
         let bytes = Value::Bytes(vec![0; 1 << 23]);
         assert!(matches!(

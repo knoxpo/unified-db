@@ -2,6 +2,30 @@
 
 Results below describe executed checks, not release certification.
 
+## Review fix for REGEXP_REPLACE result size: 23 November 2026
+
+A review of `00e6d99` found that `REGEXP_REPLACE` checked its result against
+the text bound only after a whole replacement had been built, so a
+replacement repeating `\&` over a large match could allocate far beyond the
+bound first. The bound is now checked after every piece appended.
+`out_of_range_dates_and_oversized_bytes_are_errors_not_panics` gained a case
+with an 8 MiB match referenced 65,536 times, which must return a resource
+limit error. Executed on a clean checkout of `00e6d99` plus only this change:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy, `cargo test
+--workspace --locked` (**435 passed, zero failed, three ignored** opt-in gates,
+no test binary aborted) and the `db-sql` catalog example, all offline. No fuzz
+campaign since `a2e1eea`.
+
+## `sql` fuzz campaign: 23 November 2026 (fourth)
+
+On a clean checkout of `a2e1eea` (the regular expression compile cache, DATE,
+TIME, TO_CHAR, bytes casts and VARCHAR(n) included; LATERAL, LIKE ANY, time
+arithmetic, REGEXP_REPLACE and AT TIME ZONE of `00e6d99` not): 1,801 s, seed
+20261123, 3,909,720 inputs, no crash, timeout or out-of-memory; peak memory
+1276 MB. The workspace gate ran on the same machine for part of the run, so
+the input count is lower than earlier campaigns. Three seeds for the
+`00e6d99` features were added to the local corpus during the run.
+
 ## LATERAL, LIKE ANY, time arithmetic, REGEXP_REPLACE, fixed-offset zones, Studio date and time forms: 23 November 2026
 
 `LATERAL (subquery) alias` joins each row of the sources to its left with the
