@@ -104,6 +104,52 @@ save without rebuild, delete through the dialog, no page scroll at any width.
 Limits: switching index is blocked while a draft is unsaved rather than
 offering to keep it; the preview still runs against saved settings only.
 
+## JSON types and search settings in the schema language: 23 November 2026
+
+`type` blocks and query-time `@@search` arguments in `db-schema`
+([schema-language.md](schema-language.md), "JSON types" and "Search settings").
+No core, SQL or server code changed: a field of a declared type lowers to the
+existing `DataType::Json { schema }`, and settings travel as the existing
+`UpdateSearchSettings` operation. `@@storage(MemoryOnly)` already existed and is
+now in the spec example.
+
+Tests added:
+
+- `db-schema` (4): printing and parsing back, the exact JSON schema a nested type
+  lowers to, a schema model without `types` still loading, and 14 refused sources
+  (recursive type, a type the JSON subset cannot check, attributes in a type,
+  bad facet, sort, highlight, ranking and prefix arguments); against the real
+  engine, two accepted and nine rejected JSON values for one shape, a new
+  required member refused while rows exist and an optional one accepted and then
+  enforced; a settings change planned as one in-place update with no index drop,
+  facet size and typo word length set outside the file surviving the push, and
+  the catalog introspecting to the same search declaration; a `type` block
+  formatted, hovered and outlined by the language server.
+- `db-schema` (changed): the attribute table test and completion test cover the
+  new arguments and completion inside a `type` block.
+- `db-admin` lifecycle (1): through the built binary and a real server, a
+  declared shape enforced on SQL inserts, a settings change applied without
+  touching the index, and a pulled schema that plans nothing.
+- tree-sitter grammar: one corpus case (a `type` declaration, and `type` as a
+  field name) and highlight assertions.
+
+Executed on the shared working tree, which also holds other sessions'
+uncommitted core, SQL and TypeScript client changes: `cargo fmt --all --
+--check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
+`cargo test --workspace --locked` (**520 passed, zero failed, four ignored**).
+Also `tree-sitter test` (9 corpus cases, 37 highlight assertions) and the spec
+example validated with `unified-db schema validate` and parsed by the grammar
+with no `ERROR` or `MISSING` node.
+
+Not executed: the TypeScript client's own tests (its checked-in generated file
+was refreshed because the embedded schema model gained `types`), and the Zed
+and VS Code packages in a running editor.
+
+Limits: a pull shows a bound schema as `Unsupported("…")`, not as a `type`
+block; generated clients type such a field as plain JSON; a type holds only
+Bool, Int, Float, Text, Json, enums and other types; facet size and order and
+typo word lengths have no syntax.
+
 ## Schema language server, formatter and editor packages: 23 November 2026
 
 `unified-db schema lsp` (`crates/db-schema/src/lsp.rs`), a comment-preserving

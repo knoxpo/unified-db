@@ -40,3 +40,10 @@ model User {
 //             ^ variable.parameter
 //                     ^ boolean
 }
+type Geo {
+// <- keyword
+//   ^ type
+  lat Float?
+//^ property
+//    ^ type
+}

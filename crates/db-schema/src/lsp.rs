@@ -162,7 +162,7 @@ pub fn format(source: &str) -> Result<String> {
     let mut lines: Vec<(usize, usize, usize)> = Vec::new();
     let mut p = 0;
     while p < code.len() {
-        let model = code[p].text == "model";
+        let model = code[p].text != "enum";
         lines.push((p, (p + 3).min(code.len()), 0));
         p += 3;
         while code.get(p).is_some_and(|t| t.text != "}") {
@@ -349,8 +349,30 @@ const ATTRIBUTES: [Attribute; 16] = [
         "search",
         true,
         "search(name: \"$1\", fields: [$2])",
-        &["name", "fields", "k1", "b", "analyzer", "stopWords"],
-        "Full-text index over `Text` fields. A field may carry a weight: `fields: [title: 2.0, body]`.",
+        &[
+            "name",
+            "fields",
+            "k1",
+            "b",
+            "analyzer",
+            "stopWords",
+            "facets",
+            "sort",
+            "rank",
+            "ranking",
+            "typo",
+            "prefix",
+            "distinct",
+            "limit",
+            "highlight",
+            "attributeOrder",
+            "snippets",
+        ],
+        "Full-text index over `Text` fields. A field may carry a weight: `fields: [title: 2.0, body]`. \
+         Query-time settings: `facets: [status, price: 100]` (a number makes a histogram), \
+         `sort: [createdAt: Desc]`, `rank: [likes: Desc]`, `ranking: [Typo, Score]`, `typo: true`, \
+         `prefix: Last`, `distinct: field`, `limit: 20`, `highlight: [title]`, \
+         `attributeOrder: [title, body]`, `snippets: [body: 30]`.",
     ),
     attribute(
         "edge",
@@ -419,6 +441,8 @@ const TYPES: [(&str, &str); 15] = [
 
 struct Block<'a> {
     model: bool,
+    /// A `type` block: fields like a model's, no attributes.
+    typed: bool,
     name: Token<'a>,
     /// Last line seen inside the block.
     end: usize,
@@ -432,7 +456,7 @@ struct Block<'a> {
 // than one diagnostic per file; add it when single-error linting proves too little.
 fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
     let starts = |i: usize| {
-        matches!(code[i].text, "model" | "enum")
+        matches!(code[i].text, "model" | "enum" | "type")
             && code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident)
             && code.get(i + 2).is_some_and(|t| t.text == "{")
     };
@@ -445,6 +469,7 @@ fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
         if starts(i) && (!open || first) {
             blocks.push(Block {
                 model: token.text == "model",
+                typed: token.text == "type",
                 name: code[i + 1],
                 end: token.line,
                 fields: Vec::new(),
@@ -462,7 +487,7 @@ fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
             ")" | "]" => nest = nest.saturating_sub(1),
             "}" => open = false,
             _ if token.kind != Kind::Ident || nest > 0 => {}
-            _ if !block.model => block.fields.push((token, None)),
+            _ if !block.model && !block.typed => block.fields.push((token, None)),
             _ if first || code[i - 2].text == "{" => {
                 let ty = code
                     .get(i)
@@ -479,6 +504,7 @@ fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
 const KEYWORD: u8 = 14;
 const CLASS: u8 = 7;
 const ENUM: u8 = 13;
+const STRUCT: u8 = 22;
 const ENUM_MEMBER: u8 = 20;
 const FIELD: u8 = 5;
 const PROPERTY: u8 = 10;
@@ -561,6 +587,12 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
                     doc: "A collection.",
                 },
                 Entry {
+                    label: "type".into(),
+                    kind: KEYWORD,
+                    insert: Some("type ${1:Name} {\n  ${2:field} ${3:Text}\n  $0\n}".into()),
+                    doc: "The shape of a JSON value. A field of this type is a checked `Json` column.",
+                },
+                Entry {
                     label: "enum".into(),
                     kind: KEYWORD,
                     insert: Some("enum ${1:Name} {\n  $0\n}".into()),
@@ -574,7 +606,7 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
     let name = before[open - 1];
     let Some(block) = blocks
         .iter()
-        .find(|b| b.model && (b.name.line, b.name.col) == (name.line, name.col))
+        .find(|b| (b.model || b.typed) && (b.name.line, b.name.col) == (name.line, name.col))
     else {
         return Vec::new();
     };
@@ -606,6 +638,25 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
             .iter()
             .filter(|t| t.line == line)
             .collect();
+        let declared = |typed: bool, kind: u8| {
+            let names = blocks
+                .iter()
+                .filter(move |b| !b.model && b.typed == typed)
+                .map(|b| b.name.text);
+            entries(names, kind)
+        };
+        if block.typed {
+            // Only what a JSON schema can check.
+            return match on_line.as_slice() {
+                [first] if first.kind == Kind::Ident => {
+                    let mut types = entries(["Bool", "Int", "Float", "Text", "Json"], KEYWORD);
+                    types.extend(declared(true, STRUCT));
+                    types.extend(declared(false, ENUM));
+                    types
+                }
+                _ => Vec::new(),
+            };
+        }
         return match (last, on_line.as_slice()) {
             ("@", _) => attributes(false, ""),
             ("@@", _) => attributes(true, ""),
@@ -614,8 +665,8 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
             (_, [_]) => {
                 let mut types = entries(SCALARS, KEYWORD);
                 types.extend(models());
-                let enums = blocks.iter().filter(|b| !b.model).map(|b| b.name.text);
-                types.extend(entries(enums, ENUM));
+                types.extend(declared(true, STRUCT));
+                types.extend(declared(false, ENUM));
                 for entry in &mut types {
                     entry.doc = TYPES
                         .iter()
@@ -654,9 +705,17 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
                 .find(|b| b.model && b.name.text == field_type)
                 .map(fields)
                 .unwrap_or_default(),
-            ("relation" | "search", "fields")
+            ("relation", "fields")
+            | (
+                "search",
+                "fields" | "facets" | "sort" | "rank" | "highlight" | "attributeOrder" | "snippets",
+            )
             | ("id" | "unique" | "index", "")
             | ("edge", "fromFields" | "toFields") => fields(block),
+            ("search", "ranking") => entries(
+                ["Typo", "Attribute", "Proximity", "Exactness", "Score"],
+                VALUE,
+            ),
             _ => Vec::new(),
         };
     }
@@ -666,7 +725,9 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
             ("edge", "onDelete") => entries(["Restrict", "Cascade"], VALUE),
             ("edge", "from" | "to") => models(),
             ("jsonIndex", "type") => entries(["Int", "Text", "Bool"], KEYWORD),
-            ("index", "unique") => entries(["true", "false"], VALUE),
+            ("index", "unique") | ("search", "typo") => entries(["true", "false"], VALUE),
+            ("search", "prefix") => entries(["None", "Last", "All"], VALUE),
+            ("search", "distinct") => fields(block),
             _ => Vec::new(),
         };
     }
@@ -678,7 +739,7 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
             let mut values = entries(["uuid()", "now()", "true", "false"], VALUE);
             if let Some(found) = blocks
                 .iter()
-                .find(|b| !b.model && b.name.text == field_type)
+                .find(|b| !b.model && !b.typed && b.name.text == field_type)
             {
                 values.extend(entries(
                     found.fields.iter().map(|(name, _)| name.text),
@@ -806,8 +867,9 @@ fn hover(source: &str, position: &Json) -> Json {
     .or_else(|| {
         document.block(token.text).map(|block| {
             let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
-            if block.model {
-                format!("model `{}` — fields: {}", token.text, names.join(", "))
+            if block.model || block.typed {
+                let kind = if block.model { "model" } else { "type" };
+                format!("{kind} `{}` — fields: {}", token.text, names.join(", "))
             } else {
                 format!("enum `{}` — {}", token.text, names.join(", "))
             }
@@ -855,12 +917,12 @@ fn symbols(source: &str) -> Json {
             "children": children,
         })
     };
-    // Symbol kinds: class 5, enum 10, field 8, enum member 22.
+    // Symbol kinds: class 5, enum 10, struct 23, field 8, enum member 22.
     let all: Vec<Json> = document
         .blocks
         .iter()
         .map(|block| {
-            let child = if block.model { 8 } else { 22 };
+            let child = if block.model || block.typed { 8 } else { 22 };
             let children = block
                 .fields
                 .iter()
@@ -868,7 +930,11 @@ fn symbols(source: &str) -> Json {
                 .collect();
             symbol(
                 &block.name,
-                if block.model { 5 } else { 10 },
+                match (block.model, block.typed) {
+                    (true, _) => 5,
+                    (_, true) => 23,
+                    _ => 10,
+                },
                 block.end.max(block.name.line),
                 children,
             )

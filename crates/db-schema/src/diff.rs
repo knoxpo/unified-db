@@ -1,8 +1,12 @@
 //! Plans the operations that take a live catalog to a schema.
 //!
 //! The plan is a list of ordinary wire operations meant to run inside one transaction:
-//! namespaces, index drops, new collections, a single migration, then index creation.
-use crate::{ir::*, lower::lower};
+//! namespaces, index drops, new collections, a single migration, index creation, then
+//! search settings.
+use crate::{
+    ir::*,
+    lower::{lower, managed, rename_settings},
+};
 use db_core::{
     AdminCatalog, DataType, Expr, ForeignKey, SchemaChange, SchemaMigration, Table, Value,
     wire::Operation,
@@ -67,6 +71,7 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
         .collect();
     let mut changes = Vec::new();
     let (mut index_drops, mut creates, mut index_creates) = (Vec::new(), Vec::new(), Vec::new());
+    let mut settings_updates = Vec::new();
 
     for namespace in schema
         .models
@@ -194,6 +199,9 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
                 if let Some(weight) = index.fields.remove(old) {
                     index.fields.insert(new.clone(), weight);
                 }
+                rename_settings(&mut index.settings, &|f| {
+                    if f == old { new.clone() } else { f.to_string() }
+                });
             }
             if let Some(edge) = &mut t.edge {
                 rename_in(&mut edge.from_columns, old, new);
@@ -312,7 +320,9 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
                     && w.analyzer == index.analyzer
                     && w.stop_words == index.stop_words
             });
-            if !kept && (index.synonyms.is_empty() || declared.is_some()) {
+            if !kept
+                && ((index.synonyms.is_empty() && index.related.is_empty()) || declared.is_some())
+            {
                 drop_index(&index.name, &mut plan);
                 t.search.retain(|i| i.name != index.name);
             }
@@ -338,12 +348,34 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
             }
         }
         for index in &want.search {
-            if !t.search.iter().any(|i| i.name == index.name) {
+            let Some(live) = t.search.iter().find(|i| i.name == index.name) else {
                 plan.summary
                     .push(format!("create search index {} on {name}", index.name));
                 index_creates.push(Operation::CreateSearchIndex {
                     table: name.clone(),
                     index: index.clone(),
+                });
+                continue;
+            };
+            if managed(&live.settings) != managed(&index.settings) {
+                // Query-time only: no postings change. What the language does not state is kept.
+                let mut settings = index.settings.clone();
+                for facet in &mut settings.facets {
+                    if let Some(kept) = live.settings.facets.iter().find(|f| f.field == facet.field)
+                    {
+                        (facet.size, facet.order) = (kept.size, kept.order);
+                    }
+                }
+                settings.typo = db_core::TypoTolerance {
+                    enabled: settings.typo.enabled,
+                    ..live.settings.typo.clone()
+                };
+                plan.summary
+                    .push(format!("set search settings of {} on {name}", index.name));
+                settings_updates.push(Operation::UpdateSearchSettings {
+                    table: name.clone(),
+                    index: index.name.clone(),
+                    settings,
                 });
             }
         }
@@ -435,10 +467,11 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
             }));
     }
     plan.operations.extend(index_creates);
+    plan.operations.extend(settings_updates);
     // Summary lines were gathered per collection; the note explains the fixed execution order.
     if plan.operations.len() > 1 {
         plan.notes
-            .push("runs as one transaction: namespaces, index drops, new collections, one migration, new indexes".into());
+            .push("runs as one transaction: namespaces, index drops, new collections, one migration, new indexes, search settings".into());
     }
     Ok(plan)
 }
@@ -463,6 +496,11 @@ impl Plan {
                 Operation::CreateSearchIndex { table, index } => {
                     tx.create_search_index(&table, index)?
                 }
+                Operation::UpdateSearchSettings {
+                    table,
+                    index,
+                    settings,
+                } => tx.update_search_settings(&table, &index, settings)?,
                 _ => {
                     return Err(db_core::Error::Unsupported(
                         "operation outside a schema plan".into(),

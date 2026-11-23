@@ -11,11 +11,15 @@ export default grammar({
   extras: ($) => [/\s/, $.comment],
 
   rules: {
-    source_file: ($) => repeat(choice($.enum_declaration, $.model_declaration)),
+    source_file: ($) => repeat(choice($.enum_declaration, $.type_declaration, $.model_declaration)),
 
     enum_declaration: ($) =>
       seq("enum", field("name", $.identifier), "{", repeat($.enum_value), "}"),
     enum_value: ($) => $.identifier,
+
+    // The shape of a JSON value: fields only, no attributes.
+    type_declaration: ($) =>
+      seq("type", field("name", $.identifier), "{", repeat($.field), "}"),
 
     model_declaration: ($) =>
       seq(

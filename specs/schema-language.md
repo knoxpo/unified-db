@@ -27,11 +27,18 @@ enum Role {
   MEMBER
 }
 
+type Address {
+  street Text
+  zip    Text?
+  tags   Text[]
+}
+
 model User {
   id        Uuid      @id @default(uuid())
   email     Text      @unique
   role      Role      @default(MEMBER)
   profile   Json?
+  address   Address?
   createdAt Timestamp @default(now()) @map("created_at")
   managerId Uuid?
   manager   User?     @relation("management", fields: [managerId], references: [id], onDelete: SetNull)
@@ -49,7 +56,13 @@ model Post {
   author   User @relation(fields: [authorId], references: [id], onDelete: Cascade)
 
   @@namespace("blog")
-  @@search(name: "post_text", fields: [title: 2.0])
+  @@search(name: "post_text", fields: [title: 2.0], facets: [authorId], sort: [id: Desc], typo: true)
+}
+
+model Session {
+  token Text @id
+
+  @@storage(MemoryOnly)
 }
 
 model Follows {
@@ -72,6 +85,7 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `Json` | JSON without a bound schema |
 | `File` | object-storage file field without a named connection |
 | an `enum` name | an enum type with those values |
+| a `type` name | `Json` bound to the JSON schema of that type |
 | `T[]` | array of `T` |
 | `T?` | nullable |
 | `Unsupported("…")` | any other catalog type, carried verbatim as its JSON form |
@@ -91,7 +105,7 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `@@unique([a, b])` | unique constraint |
 | `@@index([a, b], name: "…", unique: true)` | ordered index; the default name is `<collection>_<columns>_idx` |
 | `@@jsonIndex(field, "$.path", type: Int \| Text \| Bool, name: "…")` | JSON path index |
-| `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […])` | full-text index over `Text` fields |
+| `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […], …)` | full-text index over `Text` fields; query-time arguments below |
 | `@@edge(from: M, fromFields: […], to: M, toFields: […], onDelete: Restrict \| Cascade)` | makes the model a graph edge collection |
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |
@@ -101,6 +115,46 @@ A relation field holds no column. The side with `fields` owns the foreign key an
 `Model` or `Model?` (optional exactly when a key field is nullable). The other side
 is a back-reference, `Model[]` or `Model?`, and needs exactly one matching owner.
 Two relations between the same pair of models need distinct names.
+
+### JSON types
+
+A `type` block declares the shape of a JSON value. A model field of that type, or of
+a list of it (`Address[]`), is one `Json` column bound to the JSON schema the type
+denotes, and the core checks every write and every stored row against it.
+
+- A type holds fields only: `Bool`, `Int`, `Float`, `Text`, `Json`, enums, other types,
+  and lists of those. No attributes. Anything else (`Uuid`, `Timestamp`, `Decimal`, …)
+  is refused, because the core's JSON schema subset cannot check it.
+- A member marked `?` may be absent or `null`. Every other member is required.
+- Members the type does not declare are rejected (`additionalProperties: false`).
+- Types may nest up to 8 deep and may not refer to themselves.
+- Changing a type is a column type change: the push succeeds only if every stored
+  value already fits the new shape. Adding an optional member always fits; adding a
+  required one does not while rows exist.
+- Plain `Json` stays unchecked and leaves a schema bound by other means alone.
+- `@@jsonIndex` works on a field of a declared type.
+
+### Search settings
+
+Further `@@search` arguments set how structured search requests use the index. They
+are query-time only: changing them updates the index in place (`UpdateSearchSettings`)
+and never rebuilds postings.
+
+| Argument | Meaning |
+| --- | --- |
+| `facets: [status, price: 100]` | facets a request can ask for; a number makes a histogram with that interval (`Int` or `Timestamp` field) |
+| `sort: [createdAt: Desc]` | order of hits when a request names none |
+| `rank: [likes: Desc, name]` | tie-break columns after the ranking rules |
+| `ranking: [Typo, Attribute, Proximity, Exactness, Score]` | ranking rules in order; empty means score only |
+| `typo: true` | typo tolerance on |
+| `prefix: None \| Last \| All` | which query words also match as prefixes |
+| `distinct: field` | keep the best hit per value of the field |
+| `limit: 20` | default page size |
+| `highlight: [title]`, `snippets: [body: 30]` | default highlighted fields; excerpt length in words |
+| `attributeOrder: [title, body]` | index fields from most to least important |
+
+Facet size and order, typo word lengths, typo-exempt words and per-field typo
+switches have no syntax; a push keeps whatever the database holds for them.
 
 ### Rules enforced, not approximated
 
@@ -122,8 +176,14 @@ Two relations between the same pair of models need distinct names.
 - **No value conversion.** A changed field type is sent with the stored values
   unchanged and the core revalidates every row, so the change succeeds only if every
   stored value already fits (widening an enum, `Text` to a long enough `Varchar`).
-- **Kept but not shown.** Check constraints, hidden fields, bound JSON schemas and
-  search-index synonyms have no syntax. A push preserves them; a pull notes them.
+- **Kept but not shown.** Check constraints, hidden fields and search-index synonyms
+  and related fields have no syntax. A push preserves them; a pull notes them.
+- **Types are not pulled.** `schema pull` shows a bound JSON schema as
+  `Unsupported("…")`, which pushes back unchanged, not as a `type` block.
+- **Types are not generated.** Generated Rust and TypeScript clients read and write a
+  field of a declared type as a plain JSON value; the database checks its shape.
+- **Storage.** A collection is durable unless it says `@@storage(MemoryOnly)`. The
+  policy of an existing collection cannot change.
 - **No migration history.** A push compares the file with the live catalog. There is
   no ledger of applied migrations and no down migration.
 - **Blocking.** Schema changes rewrite and revalidate affected rows inside the
@@ -147,7 +207,7 @@ unified-db generate schema.udb --out src [--lang rust|typescript] [--emit-ir]
 administrator session.
 
 - **push** runs the whole plan in one transaction: new namespaces, index drops, new
-  collections, one migration, new indexes. Any failure rolls all of it back. The plan
+  collections, one migration, new indexes, search settings. Any failure rolls all of it back. The plan
   carries the catalog epochs it was made against; a concurrent catalog change fails it
   with a conflict, and the push is rerun. The commit's request ID is printed first. A
   lost commit response is reconciled with `db-admin outcome`; it is never replayed
@@ -161,8 +221,8 @@ administrator session.
 
 ## Schema model (IR)
 
-`generate --emit-ir` writes `schema.json`, the serialized `db_schema::Schema`: enums
-and models, each model with its fields (scalar or relation), keys, indexes, search
+`generate --emit-ir` writes `schema.json`, the serialized `db_schema::Schema`: enums,
+JSON types and models, each model with its fields (scalar or relation), keys, indexes, search
 indexes and edge definition. It is the contract between the language and every
 generator. A client in any language can embed it and needs no other description of
 the data; the Rust and TypeScript clients do exactly that.

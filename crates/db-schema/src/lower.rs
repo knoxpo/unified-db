@@ -2,7 +2,7 @@
 use crate::ir::*;
 use db_core::{
     AdminCatalog, BinaryOp, Column, DataType, EdgeType, Expr, ForeignKey, IndexState,
-    JsonPathIndex, OrderedIndex, SearchIndex, Table, Value,
+    JsonPathIndex, OrderedIndex, SearchIndex, SearchSettings, Table, TypoTolerance, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,7 +22,104 @@ fn varchar(limit: i64) -> DataType {
     }
 }
 
+/// The JSON schema a type denotes. A nullable member may be absent or `null`; an object
+/// accepts no members beyond the declared ones.
+pub fn json_schema(schema: &Schema, ty: &Type, nullable: bool) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let named = |name: &str| match nullable {
+        true => json!([name, "null"]),
+        false => json!(name),
+    };
+    Ok(match ty {
+        Type::Bool => json!({ "type": named("boolean") }),
+        Type::Int => json!({ "type": named("integer") }),
+        Type::Float => json!({ "type": named("number") }),
+        Type::Text => json!({ "type": named("string") }),
+        Type::Json => json!(true),
+        Type::Enum(name) => {
+            let def = schema
+                .enum_def(name)
+                .ok_or_else(|| SchemaError::new(format!("unknown type `{name}`")))?;
+            let mut values: Vec<serde_json::Value> = def.values.iter().map(|v| json!(v)).collect();
+            if nullable {
+                values.push(json!(null));
+            }
+            json!({ "enum": values })
+        }
+        Type::Array(inner) => json!({
+            "type": named("array"),
+            "items": json_schema(schema, inner, false)?,
+        }),
+        Type::Composite(name) => {
+            let def = schema
+                .type_def(name)
+                .ok_or_else(|| SchemaError::new(format!("unknown type `{name}`")))?;
+            let mut properties = serde_json::Map::new();
+            for f in &def.fields {
+                properties.insert(f.name.clone(), json_schema(schema, &f.ty, f.nullable)?);
+            }
+            let required: Vec<&str> = def
+                .fields
+                .iter()
+                .filter(|f| !f.nullable)
+                .map(|f| f.name.as_str())
+                .collect();
+            json!({
+                "type": named("object"),
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            })
+        }
+        other => {
+            return Err(SchemaError::new(format!(
+                "`{}` cannot be checked inside JSON",
+                crate::print::type_name(other)
+            )));
+        }
+    })
+}
+
+/// Rewrites every field name a search index's settings hold.
+pub(crate) fn rename_settings(set: &mut SearchSettings, name: &dyn Fn(&str) -> String) {
+    let each = |field: &mut String| *field = name(field);
+    set.facets.iter_mut().for_each(|f| each(&mut f.field));
+    set.attribute_order.iter_mut().for_each(each);
+    set.custom_ranking
+        .iter_mut()
+        .for_each(|rank| each(&mut rank.field));
+    set.distinct.iter_mut().for_each(each);
+    set.default_sort
+        .iter_mut()
+        .for_each(|rank| each(&mut rank.field));
+    set.default_highlight.iter_mut().for_each(each);
+    set.typo.disabled_fields = set.typo.disabled_fields.iter().map(|f| name(f)).collect();
+    set.snippets = std::mem::take(&mut set.snippets)
+        .into_iter()
+        .map(|(field, words)| (name(&field), words))
+        .collect();
+}
+
+/// The part of an index's settings the schema language states. Facet sizes and order and
+/// the typo word lengths and exemptions are set elsewhere and stay as the database has them.
+pub(crate) fn managed(live: &SearchSettings) -> SearchSettings {
+    let mut set = live.clone();
+    for facet in &mut set.facets {
+        (facet.size, facet.order) = (10, Default::default());
+    }
+    set.typo = TypoTolerance {
+        enabled: live.typo.enabled,
+        ..Default::default()
+    };
+    set
+}
+
 pub fn data_type(schema: &Schema, ty: &Type) -> Result<DataType> {
+    if ty.is_composite() {
+        return Ok(DataType::Json {
+            schema: Some(json_schema(schema, ty, false)?),
+        });
+    }
     Ok(match ty {
         Type::Bool => DataType::Bool,
         Type::Int => DataType::Int,
@@ -40,7 +137,7 @@ pub fn data_type(schema: &Schema, ty: &Type) -> Result<DataType> {
         Type::Date => DataType::Date,
         Type::Time => DataType::Time,
         Type::Interval => DataType::Interval,
-        Type::Json => DataType::Json { schema: None },
+        Type::Json | Type::Composite(_) => DataType::Json { schema: None },
         Type::Enum(name) => DataType::Enum(
             schema
                 .enum_def(name)
@@ -120,6 +217,11 @@ pub fn lower(schema: &Schema) -> Result<Vec<Table>> {
                 (index.k1, index.b) = (s.k1, s.b);
                 index.analyzer = s.analyzer.clone();
                 index.stop_words = s.stop_words.clone();
+                index.settings = s.settings.clone();
+                rename_settings(&mut index.settings, &|f| {
+                    m.scalar(f)
+                        .map_or_else(|| f.to_string(), |s| s.column.clone())
+                });
                 table.search.push(index);
             }
             if let Some(e) = &m.edge {
@@ -267,7 +369,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
         }
         let mut search = Vec::new();
         for s in &t.search {
-            if s.synonyms.is_empty() {
+            if s.synonyms.is_empty() && s.related.is_empty() {
                 search.push(Search {
                     name: s.name.clone(),
                     fields: s.fields.iter().map(|(f, w)| (f.clone(), *w)).collect(),
@@ -275,10 +377,11 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
                     b: s.b,
                     analyzer: s.analyzer.clone(),
                     stop_words: s.stop_words.clone(),
+                    settings: managed(&s.settings),
                 });
             } else {
                 notes.push(format!(
-                    "{}: search index `{}` has synonyms; it is left unmanaged",
+                    "{}: search index `{}` has synonyms or related fields; it is left unmanaged",
                     t.name, s.name
                 ));
             }
@@ -429,6 +532,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
     }
     let schema = Schema {
         enums: enums.defs,
+        types: Vec::new(),
         models,
     };
     schema.validate()?;

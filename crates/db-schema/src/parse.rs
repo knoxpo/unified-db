@@ -1,6 +1,9 @@
 //! Schema language front end: text to validated [`Schema`].
 use crate::ir::*;
-use db_core::{DataType, ReferentialAction, StoragePolicy, Value};
+use db_core::{
+    CustomRank, DataType, FacetKind, FacetSetting, PrefixMode, RankingRule, ReferentialAction,
+    SearchSettings, StoragePolicy, Value,
+};
 use std::collections::BTreeSet;
 
 /// Schema files are small; a bound keeps the parser's work and memory predictable.
@@ -375,7 +378,129 @@ fn action(arg: Arg) -> Result<ReferentialAction> {
     }
 }
 
-fn scalar_type(raw: &RawType, enums: &BTreeSet<String>, pos: Pos) -> Result<Type> {
+/// `[a, b: Desc]` as sort keys; a bare name sorts ascending.
+fn ranks(arg: Arg) -> Result<Vec<CustomRank>> {
+    let Val::List(items) = arg.val else {
+        return at(arg.pos, "expected a list like [field: Desc]");
+    };
+    items
+        .into_iter()
+        .map(|item| match (item.key, item.val) {
+            (None, Val::Ident(field)) => Ok(CustomRank {
+                field,
+                descending: false,
+            }),
+            (Some(field), Val::Ident(order)) if order == "Asc" || order == "Desc" => {
+                Ok(CustomRank {
+                    field,
+                    descending: order == "Desc",
+                })
+            }
+            _ => at(item.pos, "expected `field`, `field: Asc` or `field: Desc`"),
+        })
+        .collect()
+}
+
+/// The query-time arguments of `@@search`.
+fn search_settings(args: &mut Args) -> Result<SearchSettings> {
+    let mut set = SearchSettings::default();
+    if let Some(arg) = args.named("facets") {
+        let Val::List(items) = arg.val else {
+            return at(arg.pos, "facets is a list like [status, price: 100]");
+        };
+        for item in items {
+            let (field, kind) = match (&item.key, &item.val) {
+                (None, Val::Ident(field)) => (field.clone(), FacetKind::Terms),
+                (Some(field), Val::Num(_)) => (
+                    field.clone(),
+                    FacetKind::Histogram {
+                        interval: number(&item)?,
+                    },
+                ),
+                _ => return at(item.pos, "expected `field` or `field: interval`"),
+            };
+            set.facets.push(FacetSetting {
+                field,
+                kind,
+                size: 10,
+                order: Default::default(),
+            });
+        }
+    }
+    if let Some(arg) = args.named("sort") {
+        let pos = arg.pos;
+        let mut keys = ranks(arg)?;
+        if keys.len() != 1 {
+            return at(pos, "sort names one field, like [createdAt: Desc]");
+        }
+        set.default_sort = keys.pop();
+    }
+    if let Some(arg) = args.named("rank") {
+        set.custom_ranking = ranks(arg)?;
+    }
+    if let Some(arg) = args.named("ranking") {
+        let pos = arg.pos;
+        for rule in names(arg)? {
+            set.ranking.push(match rule.as_str() {
+                "Typo" => RankingRule::Typo,
+                "Attribute" => RankingRule::Attribute,
+                "Proximity" => RankingRule::Proximity,
+                "Exactness" => RankingRule::Exactness,
+                "Score" => RankingRule::Score,
+                _ => {
+                    return at(
+                        pos,
+                        "ranking rules are Typo, Attribute, Proximity, Exactness and Score",
+                    );
+                }
+            });
+        }
+    }
+    if let Some(arg) = args.named("typo") {
+        let pos = arg.pos;
+        set.typo.enabled = match name(arg)?.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return at(pos, "typo is true or false"),
+        };
+    }
+    if let Some(arg) = args.named("prefix") {
+        let pos = arg.pos;
+        set.prefix = match name(arg)?.as_str() {
+            "None" => PrefixMode::None,
+            "Last" => PrefixMode::Last,
+            "All" => PrefixMode::All,
+            _ => return at(pos, "prefix is None, Last or All"),
+        };
+    }
+    set.distinct = args.named("distinct").map(name).transpose()?;
+    set.default_limit = args.named("limit").map(|a| number(&a)).transpose()?;
+    if let Some(arg) = args.named("highlight") {
+        set.default_highlight = names(arg)?;
+    }
+    if let Some(arg) = args.named("attributeOrder") {
+        set.attribute_order = names(arg)?;
+    }
+    if let Some(arg) = args.named("snippets") {
+        let Val::List(items) = arg.val else {
+            return at(arg.pos, "snippets is a list like [body: 30]");
+        };
+        for item in items {
+            let (Some(field), Val::Num(_)) = (&item.key, &item.val) else {
+                return at(item.pos, "expected `field: words`");
+            };
+            set.snippets.insert(field.clone(), number(&item)?);
+        }
+    }
+    Ok(set)
+}
+
+fn scalar_type(
+    raw: &RawType,
+    enums: &BTreeSet<String>,
+    types: &BTreeSet<String>,
+    pos: Pos,
+) -> Result<Type> {
     let no_args = |ty: Type| {
         if raw.args.is_empty() {
             Ok(ty)
@@ -420,6 +545,7 @@ fn scalar_type(raw: &RawType, enums: &BTreeSet<String>, pos: Pos) -> Result<Type
             _ => at(pos, "write Unsupported(\"…\")"),
         },
         other if enums.contains(other) => no_args(Type::Enum(other.into())),
+        other if types.contains(other) => no_args(Type::Composite(other.into())),
         other => at(pos, format!("unknown type `{other}`")),
     }?;
     Ok((0..raw.arrays).fold(base, |ty, _| Type::Array(Box::new(ty))))
@@ -447,6 +573,7 @@ fn build_model(
     raw: RawModel,
     models: &BTreeSet<String>,
     enums: &BTreeSet<String>,
+    types: &BTreeSet<String>,
 ) -> Result<Model> {
     let mut model = Model {
         table: raw.name.clone(),
@@ -517,7 +644,7 @@ fn build_model(
         }
         let mut scalar = Scalar {
             column: field.name.clone(),
-            ty: scalar_type(&field.ty, enums, pos)?,
+            ty: scalar_type(&field.ty, enums, types, pos)?,
             nullable: field.ty.optional,
             default: None,
             was: None,
@@ -632,6 +759,7 @@ fn build_model(
                         Some(other) => return at(other.pos, "stopWords is a list of strings"),
                         None => BTreeSet::new(),
                     },
+                    settings: search_settings(&mut args)?,
                 });
             }
             "map" => model.table = string(args.need("name")?)?,
@@ -683,7 +811,7 @@ pub fn parse(source: &str) -> Result<Schema> {
         toks: tokenize(source)?,
         i: 0,
     };
-    let (mut enums, mut raw_models) = (Vec::new(), Vec::new());
+    let (mut enums, mut raw_models, mut raw_types) = (Vec::new(), Vec::new(), Vec::new());
     let mut declared = BTreeSet::new();
     while parser.peek().is_some() {
         let pos = parser.pos();
@@ -707,23 +835,56 @@ pub fn parse(source: &str) -> Result<Schema> {
                 enums.push(EnumDef { name, values });
             }
             "model" => raw_models.push(parser.block()?),
-            other => return at(pos, format!("expected `model` or `enum`, found `{other}`")),
+            "type" => raw_types.push(parser.block()?),
+            other => {
+                return at(
+                    pos,
+                    format!("expected `model`, `type` or `enum`, found `{other}`"),
+                );
+            }
         }
     }
     let model_names: BTreeSet<String> = raw_models.iter().map(|m| m.name.clone()).collect();
     let enum_names: BTreeSet<String> = enums.iter().map(|e| e.name.clone()).collect();
-    let mut models = Vec::new();
+    let type_names: BTreeSet<String> = raw_types.iter().map(|t| t.name.clone()).collect();
     let mut positions = Vec::new();
-    for raw in raw_models {
-        positions.push((raw.name.clone(), raw.pos));
-        models.push(build_model(raw, &model_names, &enum_names)?);
+    let mut types = Vec::new();
+    for raw in raw_types {
+        positions.push((format!("type `{}`", raw.name), raw.pos));
+        if let Some(attr) = raw.attrs.first() {
+            return at(attr.pos, "a type holds fields only");
+        }
+        let mut fields = Vec::new();
+        for field in raw.fields {
+            if let Some(attr) = field.attrs.first() {
+                return at(attr.pos, "a field of a type takes no attributes");
+            }
+            fields.push(TypeField {
+                ty: scalar_type(&field.ty, &enum_names, &type_names, field.pos)?,
+                nullable: field.ty.optional,
+                name: field.name,
+            });
+        }
+        types.push(TypeDef {
+            name: raw.name,
+            fields,
+        });
     }
-    let schema = Schema { enums, models };
+    let mut models = Vec::new();
+    for raw in raw_models {
+        positions.push((format!("model `{}`", raw.name), raw.pos));
+        models.push(build_model(raw, &model_names, &enum_names, &type_names)?);
+    }
+    let schema = Schema {
+        enums,
+        types,
+        models,
+    };
     schema.validate().map_err(|mut e| {
         // Point at the model the message names; validation itself is position-free.
         if let Some((_, pos)) = positions
             .iter()
-            .find(|(name, _)| e.message.starts_with(&format!("model `{name}`")))
+            .find(|(prefix, _)| e.message.starts_with(prefix.as_str()))
         {
             (e.line, e.column) = *pos;
         }

@@ -1,6 +1,6 @@
 //! Language-neutral schema model. The DSL parses into it, the catalog introspects into it,
 //! and every client generator reads it.
-use db_core::{DataType, ReferentialAction, StoragePolicy, Value};
+use db_core::{DataType, FacetKind, ReferentialAction, SearchSettings, StoragePolicy, Value};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
 
@@ -23,6 +23,18 @@ pub const SCALARS: [&str; 15] = [
     "Unsupported",
 ];
 const MAX_ARRAY_DEPTH: usize = 8;
+const MAX_TYPE_DEPTH: usize = 8;
+
+impl Type {
+    /// Whether this is a declared `type` or an array of one: a `Json` column with a schema.
+    pub fn is_composite(&self) -> bool {
+        match self {
+            Type::Composite(_) => true,
+            Type::Array(inner) => inner.is_composite(),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaError {
@@ -59,12 +71,27 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Schema {
     pub enums: Vec<EnumDef>,
+    /// Shapes of JSON values. A field of such a type is a `Json` column bound to its schema.
+    #[serde(default)]
+    pub types: Vec<TypeDef>,
     pub models: Vec<Model>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnumDef {
     pub name: String,
     pub values: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypeDef {
+    pub name: String,
+    pub fields: Vec<TypeField>,
+}
+/// A JSON object member. A nullable member may be absent or `null`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypeField {
+    pub name: String,
+    pub ty: Type,
+    pub nullable: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Model {
@@ -124,6 +151,8 @@ pub enum Type {
     Interval,
     Json,
     Enum(String),
+    /// A declared `type`: a JSON object with that shape.
+    Composite(String),
     Array(Box<Type>),
     /// A catalog type the language cannot spell; carried verbatim.
     Unsupported(DataType),
@@ -178,6 +207,11 @@ pub struct Search {
     pub b: f64,
     pub analyzer: String,
     pub stop_words: BTreeSet<String>,
+    /// How structured search requests use the index, naming fields. The language sets
+    /// facets, typo tolerance on or off, prefix mode, ranking, distinct, snippets, the
+    /// default limit, highlight and sort; anything else stays as the database has it.
+    #[serde(default)]
+    pub settings: SearchSettings,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
@@ -247,6 +281,9 @@ impl Schema {
     pub fn enum_def(&self, name: &str) -> Option<&EnumDef> {
         self.enums.iter().find(|e| e.name == name)
     }
+    pub fn type_def(&self, name: &str) -> Option<&TypeDef> {
+        self.types.iter().find(|t| t.name == name)
+    }
     /// The foreign-key side matching a back-reference declared on `model`.
     pub fn owner<'a>(&'a self, model: &Model, back: &Relation) -> Option<(&'a str, &'a Relation)> {
         self.model(&back.model)?
@@ -261,6 +298,7 @@ impl Schema {
             .enums
             .iter()
             .map(|e| &e.name)
+            .chain(self.types.iter().map(|t| &t.name))
             .chain(self.models.iter().map(|m| &m.name))
         {
             if !valid_name(name) || SCALARS.contains(&name.as_str()) {
@@ -277,6 +315,21 @@ impl Schema {
                     "enum `{}` needs distinct identifier values",
                     e.name
                 ));
+            }
+        }
+        for t in &self.types {
+            let at = |what: String| SchemaError::new(format!("type `{}`: {what}", t.name));
+            let mut seen = BTreeSet::new();
+            if t.fields.is_empty() {
+                return Err(at("needs at least one field".into()));
+            }
+            for f in &t.fields {
+                if !valid_name(&f.name) || !seen.insert(&f.name) {
+                    return Err(at(format!("field `{}` is invalid or repeated", f.name)));
+                }
+                self.validate_type(&f.ty, 0)
+                    .and_then(|()| self.validate_json_member(&f.ty, 0))
+                    .map_err(|e| at(format!("`{}`: {}", f.name, e.message)))?;
             }
         }
         let mut tables = BTreeSet::new();
@@ -320,6 +373,10 @@ impl Schema {
                     )));
                 }
                 self.validate_type(&s.ty, 0)
+                    .and_then(|()| match s.ty.is_composite() {
+                        true => self.validate_json_member(&s.ty, 0),
+                        false => Ok(()),
+                    })
                     .map_err(|e| at(&format!("`{}`: {}", f.name, e.message)))?;
                 if let Some(d) = &s.default {
                     self.validate_default(&s.ty, d)
@@ -356,7 +413,8 @@ impl Schema {
         }
         for i in &m.json_indexes {
             let json = m.scalar(&i.field).is_some_and(|s| {
-                matches!(s.ty, Type::Json | Type::Unsupported(DataType::Json { .. }))
+                s.ty.is_composite()
+                    || matches!(s.ty, Type::Json | Type::Unsupported(DataType::Json { .. }))
             });
             if !valid_name(&i.name)
                 || !index_names.insert(&i.name)
@@ -384,6 +442,52 @@ impl Schema {
             {
                 return Err(at(&format!(
                     "search index `{}` needs a unique name, Text fields and positive weights",
+                    s.name
+                )));
+            }
+            let set = &s.settings;
+            let indexed = |f: &String| seen.contains(f);
+            let histogram = |f: &str| {
+                m.scalar(f)
+                    .is_some_and(|s| matches!(s.ty, Type::Int | Type::Timestamp))
+            };
+            let mut facets = BTreeSet::new();
+            if !set.facets.iter().all(|f| {
+                facets.insert(&f.field)
+                    && match f.kind {
+                        FacetKind::Terms => m.scalar(&f.field).is_some(),
+                        FacetKind::Histogram { interval } => interval > 0 && histogram(&f.field),
+                    }
+            }) {
+                return Err(at(&format!(
+                    "search index `{}`: facets are distinct scalar fields; `field: interval` needs a positive interval on an Int or Timestamp field",
+                    s.name
+                )));
+            }
+            if !set
+                .custom_ranking
+                .iter()
+                .chain(&set.default_sort)
+                .map(|rank| &rank.field)
+                .chain(&set.distinct)
+                .all(|f| m.scalar(f).is_some())
+            {
+                return Err(at(&format!(
+                    "search index `{}`: sort, rank and distinct name scalar fields",
+                    s.name
+                )));
+            }
+            if !set
+                .attribute_order
+                .iter()
+                .chain(&set.default_highlight)
+                .chain(set.snippets.keys())
+                .all(indexed)
+                || set.snippets.values().any(|words| *words == 0)
+                || set.default_limit == Some(0)
+            {
+                return Err(at(&format!(
+                    "search index `{}`: attributeOrder, highlight and snippets name its `fields`; snippet lengths and limit are positive",
                     s.name
                 )));
             }
@@ -505,9 +609,35 @@ impl Schema {
             Type::Enum(name) if self.enum_def(name).is_none() => {
                 err(format!("unknown type `{name}`"))
             }
+            Type::Composite(name) if self.type_def(name).is_none() => {
+                err(format!("unknown type `{name}`"))
+            }
             Type::Array(_) if depth >= MAX_ARRAY_DEPTH => err("array nesting is too deep"),
             Type::Array(inner) => self.validate_type(inner, depth + 1),
             _ => Ok(()),
+        }
+    }
+
+    /// What a JSON schema can check: the JSON-native scalars, enums, and types and arrays
+    /// of those. Recursion is refused because a type's schema is written out in full.
+    fn validate_json_member(&self, ty: &Type, depth: usize) -> Result<()> {
+        match ty {
+            Type::Bool | Type::Int | Type::Float | Type::Text | Type::Json | Type::Enum(_) => {
+                Ok(())
+            }
+            Type::Array(inner) => self.validate_json_member(inner, depth),
+            Type::Composite(_) if depth >= MAX_TYPE_DEPTH => {
+                err("types nest too deeply or refer to themselves")
+            }
+            Type::Composite(name) => self
+                .type_def(name)
+                .into_iter()
+                .flat_map(|t| &t.fields)
+                .try_for_each(|f| self.validate_json_member(&f.ty, depth + 1)),
+            other => err(format!(
+                "`{}` cannot be checked inside JSON; a type holds Bool, Int, Float, Text, Json, enums and other types",
+                crate::print::type_name(other)
+            )),
         }
     }
 

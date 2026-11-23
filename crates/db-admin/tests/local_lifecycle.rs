@@ -836,3 +836,59 @@ fn the_schema_language_server_speaks_over_standard_streams() {
         "// users\nmodel User {\n  id Uuid @id // key\n}\n"
     );
 }
+
+/// Declared JSON types and search settings through the command line and a real server:
+/// the shape is enforced on SQL writes, a settings change updates the index in place, and
+/// a pulled schema plans nothing.
+#[test]
+fn json_types_and_search_settings_are_pushed_over_the_native_protocol() {
+    let local = Local::new();
+    local.start();
+    let file = local.directory.path().join("schema.udb");
+    let path = file.to_str().unwrap();
+    let v1 = r#"
+        type Address {
+          street Text
+          zip    Text?
+        }
+        model Customer {
+          id      Int @id
+          name    Text
+          address Address
+          @@search(name: "customer_text", fields: [name], facets: [name], limit: 20)
+        }
+        model Scratch {
+          id Int @id
+          @@storage(MemoryOnly)
+        }
+    "#;
+    fs::write(&file, v1).unwrap();
+    assert!(success(local.command(&["schema", "push", path])).contains("applied:"));
+    success(local.command(&[
+        "sql",
+        r#"INSERT INTO "Customer" VALUES (1, 'ann', JSON '{"street":"1 Main"}')"#,
+    ]));
+    for bad in [r#"{"zip":"1"}"#, r#"{"street":"x","floor":2}"#] {
+        let sql = format!(r#"INSERT INTO "Customer" VALUES (2, 'bob', JSON '{bad}')"#);
+        assert!(!local.command(&["sql", &sql]).status.success(), "{bad}");
+    }
+
+    fs::write(&file, v1.replace("limit: 20", "limit: 5, typo: true")).unwrap();
+    let applied = success(local.command(&["schema", "push", path]));
+    assert!(
+        applied.contains("set search settings of customer_text on Customer")
+            && !applied.contains("index customer_text"),
+        "{applied}"
+    );
+    assert!(success(local.command(&["schema", "push", path])).contains("already matches"));
+
+    let pulled = local.directory.path().join("pulled.udb");
+    let pulled = pulled.to_str().unwrap();
+    success(local.command(&["schema", "pull", pulled]));
+    let text = fs::read_to_string(pulled).unwrap();
+    assert!(
+        text.contains("limit: 5") && text.contains("typo: true") && text.contains("MemoryOnly"),
+        "{text}"
+    );
+    assert!(success(local.command(&["schema", "diff", pulled])).contains("already matches"));
+}

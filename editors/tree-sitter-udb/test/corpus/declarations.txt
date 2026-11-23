@@ -583,3 +583,37 @@ model S {
         (arguments
           (argument
             (string)))))))
+
+==================
+Type declaration, and `type` as a field name
+==================
+
+type Geo {
+  lat Float
+  tags Text[]?
+}
+model M {
+  type Geo
+}
+
+---
+
+(source_file
+  (type_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier)))
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (array_suffix)
+        (optional_suffix))))
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier)))))

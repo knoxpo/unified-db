@@ -1,6 +1,6 @@
 //! Canonical schema text. `parse(print(schema)) == schema` for every valid schema.
 use crate::{ir::*, parse::default_index_name};
-use db_core::{ReferentialAction, StoragePolicy, Value};
+use db_core::{CustomRank, FacetKind, PrefixMode, ReferentialAction, StoragePolicy, Value};
 use std::fmt::Write;
 
 fn quote(text: &str) -> String {
@@ -32,12 +32,72 @@ pub(crate) fn type_name(ty: &Type) -> String {
         Type::Time => "Time".into(),
         Type::Interval => "Interval".into(),
         Type::Json => "Json".into(),
-        Type::Enum(name) => name.clone(),
+        Type::Enum(name) | Type::Composite(name) => name.clone(),
         Type::Array(inner) => format!("{}[]", type_name(inner)),
         Type::Unsupported(data_type) => format!(
             "Unsupported({})",
             quote(&serde_json::to_string(data_type).unwrap_or_default())
         ),
+    }
+}
+
+fn rank(rank: &CustomRank) -> String {
+    format!(
+        "{}: {}",
+        rank.field,
+        if rank.descending { "Desc" } else { "Asc" }
+    )
+}
+/// The query-time arguments of `@@search`, each only when it differs from the default.
+fn settings(attr: &mut String, set: &db_core::SearchSettings) {
+    let mut arg = |key: &str, value: String| {
+        let _ = write!(attr, ", {key}: {value}");
+    };
+    let joined = |items: Vec<String>| format!("[{}]", items.join(", "));
+    if !set.facets.is_empty() {
+        let facets = set.facets.iter().map(|f| match f.kind {
+            FacetKind::Terms => f.field.clone(),
+            FacetKind::Histogram { interval } => format!("{}: {interval}", f.field),
+        });
+        arg("facets", joined(facets.collect()));
+    }
+    if let Some(sort) = &set.default_sort {
+        arg("sort", joined(vec![rank(sort)]));
+    }
+    if !set.custom_ranking.is_empty() {
+        arg(
+            "rank",
+            joined(set.custom_ranking.iter().map(rank).collect()),
+        );
+    }
+    if !set.ranking.is_empty() {
+        let rules = set.ranking.iter().map(|rule| format!("{rule:?}"));
+        arg("ranking", joined(rules.collect()));
+    }
+    if set.typo.enabled {
+        arg("typo", "true".into());
+    }
+    if set.prefix != PrefixMode::None {
+        arg("prefix", format!("{:?}", set.prefix));
+    }
+    if let Some(field) = &set.distinct {
+        arg("distinct", field.clone());
+    }
+    if let Some(limit) = set.default_limit {
+        arg("limit", limit.to_string());
+    }
+    if !set.default_highlight.is_empty() {
+        arg("highlight", list(&set.default_highlight));
+    }
+    if !set.attribute_order.is_empty() {
+        arg("attributeOrder", list(&set.attribute_order));
+    }
+    if !set.snippets.is_empty() {
+        let snippets = set
+            .snippets
+            .iter()
+            .map(|(f, words)| format!("{f}: {words}"));
+        arg("snippets", joined(snippets.collect()));
     }
 }
 
@@ -47,6 +107,14 @@ pub fn print(schema: &Schema) -> String {
         let _ = writeln!(out, "enum {} {{", e.name);
         for value in &e.values {
             let _ = writeln!(out, "  {value}");
+        }
+        out.push_str("}\n\n");
+    }
+    for t in &schema.types {
+        let _ = writeln!(out, "type {} {{", t.name);
+        for f in &t.fields {
+            let optional = if f.nullable { "?" } else { "" };
+            let _ = writeln!(out, "  {} {}{optional}", f.name, type_name(&f.ty));
         }
         out.push_str("}\n\n");
     }
@@ -161,6 +229,7 @@ pub fn print(schema: &Schema) -> String {
                 let words: Vec<String> = s.stop_words.iter().map(|w| quote(w)).collect();
                 let _ = write!(attr, ", stopWords: [{}]", words.join(", "));
             }
+            settings(&mut attr, &s.settings);
             attrs.push(attr + ")");
         }
         if let Some(e) = &m.edge {

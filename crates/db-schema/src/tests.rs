@@ -129,7 +129,7 @@ fn unsupported_constructs_are_rejected_with_a_position() {
             "declared twice",
         ),
         ("model Int { id Int @id }", "not a usable type name"),
-        ("table A { }", "expected `model` or `enum`"),
+        ("table A { }", "expected `model`, `type` or `enum`"),
         ("model A { id Int @id @map(\"a\\n\") }", "string escapes"),
         (
             "model A { id Int @id name Text @@search(name: \"s\", fields: [id]) }",
@@ -187,6 +187,139 @@ fn the_engine_accepts_lowered_tables_and_introspection_inverts_lowering() {
     assert_eq!(pulled.enums[0].values, ["ADMIN", "MEMBER"]);
 }
 
+const TYPED: &str = r#"
+enum Kind {
+  HOME
+  WORK
+}
+
+type Geo {
+  lat Float
+  lon Float
+}
+
+type Address {
+  street Text
+  kind Kind?
+  geo Geo?
+  lines Text[]
+  extra Json
+}
+
+model Person {
+  id Int @id
+  name Text
+  joined Timestamp
+  address Address
+  history Address[]
+
+  @@search(name: "person_text", fields: [name: 1.0], facets: [name, joined: 86400000000], sort: [joined: Desc], rank: [name: Asc], ranking: [Attribute, Score], typo: true, prefix: All, distinct: name, limit: 10, highlight: [name], attributeOrder: [name], snippets: [name: 12])
+}
+"#;
+
+#[test]
+fn types_and_search_settings_print_and_parse_back() {
+    let schema = parse(TYPED).unwrap();
+    assert_eq!(print(&schema).trim(), TYPED.trim(), "printing is canonical");
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    let json = serde_json::to_string(&schema).unwrap();
+    assert_eq!(serde_json::from_str::<Schema>(&json).unwrap(), schema);
+    // A schema model written before types existed still loads.
+    let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+    old.as_object_mut().unwrap().remove("types");
+    assert!(
+        serde_json::from_value::<Schema>(old)
+            .unwrap()
+            .types
+            .is_empty()
+    );
+
+    let tables = lower(&schema).unwrap();
+    let column = |name: &str| {
+        let column = tables[0].columns.iter().find(|c| c.name == name).unwrap();
+        match &column.data_type {
+            db_core::DataType::Json { schema } => schema.clone().unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        column("address"),
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["street", "lines", "extra"],
+            "properties": {
+                "street": { "type": "string" },
+                "kind": { "enum": ["HOME", "WORK", null] },
+                "geo": {
+                    "type": ["object", "null"],
+                    "additionalProperties": false,
+                    "required": ["lat", "lon"],
+                    "properties": { "lat": { "type": "number" }, "lon": { "type": "number" } },
+                },
+                "lines": { "type": "array", "items": { "type": "string" } },
+                "extra": true,
+            },
+        })
+    );
+    assert_eq!(column("history")["type"], "array");
+    assert_eq!(column("history")["items"], column("address"));
+
+    for (source, expected) in [
+        (
+            "type A { a A } model M { id Int @id }",
+            "refer to themselves",
+        ),
+        (
+            "type A { id Uuid } model M { id Int @id }",
+            "cannot be checked inside JSON",
+        ),
+        ("type A { } model M { id Int @id }", "at least one field"),
+        (
+            "type A { a Int @id } model M { id Int @id }",
+            "takes no attributes",
+        ),
+        (
+            "type A { a Int @@map(\"x\") } model M { id Int @id }",
+            "fields only",
+        ),
+        ("type A { a Int a Int } model M { id Int @id }", "repeated"),
+        ("type A { a Int } model A { id Int @id }", "declared twice"),
+        (
+            "type A { a Int } model M { id Int @id a A @default(1) }",
+            "@default does not fit",
+        ),
+        (
+            "model M { id Int @id t Text @@search(name: \"s\", fields: [t], facets: [nope]) }",
+            "facets",
+        ),
+        (
+            "model M { id Int @id t Text @@search(name: \"s\", fields: [t], facets: [t: 5]) }",
+            "facets",
+        ),
+        (
+            "model M { id Int @id t Text @@search(name: \"s\", fields: [t], sort: [id, t]) }",
+            "sort names one field",
+        ),
+        (
+            "model M { id Int @id t Text @@search(name: \"s\", fields: [t], highlight: [id]) }",
+            "name its `fields`",
+        ),
+        (
+            "model M { id Int @id t Text @@search(name: \"s\", fields: [t], ranking: [Best]) }",
+            "ranking rules",
+        ),
+        (
+            "model M { id Int @id t Text @@search(name: \"s\", fields: [t], prefix: Some) }",
+            "prefix is",
+        ),
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(error.message.contains(expected), "{source}: {error}");
+        assert!(error.line >= 1, "{source}: {error}");
+    }
+}
+
 mod planning {
     use crate::{
         diff::{Options, Plan, plan},
@@ -209,6 +342,11 @@ mod planning {
                 Operation::CreateSearchIndex { table, index } => {
                     tx.create_search_index(&table, index)?
                 }
+                Operation::UpdateSearchSettings {
+                    table,
+                    index,
+                    settings,
+                } => tx.update_search_settings(&table, &index, settings)?,
                 other => panic!("unplanned operation {other:?}"),
             }
         }
@@ -305,6 +443,164 @@ mod planning {
           @@search(name: "note_text", fields: [body])
         }
     "#;
+
+    const SHOP: &str = r#"
+        enum Tier { FREE PRO }
+        type Geo { lat Float lon Float }
+        type Address {
+          street Text
+          zip    Text?
+          geo    Geo?
+          tags   Text[]
+          tier   Tier?
+        }
+        model Customer {
+          id       Int @id
+          name     Text
+          bio      Text
+          age      Int
+          address  Address
+          previous Address[]
+          extra    Address?
+          @@jsonIndex(address, "$.street", type: Text, name: "customer_street")
+          @@search(name: "customer_text", fields: [name: 2.0, bio], facets: [name, age: 10],
+                   sort: [age: Desc], rank: [age: Desc, name], ranking: [Typo, Score],
+                   typo: true, prefix: Last, distinct: name, limit: 20, highlight: [name],
+                   attributeOrder: [name, bio], snippets: [bio: 30])
+        }
+    "#;
+
+    fn json(text: &str) -> Value {
+        Value::Json(serde_json::from_str(text).unwrap())
+    }
+    fn customer(id: i64, address: &str, previous: &str) -> Row {
+        row(&[
+            ("id", Value::Int(id)),
+            ("name", text("ann")),
+            ("bio", text("likes tea")),
+            ("age", Value::Int(30)),
+            ("address", json(address)),
+            ("previous", json(previous)),
+            ("extra", Value::Null),
+        ])
+    }
+
+    /// A field of a declared type is a JSON column whose shape the database enforces.
+    #[test]
+    fn declared_types_bind_json_columns_to_their_shape() {
+        let (_directory, db) = database();
+        push(&db, SHOP, Options::default());
+        let session = db.admin_session("tenant");
+        let mut tx = db.begin(&session).unwrap();
+        let home = r#"{"street":"1 Main","tags":["a"],"geo":{"lat":1.5,"lon":2},"tier":"PRO"}"#;
+        // Nullable members may be absent or null.
+        tx.insert("Customer", customer(1, home, "[]")).unwrap();
+        let sparse = r#"{"street":"2 Side","tags":[],"zip":null,"geo":null,"tier":null}"#;
+        tx.insert("Customer", customer(2, sparse, &format!("[{home}]")))
+            .unwrap();
+        tx.commit("rows").unwrap();
+        for (address, previous) in [
+            (r#"{"tags":[]}"#, "[]"),                        // required member missing
+            (r#"{"street":1,"tags":[]}"#, "[]"),             // wrong scalar
+            (r#"{"street":"x","tags":[],"floor":3}"#, "[]"), // undeclared member
+            (r#"{"street":"x","tags":[1]}"#, "[]"),          // wrong array element
+            (r#"{"street":"x","tags":[],"geo":{"lat":1}}"#, "[]"), // nested member missing
+            (r#"{"street":"x","tags":[],"tier":"GOLD"}"#, "[]"), // not an enum value
+            (r#"{"street":"x","tags":[]}"#, "{}"),           // list field holds an object
+            (r#"{"street":"x","tags":[]}"#, r#"[{"tags":[]}]"#), // bad list element
+            ("null", "[]"),                                  // required field holds null
+        ] {
+            let mut tx = db.begin(&session).unwrap();
+            let outcome = tx.insert("Customer", customer(9, address, previous));
+            assert!(
+                matches!(outcome, Err(Error::Validation(_))),
+                "{address} {previous} {outcome:?}"
+            );
+        }
+
+        // A new required member does not fit the stored rows, so the push is refused whole.
+        let stricter = SHOP.replace("street Text", "street Text\n country Text");
+        let mut tx = db.begin(&session).unwrap();
+        let planned = plan(
+            &parse(&stricter).unwrap(),
+            &tx.admin_catalog().unwrap(),
+            Options::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            planned.summary[..3],
+            [
+                "alter Customer.address",
+                "alter Customer.previous",
+                "alter Customer.extra"
+            ]
+        );
+        assert!(run(&mut tx, &planned).is_err());
+        drop(tx);
+        // An optional one does, and from then on it is checked.
+        let wider = SHOP.replace("street Text", "street Text\n country Text?");
+        push(&db, &wider, Options::default());
+        let mut tx = db.begin(&session).unwrap();
+        let abroad = r#"{"street":"3 Far","tags":[],"country":"NZ"}"#;
+        tx.insert("Customer", customer(3, abroad, "[]")).unwrap();
+        let wrong = r#"{"street":"3 Far","tags":[],"country":7}"#;
+        assert!(tx.insert("Customer", customer(4, wrong, "[]")).is_err());
+    }
+
+    /// Search settings change in place, and what the language does not state is kept.
+    #[test]
+    fn search_settings_update_without_rebuilding_the_index() {
+        let (_directory, db) = database();
+        push(&db, SHOP, Options::default());
+        let session = db.admin_session("tenant");
+        let settings = |db: &Database| {
+            let catalog = db.begin(&session).unwrap().admin_catalog().unwrap();
+            catalog.tables[0].search[0].settings.clone()
+        };
+        let pushed = settings(&db);
+        assert_eq!(pushed.facets.len(), 2);
+        assert_eq!(pushed.default_limit, Some(20));
+        assert!(pushed.typo.enabled);
+
+        // Set outside the schema file: a facet size and a typo word length.
+        let mut outside = pushed.clone();
+        outside.facets[0].size = 25;
+        outside.typo.min_len_one = 5;
+        let mut tx = db.begin(&session).unwrap();
+        tx.update_search_settings("Customer", "customer_text", outside)
+            .unwrap();
+        tx.commit("outside").unwrap();
+        let tx = db.begin(&session).unwrap();
+        let unchanged = plan(
+            &parse(SHOP).unwrap(),
+            &tx.admin_catalog().unwrap(),
+            Options::default(),
+        )
+        .unwrap();
+        assert!(unchanged.is_empty(), "{:#?}", unchanged.summary);
+        drop(tx);
+
+        let changed = SHOP
+            .replace("limit: 20", "limit: 5")
+            .replace("typo: true, ", "");
+        let planned = push(&db, &changed, Options::default());
+        assert_eq!(
+            planned.summary,
+            ["set search settings of customer_text on Customer"]
+        );
+        let now = settings(&db);
+        assert_eq!(now.default_limit, Some(5));
+        assert!(!now.typo.enabled);
+        assert_eq!((now.facets[0].size, now.typo.min_len_one), (25, 5));
+
+        // The catalog reads back as the same search declaration.
+        let tx = db.begin(&session).unwrap();
+        let (pulled, _) = crate::introspect(&tx.admin_catalog().unwrap()).unwrap();
+        assert_eq!(
+            pulled.models[0].search,
+            parse(&changed).unwrap().models[0].search
+        );
+    }
 
     #[test]
     fn evolving_a_populated_schema_keeps_rows_and_converges() {

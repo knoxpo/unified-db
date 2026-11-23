@@ -7,7 +7,7 @@
     { "include": "#model" },
     { "include": "#enum" },
     {
-      "match": "\\b(model|enum)\\b(?:\\s+([A-Za-z_][A-Za-z0-9_]*))?",
+      "match": "\\b(model|type|enum)\\b(?:\\s+([A-Za-z_][A-Za-z0-9_]*))?",
       "captures": {
         "1": { "name": "keyword.declaration.udb" },
         "2": { "name": "entity.name.type.udb" }
@@ -23,7 +23,7 @@
     },
     "model": {
       "name": "meta.model.udb",
-      "begin": "\\b(model)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+      "begin": "\\b(model|type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
       "beginCaptures": {
         "1": { "name": "keyword.declaration.model.udb" },
         "2": { "name": "entity.name.type.model.udb" },

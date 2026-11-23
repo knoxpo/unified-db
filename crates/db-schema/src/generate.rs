@@ -146,7 +146,10 @@ fn rust_type(ty: &Type) -> String {
         Type::Date => format!("{t}::Date"),
         Type::Time => format!("{t}::Time"),
         Type::Interval => format!("{t}::Interval"),
-        Type::Json => format!("{t}::Json"),
+        // ponytail: a declared type is read and written as plain JSON; the database checks
+        // its shape. Generated structs per type are the upgrade.
+        Type::Json | Type::Composite(_) => format!("{t}::Json"),
+        Type::Array(_) if ty.is_composite() => format!("{t}::Json"),
         Type::Enum(name) => type_ident(name),
         Type::Array(inner) => format!("Vec<{}>", rust_type(inner)),
         Type::Unsupported(_) => "::db_orm::Value".into(),
@@ -581,7 +584,8 @@ fn ts_type(ty: &Type, input: bool) -> String {
         Type::Decimal { .. } => "rt.Decimal".into(),
         Type::Bytes => "Uint8Array".into(),
         Type::Interval => "rt.Interval".into(),
-        Type::Json => "rt.Json".into(),
+        Type::Json | Type::Composite(_) => "rt.Json".into(),
+        Type::Array(_) if ty.is_composite() => "rt.Json".into(),
         Type::Enum(name) => type_ident(name),
         Type::Array(inner) => format!("{}[]", ts_type(inner, input)),
         Type::File | Type::Unsupported(_) => "rt.Value".into(),
@@ -603,6 +607,7 @@ fn ts_filter(scalar: &Scalar) -> String {
         Type::Decimal { .. } | Type::Interval | Type::Json | Type::File | Type::Unsupported(_) => {
             "Ops"
         }
+        ty if ty.is_composite() => "Ops",
         _ => "Filter",
     };
     format!("rt.{wrapper}<{}>", ts_field(scalar, true))

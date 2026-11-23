@@ -1,9 +1,10 @@
 (comment) @comment
 
-["enum" "model"] @keyword
+["enum" "model" "type"] @keyword
 
 (enum_declaration name: (identifier) @type)
 (model_declaration name: (identifier) @type)
+(type_declaration name: (identifier) @type)
 (enum_value) @constant
 
 (field name: (identifier) @property)

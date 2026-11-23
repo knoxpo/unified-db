@@ -10,8 +10,13 @@ const SEEDS: [&str; 2] = [
 /// Every attribute and named argument the editor offers, in one schema.
 const EVERYTHING: &str = r#"
 enum Role { ADMIN MEMBER }
+type Contact {
+  phone Text?
+  roles Role[]
+}
 model User {
   id      Uuid @id @default(uuid())
+  contact Contact?
   email   Text @unique @map("mail") @was("old_mail")
   role    Role @default(MEMBER)
   meta    Json?
@@ -21,7 +26,7 @@ model User {
   @@unique([email, role])
   @@index([role], name: "by_role", unique: true)
   @@jsonIndex(meta, "$.age", type: Int, name: "by_age")
-  @@search(name: "user_text", fields: [email: 2.0], k1: 1.5, b: 0.5, analyzer: "unicode_v1", stopWords: ["the"])
+  @@search(name: "user_text", fields: [email: 2.0], k1: 1.5, b: 0.5, analyzer: "unicode_v1", stopWords: ["the"], facets: [role], sort: [email: Desc], rank: [email: Asc], ranking: [Typo, Score], typo: true, prefix: Last, distinct: email, limit: 20, highlight: [email], attributeOrder: [email], snippets: [email: 30])
   @@map("users")
   @@namespace("app")
   @@was("people")
@@ -102,8 +107,25 @@ fn has(found: &[String], wanted: &[&str]) {
 
 #[test]
 fn completion_follows_the_position_in_the_file() {
-    assert_eq!(labels("|"), ["model", "enum"]);
-    assert_eq!(labels("model A {\n  id Int @id\n}\n|"), ["model", "enum"]);
+    assert_eq!(labels("|"), ["model", "type", "enum"]);
+    assert_eq!(
+        labels("model A {\n  id Int @id\n}\n|"),
+        ["model", "type", "enum"]
+    );
+    // Inside a type: only what a JSON schema can check, and no attributes.
+    let shapes = "enum Role { A }\ntype Geo {\n  lat Float\n}\nmodel M {\n  id Int @id\n}\n";
+    assert_eq!(
+        labels(&format!("{shapes}type Address {{\n  geo |\n}}")),
+        [
+            "Bool", "Int", "Float", "Text", "Json", "Geo", "Address", "Role"
+        ]
+    );
+    assert!(labels(&format!("{shapes}type Address {{\n  geo Geo |\n}}")).is_empty());
+    assert!(labels(&format!("{shapes}type Address {{\n  |\n}}")).is_empty());
+    has(
+        &labels(&format!("{shapes}model N {{\n  id Int @id\n  at |\n}}")),
+        &["Geo", "Role", "M", "Json"],
+    );
     assert!(labels("model |").is_empty());
     assert!(labels("enum Role {\n  |\n}").is_empty());
 
@@ -151,7 +173,21 @@ fn completion_follows_the_position_in_the_file() {
     ));
     assert_eq!(
         found,
-        ["name", "fields", "k1", "b", "analyzer", "stopWords"]
+        ATTRIBUTES.iter().find(|a| a.name == "search").unwrap().args
+    );
+    let search = |args: &str| {
+        labels(&format!(
+            "{base}model User {{\n  id Int @id\n  bio Text\n  @@search(name: \"s\", fields: [bio], {args}\n}}"
+        ))
+    };
+    assert_eq!(search("facets: [|"), ["id", "bio"]);
+    assert_eq!(search("sort: [|"), ["id", "bio"]);
+    assert_eq!(search("distinct: |"), ["id", "bio"]);
+    assert_eq!(search("prefix: |"), ["None", "Last", "All"]);
+    assert_eq!(search("typo: |"), ["true", "false"]);
+    assert_eq!(
+        search("ranking: [|"),
+        ["Typo", "Attribute", "Proximity", "Exactness", "Score"]
     );
 
     // Field lists: own scalar fields, or the target's for `references`.
@@ -447,4 +483,18 @@ fn damaged_frames_and_sources_never_panic() {
         formatted > 20,
         "only {formatted} mutated sources still parsed"
     );
+}
+
+#[test]
+fn type_blocks_format_and_describe_like_models() {
+    let source = "type  Geo{lat Float\n lon   Float ? }\nmodel M { id Int @id\n at Geo }";
+    let formatted =
+        "type Geo {\n  lat Float\n  lon Float?\n}\n\nmodel M {\n  id Int @id\n  at Geo\n}\n";
+    assert_eq!(format(source).unwrap(), formatted);
+    let position = json!({"line": 7, "character": 6});
+    let text = hover(formatted, &position)["contents"]["value"].to_string();
+    assert!(text.contains("type `Geo` — fields: lat, lon"), "{text}");
+    let outline = symbols(formatted);
+    assert_eq!(outline[0]["kind"], 23);
+    assert_eq!(outline[0]["children"][1]["name"], "lon");
 }
