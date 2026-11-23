@@ -757,7 +757,7 @@ fn the_typescript_client_works_over_the_native_protocol() {
     let report = success(output);
     // The end-to-end case ran rather than being skipped, and nothing else was skipped either.
     assert!(
-        report.contains("pass 6") && report.contains("skipped 0"),
+        report.contains("pass 7") && report.contains("skipped 0"),
         "{report}"
     );
     // Rows written by the TypeScript client are ordinary rows to every other adapter.

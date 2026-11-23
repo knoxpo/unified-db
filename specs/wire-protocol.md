@@ -105,6 +105,12 @@ the request, whether it is durable, and an expiry time.
 - After a lost response to a commit, or the error `"CommitUnknown"`, look the request
   ID up. An expired or uncertain lookup is the error `"ReceiptExpired"`; it does not
   authorize a replay.
+- `db-client` and `clients/typescript` do this themselves. A request outside a transaction
+  that loses its connection is resent under the same ID on a new connection, with the selected
+  database and namespace restored. A lost `Commit` gets one `Outcome` lookup; no receipt leaves
+  the outcome unknown, because the commit may still be running. Nothing is resent while the
+  connection owns a transaction or copy job, and maintenance and database-change operations
+  are never resent.
 
 ## Operations
 

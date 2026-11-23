@@ -227,30 +227,65 @@ export function requestId(): string {
   return randomUUID();
 }
 
-/** One connection. It carries one request at a time; calls queue behind each other. */
+/** Resends after the first transport failure, pausing 50 ms and then 200 ms. */
+const RETRY_PAUSES_MS = [50, 200];
+/** Not deduplicated by request ID on the server, so never resent. */
+const NEVER_RESENT = new Set([
+  "Checkpoint", "Backup", "RotateKey", "CopyBegin", "CopyNext", "CopyCancel", "DatabaseCreate", "ApplyDatabaseChange",
+]);
+const variant = (operation: unknown): string =>
+  typeof operation === "string" ? operation : Object.keys((operation as object) ?? {})[0] ?? "";
+
+/**
+ * One connection. It carries one request at a time; calls queue behind each other.
+ *
+ * A request outside a transaction that loses its connection is resent under the same request ID
+ * on a new connection; the server applies a write at most once per ID. A lost `Commit` is
+ * reconciled with one `Outcome` lookup. Nothing is resent while a transaction or copy job is
+ * open, because those end with the connection.
+ */
 export class Client implements Executor {
   private buffer: Buffer = Buffer.alloc(0);
+  /** Transactions and copy jobs owned by the current connection. */
+  private readonly handles = new Set<string>();
+  /** Context selected on this connection, restored after a reconnect. */
+  private database: string | null = null;
+  private namespace: string | null = null;
   private pending: { resolve(frame: Buffer): void; reject(error: Error): void } | null = null;
   private failure: Error | null = null;
   private queue: Promise<unknown> = Promise.resolve();
-  private readonly socket: tls.TLSSocket;
+  private socket!: tls.TLSSocket;
   private readonly timeout: number;
+  private readonly options: ClientConfig;
 
-  private constructor(socket: tls.TLSSocket, timeout: number) {
+  private constructor(socket: tls.TLSSocket, options: ClientConfig) {
+    this.options = options;
+    this.timeout = options.timeout_ms ?? 30_000;
+    this.attach(socket);
+  }
+
+  /** Events of a replaced socket are ignored, so they cannot fail its successor. */
+  private attach(socket: tls.TLSSocket): void {
     this.socket = socket;
-    this.timeout = timeout;
+    this.buffer = Buffer.alloc(0);
+    this.failure = null;
     socket.on("data", (chunk: Buffer) => {
+      if (socket !== this.socket) return;
       this.buffer = Buffer.concat([this.buffer, chunk]);
       this.pump();
     });
-    socket.on("error", (error) => this.fail(error));
-    socket.on("close", () => this.fail(new Error("connection closed")));
+    socket.on("error", (error) => socket === this.socket && this.fail(error));
+    socket.on("close", () => socket === this.socket && this.fail(new Error("connection closed")));
   }
 
   /** Connects with a configuration object or the path of a `client.json`. */
-  static connect(config: ClientConfig | string): Promise<Client> {
+  static async connect(config: ClientConfig | string): Promise<Client> {
     const options: ClientConfig =
       typeof config === "string" ? JSON.parse(readFileSync(config, "utf8")) : config;
+    return new Client(await Client.dial(options), options);
+  }
+
+  private static dial(options: ClientConfig): Promise<tls.TLSSocket> {
     const timeout = options.timeout_ms ?? 30_000;
     const at = options.address.lastIndexOf(":");
     const port = Number(options.address.slice(at + 1));
@@ -278,7 +313,7 @@ export class Client implements Executor {
         socket.removeAllListeners();
         socket.setTimeout(0);
         socket.setNoDelay(true);
-        resolve(new Client(socket, timeout));
+        resolve(socket);
       });
     });
   }
@@ -319,31 +354,92 @@ export class Client implements Executor {
    */
   execute(transaction: unknown, operation: unknown, id: string = requestId()): Promise<any> {
     const run = this.queue.then(async () => {
-      if (this.failure) throw new UnifiedDbError("Protocol", "reconnect after a transport or framing failure");
-      const body = Buffer.from(
-        stringify({ version: VERSION, request_id: id, transaction: transaction ?? null, operation }),
-      );
-      if (body.length > MAX_FRAME) throw invalid("request exceeds the 16 MiB frame limit");
-      let response: any;
+      let lost: unknown;
       try {
-        response = parse((await this.exchange(body)).toString("utf8"));
+        return await this.send(transaction, operation, id);
       } catch (error) {
-        this.fail(error as Error);
-        throw new UnifiedDbError("Transport", `request outcome unknown: ${(error as Error).message}`, id);
+        if (!(error instanceof UnifiedDbError) || error.code !== "Transport") throw error;
+        lost = error;
       }
-      if (response?.version !== VERSION || response.request_id !== id) {
-        this.fail(new Error("response mismatch"));
-        throw new UnifiedDbError("Protocol", "response version or request ID mismatch");
+      const idle = this.handles.size === 0;
+      this.handles.clear();
+      if (transaction != null) {
+        // Only a commit can have taken effect. No receipt is not proof of rollback.
+        if (operation === "Commit" && (await this.reconnect())) {
+          const found = await this.send(null, { Outcome: { id } }, requestId()).catch(() => null);
+          if (found?.Outcome) return { Receipt: found.Outcome };
+        }
+        throw lost;
       }
-      const result = response.result;
-      if (result && typeof result === "object" && "Ok" in result) return result.Ok;
-      const error = result?.Err;
-      if (typeof error === "string") throw new UnifiedDbError(error);
-      const [code, message] = Object.entries(error ?? { Protocol: "malformed response" })[0];
-      throw new UnifiedDbError(code, String(message));
+      if (!idle || NEVER_RESENT.has(variant(operation))) throw lost;
+      for (const pause of RETRY_PAUSES_MS) {
+        await new Promise((resolve) => setTimeout(resolve, pause));
+        if (!(await this.reconnect())) continue;
+        try {
+          return await this.send(transaction, operation, id);
+        } catch (error) {
+          if (!(error instanceof UnifiedDbError) || error.code !== "Transport") throw error;
+          lost = error;
+        }
+      }
+      throw lost;
     });
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  /** A new connection with the previous database and namespace selected again. */
+  private async reconnect(): Promise<boolean> {
+    try {
+      this.socket.destroy();
+      this.attach(await Client.dial(this.options));
+      const { database, namespace } = this;
+      if (database !== null) await this.send(null, { DatabaseSelect: { name: database } }, requestId());
+      if (namespace !== null) await this.send(null, { NamespaceSelect: { name: namespace } }, requestId());
+      return true;
+    } catch (error) {
+      this.fail(error as Error);
+      return false;
+    }
+  }
+
+  /** One attempt on the current connection. */
+  private async send(transaction: unknown, operation: any, id: string): Promise<any> {
+    if (this.failure) throw new UnifiedDbError("Protocol", "reconnect after a transport or framing failure");
+    const body = Buffer.from(
+      stringify({ version: VERSION, request_id: id, transaction: transaction ?? null, operation }),
+    );
+    if (body.length > MAX_FRAME) throw invalid("request exceeds the 16 MiB frame limit");
+    let response: any;
+    try {
+      response = parse((await this.exchange(body)).toString("utf8"));
+    } catch (error) {
+      this.fail(error as Error);
+      throw new UnifiedDbError("Transport", `request outcome unknown: ${(error as Error).message}`, id);
+    }
+    if (response?.version !== VERSION || response.request_id !== id) {
+      this.fail(new Error("response mismatch"));
+      throw new UnifiedDbError("Protocol", "response version or request ID mismatch");
+    }
+    const result = response.result;
+    if (result && typeof result === "object" && "Ok" in result) {
+      const output = result.Ok;
+      const kind = variant(operation);
+      const opened = output?.Transaction ?? output?.CopyStarted;
+      if (opened !== undefined) this.handles.add(String(opened));
+      else if ((kind === "Commit" || kind === "Rollback") && transaction != null) this.handles.delete(String(transaction));
+      else if (kind === "CopyCancel" || (kind === "CopyNext" && output?.CopyProgress?.complete)) {
+        this.handles.delete(String(operation[kind].job));
+      } else if (kind === "DatabaseSelect") {
+        this.database = operation.DatabaseSelect.name;
+        this.namespace = null;
+      } else if (kind === "NamespaceSelect") this.namespace = operation.NamespaceSelect.name;
+      return output;
+    }
+    const error = result?.Err;
+    if (typeof error === "string") throw new UnifiedDbError(error);
+    const [code, message] = Object.entries(error ?? { Protocol: "malformed response" })[0];
+    throw new UnifiedDbError(code, String(message));
   }
 
   /** The stored receipt of a request, or null. Use after `CommitUnknown` or `Transport`. */

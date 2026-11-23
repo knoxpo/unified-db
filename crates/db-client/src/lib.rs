@@ -1,7 +1,9 @@
 //! Synchronous, mutually authenticated SDK for the native protocol.
 //!
-//! Transport errors retain the request ID. A lost response does not establish
-//! rollback: use `Outcome` with that ID before deciding whether to retry.
+//! A request outside a transaction that loses its connection is resent under the same request
+//! ID on a new connection; the server applies a write at most once per ID. A lost `Commit` is
+//! reconciled with one `Outcome` lookup. When neither settles it, the transport error keeps the
+//! request ID and the outcome is unknown: it does not establish rollback.
 
 use db_core::{
     CommitReceipt, Error, Key, Row, Value,
@@ -13,6 +15,7 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fmt,
     io::{self, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -72,9 +75,37 @@ impl fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+type Stream = StreamOwned<ClientConnection, TcpStream>;
+
+/// Resends after the first transport failure, with 50 ms then 200 ms pauses.
+const RETRIES: u32 = 2;
+
 pub struct Client {
-    stream: StreamOwned<ClientConnection, TcpStream>,
+    stream: Stream,
     usable: bool,
+    config: ClientConfig,
+    /// Connection context to restore after a reconnect, so a resent request cannot land in
+    /// another database or namespace.
+    database: Option<String>,
+    namespace: Option<String>,
+    /// Transactions and copy jobs owned by the current connection. They end with it, so
+    /// nothing is resent while any is open.
+    handles: BTreeSet<u64>,
+}
+
+/// These are not deduplicated by request ID on the server, so they are never resent.
+fn resendable(operation: &Operation) -> bool {
+    !matches!(
+        operation,
+        Operation::Checkpoint
+            | Operation::Backup { .. }
+            | Operation::RotateKey { .. }
+            | Operation::CopyBegin { .. }
+            | Operation::CopyNext { .. }
+            | Operation::CopyCancel { .. }
+            | Operation::DatabaseCreate { .. }
+            | Operation::ApplyDatabaseChange { .. }
+    )
 }
 
 impl Client {
@@ -104,80 +135,115 @@ impl Client {
         }
     }
     pub fn connect(config: &ClientConfig) -> Result<Self> {
-        if config.timeout_ms == 0 || config.timeout_ms > 600_000 {
-            return Err(ClientError::Configuration(
-                "timeout_ms must be between 1 and 600000",
-            ));
-        }
-        let mut roots = RootCertStore::empty();
-        for cert in certificates(&config.ca_cert)? {
-            roots
-                .add(cert)
-                .map_err(|_| ClientError::Configuration("invalid CA certificate"))?;
-        }
-        if roots.is_empty() {
-            return Err(ClientError::Configuration("empty CA certificate file"));
-        }
-        let certificates = certificates(&config.client_cert)?;
-        if certificates.is_empty() {
-            return Err(ClientError::Configuration("empty client certificate file"));
-        }
-        let private_key = PrivateKeyDer::from_pem_file(&config.client_key)
-            .map_err(|_| ClientError::Configuration("invalid or missing client private key"))?;
-        // Dependencies may enable another provider; native TLS always uses Ring.
-        let tls =
-            TlsConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| ClientError::Configuration("TLS protocol versions"))?
-                .with_root_certificates(roots)
-                .with_client_auth_cert(certificates, private_key)
-                .map_err(|_| ClientError::Configuration("client certificate/key mismatch"))?;
-        let name = ServerName::try_from(config.server_name.clone())
-            .map_err(|_| ClientError::Configuration("invalid server_name"))?;
-        let addresses =
-            config
-                .address
-                .to_socket_addrs()
-                .map_err(|source| ClientError::Transport {
-                    request_id: None,
-                    source,
-                })?;
-        let timeout = Duration::from_millis(config.timeout_ms);
-        let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no address");
-        let mut socket = None;
-        for address in addresses {
-            match TcpStream::connect_timeout(&address, timeout) {
-                Ok(stream) => {
-                    socket = Some(stream);
-                    break;
-                }
-                Err(error) => last_error = error,
-            }
-        }
-        let mut socket = socket.ok_or(ClientError::Transport {
-            request_id: None,
-            source: last_error,
-        })?;
-        socket
-            .set_read_timeout(Some(timeout))
-            .map_err(connection_error)?;
-        socket
-            .set_write_timeout(Some(timeout))
-            .map_err(connection_error)?;
-        socket.set_nodelay(true).map_err(connection_error)?;
-        let mut connection = ClientConnection::new(Arc::new(tls), name)
-            .map_err(|_| ClientError::Configuration("TLS initialization"))?;
-        while connection.is_handshaking() {
-            connection
-                .complete_io(&mut socket)
-                .map_err(connection_error)?;
-        }
         Ok(Self {
-            stream: StreamOwned::new(connection, socket),
+            stream: open(config)?,
             usable: true,
+            config: config.clone(),
+            database: None,
+            namespace: None,
+            handles: BTreeSet::new(),
         })
     }
 
+    /// A new connection with the previous database and namespace selected again.
+    fn reconnect(&mut self) -> Result<()> {
+        self.usable = false;
+        self.stream = open(&self.config)?;
+        self.usable = true;
+        let namespace = self.namespace.take();
+        let selections = [
+            self.database
+                .take()
+                .map(|name| Operation::DatabaseSelect { name }),
+            namespace.map(|name| Operation::NamespaceSelect { name }),
+        ];
+        for operation in selections.into_iter().flatten() {
+            let restored = self.send(&Request {
+                version: wire::VERSION,
+                request_id: request_id(),
+                transaction: None,
+                operation,
+            });
+            if let Err(error) = restored {
+                self.usable = false;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open(config: &ClientConfig) -> Result<Stream> {
+    if config.timeout_ms == 0 || config.timeout_ms > 600_000 {
+        return Err(ClientError::Configuration(
+            "timeout_ms must be between 1 and 600000",
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    for cert in certificates(&config.ca_cert)? {
+        roots
+            .add(cert)
+            .map_err(|_| ClientError::Configuration("invalid CA certificate"))?;
+    }
+    if roots.is_empty() {
+        return Err(ClientError::Configuration("empty CA certificate file"));
+    }
+    let certificates = certificates(&config.client_cert)?;
+    if certificates.is_empty() {
+        return Err(ClientError::Configuration("empty client certificate file"));
+    }
+    let private_key = PrivateKeyDer::from_pem_file(&config.client_key)
+        .map_err(|_| ClientError::Configuration("invalid or missing client private key"))?;
+    // Dependencies may enable another provider; native TLS always uses Ring.
+    let tls = TlsConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ClientError::Configuration("TLS protocol versions"))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certificates, private_key)
+        .map_err(|_| ClientError::Configuration("client certificate/key mismatch"))?;
+    let name = ServerName::try_from(config.server_name.clone())
+        .map_err(|_| ClientError::Configuration("invalid server_name"))?;
+    let addresses = config
+        .address
+        .to_socket_addrs()
+        .map_err(|source| ClientError::Transport {
+            request_id: None,
+            source,
+        })?;
+    let timeout = Duration::from_millis(config.timeout_ms);
+    let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no address");
+    let mut socket = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => {
+                socket = Some(stream);
+                break;
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    let mut socket = socket.ok_or(ClientError::Transport {
+        request_id: None,
+        source: last_error,
+    })?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(connection_error)?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(connection_error)?;
+    socket.set_nodelay(true).map_err(connection_error)?;
+    let mut connection = ClientConnection::new(Arc::new(tls), name)
+        .map_err(|_| ClientError::Configuration("TLS initialization"))?;
+    while connection.is_handshaking() {
+        connection
+            .complete_io(&mut socket)
+            .map_err(connection_error)?;
+    }
+    Ok(StreamOwned::new(connection, socket))
+}
+
+impl Client {
     /// Request IDs must be stable for a retried logical write.
     pub fn execute(
         &mut self,
@@ -194,13 +260,65 @@ impl Client {
     }
 
     pub fn request(&mut self, request: Request) -> Result<Output> {
+        let mut error = match self.send(&request) {
+            Err(
+                error @ ClientError::Transport {
+                    request_id: Some(_),
+                    ..
+                },
+            ) => error,
+            settled => return settled,
+        };
+        let idle = self.handles.is_empty();
+        self.handles.clear();
+        if request.transaction.is_some() {
+            // The transaction died with the connection; only a commit can have taken effect.
+            // No receipt is not proof of rollback while the commit may still be running.
+            if matches!(request.operation, Operation::Commit) && self.reconnect().is_ok() {
+                let lookup = Request {
+                    version: wire::VERSION,
+                    request_id: request_id(),
+                    transaction: None,
+                    operation: Operation::Outcome {
+                        id: request.request_id.clone(),
+                    },
+                };
+                if let Ok(Output::Outcome(Some(receipt))) = self.send(&lookup) {
+                    return Ok(Output::Receipt(receipt));
+                }
+            }
+            return Err(error);
+        }
+        if !idle || !resendable(&request.operation) {
+            return Err(error);
+        }
+        for attempt in 0..RETRIES {
+            std::thread::sleep(Duration::from_millis(50 << (2 * attempt)));
+            if self.reconnect().is_err() {
+                continue;
+            }
+            match self.send(&request) {
+                Err(
+                    again @ ClientError::Transport {
+                        request_id: Some(_),
+                        ..
+                    },
+                ) => error = again,
+                settled => return settled,
+            }
+        }
+        Err(error)
+    }
+
+    /// One attempt on the current connection.
+    fn send(&mut self, request: &Request) -> Result<Output> {
         if !self.usable {
             return Err(ClientError::Protocol(
                 "reconnect after a transport or framing failure",
             ));
         }
         let id = request.request_id.clone();
-        if let Err(source) = wire::write_frame(&mut self.stream, &request) {
+        if let Err(source) = wire::write_frame(&mut self.stream, request) {
             self.usable = false;
             return Err(ClientError::Transport {
                 request_id: Some(id),
@@ -223,7 +341,30 @@ impl Client {
                 "response version or request ID mismatch",
             ));
         }
-        response.result.map_err(ClientError::Database)
+        let output = response.result.map_err(ClientError::Database)?;
+        match (&request.operation, &output, request.transaction) {
+            (_, Output::Transaction(id) | Output::CopyStarted(id), _) => {
+                self.handles.insert(*id);
+            }
+            (Operation::Commit | Operation::Rollback, _, Some(id)) => {
+                self.handles.remove(&id);
+            }
+            (Operation::CopyCancel { job }, _, _) => {
+                self.handles.remove(job);
+            }
+            (Operation::CopyNext { job }, Output::CopyProgress(progress), _)
+                if progress.complete =>
+            {
+                self.handles.remove(job);
+            }
+            (Operation::DatabaseSelect { name }, _, _) => {
+                self.database = Some(name.clone());
+                self.namespace = None;
+            }
+            (Operation::NamespaceSelect { name }, _, _) => self.namespace = Some(name.clone()),
+            _ => {}
+        }
+        Ok(output)
     }
 
     /// Text search with filters, facet counts, ordering, paging and highlights.

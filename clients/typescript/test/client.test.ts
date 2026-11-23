@@ -2,8 +2,10 @@
 // crates/db-orm/src/shop.udb and UNIFIED_DB_CLIENT set to its client.json; the Rust test
 // `the_typescript_client_works_over_the_native_protocol` arranges exactly that.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import net from "node:net";
 import { test } from "node:test";
-import { Orm, UnifiedDbError, decode, encode, parse, stringify } from "unified-db-client";
+import { Client, Orm, UnifiedDbError, decode, encode, parse, stringify } from "unified-db-client";
 import type { Executor } from "unified-db-client";
 import { SCHEMA, UnifiedDb } from "./unified_db.ts";
 
@@ -314,5 +316,60 @@ test("the generated client works over the native protocol", { skip: !config && "
     assert.deepEqual(raw, { columns: ["views"], rows: [[big]] });
   } finally {
     db.close();
+  }
+});
+
+// A relay forwards each request, waits for the server's reply (so the request has taken effect),
+// then discards the reply and drops the connection.
+test("a lost reply is settled without applying a write twice", { skip: !config && "set UNIFIED_DB_CLIENT" }, async () => {
+  const options = JSON.parse(readFileSync(config!, "utf8"));
+  const at = options.address.lastIndexOf(":");
+  let lose = false;
+  const relay = net.createServer((client) => {
+    const upstream = net.connect(Number(options.address.slice(at + 1)), options.address.slice(0, at));
+    client.pipe(upstream);
+    upstream.on("data", (chunk) => {
+      if (!lose) return void client.write(chunk);
+      lose = false;
+      client.destroy();
+    });
+    client.on("error", () => {}).on("close", () => upstream.destroy());
+    upstream.on("error", () => {}).on("close", () => client.destroy());
+  });
+  await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const address = `127.0.0.1:${(relay.address() as net.AddressInfo).port}`;
+  const client = await Client.connect({ ...options, address });
+  const direct = await Client.connect(options);
+  const sql = (query: string) => ({ Sql: { query, params: [] } });
+  const insert = (id: number) => sql(`INSERT INTO retry_probe (id) VALUES (${id})`);
+  try {
+    await client.execute(null, sql("CREATE TABLE retry_probe (id INTEGER PRIMARY KEY)"));
+
+    // Outside a transaction: resent under the same ID. A second application would fail the key.
+    lose = true;
+    const written = await client.execute(null, insert(1), "ts-retry-write");
+    assert.equal(lose, false, "the reply was not lost");
+    assert.deepEqual(written.Receipt, await direct.outcome("ts-retry-write"));
+
+    // A lost commit is reconciled by its receipt.
+    const transaction = (await client.execute(null, "Begin")).Transaction;
+    await client.execute(transaction, insert(2));
+    lose = true;
+    const committed = await client.execute(transaction, "Commit", "ts-retry-commit");
+    assert.equal(lose, false, "the reply was not lost");
+    assert.deepEqual(committed.Receipt, await direct.outcome("ts-retry-commit"));
+
+    // With a transaction open nothing is resent: the outcome stays the caller's to reconcile.
+    await client.execute(null, "Begin");
+    lose = true;
+    await assert.rejects(client.execute(null, insert(3), "ts-retry-open"), { code: "Transport", requestId: "ts-retry-open" });
+    assert.ok(await direct.outcome("ts-retry-open"));
+
+    const stored = await direct.execute(null, sql("SELECT id FROM retry_probe ORDER BY id"));
+    assert.equal(stored.Rows.rows.length, 3);
+  } finally {
+    client.close();
+    direct.close();
+    relay.close();
   }
 });
