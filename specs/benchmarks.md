@@ -343,3 +343,35 @@ missing sector that precedes a later record, a replayed record in the padding, u
 logs from before the change, extent growth, and the existing fault points and
 crash/reopen cycles. Not tested: a full disk during extension, and a crash between
 extension and the first write into it, which have no fault hook yet.
+
+### Same VM, same limits, after all changes (2026-11-23)
+
+Repeat of the same-VM comparison on commit `7cd327d`: each engine alone in a container with
+2 CPUs and 6 GiB, client in the same container, one connection, two interleaved rounds
+(Unified DB, PostgreSQL, Redis, then again). Host load average was 4.4 to 5.1 on 18 cores
+from unrelated desktop processes. Figures are the mean of the two rounds; both rounds are in
+`same-vm-final-*` under [scale-probe-2026-11-23](evidence/scale-probe-2026-11-23/).
+
+| Operation | Unified DB | PostgreSQL 17 | Redis 7 | Unified DB earlier |
+|---|---|---|---|---|
+| Load, 1,000 single-row inserts per transaction (rows/s) | 22,086 | 37,377 | | 14,584 |
+| Load, table with UNIQUE (rows/s) | 20,650 | 35,356 | | 14,783 |
+| Load, table with a foreign key (rows/s) | 21,758 | 27,360 | | 15,955 |
+| Load, memory-only / UNLOGGED table (rows/s) | 24,155 | 37,982 | | 17,684 |
+| Load, one request per 1,000 rows (rows/s) | 76,013 | | | 53,645 |
+| Memory-only put, one per request | 58 µs | 34 µs | 27 µs | 70 µs |
+| Memory-only get | 35 µs | 28 µs | 26 µs | 36 µs |
+| Select by primary key | 37 µs | 31 µs | | 64 µs |
+| Select 10 rows by index | 59 µs | 31 µs | | 90 µs |
+| Select `IN` list of 10 keys | 88 µs | 35 µs | | 135 µs |
+| Join, first table by key | 48 µs | 39 µs | | 93 µs |
+| `ORDER BY id LIMIT 10` | 48 µs | 33 µs | | 68 µs |
+| Durable single-row update, autocommit | 215 µs | 99 µs | | 587 µs |
+
+"Earlier" is the first same-VM run above, before the statement cache, pooled entropy,
+mimalloc and the preallocated log. PostgreSQL's load figures were also about twice as high
+in this run as in that one, so load rows should be compared within a run, not across runs.
+Unified DB is now 1.2 to 1.3 times slower than PostgreSQL on a primary-key select, a join by
+key and a memory-only get, 1.5 to 1.9 times on loads, `LIMIT` and an index lookup, 2.2 times
+on a durable update and 2.5 times on an `IN` list. A memory-only put costs 2.2 times a Redis
+`SET`. Still one connection, no concurrency, two rounds, and a host that was not idle.
