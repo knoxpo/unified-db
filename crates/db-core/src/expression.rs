@@ -218,6 +218,7 @@ impl Transaction {
             .iter()
             .map(|value| match value {
                 Value::Text(text) => text.len() as u64,
+                Value::Bytes(bytes) => bytes.len() as u64,
                 _ => 0,
             })
             .collect();
@@ -227,7 +228,15 @@ impl Transaction {
             }
             // These build a result larger than their input: every match becomes the
             // replacement, and padding fills to the requested width.
+            ("LIKE_ANY", [text, _, _, _, patterns @ ..]) => text.saturating_mul(
+                patterns
+                    .iter()
+                    .fold(patterns.len() as u64, |sum, size| sum.saturating_add(*size)),
+            ),
             ("REPLACE", [text, _, to]) => text.saturating_mul(to + 1),
+            ("REGEXP_REPLACE", [text, pattern, to, ..]) => {
+                text.saturating_mul(pattern.saturating_add(*to) + 1)
+            }
             ("LPAD" | "RPAD", [text, ..]) => text.saturating_add(match plain.get(1) {
                 Some(Value::Int(width)) => u64::try_from(*width).unwrap_or(0).saturating_mul(4),
                 _ => 0,
@@ -248,6 +257,19 @@ impl Transaction {
                     self.regexes.clear();
                 }
                 self.regexes.insert(key.clone(), compiled);
+            }
+            if n == "REGEXP_REPLACE" {
+                let global = match plain.get(3) {
+                    Some(flags) => flags.text()?.contains('g'),
+                    None => false,
+                };
+                let replaced = crate::scalar::regex_replace(
+                    &self.regexes[&key],
+                    plain[0].text()?,
+                    plain[2].text()?,
+                    global,
+                )?;
+                return Ok(Datum::derived(replaced, [p]));
             }
             let matched = self.regexes[&key].is_match(plain[0].text()?);
             return Ok(Datum::derived(Value::Bool(matched), [p]));
@@ -699,6 +721,18 @@ fn temporal(op: BinaryOp, a: &Value, b: &Value) -> Option<Option<Value>> {
         (Sub, Value::Date(day), Value::Interval { months, micros }) => {
             midnight(*day).and_then(|at| shift(at, months.checked_neg(), micros.checked_neg()))
         }
+        // A time moves around the clock: the interval's whole days and months do not
+        // change the time of day.
+        (Add, Value::Time(time), Value::Interval { micros, .. })
+        | (Add, Value::Interval { micros, .. }, Value::Time(time)) => Some(Value::Time(
+            (time.rem_euclid(86_400_000_000) + micros.rem_euclid(86_400_000_000))
+                .rem_euclid(86_400_000_000),
+        )),
+        (Sub, Value::Time(time), Value::Interval { micros, .. }) => Some(Value::Time(
+            (time.rem_euclid(86_400_000_000) - micros.rem_euclid(86_400_000_000))
+                .rem_euclid(86_400_000_000),
+        )),
+        (Sub, Value::Time(a), Value::Time(b)) => interval(Some(0), a.checked_sub(*b)),
         (
             Add,
             Value::Interval {

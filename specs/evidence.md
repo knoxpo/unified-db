@@ -2,6 +2,58 @@
 
 Results below describe executed checks, not release certification.
 
+## LATERAL, LIKE ANY, time arithmetic, REGEXP_REPLACE, fixed-offset zones, Studio date and time forms: 23 November 2026
+
+`LATERAL (subquery) alias` joins each row of the sources to its left with the
+rows the subquery returns for it (comma, INNER, CROSS or LEFT), using the
+correlated-subquery machinery: one execution per left row, unreadable fields
+passed as NULL. `LIKE`/`ILIKE ANY` over a written list is one `LIKE_ANY` call.
+A correlated subquery outside WHERE now also runs with ROLLUP, CUBE and
+GROUPING SETS, once per output row, reading a key the row's set leaves out as
+NULL. New scalars: time plus or minus an interval and time minus time, EXTRACT
+from an interval, `REGEXP_REPLACE` (through the per-transaction pattern
+cache, result bounded while it is built), `ROUND(double, digits)`, month and
+weekday names in `TO_CHAR`, and `AT TIME ZONE` for UTC and fixed offsets.
+`TIME(6)` and `TIMESTAMP(6)` are accepted as the stored precision. Studio
+record forms take DATE from a date input and TIME as `HH:MM:SS[.ffffff]`,
+validate INTERVAL tagged values, show dates and times as text in result
+cells, and offer the three types when creating a collection.
+
+Three review findings were fixed in this change. On the previous commit:
+`EXTRACT` from a date outside its type's range (possible as a parameter)
+multiplied without a check and could panic in a debug build, and bytes cast
+to hex text were neither size-bounded nor charged. Both now return errors
+(`out_of_range_dates_and_oversized_bytes_are_errors_not_panics`), and byte
+arguments count toward scalar work. On the first version of `LIKE ANY`: the
+operand was bound once per pattern, so nested uses grew the expression
+exponentially before any budget applied; it is now bound once, and the test
+nests sixteen levels of eight patterns.
+
+Tests: `time_arithmetic_interval_fields_regex_replace_and_names_are_exact`,
+`like_any_and_fixed_offset_time_zones_follow_their_rules` (including seven
+refused zone texts and refused `TIME(3)`, `TIME WITH TIME ZONE`, `CHAR(3)`
+and `LIKE ANY (subquery)`), `lateral_derived_tables_run_once_per_row_to_their_left`
+(top-N per row, LEFT with ON, an aggregate with a parameter, a second lateral
+reading the first, agreement with the equivalent correlated scalar subquery,
+five refused forms), and a ROLLUP case added to the grouped correlated
+subquery test. Five earlier rejection assertions these changes make valid
+were replaced with cases that are still refused or with the new result.
+Studio: three unit tests for date, time and interval fields; `tsc --noEmit`
+and `bun test` (143 passed) ran with the main checkout's `node_modules`.
+
+Decided, not built: named time zones (no time-zone database; refused with an
+error), TIME WITH TIME ZONE (refused). Still refused by design: `CHAR(n)` and
+`TIME(p)` below 6, which need values rewritten on write, and RIGHT or FULL
+joins onto UNNEST or LATERAL, which PostgreSQL also refuses. Not done: a
+LATERAL subquery reading an enclosing query's row, `LIKE ANY (subquery)`,
+window EXCLUDE (the parser does not accept it). Not checked: the Studio
+forms in a browser; `prettier --check` reports `studio/src/AccessPanel.tsx`,
+which this change does not touch. No timing; no fuzz campaign since these
+changes. Executed on a clean checkout of `a2e1eea` plus only these changes:
+`cargo fmt --all -- --check`, strict all-target workspace Clippy, `cargo test
+--workspace --locked` (**435 passed, zero failed, three ignored** opt-in gates,
+no test binary aborted) and the `db-sql` catalog example, all offline.
+
 ## DATE, TIME, hex bytes, VARCHAR(n), TO_CHAR, capability flags: 23 November 2026
 
 DATE and TIME are new core value and column types with key encodings, text

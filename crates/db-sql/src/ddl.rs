@@ -372,10 +372,11 @@ pub(crate) fn data_type(kind: &ast::DataType) -> Result<DataType> {
             }
         }
         S::Date => DataType::Date,
-        S::Time(None, ast::TimezoneInfo::None) => DataType::Time,
+        // Microseconds are the only precision stored.
+        S::Time(None | Some(6), ast::TimezoneInfo::None) => DataType::Time,
         S::Bytea | S::Binary(None) => DataType::Bytes,
         S::Uuid => DataType::Uuid,
-        S::Timestamp(None, _) => DataType::Timestamp,
+        S::Timestamp(None | Some(6), _) => DataType::Timestamp,
         S::Interval {
             fields: None,
             precision: None,

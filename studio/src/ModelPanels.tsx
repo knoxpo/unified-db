@@ -15,7 +15,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { NativeTable } from "./CollectionForm";
-import { RecordForm } from "./RecordForm";
+import { RecordForm, dateText, timeText } from "./RecordForm";
 import { Select } from "./Select";
 import "./model-panels.css";
 import { CopyPanel } from "./CopyPanel";
@@ -241,6 +241,8 @@ export function modelCell(value: unknown): string {
     const [tag, body] = Object.entries(value)[0];
     if (["Text", "Bool", "Int", "Float", "Timestamp"].includes(tag))
       return String(body);
+    if (tag === "Date") return dateText(Number(String(body)));
+    if (tag === "Time") return timeText(Number(String(body)));
     if (tag === "Json") return json(body);
   }
   return typeof value === "string" ? value : json(value);

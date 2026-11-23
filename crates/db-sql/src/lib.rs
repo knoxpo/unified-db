@@ -21,8 +21,9 @@
 //! and hex text for bytes are supported.
 //! CASE, LIKE/ILIKE, SIMILAR TO, regular expressions, `||`, NOW() and common
 //! text and numeric functions are supported.
-//! Unsupported syntax is rejected explicitly, including LATERAL,
-//! and dialect-specific DML options.
+//! LATERAL derived tables run once per row of the sources to their left.
+//! Unsupported syntax is rejected explicitly, including dialect-specific DML
+//! options.
 //! AVG uses six additional decimal places and truncates toward zero.
 
 mod bind;

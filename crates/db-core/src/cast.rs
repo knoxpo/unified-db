@@ -454,6 +454,10 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
             Value::Date(days) => date_text(*days)?,
             Value::Time(micros) => time_text(*micros),
             Value::Bytes(bytes) => {
+                // Two characters a byte: refuse before building more than a text may hold.
+                if bytes.len() > (1 << 23) - 1 {
+                    return Err(Error::ResourceLimit("text function result".into()));
+                }
                 let mut text = String::with_capacity(2 + bytes.len() * 2);
                 text.push_str("\\x");
                 for byte in bytes {

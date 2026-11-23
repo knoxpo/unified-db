@@ -13,7 +13,7 @@ export const unifiedSql = SQLDialect.define({
     "select from where insert into values update set delete create schema table index unique primary key not null references check constraint as join inner left outer cross on and or in is distinct group by having order asc desc nulls first last limit offset explain true false",
   builtin: "count sum avg min max coalesce",
   types:
-    "text boolean bool integer int bigint decimal numeric real float double precision uuid json jsonb timestamp bytea",
+    "text boolean bool integer int bigint decimal numeric real float double precision uuid json jsonb timestamp date time interval varchar bytea",
   specialVar: "?$",
 });
 

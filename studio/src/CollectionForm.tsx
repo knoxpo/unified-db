@@ -78,6 +78,9 @@ const types = [
   "Bytes",
   "Uuid",
   "Timestamp",
+  "Date",
+  "Time",
+  "Interval",
   "ObjectStorage",
 ];
 const text = (value: unknown, indent?: number) =>

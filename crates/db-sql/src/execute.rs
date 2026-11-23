@@ -421,6 +421,13 @@ enum SourceKind {
     },
     /// A CTE or derived-table result, materialized once under the query budgets.
     Derived(Rc<LabeledResult>),
+    /// A LATERAL derived table: run once per row of the sources before it, which it
+    /// reads as `preceding`.
+    Lateral {
+        query: Box<ast::Query>,
+        preceding: Scope,
+        ctes: Ctes,
+    },
 }
 
 /// Materialized CTE results visible to a query and its nested queries. Results are shared,
@@ -452,10 +459,19 @@ impl Ctes {
 }
 
 impl Source {
+    /// Whether the source is computed from each row to its left, so it can be joined
+    /// only as the inner or the optional side.
+    fn reads_left(&self) -> bool {
+        matches!(
+            self.kind,
+            SourceKind::Unnest { .. } | SourceKind::Lateral { .. }
+        )
+    }
+
     fn table(&self) -> Result<&Table> {
         match &self.kind {
             SourceKind::Table(table) => Ok(table),
-            SourceKind::Unnest { .. } | SourceKind::Derived(_) => {
+            SourceKind::Unnest { .. } | SourceKind::Derived(_) | SourceKind::Lateral { .. } => {
                 Err(unsupported("mutations require a canonical table target"))
             }
         }
@@ -595,6 +611,44 @@ fn query_factor(
         ctes.hold(tx, &result)?;
         return derived_source(ident(&alias.name), Rc::new(result));
     }
+    if let TableFactor::Derived {
+        lateral: true,
+        subquery,
+        alias: Some(alias),
+        sample: None,
+    } = factor
+    {
+        if explain || !alias.columns.is_empty() || alias.at.is_some() {
+            return Err(unsupported(
+                "EXPLAIN of derived tables, or derived-table column aliases",
+            ));
+        }
+        // Bind without executing to learn the columns and report unknown names now.
+        let mut probing = ctes.clone();
+        probing.outer = Some(Rc::new(Outer {
+            scope: preceding.clone(),
+            base: params.len(),
+            probe: true,
+            used: Cell::new(false),
+            fields: Default::default(),
+        }));
+        let shape = select_with(tx, subquery, params, false, &probing)?;
+        let alias = ident(&alias.name);
+        if alias.is_empty() || alias.len() > 128 {
+            return Err(Error::ResourceLimit("table alias bytes".into()));
+        }
+        return Ok(Source {
+            scope: Scope::derived(&alias, shape.columns.iter().cloned()),
+            kind: SourceKind::Lateral {
+                query: subquery.clone(),
+                preceding: preceding.clone(),
+                ctes: ctes.clone(),
+            },
+            alias,
+            join: None,
+            merged: vec![],
+        });
+    }
     let TableFactor::UNNEST {
         alias,
         array_exprs,
@@ -704,18 +758,15 @@ fn sources(
                     (JoinKind::Inner, c)
                 }
                 JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (JoinKind::Left, c),
-                // UNNEST reads the rows to its left, so it cannot be the kept side.
-                JoinOperator::Right(c) | JoinOperator::RightOuter(c)
-                    if !matches!(source.kind, SourceKind::Unnest { .. }) =>
-                {
+                // UNNEST and LATERAL read the rows to their left, so they cannot be the
+                // kept side.
+                JoinOperator::Right(c) | JoinOperator::RightOuter(c) if !source.reads_left() => {
                     (JoinKind::Right, c)
                 }
-                JoinOperator::FullOuter(c) if !matches!(source.kind, SourceKind::Unnest { .. }) => {
-                    (JoinKind::Full, c)
-                }
+                JoinOperator::FullOuter(c) if !source.reads_left() => (JoinKind::Full, c),
                 _ => {
                     return Err(unsupported(
-                        "only INNER, LEFT, RIGHT, FULL and CROSS joins; RIGHT and FULL not onto UNNEST",
+                        "only INNER, LEFT, RIGHT, FULL and CROSS joins; RIGHT and FULL not onto UNNEST or LATERAL",
                     ));
                 }
             };
@@ -725,9 +776,7 @@ fn sources(
                 JoinConstraint::On(expr) => {
                     Some(Binder::new(&next_scope, Some(tx), params).bind(expr)?)
                 }
-                JoinConstraint::Using(_) | JoinConstraint::Natural
-                    if !matches!(source.kind, SourceKind::Unnest { .. }) =>
-                {
+                JoinConstraint::Using(_) | JoinConstraint::Natural if !source.reads_left() => {
                     // NATURAL is USING over every column name the two sides share.
                     let columns = match constraint {
                         JoinConstraint::Using(names) => names
@@ -784,7 +833,7 @@ fn sources(
                 }
                 _ => {
                     return Err(unsupported(
-                        "join requires ON, USING or NATURAL; USING and NATURAL on UNNEST are unsupported",
+                        "join requires ON, USING or NATURAL; USING and NATURAL on UNNEST or LATERAL are unsupported",
                     ));
                 }
             };
@@ -1008,6 +1057,11 @@ fn load_sources(
             left_fields.extend(source.scope.fields.iter().cloned());
             continue;
         }
+        if let SourceKind::Lateral { .. } = &source.kind {
+            result = expand_lateral(tx, result, source, params)?;
+            left_fields.extend(source.scope.fields.iter().cloned());
+            continue;
+        }
         let mut right = if let SourceKind::Derived(result) = &source.kind {
             // One transient copy, renamed below; charged like the scan it replaces.
             tx.charge(result.relation.rows.len() as u64)?;
@@ -1083,6 +1137,108 @@ fn load_sources(
         }
     }
     Ok(result)
+}
+
+/// Joins each row with the rows its LATERAL subquery returns for it.
+// ponytail: one execution per left row, like a correlated subquery; no decorrelation.
+fn expand_lateral(
+    tx: &mut Transaction,
+    source: Relation,
+    lateral: &Source,
+    params: &[Datum],
+) -> Result<Relation> {
+    let SourceKind::Lateral {
+        query,
+        preceding,
+        ctes,
+    } = &lateral.kind
+    else {
+        return Err(unsupported("lateral source"));
+    };
+    let (left_join, condition) = lateral
+        .join
+        .as_ref()
+        .map_or((false, None), |(kind, condition)| {
+            (*kind == JoinKind::Left, condition.as_ref())
+        });
+    // A field the caller may not read is never handed to the subquery.
+    let readable: Vec<bool> = preceding
+        .fields
+        .iter()
+        .map(|field| preceding.resolve(field, Some(tx)).is_ok())
+        .collect();
+    let mut inner = ctes.clone();
+    inner.outer = Some(Rc::new(Outer {
+        scope: preceding.clone(),
+        base: params.len(),
+        probe: false,
+        used: Cell::new(false),
+        fields: Default::default(),
+    }));
+    let mut provenance = source.provenance;
+    let mut rows = Vec::new();
+    let mut bytes = 0usize;
+    for left in source.rows {
+        tx.charge(1)?;
+        let mut extended = params.to_vec();
+        for (field, readable) in preceding.fields.iter().zip(&readable) {
+            extended.push(match left.fields.get(field) {
+                Some(value) if *readable => {
+                    Datum::derived(value.value().clone(), [value.provenance(), left.provenance])
+                }
+                _ => Datum::input(Value::Null),
+            });
+        }
+        let found = select_with(tx, query, &extended, false, &inner)?;
+        let mut membership = source
+            .provenance
+            .union(left.provenance)
+            .union(found.relation.provenance);
+        for row in &found.relation.rows {
+            membership = membership.union(row.provenance);
+        }
+        provenance = provenance.union(membership);
+        // How many rows the subquery returned decides how many this row becomes.
+        tx.observe_control(membership);
+        let mut matched = false;
+        for found_row in found.relation.rows {
+            tx.charge(1)?;
+            let mut row = left.clone();
+            row.provenance = membership;
+            for column in &found.columns {
+                let value = found_row
+                    .fields
+                    .get(column)
+                    .ok_or_else(|| Error::Validation("missing projected field".into()))?;
+                row.fields.insert(
+                    format!("{}.{column}", lateral.alias),
+                    Datum::derived(value.value().clone(), [value.provenance(), membership]),
+                );
+            }
+            if let Some(condition) = condition {
+                let allowed = tx.evaluate(condition, &row, params)?;
+                provenance = provenance.union(allowed.provenance());
+                membership = membership.union(allowed.provenance());
+                tx.observe_control(allowed.provenance());
+                if !allowed.value().as_bool()? {
+                    continue;
+                }
+                row.provenance = row.provenance.union(allowed.provenance());
+            }
+            matched = true;
+            push_row(tx, &mut rows, row, &mut bytes)?;
+        }
+        if left_join && !matched {
+            let mut row = left;
+            row.provenance = membership;
+            for field in &lateral.scope.fields {
+                row.fields
+                    .insert(field.clone(), Datum::derived(Value::Null, [membership]));
+            }
+            push_row(tx, &mut rows, row, &mut bytes)?;
+        }
+    }
+    Ok(Relation { rows, provenance })
 }
 
 fn expand_array(
@@ -1832,11 +1988,6 @@ fn select_body(
     // Outside WHERE, a correlated subquery of a grouped query runs once per group, so
     // the only outer values it may read are the ones every row of a group shares.
     if grouped && !after.is_empty() {
-        if grouping_sets.is_some() {
-            return Err(unsupported(
-                "correlated subquery outside WHERE with ROLLUP, CUBE or GROUPING SETS",
-            ));
-        }
         for item in &after {
             for field in &item.outer {
                 if !group.contains(&Expr::Column(field.clone())) {
@@ -1937,6 +2088,10 @@ fn select_body(
                     source.alias
                 ),
                 SourceKind::Derived(_) => format!("Materialized relation {}", source.alias),
+                SourceKind::Lateral { .. } => format!(
+                    "Lateral relation {} (one execution per row to its left)",
+                    source.alias
+                ),
             })
             .collect();
         if sources.len() > 1 {
@@ -2021,11 +2176,18 @@ fn select_body(
                             .ok_or(Error::Corruption)
                     })
                     .collect::<Result<_>>()?;
-                for index in 0..group.len() {
+                for (index, key) in group.iter().enumerate() {
                     row.fields.insert(
                         format!("__group_{index}"),
                         Datum::derived(Value::Null, [part.provenance]),
                     );
+                    // A correlated subquery reads a key this set leaves out as NULL too.
+                    if !set.contains(&index)
+                        && let Expr::Column(name) = key
+                    {
+                        row.fields
+                            .insert(name.clone(), Datum::derived(Value::Null, [part.provenance]));
+                    }
                     // GROUPING(key): 1 where this set leaves the key out.
                     row.fields.insert(
                         format!("__grouping_{index}"),
@@ -2045,6 +2207,7 @@ fn select_body(
             }
         }
         relation.rows = rows;
+        correlate(tx, &mut relation.rows, &after, &scope, params, ctes)?;
     } else if grouped {
         relation = aggregate(tx, relation, &group, &aggregates, params)?;
         // Each group row still carries the fields of its first row; the checks above

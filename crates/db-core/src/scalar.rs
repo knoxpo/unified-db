@@ -307,6 +307,30 @@ fn extract(field: &str, micros: i64) -> Result<i64> {
     })
 }
 
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const DAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
 /// A date, time or timestamp written with a pattern: `YYYY`, `MM`, `DD`, `HH24`, `MI`,
 /// `SS`, `MS` and `US` are replaced by the zero-padded part, text in double quotes is
 /// copied, and any other character stands for itself. A part the value does not have
@@ -326,6 +350,40 @@ fn to_char(value: &Value, pattern: &str) -> Result<String> {
     let mut out = String::new();
     let mut rest = pattern;
     while let Some(character) = rest.chars().next() {
+        // Names follow the case of the token: MONTH, Month, month. Full names are padded
+        // with blanks to nine characters; the three-letter forms are not.
+        let named = [
+            ("MONTH", 5, true),
+            ("MON", 3, false),
+            ("DAY", 3, true),
+            ("DY", 2, false),
+        ]
+        .into_iter()
+        .find(|(token, length, _)| {
+            rest.get(..*length)
+                .is_some_and(|head| head.eq_ignore_ascii_case(token))
+        });
+        if let Some((token, length, full)) = named {
+            let head = &rest[..length];
+            let (year, month, day) = civil.ok_or_else(missing)?;
+            let name = if token.starts_with('M') {
+                MONTHS[month as usize - 1]
+            } else {
+                // 1970-01-01 was a Thursday.
+                DAYS[(days_from_civil(year, month, day) + 4).rem_euclid(7) as usize]
+            };
+            let name = if full { name } else { &name[..3] };
+            let name = if head.chars().all(|c| c.is_ascii_uppercase()) {
+                name.to_ascii_uppercase()
+            } else if head.starts_with(|c: char| c.is_ascii_lowercase()) {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            out.push_str(&if full { format!("{name:<9}") } else { name });
+            rest = &rest[length..];
+            continue;
+        }
         let (token, part): (&str, Option<String>) = if rest.starts_with("YYYY") {
             ("YYYY", civil.map(|(year, ..)| format!("{year:04}")))
         } else if rest.starts_with("MM") {
@@ -394,13 +452,68 @@ fn date_trunc(unit: &str, micros: i64) -> Result<i64> {
         .ok_or_else(overflow)
 }
 
+/// `text` with the first match of `pattern`, or every match when `global`, replaced. In the
+/// replacement `\1` to `\9` are the groups, `\&` the whole match and `\\` a backslash.
+pub(crate) fn regex_replace(
+    pattern: &regex::Regex,
+    text: &str,
+    replacement: &str,
+    global: bool,
+) -> Result<Value> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for captures in pattern
+        .captures_iter(text)
+        .take(if global { usize::MAX } else { 1 })
+    {
+        let whole = captures.get(0).expect("group 0 is the match");
+        out.push_str(&text[copied..whole.start()]);
+        copied = whole.end();
+        let mut characters = replacement.chars();
+        while let Some(character) = characters.next() {
+            if character != '\\' {
+                out.push(character);
+                continue;
+            }
+            match characters.next() {
+                Some('&') => out.push_str(whole.as_str()),
+                Some(digit @ '1'..='9') => {
+                    let group = captures.get(digit as usize - '0' as usize);
+                    out.push_str(group.map_or("", |group| group.as_str()));
+                }
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        }
+        // Each match can add a whole replacement; stop as soon as the bound is passed.
+        if out.len() > MAX_TEXT {
+            return Err(Error::ResourceLimit("text function result".into()));
+        }
+    }
+    out.push_str(&text[copied..]);
+    bounded(out)
+}
+
 /// For REGEXP_LIKE and SIMILAR with arguments that are not NULL: the regular expression to
 /// compile and whether it ignores case. `None` for anything else.
 pub(crate) fn regex_source(name: &str, args: &[&Value]) -> Option<Result<(String, bool)>> {
-    if !(2..=3).contains(&args.len()) || args.iter().any(|value| **value == Value::Null) {
+    let arity = if name == "REGEXP_REPLACE" {
+        3..=4
+    } else {
+        2..=3
+    };
+    if !arity.contains(&args.len()) || args.iter().any(|value| **value == Value::Null) {
         return None;
     }
     Some(match name {
+        // Flags: `i` ignores case, `g` replaces every match instead of the first.
+        "REGEXP_REPLACE" => (|| {
+            let flags = args.get(3).map_or(Ok(""), |flags| flags.text())?;
+            if flags.chars().any(|flag| !matches!(flag, 'i' | 'g' | 'c')) {
+                return Err(invalid("regular expression flags are `i`, `c` or `g`"));
+            }
+            Ok((args[1].text()?.to_owned(), flags.contains('i')))
+        })(),
         // A match anywhere in the text; flags: `i` ignores case.
         "REGEXP_LIKE" => (|| {
             let insensitive = match args.get(2).map(|flags| flags.text()).transpose()? {
@@ -472,12 +585,46 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 }
                 Value::Text(text)
             }
+            // True when some pattern matches (negated: when some does not), else NULL
+            // when a comparison was unknown, else false. Empty escape text means none.
             (
-                "LENGTH" | "CHAR_LENGTH" | "TO_CHAR" | "REGEXP_LIKE" | "SIMILAR" | "LEFT" | "RIGHT"
-                | "LPAD" | "RPAD" | "REVERSE" | "SPLIT_PART" | "POWER" | "POW" | "SQRT" | "LN"
-                | "EXP" | "EXTRACT" | "DATE_TRUNC" | "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM"
-                | "RTRIM" | "REPLACE" | "POSITION" | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND"
-                | "FLOOR" | "CEIL" | "CEILING" | "SIGN",
+                "LIKE_ANY",
+                [
+                    text,
+                    escape,
+                    Value::Bool(negated),
+                    Value::Bool(insensitive),
+                    patterns @ ..,
+                ],
+            ) => {
+                let mut unknown = false;
+                for pattern in patterns {
+                    let mut one = vec![*text, *pattern];
+                    if **escape != Value::Text(String::new()) {
+                        one.push(*escape);
+                    }
+                    let name = if *insensitive { "ILIKE" } else { "LIKE" };
+                    match call(name, &one).ok_or(Error::Corruption)?? {
+                        Value::Bool(matched) if matched != *negated => {
+                            return Ok(Value::Bool(true));
+                        }
+                        Value::Null => unknown = true,
+                        _ => {}
+                    }
+                }
+                if unknown {
+                    Value::Null
+                } else {
+                    Value::Bool(false)
+                }
+            }
+            (
+                "LENGTH" | "CHAR_LENGTH" | "TO_CHAR" | "AT_TIME_ZONE" | "REGEXP_REPLACE"
+                | "REGEXP_LIKE" | "SIMILAR" | "LEFT" | "RIGHT" | "LPAD" | "RPAD" | "REVERSE"
+                | "SPLIT_PART" | "POWER" | "POW" | "SQRT" | "LN" | "EXP" | "EXTRACT" | "DATE_TRUNC"
+                | "TEXT_CONCAT" | "SUBSTRING" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "POSITION"
+                | "STRPOS" | "LIKE" | "ILIKE" | "ABS" | "ROUND" | "FLOOR" | "CEIL" | "CEILING"
+                | "SIGN",
                 _,
             ) if null => Value::Null,
             // A match anywhere in the text; flags: `i` ignores case.
@@ -487,6 +634,20 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 let (source, insensitive) = regex_source(name, args)
                     .ok_or_else(|| invalid("regular expression arguments"))??;
                 Value::Bool(regex(&source, insensitive)?.is_match(text.text()?))
+            }
+            ("REGEXP_REPLACE", [text, _, replacement, ..]) if (3..=4).contains(&args.len()) => {
+                let (source, insensitive) = regex_source(name, args)
+                    .ok_or_else(|| invalid("regular expression arguments"))??;
+                let global = match args.get(3) {
+                    Some(flags) => flags.text()?.contains('g'),
+                    None => false,
+                };
+                regex_replace(
+                    &regex(&source, insensitive)?,
+                    text.text()?,
+                    replacement.text()?,
+                    global,
+                )?
             }
             // A negative count keeps all but that many characters from the other end.
             ("LEFT" | "RIGHT", [text, count]) => {
@@ -547,6 +708,39 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                     .map_err(|_| Error::ResourceLimit("text length".into()))?,
             ),
             ("TO_CHAR", [value, pattern]) => bounded(to_char(value, pattern.text()?)?)?,
+            // `UTC`, `Z`, or a fixed offset east of UTC written `+05:30`, `-08` or
+            // `+0530`. Named zones need a time-zone database and are refused.
+            ("AT_TIME_ZONE", [Value::Timestamp(micros), zone]) => {
+                let zone = zone.text()?;
+                let offset = if zone.eq_ignore_ascii_case("UTC") || zone == "Z" {
+                    Some(0)
+                } else {
+                    let digits: String = zone.chars().skip(1).filter(|c| *c != ':').collect();
+                    let shape = matches!(zone.len() - digits.len(), 1 | 2)
+                        && matches!(digits.len(), 2 | 4)
+                        && digits.bytes().all(|byte| byte.is_ascii_digit())
+                        && (digits.len() == 4 || !zone.contains(':'));
+                    let part = |at: usize| digits.get(at..at + 2).map_or(Ok(0), str::parse::<i64>);
+                    match (zone.chars().next(), shape, part(0), part(2)) {
+                        (Some(sign @ ('+' | '-')), true, Ok(hours), Ok(minutes))
+                            if hours <= 14 && minutes < 60 =>
+                        {
+                            let seconds = hours * 3_600 + minutes * 60;
+                            Some(if sign == '-' { -seconds } else { seconds })
+                        }
+                        _ => None,
+                    }
+                };
+                let offset = offset.ok_or_else(|| {
+                    Error::Unsupported("time zone; use UTC or a fixed offset like +05:30".into())
+                })?;
+                Value::Timestamp(
+                    micros
+                        .checked_add(offset * MICROS_PER_SECOND)
+                        .ok_or_else(overflow)?,
+                )
+            }
+            ("AT_TIME_ZONE", [_, _]) => return Err(invalid("timestamp operand required")),
             // A date has the calendar fields and a time the clock fields.
             ("EXTRACT", [field, Value::Date(days)]) => {
                 let field = field.text()?.to_ascii_uppercase();
@@ -556,7 +750,11 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
                 ) {
                     return Err(invalid("a date has no time fields"));
                 }
-                Value::Int(extract(&field, i64::from(*days) * MICROS_PER_DAY)?)
+                // A date outside its type's range can still arrive as a parameter.
+                let micros = i64::from(*days)
+                    .checked_mul(MICROS_PER_DAY)
+                    .ok_or_else(overflow)?;
+                Value::Int(extract(&field, micros)?)
             }
             ("EXTRACT", [field, Value::Time(micros)]) => {
                 let field = field.text()?.to_ascii_uppercase();
@@ -573,6 +771,21 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
             }
             ("DATE_TRUNC", [unit, Value::Timestamp(micros)]) => {
                 Value::Timestamp(date_trunc(&unit.text()?.to_ascii_uppercase(), *micros)?)
+            }
+            // The parts as written: 14 months are 1 year and 2 months, 25 hours are
+            // 1 day and 1 hour. Months and microseconds are never converted into each other.
+            ("EXTRACT", [field, Value::Interval { months, micros }]) => {
+                let (months, micros) = (i64::from(*months), *micros);
+                Value::Int(match field.text()?.to_ascii_uppercase().as_str() {
+                    "YEAR" => months / 12,
+                    "MONTH" => months % 12,
+                    "DAY" => micros / MICROS_PER_DAY,
+                    "HOUR" => micros / (3_600 * MICROS_PER_SECOND) % 24,
+                    "MINUTE" => micros / (60 * MICROS_PER_SECOND) % 60,
+                    "SECOND" => micros / MICROS_PER_SECOND % 60,
+                    "MICROSECOND" | "MICROSECONDS" => micros % MICROS_PER_SECOND,
+                    _ => return Err(Error::Unsupported("EXTRACT field".into())),
+                })
             }
             ("EXTRACT" | "DATE_TRUNC", [_, _]) => {
                 return Err(invalid("timestamp operand required"));
@@ -632,6 +845,18 @@ pub(crate) fn call(name: &str, args: &[&Value]) -> Option<Result<Value>> {
             ("ABS", [Value::Float(f)]) => Value::Float(f.abs()),
             ("ROUND", [Value::Float(f)]) => Value::Float(f.round()),
             ("ROUND", [value]) => round(value, 0)?,
+            // ponytail: binary rounding through a power of ten, as MySQL and SQLite do;
+            // cast to DECIMAL first when the decimal digits must be exact.
+            ("ROUND", [Value::Float(f), digits]) => {
+                let digits = int(digits)?;
+                if !(-308..=308).contains(&digits) {
+                    return Err(invalid("ROUND digits out of range"));
+                }
+                let factor = 10f64.powi(digits as i32);
+                let rounded = (f * factor).round() / factor;
+                // Too many digits to scale: the value already has no finer part.
+                Value::Float(if rounded.is_finite() { rounded } else { *f })
+            }
             ("ROUND", [value, digits]) => round(value, int(digits)?)?,
             ("FLOOR", [value]) => whole(value, false)?,
             ("CEIL" | "CEILING", [value]) => whole(value, true)?,
@@ -1109,7 +1334,17 @@ mod tests {
         ok("ROUND", &[Value::Float(2.5)], Value::Float(3.0));
         ok("ROUND", &[Value::Float(-2.5)], Value::Float(-3.0));
         assert!(run("ROUND", &[Value::Int(i64::MAX), Value::Int(-1)]).is_err());
-        assert!(run("ROUND", &[Value::Float(2.5), Value::Int(1)]).is_err());
+        ok(
+            "ROUND",
+            &[Value::Float(2.25), Value::Int(1)],
+            Value::Float(2.3),
+        );
+        ok(
+            "ROUND",
+            &[Value::Float(-1250.0), Value::Int(-2)],
+            Value::Float(-1300.0),
+        );
+        assert!(run("ROUND", &[text("2.5"), Value::Int(1)]).is_err());
         assert!(run("ROUND", &[dec(1, 1), Value::Int(99)]).is_err());
         ok("FLOOR", &[dec(-125, 2)], dec(-2, 0));
         ok("CEIL", &[dec(-125, 2)], dec(-1, 0));
@@ -1130,5 +1365,34 @@ mod tests {
         ok("NULLIF", &[Value::Int(1), Value::Null], Value::Int(1));
         ok("NULLIF", &[Value::Null, Value::Int(1)], Value::Null);
         assert!(run("NULLIF", &[Value::Int(1), text("1")]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    #[test]
+    fn out_of_range_dates_and_oversized_bytes_are_errors_not_panics() {
+        // A parameter can carry a date its type would refuse.
+        for days in [i32::MAX, i32::MIN] {
+            let field = Value::Text("year".into());
+            assert!(
+                call("EXTRACT", &[&field, &Value::Date(days)])
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        // Hex text is two characters a byte and must still fit a text.
+        let bytes = Value::Bytes(vec![0; 1 << 23]);
+        assert!(matches!(
+            crate::cast::cast(&bytes, &crate::model::DataType::Text),
+            Err(Error::ResourceLimit(_))
+        ));
+        let bytes = Value::Bytes(vec![0xab; 4]);
+        assert_eq!(
+            crate::cast::cast(&bytes, &crate::model::DataType::Text).unwrap(),
+            Value::Text("\\xabababab".into())
+        );
     }
 }

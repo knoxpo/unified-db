@@ -456,3 +456,55 @@ describe("access condition and grant exactness", () => {
     expect(() => conditionValue("x", "Eq", "Bool", "yes")).toThrow();
   });
 });
+
+describe("date, time and interval fields", () => {
+  const day = column("day", "Date"),
+    slot = column("slot", "Time"),
+    span = column("span", "Interval");
+  test("dates and times round-trip between their text and the engine's integers", () => {
+    for (const [text, days] of [
+      ["1970-01-01", 0],
+      ["2026-11-23", 20780],
+      ["1969-12-31", -1],
+      ["2024-02-29", 19782],
+      ["0001-01-01", -719162],
+      ["9999-12-31", 2932896],
+    ] as const) {
+      expect(stringify(encodeRecordField(day, draft(text)))).toBe(
+        `{"Date":${days}}`,
+      );
+      expect(decodeRecordField(day, parse(`{"Date":${days}}`)).text).toBe(text);
+    }
+    for (const [text, micros, shown] of [
+      ["00:00:00", 0, "00:00:00"],
+      ["10:15", 36_900_000_000, "10:15:00"],
+      ["23:59:59.999999", 86_399_999_999, "23:59:59.999999"],
+      ["08:00:00.5", 28_800_500_000, "08:00:00.500000"],
+    ] as const) {
+      expect(stringify(encodeRecordField(slot, draft(text)))).toBe(
+        `{"Time":${micros}}`,
+      );
+      expect(decodeRecordField(slot, parse(`{"Time":${micros}}`)).text).toBe(
+        shown,
+      );
+    }
+  });
+  test("impossible dates and times are refused, never rolled over", () => {
+    for (const text of ["2026-02-30", "2025-02-29", "26-1-1", ""])
+      expect(() => encodeRecordField(day, draft(text))).toThrow("YYYY-MM-DD");
+    expect(() => encodeRecordField(day, draft("0000-01-01"))).toThrow("range");
+    for (const text of ["24:00:00", "10:60", "10:15:30.1234567", "noon", ""])
+      expect(() => encodeRecordField(slot, draft(text))).toThrow("HH:MM:SS");
+  });
+  test("intervals are exact tagged values with both parts", () => {
+    const value = '{"Interval":{"months":14,"micros":-9007199254740993}}';
+    expect(stringify(encodeRecordField(span, draft(value)))).toBe(value);
+    for (const bad of [
+      '{"Interval":{"months":1}}',
+      '{"Interval":{"months":2147483648,"micros":0}}',
+      '{"Interval":{"months":1.5,"micros":0}}',
+      '{"Date":1}',
+    ])
+      expect(() => encodeRecordField(span, draft(bad))).toThrow();
+  });
+});

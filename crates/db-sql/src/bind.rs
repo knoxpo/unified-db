@@ -808,37 +808,81 @@ impl<'a> Binder<'a> {
             }
             ast::Expr::Like {
                 negated,
-                any: false,
+                any,
                 expr,
                 pattern,
                 escape_char,
             }
             | ast::Expr::ILike {
                 negated,
-                any: false,
+                any,
                 expr,
                 pattern,
                 escape_char,
             } => {
-                let mut args = vec![self.bind(expr)?, self.bind(pattern)?];
-                if let Some(escape) = escape_char {
-                    args.push(self.bind(escape)?);
-                }
-                let call = Expr::Call {
-                    name: if matches!(expression, ast::Expr::Like { .. }) {
-                        "LIKE"
-                    } else {
-                        "ILIKE"
-                    }
-                    .into(),
-                    args,
+                // LIKE ANY over a written list is true when any one pattern matches (or,
+                // negated, when any one does not), with the NULL rules of OR.
+                let patterns: &[ast::Expr] = match (any, pattern.as_ref()) {
+                    (false, _) => std::slice::from_ref(pattern.as_ref()),
+                    (true, ast::Expr::Tuple(list)) => list,
+                    (true, ast::Expr::Nested(inner)) => match inner.as_ref() {
+                        ast::Expr::Tuple(list) => list,
+                        ast::Expr::Array(array) => &array.elem,
+                        _ => std::slice::from_ref(inner.as_ref()),
+                    },
+                    (true, ast::Expr::Array(array)) => &array.elem,
+                    (true, _) => return Err(unsupported("LIKE ANY of anything but a list")),
                 };
-                Ok(if *negated {
-                    Expr::Not(Box::new(call))
-                } else {
-                    call
+                if patterns.len() > 64 {
+                    return Err(Error::ResourceLimit("LIKE ANY patterns".into()));
+                }
+                if patterns.iter().any(|p| matches!(p, ast::Expr::Subquery(_))) {
+                    return Err(unsupported("LIKE ANY of a subquery"));
+                }
+                let insensitive = matches!(expression, ast::Expr::ILike { .. });
+                let operand = self.bind(expr)?;
+                if !*any {
+                    let mut args = vec![operand, self.bind(pattern)?];
+                    if let Some(escape) = escape_char {
+                        args.push(self.bind(escape)?);
+                    }
+                    let call = Expr::Call {
+                        name: if insensitive { "ILIKE" } else { "LIKE" }.into(),
+                        args,
+                    };
+                    return Ok(if *negated {
+                        Expr::Not(Box::new(call))
+                    } else {
+                        call
+                    });
+                }
+                // One call binds the operand once however many patterns there are; empty
+                // text stands for no escape character.
+                let mut args = vec![
+                    operand,
+                    match escape_char {
+                        Some(escape) => self.bind(escape)?,
+                        None => Expr::Literal(Value::Text(String::new())),
+                    },
+                    Expr::Literal(Value::Bool(*negated)),
+                    Expr::Literal(Value::Bool(insensitive)),
+                ];
+                for pattern in patterns {
+                    args.push(self.bind(pattern)?);
+                }
+                Ok(Expr::Call {
+                    name: "LIKE_ANY".into(),
+                    args,
                 })
             }
+            // The wall clock of a fixed offset from UTC, as a timestamp.
+            ast::Expr::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => Ok(Expr::Call {
+                name: "AT_TIME_ZONE".into(),
+                args: vec![self.bind(timestamp)?, self.bind(time_zone)?],
+            }),
             ast::Expr::Substring {
                 expr,
                 substring_from,

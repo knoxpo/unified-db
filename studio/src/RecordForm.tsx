@@ -58,6 +58,47 @@ function numericValue(text: string, minimum: bigint, maximum: bigint): unknown {
 }
 const i64min = -(1n << 63n),
   i64max = (1n << 63n) - 1n;
+// The engine's bounds: days of the years 0001 to 9999, and microseconds of one day.
+const dateMin = -719162n,
+  dateMax = 2932896n,
+  timeMax = 86_399_999_999n;
+/** Days since 1970-01-01 as `YYYY-MM-DD`. */
+export function dateText(days: number): string {
+  const date = new Date(days * 86_400_000);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : "";
+}
+function dateDays(text: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text.trim());
+  const date = new Date(0);
+  // setUTCFullYear takes years below 100 as written, unlike Date.UTC.
+  if (match) date.setUTCFullYear(+match[1], +match[2] - 1, +match[3]);
+  const days = date.getTime() / 86_400_000;
+  if (!match || dateText(days) !== text.trim())
+    throw Error("Enter a calendar date as YYYY-MM-DD, years 0001 to 9999.");
+  return days;
+}
+/** Microseconds since midnight as `HH:MM:SS`, with the fraction only when it is not zero. */
+export function timeText(micros: number): string {
+  const part = (value: number, width = 2) =>
+    String(Math.floor(value)).padStart(width, "0");
+  const fraction = micros % 1_000_000;
+  return (
+    `${part(micros / 3_600_000_000)}:${part((micros / 60_000_000) % 60)}:${part((micros / 1_000_000) % 60)}` +
+    (fraction ? `.${part(fraction, 6)}` : "")
+  );
+}
+function timeMicros(text: string): number {
+  const match =
+    /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,6}))?)?$/.exec(
+      text.trim(),
+    );
+  if (!match)
+    throw Error("Enter a time of day as HH:MM:SS, optionally with .ffffff.");
+  return (
+    (+match[1] * 3600 + +match[2] * 60 + +(match[3] ?? 0)) * 1_000_000 +
+    +(match[4] ?? "").padEnd(6, "0")
+  );
+}
 function validateTaggedValue(value: unknown, depth = 0): void {
   if (depth > 64) throw Error("Typed value nesting exceeds 64 levels.");
   if (value === "Null") return;
@@ -77,6 +118,22 @@ function validateTaggedValue(value: unknown, depth = 0): void {
     if (typeof body !== "number" && !isLosslessNumber(body))
       throw Error(`${tag} requires a JSON number.`);
     numericValue(String(body), i64min, i64max);
+  } else if (tag === "Date" || tag === "Time") {
+    if (typeof body !== "number" && !isLosslessNumber(body))
+      throw Error(`${tag} requires a JSON number.`);
+    if (tag === "Date") numericValue(String(body), dateMin, dateMax);
+    else numericValue(String(body), 0n, timeMax);
+  } else if (tag === "Interval") {
+    const interval = body as Record<string, unknown> | null;
+    if (
+      !interval ||
+      typeof interval !== "object" ||
+      Array.isArray(interval) ||
+      Object.keys(interval).sort().join(",") !== "micros,months"
+    )
+      throw Error("Interval requires months and micros.");
+    numericValue(String(interval.months), -(1n << 31n), (1n << 31n) - 1n);
+    numericValue(String(interval.micros), i64min, i64max);
   } else if (tag === "Float") {
     if (typeof body !== "number" && !isLosslessNumber(body))
       throw Error("Float requires a finite JSON number.");
@@ -155,6 +212,18 @@ export function decodeRecordField(
       text: tagged[kind] === undefined ? "" : String(tagged[kind]),
       boolean: false,
     };
+  if (kind === "Date" || kind === "Time")
+    return {
+      present: true,
+      sqlNull: false,
+      text:
+        tagged[kind] === undefined
+          ? ""
+          : (kind === "Date" ? dateText : timeText)(
+              Number(String(tagged[kind])),
+            ),
+      boolean: false,
+    };
   if (kind === "Json")
     return {
       present: true,
@@ -195,6 +264,12 @@ export function encodeRecordField(
   if (kind === "Bool") return { Bool: draft.boolean };
   if (kind === "Int" || kind === "Timestamp")
     return { [kind]: numericValue(draft.text.trim(), i64min, i64max) };
+  if (kind === "Date")
+    return {
+      Date: numericValue(String(dateDays(draft.text)), dateMin, dateMax),
+    };
+  if (kind === "Time")
+    return { Time: numericValue(String(timeMicros(draft.text)), 0n, timeMax) };
   if (kind === "Float") {
     const number = parseValue(draft.text.trim());
     validateTaggedValue({ Float: number });
@@ -479,6 +554,8 @@ export function RecordForm({
                   "Bool",
                   "Int",
                   "Timestamp",
+                  "Date",
+                  "Time",
                   "Float",
                 ].includes(kind);
                 const enumeration =
@@ -651,9 +728,11 @@ export function RecordForm({
                                 ? '{"Array":[{"Text":"item"}]}'
                                 : kind === "Bytes"
                                   ? '{"Bytes":[0,255]}'
-                                  : kind === "Uuid"
-                                    ? '{"Uuid":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}'
-                                    : '{"Text":"domain value"}'
+                                  : kind === "Interval"
+                                    ? '{"Interval":{"months":1,"micros":0}}'
+                                    : kind === "Uuid"
+                                      ? '{"Uuid":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}'
+                                      : '{"Text":"domain value"}'
                         }
                       />
                     ) : (
@@ -672,6 +751,8 @@ export function RecordForm({
                         }
                         disabled={readonly}
                         spellCheck={false}
+                        type={kind === "Date" ? "date" : "text"}
+                        placeholder={kind === "Time" ? "HH:MM:SS" : undefined}
                         inputMode={
                           kind === "Float"
                             ? "decimal"
@@ -691,17 +772,23 @@ export function RecordForm({
                               ? "Exact coefficient and scale as a tagged Decimal value."
                               : kind === "Timestamp"
                                 ? "Enter the UTC timestamp as whole microseconds since 1970-01-01T00:00:00Z."
-                                : kind === "Int"
-                                  ? "Exact signed 64-bit integer."
-                                  : kind === "Float"
-                                    ? "Finite 64-bit floating-point value."
-                                    : kind === "Text"
-                                      ? "Empty text is an empty string, not SQL NULL."
-                                      : Array.isArray(enumeration)
-                                        ? `Allowed values: ${enumeration.join(", ")}`
-                                        : complex
-                                          ? "Enter the complete tagged value. The core validates its declared type."
-                                          : ""}
+                                : kind === "Date"
+                                  ? "Calendar date, years 0001 to 9999; no time zone."
+                                  : kind === "Time"
+                                    ? "Time of day as HH:MM:SS, optionally with up to six fraction digits."
+                                    : kind === "Interval"
+                                      ? "Whole months, and microseconds for days and smaller units, as a tagged Interval value."
+                                      : kind === "Int"
+                                        ? "Exact signed 64-bit integer."
+                                        : kind === "Float"
+                                          ? "Finite 64-bit floating-point value."
+                                          : kind === "Text"
+                                            ? "Empty text is an empty string, not SQL NULL."
+                                            : Array.isArray(enumeration)
+                                              ? `Allowed values: ${enumeration.join(", ")}`
+                                              : complex
+                                                ? "Enter the complete tagged value. The core validates its declared type."
+                                                : ""}
                       </p>
                     )}
                   </div>

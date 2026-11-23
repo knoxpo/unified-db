@@ -756,7 +756,7 @@ fn unsupported_constructs_and_ambiguous_columns_never_succeed_silently() {
         "SELECT id FROM products UNION SELECT id FROM products ORDER BY id",
         "WITH RECURSIVE r AS (SELECT id FROM r) SELECT id FROM r",
         "WITH r (x, y) AS (SELECT id FROM products) SELECT x FROM r",
-        "SELECT id FROM products, LATERAL (SELECT 1 AS one) AS l",
+        "SELECT id FROM products RIGHT JOIN LATERAL (SELECT 1 AS one) AS l ON TRUE",
         "EXPLAIN SELECT id FROM (SELECT id FROM products) AS d",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT DO NOTHING",
         "INSERT INTO products (id) VALUES ('bad') ON CONFLICT (name) DO NOTHING",
@@ -3949,10 +3949,6 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
             false,
         ),
         (
-            "SELECT c.tier, (SELECT COUNT(*) FROM orders o WHERE o.cid = c.tier) FROM customers c GROUP BY ROLLUP (c.tier)",
-            true,
-        ),
-        (
             "SELECT c.id FROM customers c JOIN orders o ON EXISTS (SELECT 1 FROM orders x WHERE x.cid = c.id)",
             true,
         ),
@@ -5816,7 +5812,7 @@ fn case_like_and_scalar_functions_follow_sql_semantics() {
         assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
     }
     for sql in [
-        "SELECT name LIKE ANY ('a') FROM w",
+        "SELECT name LIKE ANY (SELECT name FROM products) FROM w",
         "SELECT name SIMILAR TO '(' FROM w",
         "SELECT name ~ '[' FROM w",
         "SELECT FLOOR(d TO DAY) FROM w",
@@ -6537,9 +6533,23 @@ fn correlated_subqueries_of_grouped_queries_run_once_per_group_on_group_keys() {
     ] {
         assert!(matches!(fails(sql), Error::Validation(_)), "{sql}");
     }
+    // With grouping sets the subquery runs per output row, and a key the row's set
+    // leaves out is NULL for it as it is in the row.
+    assert_eq!(
+        rows(
+            "SELECT g, SUM(v) AS s, (SELECT MAX(w) FROM u WHERE u.k = t.g) AS m, \
+             (SELECT COUNT(*) FROM u WHERE u.k = t.g OR t.g IS NULL) AS c FROM t \
+             GROUP BY ROLLUP (g) ORDER BY s, g"
+        ),
+        [
+            [int(1), int(30), int(100), int(2)],
+            [int(2), int(30), int(7), int(1)],
+            [Value::Null, int(60), Value::Null, int(4)],
+        ]
+    );
     assert!(matches!(
-        fails("SELECT g, (SELECT MAX(w) FROM u WHERE u.k = t.g) FROM t GROUP BY ROLLUP (g)"),
-        Error::Unsupported(_)
+        fails("SELECT g, (SELECT MAX(w) FROM u WHERE u.k = t.v) FROM t GROUP BY ROLLUP (g)"),
+        Error::Validation(_)
     ));
 }
 
@@ -6968,5 +6978,306 @@ fn dates_times_bytes_text_and_limited_text_work_as_column_types_and_casts() {
             capabilities.features.iter().any(|name| name == feature),
             "{feature}"
         );
+    }
+}
+
+#[test]
+fn time_arithmetic_interval_fields_regex_replace_and_names_are_exact() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE one (id INTEGER PRIMARY KEY, word TEXT)",
+        &[],
+    );
+    run(&db, "INSERT INTO one VALUES (1, 'foo bar foo')", &[]);
+    let value = |expression: &str| {
+        run(&db, &format!("SELECT {expression} AS v FROM one"), &[]).rows[0][0].clone()
+    };
+    let text = |value: &str| Value::Text(value.into());
+    let fails = |expression: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        execute(&mut tx, &format!("SELECT {expression} AS v FROM one"), &[]).is_err()
+    };
+
+    // A time moves around the clock and never leaves the day.
+    for (expression, expected) in [
+        ("TIME '23:30:00' + INTERVAL '45 minutes'", "00:15:00"),
+        ("INTERVAL '45 minutes' + TIME '23:30:00'", "00:15:00"),
+        ("TIME '00:10:00' - INTERVAL '20 minutes'", "23:50:00"),
+        ("TIME '10:00:00' + INTERVAL '3 days 1 hour'", "11:00:00"),
+        ("TIME '10:00:00' + INTERVAL '2 months'", "10:00:00"),
+    ] {
+        assert_eq!(
+            value(&format!("CAST({expression} AS TEXT)")),
+            text(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        value("TIME '10:00:00' - TIME '08:30:00' = INTERVAL '90 minutes'"),
+        Value::Bool(true)
+    );
+    assert!(fails("TIME '10:00:00' + TIME '01:00:00'"));
+    assert!(fails("TIME '10:00:00' + 1"));
+
+    // Interval fields are the parts as written; months and time never mix.
+    for (field, expected) in [
+        ("YEAR", 1),
+        ("MONTH", 2),
+        ("DAY", 3),
+        ("HOUR", 4),
+        ("MINUTE", 5),
+        ("SECOND", 6),
+        ("MICROSECOND", 500_000),
+    ] {
+        assert_eq!(
+            value(&format!(
+                "EXTRACT({field} FROM INTERVAL '14 months 3 days 4 hours 5 minutes 6 seconds 500 milliseconds')"
+            )),
+            Value::Int(expected),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        value("EXTRACT(HOUR FROM INTERVAL '-25 hours')"),
+        Value::Int(-1)
+    );
+    assert_eq!(
+        value("EXTRACT(DAY FROM INTERVAL '-25 hours')"),
+        Value::Int(-1)
+    );
+    assert!(fails("EXTRACT(EPOCH FROM INTERVAL '1 day')"));
+
+    // The first match unless `g`; groups, the whole match and escapes in the replacement.
+    for (expression, expected) in [
+        ("REGEXP_REPLACE(word, 'fo+', 'X')", "X bar foo"),
+        ("REGEXP_REPLACE(word, 'fo+', 'X', 'g')", "X bar X"),
+        ("REGEXP_REPLACE(word, 'FO+', 'X', 'gi')", "X bar X"),
+        ("REGEXP_REPLACE(word, 'FO+', 'X')", "foo bar foo"),
+        (
+            "REGEXP_REPLACE(word, '(\\w+) (\\w+)', '\\2 \\1')",
+            "bar foo foo",
+        ),
+        ("REGEXP_REPLACE(word, 'bar', '[\\&]')", "foo [bar] foo"),
+        ("REGEXP_REPLACE(word, 'bar', '\\\\$1')", "foo \\$1 foo"),
+        (
+            "REGEXP_REPLACE(word, 'x*', '-', 'g')",
+            "-f-o-o- -b-a-r- -f-o-o-",
+        ),
+    ] {
+        assert_eq!(value(expression), text(expected), "{expression}");
+    }
+    assert_eq!(value("REGEXP_REPLACE(word, NULL, 'x')"), Value::Null);
+    assert!(fails("REGEXP_REPLACE(word, '(', 'x')"));
+    assert!(fails("REGEXP_REPLACE(word, 'o', 'x', 'z')"));
+
+    // Rounding a double to digits; names of months and days.
+    assert_eq!(value("ROUND(CAST(2.345 AS DOUBLE), 1)"), Value::Float(2.3));
+    assert_eq!(
+        value("ROUND(CAST(1250 AS DOUBLE), -2)"),
+        Value::Float(1300.0)
+    );
+    // More digits than a double has: nothing finer to round away.
+    assert_eq!(value("ROUND(CAST(1.5 AS DOUBLE), 308)"), Value::Float(1.5));
+    assert!(fails("ROUND(CAST(1.5 AS DOUBLE), 400)"));
+    for (pattern, expected) in [
+        ("Dy, DD Mon YYYY", "Mon, 23 Nov 2026"),
+        ("DAY|Month|", "MONDAY   |November |"),
+        ("day mon", "monday    nov"),
+    ] {
+        assert_eq!(
+            value(&format!("TO_CHAR(DATE '2026-11-23', '{pattern}')")),
+            text(expected),
+            "{pattern}"
+        );
+    }
+    assert_eq!(
+        value("TO_CHAR(TIMESTAMP '1969-12-31T23:00:00Z', 'Dy')"),
+        text("Wed")
+    );
+    assert!(fails("TO_CHAR(TIME '10:00:00', 'Month')"));
+}
+
+#[test]
+fn like_any_and_fixed_offset_time_zones_follow_their_rules() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, word TEXT, at TIMESTAMP(6), slot TIME(6))",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO w VALUES (1, 'apple', TIMESTAMP '2026-11-23T20:00:00Z', TIME '01:00:00'), \
+         (2, 'berry', NULL, NULL), (3, NULL, NULL, NULL)",
+        &[],
+    );
+    let ids = |predicate: &str| {
+        run(
+            &db,
+            &format!("SELECT id FROM w WHERE {predicate} ORDER BY id"),
+            &[],
+        )
+        .rows
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>()
+    };
+    let int = Value::Int;
+    assert_eq!(ids("word LIKE ANY ('a%', '%rry')"), [int(1), int(2)]);
+    assert_eq!(ids("word LIKE ANY (ARRAY['a%', 'x%'])"), [int(1)]);
+    assert_eq!(ids("word ILIKE ANY ('APP%', 'x')"), [int(1)]);
+    // Negated: some pattern does not match.
+    assert_eq!(ids("word NOT LIKE ANY ('a%', '%e')"), [int(2)]);
+    assert_eq!(ids("word NOT LIKE ANY ('a%', 'b%')"), [int(1), int(2)]);
+    // A NULL pattern leaves a non-matching row unknown, a matching row true.
+    assert_eq!(ids("word LIKE ANY ('a%', NULL)"), [int(1)]);
+    assert_eq!(ids("NOT (word LIKE ANY ('a%', NULL))"), Vec::<Value>::new());
+    assert_eq!(ids("word LIKE ANY ('a!%%', 'b%') ESCAPE '!'"), [int(2)]);
+    // The operand is bound once, so nesting grows the expression linearly: sixteen
+    // levels of eight patterns would otherwise be 8^16 copies of `word`.
+    let mut nested = String::from("word");
+    for _ in 0..16 {
+        nested = format!(
+            "CAST(({nested} LIKE ANY ('a%', 'b', 'c', 'd', 'e', 'f', 'g', 'true')) AS TEXT)"
+        );
+    }
+    assert_eq!(ids(&format!("{nested} = 'true'")), [int(1)]);
+
+    let at = |zone: &str| {
+        run(
+            &db,
+            &format!("SELECT CAST(at AT TIME ZONE '{zone}' AS TEXT) AS v FROM w WHERE id = 1"),
+            &[],
+        )
+        .rows[0][0]
+            .clone()
+    };
+    for (zone, expected) in [
+        ("UTC", "2026-11-23T20:00:00Z"),
+        ("+05:30", "2026-11-24T01:30:00Z"),
+        ("+0530", "2026-11-24T01:30:00Z"),
+        ("-08", "2026-11-23T12:00:00Z"),
+    ] {
+        assert_eq!(at(zone), Value::Text(expected.into()), "{zone}");
+    }
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for zone in [
+        "Asia/Kolkata",
+        "+5:30",
+        "+05:",
+        "+15",
+        "+05:60",
+        "",
+        "05:30",
+    ] {
+        let sql = format!("SELECT at AT TIME ZONE '{zone}' AS v FROM w WHERE id = 1");
+        assert!(execute(&mut tx, &sql, &[]).is_err(), "{zone}");
+    }
+    for sql in [
+        "SELECT id FROM w WHERE word LIKE ANY (SELECT word FROM w)",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, slot TIME(3))",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, slot TIME WITH TIME ZONE)",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, code CHAR(3))",
+    ] {
+        assert!(execute(&mut tx, sql, &[]).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn lateral_derived_tables_run_once_per_row_to_their_left() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE maker (id INTEGER PRIMARY KEY, name TEXT)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE item (id INTEGER PRIMARY KEY, maker INTEGER, price INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO maker VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO item VALUES (10, 1, 5), (11, 1, 9), (12, 1, 7), (20, 2, 4)",
+        &[],
+    );
+    let rows = |sql: &str| run(&db, sql, &[]).rows;
+    let int = Value::Int;
+    let text = |value: &str| Value::Text(value.into());
+
+    // Top two items of each maker: the subquery reads the maker row beside it.
+    let top = "SELECT i.id AS id, i.price AS price FROM item i WHERE i.maker = m.id ORDER BY i.price DESC LIMIT 2";
+    assert_eq!(
+        rows(&format!(
+            "SELECT m.name, t.id, t.price FROM maker m, LATERAL ({top}) t ORDER BY m.name, t.price DESC"
+        )),
+        [
+            [text("a"), int(11), int(9)],
+            [text("a"), int(12), int(7)],
+            [text("b"), int(20), int(4)],
+        ]
+    );
+    assert_eq!(
+        rows(&format!(
+            "SELECT m.name, t.id FROM maker m CROSS JOIN LATERAL ({top}) t WHERE t.price > 6 ORDER BY t.id"
+        )),
+        [[text("a"), int(11)], [text("a"), int(12)]]
+    );
+    // LEFT JOIN keeps a row whose subquery returns nothing, or nothing that passes ON.
+    assert_eq!(
+        rows(&format!(
+            "SELECT m.name, t.price FROM maker m LEFT JOIN LATERAL ({top}) t ON t.price > 4 \
+             ORDER BY m.name, t.price"
+        )),
+        [
+            [text("a"), int(7)],
+            [text("a"), int(9)],
+            [text("b"), Value::Null],
+            [text("c"), Value::Null],
+        ]
+    );
+    // An aggregate per row, a parameter inside, and a second lateral reading the first.
+    assert_eq!(
+        run(
+            &db,
+            "SELECT m.id, s.total, d.twice FROM maker m, \
+             LATERAL (SELECT COALESCE(SUM(i.price), 0) + ? AS total FROM item i WHERE i.maker = m.id) s, \
+             LATERAL (SELECT s.total * 2 AS twice FROM maker one WHERE one.id = m.id) d ORDER BY m.id",
+            &[int(100)],
+        )
+        .rows,
+        [
+            [int(1), int(121), int(242)],
+            [int(2), int(104), int(208)],
+            [int(3), int(100), int(200)],
+        ]
+    );
+    // It agrees with the correlated scalar subquery it generalizes.
+    assert_eq!(
+        rows(
+            "SELECT m.id, c.n FROM maker m, LATERAL (SELECT COUNT(*) AS n FROM item i WHERE i.maker = m.id) c ORDER BY m.id"
+        ),
+        rows(
+            "SELECT m.id, (SELECT COUNT(*) FROM item i WHERE i.maker = m.id) AS n FROM maker m ORDER BY m.id"
+        )
+    );
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for sql in [
+        // The kept side cannot depend on the other side.
+        "SELECT m.id FROM maker m RIGHT JOIN LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id) t ON TRUE",
+        "SELECT m.id FROM maker m FULL JOIN LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id) t ON TRUE",
+        // Unknown names are reported whatever the row count.
+        "SELECT m.id FROM maker m, LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.nope) t WHERE m.id = 99",
+        // A source to the right is not visible.
+        "SELECT m.id FROM LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id) t, maker m",
+        "SELECT m.id FROM maker m, LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id)",
+    ] {
+        assert!(execute(&mut tx, sql, &[]).is_err(), "{sql}");
     }
 }
