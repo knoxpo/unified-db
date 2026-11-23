@@ -2,6 +2,34 @@
 
 Results below describe executed checks, not release certification.
 
+## Precision change of a stored column, USING onto UNNEST and LATERAL: 23 November 2026
+
+A column may change between `TIME`/`TIMESTAMP` precisions of one base type
+without a conversion expression, from SQL (`ALTER COLUMN ... SET DATA TYPE`)
+or a native AlterColumn: the migration rounds the stored values, and the
+existing rebuild of keys and indexes fails the whole change when two rows
+round onto one key. Any other type change still needs a conversion. `USING`
+and `NATURAL` are accepted on joins onto UNNEST and LATERAL (INNER and LEFT),
+with the same merged column as other joins. RIGHT and FULL joins onto them
+stay refused: the kept side cannot depend on the other, as in PostgreSQL.
+
+Tests: `fractional_second_precision_rounds_on_every_assignment_and_cast`
+(narrowing rounds stored values, a key collision is a constraint error that
+leaves the rows as they were, another base type is refused, widening keeps
+values and stops rounding) and
+`lateral_derived_tables_run_once_per_row_to_their_left` (USING onto LATERAL
+inner and left, NATURAL and LEFT ... USING onto UNNEST, a USING name the
+subquery does not return).
+
+Executed on a clean checkout of `5aee3c9` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted) and the `db-sql` catalog example, all offline.
+
+Not done: an `ADD COLUMN` backfill value is not rounded; no test covers a
+native AlterColumn precision change apart from the SQL path that issues one;
+Studio was not checked; not fuzzed.
+
 ## `sql` fuzz campaign: 23 November 2026 (sixth)
 
 On a clean checkout of `50dd3c7`, so the two sections below (enclosing rows at

@@ -7391,8 +7391,58 @@ fn lateral_derived_tables_run_once_per_row_to_their_left() {
             "SELECT m.id, (SELECT COUNT(*) FROM item i WHERE i.maker = m.id) AS n FROM maker m ORDER BY m.id"
         )
     );
+    // USING and NATURAL onto LATERAL and UNNEST: the equality, and one merged column.
+    let priced = "SELECT i.maker AS id, i.price AS price FROM item i WHERE i.price > 6";
+    assert_eq!(
+        rows(&format!(
+            "SELECT id, name, t.price FROM maker m JOIN LATERAL ({priced}) t USING (id) ORDER BY t.price"
+        )),
+        [[int(1), text("a"), int(7)], [int(1), text("a"), int(9)]]
+    );
+    assert_eq!(
+        rows(&format!(
+            "SELECT id, t.price FROM maker m LEFT JOIN LATERAL ({priced} AND i.maker <= m.id) t USING (id) \
+             ORDER BY id, t.price"
+        )),
+        [
+            [int(1), int(7)],
+            [int(1), int(9)],
+            [int(2), Value::Null],
+            [int(3), Value::Null],
+        ]
+    );
+    let array = |items: &[i64]| [Value::Array(items.iter().map(|item| int(*item)).collect())];
+    assert_eq!(
+        run(
+            &db,
+            "SELECT id, name FROM maker m NATURAL JOIN UNNEST($1) AS u(id) ORDER BY id",
+            &array(&[3, 2, 9, 2])
+        )
+        .rows,
+        [
+            [int(2), text("b")],
+            [int(2), text("b")],
+            [int(3), text("c")]
+        ]
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT * FROM maker m LEFT JOIN UNNEST($1) AS u(id) USING (id) ORDER BY id",
+            &array(&[3, 3])
+        )
+        .rows,
+        [
+            [int(1), text("a")],
+            [int(2), text("b")],
+            [int(3), text("c")],
+            [int(3), text("c")]
+        ]
+    );
     let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
     for sql in [
+        // A USING name the lateral subquery does not return.
+        "SELECT m.id FROM maker m JOIN LATERAL (SELECT i.price AS price FROM item i) t USING (id)",
         // The kept side cannot depend on the other side.
         "SELECT m.id FROM maker m RIGHT JOIN LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id) t ON TRUE",
         "SELECT m.id FROM maker m FULL JOIN LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id) t ON TRUE",
@@ -7512,5 +7562,78 @@ fn fractional_second_precision_rounds_on_every_assignment_and_cast() {
             "2026-11-23T10:00:00.001000Z",
             "10:15:31"
         ]]
+    );
+
+    // A change of precision alone needs no conversion and rounds what is stored.
+    run(
+        &db,
+        "ALTER TABLE tick ALTER COLUMN seen SET DATA TYPE TIMESTAMP(0)",
+        &[],
+    );
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT COUNT(*), COUNT(seen) FROM tick WHERE seen IS NULL OR seen = CAST(seen AS TIMESTAMP(0))",
+            &[]
+        )),
+        [[3, 2]]
+    );
+    run(&db, "CREATE TABLE raw (at TIMESTAMP PRIMARY KEY)", &[]);
+    run(
+        &db,
+        "INSERT INTO raw VALUES (TIMESTAMP '2026-11-23T10:00:00.2Z'), (TIMESTAMP '2026-11-23T10:00:00.4Z')",
+        &[],
+    );
+    // Two rows that would round onto one key fail the change and stay as they were.
+    let alter = |db: &Database, sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        execute(&mut tx, sql, &[]).and_then(|_| tx.commit(sql).map(|_| ()))
+    };
+    assert_eq!(
+        alter(
+            &db,
+            "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIMESTAMP(0)"
+        )
+        .unwrap_err(),
+        Error::Constraint
+    );
+    // Another base type still needs a conversion.
+    assert!(matches!(
+        alter(&db, "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIME(0)").unwrap_err(),
+        Error::Validation(_)
+    ));
+    let raw = "SELECT CAST(at AS TEXT) AS a FROM raw ORDER BY at";
+    assert_eq!(
+        texts(&db, raw),
+        [
+            ["2026-11-23T10:00:00.200000Z"],
+            ["2026-11-23T10:00:00.400000Z"]
+        ]
+    );
+    run(
+        &db,
+        "DELETE FROM raw WHERE at = TIMESTAMP '2026-11-23T10:00:00.4Z'",
+        &[],
+    );
+    alter(
+        &db,
+        "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIMESTAMP(0)",
+    )
+    .unwrap();
+    assert_eq!(texts(&db, raw), [["2026-11-23T10:00:00Z"]]);
+    // Back to full precision: stored values are kept, later ones are no longer rounded.
+    alter(
+        &db,
+        "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIMESTAMP",
+    )
+    .unwrap();
+    run(
+        &db,
+        "INSERT INTO raw VALUES (TIMESTAMP '2026-11-23T10:00:00.5Z')",
+        &[],
+    );
+    assert_eq!(
+        texts(&db, raw),
+        [["2026-11-23T10:00:00Z"], ["2026-11-23T10:00:00.500000Z"]]
     );
 }

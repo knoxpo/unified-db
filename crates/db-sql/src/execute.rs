@@ -777,7 +777,7 @@ fn sources(
                 JoinConstraint::On(expr) => {
                     Some(Binder::new(&next_scope, Some(tx), params).bind(expr)?)
                 }
-                JoinConstraint::Using(_) | JoinConstraint::Natural if !source.reads_left() => {
+                JoinConstraint::Using(_) | JoinConstraint::Natural => {
                     // NATURAL is USING over every column name the two sides share.
                     let columns = match constraint {
                         JoinConstraint::Using(names) => names
@@ -833,9 +833,7 @@ fn sources(
                     condition
                 }
                 _ => {
-                    return Err(unsupported(
-                        "join requires ON, USING or NATURAL; USING and NATURAL on UNNEST or LATERAL are unsupported",
-                    ));
+                    return Err(unsupported("join requires ON, USING or NATURAL"));
                 }
             };
             source.join = Some((kind, condition));
@@ -1056,11 +1054,13 @@ fn load_sources(
         if let SourceKind::Unnest { .. } = &source.kind {
             result = expand_array(tx, result, source, params)?;
             left_fields.extend(source.scope.fields.iter().cloned());
+            merge_using(tx, &mut result, source, &mut left_fields)?;
             continue;
         }
         if let SourceKind::Lateral { .. } = &source.kind {
             result = expand_lateral(tx, result, source, params)?;
             left_fields.extend(source.scope.fields.iter().cloned());
+            merge_using(tx, &mut result, source, &mut left_fields)?;
             continue;
         }
         let mut right = if let SourceKind::Derived(result) = &source.kind {
@@ -1111,33 +1111,44 @@ fn load_sources(
         }
         .execute(tx, result, right, params)?;
         left_fields.extend(source.scope.fields.iter().cloned());
-        let mut bytes = 0usize;
-        for (name, first, fallback) in &source.merged {
-            for row in &mut result.rows {
-                tx.charge(1)?;
-                let value = row.fields.get(first).ok_or(Error::Corruption)?;
-                let value = if *value.value() == Value::Null {
-                    // Only an outer join leaves the first side NULL where the other is not.
-                    let other = row.fields.get(fallback).ok_or(Error::Corruption)?;
-                    Datum::derived(
-                        other.value().clone(),
-                        [value.provenance(), other.provenance()],
-                    )
-                } else {
-                    value.clone()
-                };
-                bytes = bytes.saturating_add(value_bytes(value.value()));
-                if bytes > tx.limits().transaction_bytes {
-                    return Err(Error::ResourceLimit("SQL join memory".into()));
-                }
-                row.fields.insert(name.clone(), value);
-            }
-            if !left_fields.contains(name) {
-                left_fields.push(name.clone());
-            }
-        }
+        merge_using(tx, &mut result, source, &mut left_fields)?;
     }
     Ok(result)
+}
+
+/// Adds the merged column of each `USING` name of `source` to every joined row.
+fn merge_using(
+    tx: &mut Transaction,
+    result: &mut Relation,
+    source: &Source,
+    left_fields: &mut Vec<String>,
+) -> Result<()> {
+    let mut bytes = 0usize;
+    for (name, first, fallback) in &source.merged {
+        for row in &mut result.rows {
+            tx.charge(1)?;
+            let value = row.fields.get(first).ok_or(Error::Corruption)?;
+            let value = if *value.value() == Value::Null {
+                // Only an outer join leaves the first side NULL where the other is not.
+                let other = row.fields.get(fallback).ok_or(Error::Corruption)?;
+                Datum::derived(
+                    other.value().clone(),
+                    [value.provenance(), other.provenance()],
+                )
+            } else {
+                value.clone()
+            };
+            bytes = bytes.saturating_add(value_bytes(value.value()));
+            if bytes > tx.limits().transaction_bytes {
+                return Err(Error::ResourceLimit("SQL join memory".into()));
+            }
+            row.fields.insert(name.clone(), value);
+        }
+        if !left_fields.contains(name) {
+            left_fields.push(name.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Joins each row with the rows its LATERAL subquery returns for it.
