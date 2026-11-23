@@ -1,0 +1,150 @@
+# Native wire protocol, version 2
+
+Experimental. This describes the protocol as implemented in
+`crates/db-core/src/wire.rs` and `crates/db-server/src/lib.rs`; the code is
+authoritative, and the version changes without a compatibility promise. It exists
+so a client can be written in a language other than Rust. Today only `db-client`
+speaks it.
+
+## Transport
+
+- TCP with mutual TLS (TLS 1.2 or 1.3). There is no plaintext listener.
+- The server requires a client certificate signed by its configured client CA and
+  maps the SHA-256 fingerprint of the leaf certificate to a principal, tenant and
+  administrator flag. Identity is never a request field. The mapping is rechecked on
+  every request.
+- After the TLS handshake there is no further handshake. Each request carries the
+  protocol version.
+
+## Framing
+
+Each message, in both directions, is:
+
+```
+4 bytes   payload length, unsigned big-endian
+N bytes   UTF-8 JSON
+```
+
+Length 0 and lengths above 16 MiB are rejected. The JSON may not repeat a key within
+an object and may nest at most 64 levels. Numbers are exact: 64-bit and 128-bit
+integers travel as plain JSON numbers of arbitrary precision, so a client must parse
+them without converting to binary floating point.
+
+A connection carries one request at a time: send a request, read its response. There
+is no pipelining.
+
+## Request and response
+
+```json
+{"version": 2, "request_id": "client-chosen", "transaction": null, "operation": "Begin"}
+```
+
+```json
+{"version": 2, "request_id": "client-chosen", "result": {"Ok": {"Transaction": 7}}}
+```
+
+- `version` must be `2`.
+- `request_id` is 1 to 256 bytes and is echoed. A client should treat a response with
+  a different ID as a protocol failure and drop the connection.
+- `transaction` is `null` or a handle returned by `Begin`.
+- `result` is `{"Ok": output}` or `{"Err": error}`.
+
+Enumerations use one JSON shape throughout: a variant without data is a string
+(`"Begin"`), a variant with data is a single-key object (`{"Sql": {"query": "…",
+"params": []}}`).
+
+## Values
+
+| Value | JSON |
+| --- | --- |
+| null | `"Null"` |
+| boolean | `{"Bool": true}` |
+| 64-bit integer | `{"Int": 5}` |
+| decimal | `{"Decimal": {"coefficient": 12345, "scale": 2}}` (`coefficient` is a 128-bit integer; the value is `coefficient / 10^scale`) |
+| finite double | `{"Float": 1.5}` (non-finite values cannot be sent) |
+| text | `{"Text": "…"}` |
+| bytes | `{"Bytes": [0, 255]}` (array of byte values) |
+| UUID | `{"Uuid": [16 byte values]}` |
+| timestamp | `{"Timestamp": microseconds since the Unix epoch}` |
+| date | `{"Date": days since 1970-01-01}` |
+| time | `{"Time": microseconds since midnight}` |
+| interval | `{"Interval": {"months": 1, "micros": 0}}` |
+| array | `{"Array": [value, …]}` |
+| JSON | `{"Json": any JSON}` |
+| file | `{"File": …}` (inline bytes or an object-storage reference) |
+
+A row is an object from column name to value. A key is an array of values in
+primary-key order.
+
+## Transactions
+
+- `"Begin"` (with `transaction: null`) returns `{"Transaction": id}`. Later requests
+  name it in `transaction`. Handles belong to the connection and end with it; an
+  unfinished transaction is discarded.
+- `"Commit"` returns `{"Receipt": …}`. `"Rollback"` returns `"Ok"`.
+- `"Savepoint"` returns `{"Savepoint": id}`; `{"RollbackTo": {"savepoint": id}}`
+  returns to it.
+- `"Cancel"` with a transaction handle asks the server to stop its running statement.
+  It may come from another connection of the same principal, tenant and database.
+- A serialization conflict is the error `"Conflict"`. Start a new transaction to
+  retry; false conflicts are expected.
+
+A request with `transaction: null` that writes is committed on its own and returns
+**only a receipt**, not the statement's rows or affected count. A client that needs
+`RETURNING` rows or an affected count runs the statement inside a transaction.
+
+## Receipts and retries
+
+A receipt holds the database incarnation, commit sequence, request ID, a digest of
+the request, whether it is durable, and an expiry time.
+
+- Sending the same `request_id` with the same lone write again returns the stored
+  receipt instead of applying it twice. The same ID with a different request is the
+  error `"RequestMismatch"`.
+- `{"Outcome": {"id": "…"}}` returns `{"Outcome": receipt}` or `{"Outcome": null}`.
+- After a lost response to a commit, or the error `"CommitUnknown"`, look the request
+  ID up. An expired or uncertain lookup is the error `"ReceiptExpired"`; it does not
+  authorize a replay.
+
+## Operations
+
+The full list is the `Operation` enumeration. The ones a data client needs:
+
+| Operation | Output |
+| --- | --- |
+| `{"Sql": {"query": "…", "params": [value, …]}}` | `{"Rows": {"columns": […], "rows": [[value, …], …], "affected": n}}` |
+| `{"Get": {"table", "key"}}` | `{"Record": {"row": row or null, "version": token}}` |
+| `{"Insert" \| "Put": {"table", "row"}}`, `{"Delete": {"table", "key"}}` | `"Ok"` |
+| `{"Range": {"table", "start", "end", "limit"}}` (limit 1 to 1000) | `{"Records": [row, …]}` |
+| `{"PatchJson": {"table", "key", "field", "path", "replacement"}}` | `"Ok"` |
+| `{"Traverse": {"table", "start", "hops", "inbound"}}` | `{"Records": [row, …]}` |
+| `{"Search": {"table", "index", "query", "limit"}}` | `{"Search": [{"key", "row", "score"}, …]}` |
+| `{"AtomicBatch": {"operations": […]}}` (1 to 1000 data operations) | `"Ok"`, or a receipt |
+| `"Capabilities"` | principal, tenant, administrator flag, limits, feature names |
+| `"Catalog"` | readable collections and columns (types as display strings) |
+| `"AdminCatalog"` (administrator) | the full catalog: tables, types, indexes, epochs |
+| `{"NamespaceCreate"}`, `{"CreateTable"}`, `{"CreateIndex"}`, `{"CreateJsonIndex"}`, `{"CreateSearchIndex"}`, `{"DropIndex"}`, `{"PreviewMigration"}`, `{"ApplyMigration"}` (administrator) | `"Ok"` or a migration preview |
+
+SQL takes exactly one statement and positional parameters `$1`, `$2`, … (or `?`).
+The supported SQL is in [operator-matrix.md](operator-matrix.md).
+
+## Errors
+
+`"Denied"`, `"NotFound"`, `"Constraint"`, `"Conflict"`, `"SnapshotExpired"`,
+`"MixedDurability"`, `"VolatilePersistence"`, `"TransactionFailed"`,
+`"StorageUnavailable"`, `"Corruption"`, `"CommitUnknown"`, `"UploadUnknown"`,
+`"RequestMismatch"`, `"ReceiptExpired"`, `"Cancelled"`, and with a message
+`{"Validation": "…"}`, `{"ResourceLimit": "…"}`, `{"Unsupported": "…"}`.
+
+After `"TransactionFailed"`, roll the transaction back before continuing. After a
+transport error or a framing error, the connection is unusable; reconnect.
+
+## What a client implementation needs
+
+1. TLS with a client certificate and a pinned server CA.
+2. The length-prefixed JSON framing with a lossless number parser.
+3. The value encoding above.
+4. `Begin`, `Commit`, `Rollback`, `Sql`, and `Outcome` for reconciliation.
+
+No test vectors are published yet, and no client other than `db-client` has been
+written against this description.

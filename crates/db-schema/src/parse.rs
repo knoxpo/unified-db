@@ -1,0 +1,733 @@
+//! Schema language front end: text to validated [`Schema`].
+use crate::ir::*;
+use db_core::{DataType, ReferentialAction, StoragePolicy, Value};
+use std::collections::BTreeSet;
+
+/// Schema files are small; a bound keeps the parser's work and memory predictable.
+pub const MAX_SOURCE_BYTES: usize = 1 << 20;
+const MAX_TYPE_SUFFIXES: usize = 8;
+const MAX_LIST_DEPTH: usize = 4;
+
+type Pos = (usize, usize);
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Ident(String),
+    Str(String),
+    Num(String),
+    Sym(char),
+    AtAt,
+}
+
+fn at<T>(pos: Pos, message: impl Into<String>) -> Result<T> {
+    Err(SchemaError {
+        line: pos.0,
+        column: pos.1,
+        message: message.into(),
+    })
+}
+
+fn tokenize(source: &str) -> Result<Vec<(Tok, Pos)>> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(SchemaError::new("schema source is larger than 1 MiB"));
+    }
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = Vec::new();
+    let (mut i, mut line, mut col) = (0, 1, 1);
+    while i < chars.len() {
+        let c = chars[i];
+        let pos = (line, col);
+        let start = i;
+        if c == '\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push((Tok::Ident(chars[start..i].iter().collect()), pos));
+        } else if c.is_ascii_digit()
+            || (c == '-' && chars.get(i + 1).is_some_and(char::is_ascii_digit))
+        {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            // Exponents appear when a float is printed, e.g. `1e21`.
+            let sign = usize::from(matches!(chars.get(i + 1), Some('-' | '+')));
+            if chars.get(i) == Some(&'e')
+                && chars.get(i + 1 + sign).is_some_and(char::is_ascii_digit)
+            {
+                i += 1 + sign;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            out.push((Tok::Num(chars[start..i].iter().collect()), pos));
+        } else if c == '"' {
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    Some('"') => break,
+                    Some('\\') if matches!(chars.get(i + 1), Some('"' | '\\')) => {
+                        text.push(chars[i + 1]);
+                        i += 2;
+                    }
+                    Some('\\') => return at(pos, "string escapes are \\\" and \\\\"),
+                    Some('\n') | None => return at(pos, "unterminated string"),
+                    Some(c) => {
+                        text.push(*c);
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+            out.push((Tok::Str(text), pos));
+        } else if c == '@' && chars.get(i + 1) == Some(&'@') {
+            i += 2;
+            out.push((Tok::AtAt, pos));
+        } else if "{}()[],:?@".contains(c) {
+            i += 1;
+            out.push((Tok::Sym(c), pos));
+        } else {
+            return at(pos, format!("unexpected character `{c}`"));
+        }
+        col += i - start;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+enum Val {
+    Str(String),
+    Num(String),
+    Ident(String),
+    Call(String),
+    List(Vec<Arg>),
+}
+#[derive(Debug, Clone)]
+struct Arg {
+    key: Option<String>,
+    val: Val,
+    pos: Pos,
+}
+struct Attr {
+    name: String,
+    args: Vec<Arg>,
+    pos: Pos,
+}
+struct RawType {
+    name: String,
+    args: Vec<Arg>,
+    arrays: usize,
+    optional: bool,
+}
+struct RawField {
+    name: String,
+    ty: RawType,
+    attrs: Vec<Attr>,
+    pos: Pos,
+}
+struct RawModel {
+    name: String,
+    fields: Vec<RawField>,
+    attrs: Vec<Attr>,
+    pos: Pos,
+}
+
+struct Parser {
+    toks: Vec<(Tok, Pos)>,
+    i: usize,
+}
+impl Parser {
+    fn pos(&self) -> Pos {
+        self.toks
+            .get(self.i)
+            .or(self.toks.last())
+            .map_or((1, 1), |t| t.1)
+    }
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.i).map(|t| &t.0)
+    }
+    fn eat(&mut self, c: char) -> bool {
+        let hit = self.peek() == Some(&Tok::Sym(c));
+        self.i += usize::from(hit);
+        hit
+    }
+    fn expect(&mut self, c: char) -> Result<()> {
+        if self.eat(c) {
+            Ok(())
+        } else {
+            at(self.pos(), format!("expected `{c}`"))
+        }
+    }
+    fn ident(&mut self) -> Result<String> {
+        match self.peek() {
+            Some(Tok::Ident(name)) => {
+                let name = name.clone();
+                self.i += 1;
+                Ok(name)
+            }
+            _ => at(self.pos(), "expected a name"),
+        }
+    }
+    fn args(&mut self, close: char, depth: usize) -> Result<Vec<Arg>> {
+        let mut args = Vec::new();
+        while !self.eat(close) {
+            if !args.is_empty() {
+                self.expect(',')?;
+            }
+            let pos = self.pos();
+            let key = match (self.peek(), self.toks.get(self.i + 1).map(|t| &t.0)) {
+                (Some(Tok::Ident(key)), Some(Tok::Sym(':'))) => {
+                    let key = key.clone();
+                    self.i += 2;
+                    Some(key)
+                }
+                _ => None,
+            };
+            let val = match self.peek().cloned() {
+                Some(Tok::Str(s)) => {
+                    self.i += 1;
+                    Val::Str(s)
+                }
+                Some(Tok::Num(n)) => {
+                    self.i += 1;
+                    Val::Num(n)
+                }
+                Some(Tok::Ident(name)) => {
+                    self.i += 1;
+                    if self.eat('(') {
+                        self.expect(')')?;
+                        Val::Call(name)
+                    } else {
+                        Val::Ident(name)
+                    }
+                }
+                Some(Tok::Sym('[')) if depth < MAX_LIST_DEPTH => {
+                    self.i += 1;
+                    Val::List(self.args(']', depth + 1)?)
+                }
+                _ => return at(pos, "expected a value"),
+            };
+            args.push(Arg { key, val, pos });
+        }
+        Ok(args)
+    }
+    fn attr(&mut self) -> Result<Attr> {
+        let pos = self.pos();
+        let name = self.ident()?;
+        let args = if self.eat('(') {
+            self.args(')', 0)?
+        } else {
+            vec![]
+        };
+        Ok(Attr { name, args, pos })
+    }
+    fn block(&mut self) -> Result<RawModel> {
+        let pos = self.pos();
+        let name = self.ident()?;
+        self.expect('{')?;
+        let (mut fields, mut attrs) = (Vec::new(), Vec::new());
+        while !self.eat('}') {
+            if self.peek() == Some(&Tok::AtAt) {
+                self.i += 1;
+                attrs.push(self.attr()?);
+                continue;
+            }
+            let pos = self.pos();
+            let name = self.ident()?;
+            let ty_name = self.ident()?;
+            let ty_args = if self.eat('(') {
+                self.args(')', 0)?
+            } else {
+                vec![]
+            };
+            let mut arrays = 0;
+            while self.eat('[') {
+                self.expect(']')?;
+                arrays += 1;
+                if arrays > MAX_TYPE_SUFFIXES {
+                    return at(pos, "array nesting is too deep");
+                }
+            }
+            let optional = self.eat('?');
+            let mut field_attrs = Vec::new();
+            while self.eat('@') {
+                field_attrs.push(self.attr()?);
+            }
+            fields.push(RawField {
+                name,
+                ty: RawType {
+                    name: ty_name,
+                    args: ty_args,
+                    arrays,
+                    optional,
+                },
+                attrs: field_attrs,
+                pos,
+            });
+        }
+        Ok(RawModel {
+            name,
+            fields,
+            attrs,
+            pos,
+        })
+    }
+}
+
+/// Consumes an attribute's arguments so leftovers are reported instead of ignored.
+struct Args {
+    args: Vec<Arg>,
+    pos: Pos,
+    what: String,
+}
+impl Args {
+    fn new(attr: Attr) -> Self {
+        Self {
+            args: attr.args,
+            pos: attr.pos,
+            what: attr.name,
+        }
+    }
+    fn named(&mut self, key: &str) -> Option<Arg> {
+        let i = self
+            .args
+            .iter()
+            .position(|a| a.key.as_deref() == Some(key))?;
+        Some(self.args.remove(i))
+    }
+    /// A named argument, or the next unnamed one.
+    fn take(&mut self, key: &str) -> Option<Arg> {
+        self.named(key).or_else(|| {
+            let i = self.args.iter().position(|a| a.key.is_none())?;
+            Some(self.args.remove(i))
+        })
+    }
+    fn need(&mut self, key: &str) -> Result<Arg> {
+        let (pos, what) = (self.pos, self.what.clone());
+        self.take(key)
+            .map_or_else(|| at(pos, format!("`{what}` needs `{key}`")), Ok)
+    }
+    fn finish(self) -> Result<()> {
+        match self.args.first() {
+            Some(extra) => at(extra.pos, format!("unexpected argument to `{}`", self.what)),
+            None => Ok(()),
+        }
+    }
+}
+fn string(arg: Arg) -> Result<String> {
+    match arg.val {
+        Val::Str(s) => Ok(s),
+        _ => at(arg.pos, "expected a quoted string"),
+    }
+}
+fn name(arg: Arg) -> Result<String> {
+    match arg.val {
+        Val::Ident(s) => Ok(s),
+        _ => at(arg.pos, "expected a name"),
+    }
+}
+fn number<T: std::str::FromStr>(arg: &Arg) -> Result<T> {
+    match &arg.val {
+        Val::Num(n) => n.parse().or_else(|_| at(arg.pos, "number is out of range")),
+        _ => at(arg.pos, "expected a number"),
+    }
+}
+fn names(arg: Arg) -> Result<Vec<String>> {
+    match arg.val {
+        Val::List(items) => items
+            .into_iter()
+            .map(|item| {
+                if item.key.is_some() {
+                    return at(item.pos, "expected a plain field name");
+                }
+                name(item)
+            })
+            .collect(),
+        _ => at(arg.pos, "expected a list like [a, b]"),
+    }
+}
+fn action(arg: Arg) -> Result<ReferentialAction> {
+    let pos = arg.pos;
+    match name(arg)?.as_str() {
+        "Restrict" => Ok(ReferentialAction::Restrict),
+        "Cascade" => Ok(ReferentialAction::Cascade),
+        "SetNull" => Ok(ReferentialAction::SetNull),
+        _ => at(pos, "onDelete is Restrict, Cascade or SetNull"),
+    }
+}
+
+fn scalar_type(raw: &RawType, enums: &BTreeSet<String>, pos: Pos) -> Result<Type> {
+    let no_args = |ty: Type| {
+        if raw.args.is_empty() {
+            Ok(ty)
+        } else {
+            at(pos, format!("`{}` takes no arguments", raw.name))
+        }
+    };
+    let base = match raw.name.as_str() {
+        "Bool" => no_args(Type::Bool),
+        "Int" => no_args(Type::Int),
+        "Float" => no_args(Type::Float),
+        "Text" => no_args(Type::Text),
+        "Bytes" => no_args(Type::Bytes),
+        "File" => no_args(Type::File),
+        "Uuid" => no_args(Type::Uuid),
+        "Timestamp" => no_args(Type::Timestamp),
+        "Date" => no_args(Type::Date),
+        "Time" => no_args(Type::Time),
+        "Interval" => no_args(Type::Interval),
+        "Json" => no_args(Type::Json),
+        "Decimal" => match raw.args.as_slice() {
+            [p, s] if p.key.is_none() && s.key.is_none() => Ok(Type::Decimal {
+                precision: number(p)?,
+                scale: number(s)?,
+            }),
+            _ => at(pos, "write Decimal(precision, scale)"),
+        },
+        "Varchar" => match raw.args.as_slice() {
+            [n] if n.key.is_none() => Ok(Type::Varchar(number(n)?)),
+            _ => at(pos, "write Varchar(length)"),
+        },
+        "Unsupported" => match raw.args.as_slice() {
+            [
+                Arg {
+                    key: None,
+                    val: Val::Str(json),
+                    ..
+                },
+            ] => serde_json::from_str::<DataType>(json)
+                .map(Type::Unsupported)
+                .or_else(|_| at(pos, "Unsupported(\"…\") holds a catalog type as JSON")),
+            _ => at(pos, "write Unsupported(\"…\")"),
+        },
+        other if enums.contains(other) => no_args(Type::Enum(other.into())),
+        other => at(pos, format!("unknown type `{other}`")),
+    }?;
+    Ok((0..raw.arrays).fold(base, |ty, _| Type::Array(Box::new(ty))))
+}
+
+fn default_value(arg: Arg) -> Result<DefaultValue> {
+    let pos = arg.pos;
+    Ok(match arg.val {
+        Val::Call(f) if f == "uuid" => DefaultValue::Uuid,
+        Val::Call(f) if f == "now" => DefaultValue::Now,
+        Val::Str(s) => DefaultValue::Literal(Value::Text(s)),
+        Val::Ident(b) if b == "true" || b == "false" => {
+            DefaultValue::Literal(Value::Bool(b == "true"))
+        }
+        Val::Ident(variant) => DefaultValue::Literal(Value::Text(variant)),
+        Val::Num(n) => DefaultValue::Literal(match n.parse::<i64>() {
+            Ok(i) if !n.contains('.') => Value::Int(i),
+            _ => Value::Float(n.parse().or_else(|_| at(pos, "number is out of range"))?),
+        }),
+        _ => return at(pos, "@default takes uuid(), now() or a literal"),
+    })
+}
+
+fn build_model(
+    raw: RawModel,
+    models: &BTreeSet<String>,
+    enums: &BTreeSet<String>,
+) -> Result<Model> {
+    let mut model = Model {
+        table: raw.name.clone(),
+        name: raw.name,
+        namespace: "public".into(),
+        storage: StoragePolicy::Durable,
+        was: None,
+        fields: Vec::new(),
+        primary_key: Vec::new(),
+        unique: Vec::new(),
+        indexes: Vec::new(),
+        json_indexes: Vec::new(),
+        search: Vec::new(),
+        edge: None,
+    };
+    // Default index names need the mapped collection name.
+    let mut pending_indexes = Vec::new();
+    for field in raw.fields {
+        let pos = field.pos;
+        if models.contains(&field.ty.name) {
+            if !field.ty.args.is_empty()
+                || field.ty.arrays > 1
+                || (field.ty.arrays == 1 && field.ty.optional)
+            {
+                return at(pos, "a relation is `Model`, `Model?` or `Model[]`");
+            }
+            let mut relation = Relation {
+                model: field.ty.name,
+                arity: match (field.ty.arrays, field.ty.optional) {
+                    (1, _) => Arity::Many,
+                    (_, true) => Arity::Optional,
+                    _ => Arity::One,
+                },
+                name: None,
+                fields: Vec::new(),
+                references: Vec::new(),
+                on_delete: ReferentialAction::Restrict,
+            };
+            for attr in field.attrs {
+                if attr.name != "relation" {
+                    return at(
+                        attr.pos,
+                        format!("`@{}` does not apply to a relation field", attr.name),
+                    );
+                }
+                let mut args = Args::new(attr);
+                relation.fields = args
+                    .named("fields")
+                    .map(names)
+                    .transpose()?
+                    .unwrap_or_default();
+                relation.references = args
+                    .named("references")
+                    .map(names)
+                    .transpose()?
+                    .unwrap_or_default();
+                if let Some(a) = args.named("onDelete") {
+                    relation.on_delete = action(a)?;
+                }
+                relation.name = args.take("name").map(string).transpose()?;
+                args.finish()?;
+            }
+            model.fields.push(Field {
+                name: field.name,
+                kind: FieldKind::Relation(relation),
+            });
+            continue;
+        }
+        let mut scalar = Scalar {
+            column: field.name.clone(),
+            ty: scalar_type(&field.ty, enums, pos)?,
+            nullable: field.ty.optional,
+            default: None,
+            was: None,
+        };
+        for attr in field.attrs {
+            let attr_pos = attr.pos;
+            let kind = attr.name.clone();
+            let mut args = Args::new(attr);
+            match kind.as_str() {
+                "id" => {
+                    if !model.primary_key.is_empty() {
+                        return at(
+                            attr_pos,
+                            "a model has one @id; use @@id([a, b]) for a composite key",
+                        );
+                    }
+                    model.primary_key = vec![field.name.clone()];
+                }
+                "unique" => model.unique.push(vec![field.name.clone()]),
+                "map" => scalar.column = string(args.need("name")?)?,
+                "was" => scalar.was = Some(string(args.need("name")?)?),
+                "default" => scalar.default = Some(default_value(args.need("value")?)?),
+                other => return at(attr_pos, format!("unknown field attribute `@{other}`")),
+            }
+            args.finish()?;
+        }
+        model.fields.push(Field {
+            name: field.name,
+            kind: FieldKind::Scalar(scalar),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    for attr in raw.attrs {
+        let pos = attr.pos;
+        let kind = attr.name.clone();
+        if !matches!(kind.as_str(), "unique" | "index" | "jsonIndex" | "search")
+            && !seen.insert(kind.clone())
+        {
+            return at(pos, format!("`@@{kind}` appears twice"));
+        }
+        let mut args = Args::new(attr);
+        match kind.as_str() {
+            "id" => {
+                if !model.primary_key.is_empty() {
+                    return at(pos, "use either @id or @@id");
+                }
+                model.primary_key = names(args.need("fields")?)?;
+            }
+            "unique" => model.unique.push(names(args.need("fields")?)?),
+            "index" => {
+                let fields = names(args.need("fields")?)?;
+                let unique = match args.named("unique").map(name).transpose()?.as_deref() {
+                    None | Some("false") => false,
+                    Some("true") => true,
+                    Some(_) => return at(pos, "unique is true or false"),
+                };
+                pending_indexes.push((args.named("name").map(string).transpose()?, fields, unique));
+            }
+            "jsonIndex" => {
+                let field = name(args.need("field")?)?;
+                let path = string(args.need("path")?)?;
+                let ty_arg = args.need("type")?;
+                let ty = match name(ty_arg)?.as_str() {
+                    "Int" => Type::Int,
+                    "Text" => Type::Text,
+                    "Bool" => Type::Bool,
+                    _ => return at(pos, "a JSON index type is Int, Text or Bool"),
+                };
+                model.json_indexes.push(JsonIndex {
+                    name: string(args.need("name")?)?,
+                    field,
+                    path,
+                    ty,
+                });
+            }
+            "search" => {
+                let index_name = string(args.need("name")?)?;
+                let fields_arg = args.need("fields")?;
+                let Val::List(items) = fields_arg.val else {
+                    return at(
+                        fields_arg.pos,
+                        "fields is a list like [title: 2.0, body: 1.0]",
+                    );
+                };
+                let mut fields: Vec<(String, f64)> = items
+                    .into_iter()
+                    .map(|item| match (&item.key, &item.val) {
+                        (Some(field), Val::Num(_)) => Ok((field.clone(), number(&item)?)),
+                        (None, Val::Ident(field)) => Ok((field.clone(), 1.0)),
+                        _ => at(item.pos, "expected `field` or `field: weight`"),
+                    })
+                    .collect::<Result<_>>()?;
+                // The catalog keeps weights in field order by name.
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                let float =
+                    |arg: Option<Arg>, default: f64| arg.map_or(Ok(default), |a| number(&a));
+                model.search.push(Search {
+                    name: index_name,
+                    fields,
+                    k1: float(args.named("k1"), 1.2)?,
+                    b: float(args.named("b"), 0.75)?,
+                    analyzer: args
+                        .named("analyzer")
+                        .map(string)
+                        .transpose()?
+                        .unwrap_or_else(|| "unicode_v1".into()),
+                    stop_words: match args.named("stopWords") {
+                        Some(Arg {
+                            val: Val::List(items),
+                            ..
+                        }) => items.into_iter().map(string).collect::<Result<_>>()?,
+                        Some(other) => return at(other.pos, "stopWords is a list of strings"),
+                        None => BTreeSet::new(),
+                    },
+                });
+            }
+            "map" => model.table = string(args.need("name")?)?,
+            "namespace" => model.namespace = string(args.need("name")?)?,
+            "was" => model.was = Some(string(args.need("name")?)?),
+            "storage" => {
+                model.storage = match name(args.need("policy")?)?.as_str() {
+                    "Durable" => StoragePolicy::Durable,
+                    "MemoryOnly" => StoragePolicy::MemoryOnly,
+                    _ => return at(pos, "storage is Durable or MemoryOnly"),
+                }
+            }
+            "edge" => {
+                model.edge = Some(Edge {
+                    from_model: name(args.need("from")?)?,
+                    from_fields: names(args.need("fromFields")?)?,
+                    to_model: name(args.need("to")?)?,
+                    to_fields: names(args.need("toFields")?)?,
+                    on_delete: args
+                        .named("onDelete")
+                        .map(action)
+                        .transpose()?
+                        .unwrap_or_default(),
+                });
+            }
+            other => return at(pos, format!("unknown model attribute `@@{other}`")),
+        }
+        args.finish()?;
+    }
+    for (index_name, fields, unique) in pending_indexes {
+        let name = index_name.unwrap_or_else(|| default_index_name(&model, &fields));
+        model.indexes.push(Index {
+            name,
+            fields,
+            unique,
+        });
+    }
+    Ok(model)
+}
+
+/// `<collection>_<columns>_idx`, the name an unnamed `@@index` gets.
+pub fn default_index_name(model: &Model, fields: &[String]) -> String {
+    let columns = model.columns(fields).unwrap_or_else(|| fields.to_vec());
+    format!("{}_{}_idx", model.table, columns.join("_"))
+}
+
+pub fn parse(source: &str) -> Result<Schema> {
+    let mut parser = Parser {
+        toks: tokenize(source)?,
+        i: 0,
+    };
+    let (mut enums, mut raw_models) = (Vec::new(), Vec::new());
+    let mut declared = BTreeSet::new();
+    while parser.peek().is_some() {
+        let pos = parser.pos();
+        let keyword = parser.ident()?;
+        if let Some(Tok::Ident(name)) = parser.peek() {
+            if SCALARS.contains(&name.as_str()) {
+                return at(parser.pos(), format!("`{name}` is not a usable type name"));
+            }
+            if !declared.insert(name.clone()) {
+                return at(parser.pos(), format!("`{name}` is declared twice"));
+            }
+        }
+        match keyword.as_str() {
+            "enum" => {
+                let name = parser.ident()?;
+                parser.expect('{')?;
+                let mut values = Vec::new();
+                while !parser.eat('}') {
+                    values.push(parser.ident()?);
+                }
+                enums.push(EnumDef { name, values });
+            }
+            "model" => raw_models.push(parser.block()?),
+            other => return at(pos, format!("expected `model` or `enum`, found `{other}`")),
+        }
+    }
+    let model_names: BTreeSet<String> = raw_models.iter().map(|m| m.name.clone()).collect();
+    let enum_names: BTreeSet<String> = enums.iter().map(|e| e.name.clone()).collect();
+    let mut models = Vec::new();
+    let mut positions = Vec::new();
+    for raw in raw_models {
+        positions.push((raw.name.clone(), raw.pos));
+        models.push(build_model(raw, &model_names, &enum_names)?);
+    }
+    let schema = Schema { enums, models };
+    schema.validate().map_err(|mut e| {
+        // Point at the model the message names; validation itself is position-free.
+        if let Some((_, pos)) = positions
+            .iter()
+            .find(|(name, _)| e.message.starts_with(&format!("model `{name}`")))
+        {
+            (e.line, e.column) = *pos;
+        }
+        e
+    })?;
+    Ok(schema)
+}

@@ -295,3 +295,15 @@ equals the stored value. Use path-specific patches for permitted JSON siblings.
 produce an empty array. Present non-arrays fail. Source membership and absence
 labels survive expansion. IN lowering is balanced and capped at 1,024 items.
 AVG uses six additional decimal places and truncates toward zero.
+
+## Schema file and generated client
+
+Full description and limits: [schema-language.md](schema-language.md).
+
+| Surface | Current behavior | Restriction |
+| --- | --- | --- |
+| Schema language | Models, enums, scalar and array types, `@id`/`@@id`, `@unique`/`@@unique`, ordered, JSON-path and full-text indexes, foreign-key relations with `onDelete`, graph edge models, namespaces, memory-only storage, column and collection name mapping | No syntax for check constraints, hidden fields, bound JSON schemas, search synonyms, routines, triggers, grants or policies; other catalog types only as `Unsupported("…")`; source at most 1 MiB |
+| `schema push` / `diff` | One transaction of ordinary wire operations: namespaces, index drops, new collections, one epoch-checked migration, new indexes; `diff` runs it and rolls back; renames through `@was`/`@@was`; added required fields backfilled from a literal or `now()` default | Administrator only; drops need `--accept-data-loss`; undeclared collections kept unless `--prune`; a type change converts no values and fails unless every stored value already fits; storage policy of an existing collection cannot change; blocking; no migration history or down migrations |
+| `schema pull` | Catalog to schema text that plans nothing against the same database | Relation field and enum names are derived; client-side defaults are not recoverable; what the language cannot show is reported as notes |
+| Defaults | `@default(uuid() \| now() \| literal)` applied by generated clients on create | Not stored in the catalog, so other writers and raw SQL do not get them |
+| Generated Rust client (`generate`) | Typed models, conditions including relation quantifiers, ordering, paging, nested includes, create/update/upsert/delete with nested create, connect, disconnect and delete, bulk update and delete, count, aggregates, grouping, transactions, graph traversal, text search, JSON path patch | Rust only; typed reads return every scalar field (selection on the untyped API); cursor by primary key only; no `HAVING`; per-parent include limits applied in memory; one `INSERT` per record in `create_many`; conflicts returned, never retried |

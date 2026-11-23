@@ -1,0 +1,551 @@
+//! Client generators. Each reads the schema model and writes source for one language.
+use crate::ir::*;
+use std::{collections::BTreeSet, fmt::Write};
+
+const KEYWORDS: [&str; 51] = [
+    "as",
+    "async",
+    "await",
+    "break",
+    "const",
+    "continue",
+    "dyn",
+    "else",
+    "enum",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "in",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "pub",
+    "ref",
+    "return",
+    "static",
+    "struct",
+    "trait",
+    "true",
+    "type",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+    "abstract",
+    "become",
+    "box",
+    "do",
+    "final",
+    "macro",
+    "override",
+    "priv",
+    "typeof",
+    "unsized",
+    "virtual",
+    "yield",
+    "try",
+    "gen",
+    "union",
+    "macro_rules",
+    "raw",
+];
+
+/// `createdAt` and `HTTPServer` to `created_at` and `http_server`.
+fn snake(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 && chars[i - 1] != '_' {
+            let after_lower = !chars[i - 1].is_ascii_uppercase();
+            let before_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if after_lower || before_lower {
+                out.push('_');
+            }
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+/// `IN_PROGRESS`, `users` and `userId` to `InProgress`, `Users` and `UserId`.
+fn pascal(name: &str) -> String {
+    name.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let rest = &part[1..];
+            let shouting = part.chars().all(|c| !c.is_ascii_lowercase());
+            part[..1].to_ascii_uppercase()
+                + &if shouting {
+                    rest.to_ascii_lowercase()
+                } else {
+                    rest.to_string()
+                }
+        })
+        .collect()
+}
+fn ident(name: &str) -> String {
+    let name = snake(name);
+    if matches!(name.as_str(), "self" | "super" | "crate" | "_") || name.is_empty() {
+        format!("{name}_")
+    } else if KEYWORDS.contains(&name.as_str()) {
+        format!("r#{name}")
+    } else {
+        name
+    }
+}
+fn type_ident(name: &str) -> String {
+    let name = pascal(name);
+    if name.is_empty() || name == "Self" || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        format!("T{name}")
+    } else {
+        name
+    }
+}
+
+/// Reports names that collide once mapped to Rust, instead of emitting code that cannot compile.
+struct Names {
+    seen: BTreeSet<String>,
+    scope: String,
+}
+impl Names {
+    fn new(scope: impl Into<String>, reserved: &[&str]) -> Self {
+        Self {
+            seen: reserved.iter().map(|s| s.to_string()).collect(),
+            scope: scope.into(),
+        }
+    }
+    fn claim(&mut self, name: String) -> Result<String> {
+        if self.seen.insert(name.clone()) {
+            Ok(name)
+        } else {
+            Err(SchemaError::new(format!(
+                "{}: `{name}` is taken in the generated Rust client; rename the schema item",
+                self.scope
+            )))
+        }
+    }
+}
+
+fn rust_type(ty: &Type) -> String {
+    let t = "::db_orm::typed";
+    match ty {
+        Type::Bool => "bool".into(),
+        Type::Int => "i64".into(),
+        Type::Float => "f64".into(),
+        Type::Text | Type::Varchar(_) => "String".into(),
+        Type::Decimal { .. } => format!("{t}::Decimal"),
+        Type::Bytes => format!("{t}::Bytes"),
+        Type::File => format!("{t}::FileValue"),
+        Type::Uuid => format!("{t}::Uuid"),
+        Type::Timestamp => format!("{t}::Timestamp"),
+        Type::Date => format!("{t}::Date"),
+        Type::Time => format!("{t}::Time"),
+        Type::Interval => format!("{t}::Interval"),
+        Type::Json => format!("{t}::Json"),
+        Type::Enum(name) => type_ident(name),
+        Type::Array(inner) => format!("Vec<{}>", rust_type(inner)),
+        Type::Unsupported(_) => "::db_orm::Value".into(),
+    }
+}
+fn field_type(scalar: &Scalar) -> String {
+    let ty = rust_type(&scalar.ty);
+    if scalar.nullable {
+        format!("Option<{ty}>")
+    } else {
+        ty
+    }
+}
+
+/// A Rust module with one typed model, input builders and delegate per schema model.
+/// It depends only on the `db-orm` crate and embeds the schema model it was generated from.
+pub fn rust(schema: &Schema) -> Result<String> {
+    schema.validate()?;
+    let mut out = String::new();
+    let w = &mut out;
+    let json = serde_json::to_string(schema).map_err(|e| SchemaError::new(e.to_string()))?;
+    let mut hashes = "#".to_string();
+    while json.contains(&format!("\"{hashes}")) {
+        hashes.push('#');
+    }
+    let _ = write!(
+        w,
+        "// @generated by `unified-db generate`. Do not edit; regenerate from the schema file.\n\
+         #![allow(dead_code, clippy::all)]\n\n\
+         /// The schema model this client was generated from.\n\
+         pub const SCHEMA: &str = r{hashes}\"{json}\"{hashes};\n\n"
+    );
+
+    let mut types = Names::new(
+        "schema",
+        &[
+            "UnifiedDb",
+            "Option",
+            "Vec",
+            "String",
+            "Self",
+            "Box",
+            "Ok",
+            "Err",
+        ],
+    );
+    for e in &schema.enums {
+        let name = types.claim(type_ident(&e.name))?;
+        let mut variants = Names::new(format!("enum {}", e.name), &[]);
+        let variants: Vec<(String, &String)> = e
+            .values
+            .iter()
+            .map(|v| Ok((variants.claim(type_ident(v))?, v)))
+            .collect::<Result<_>>()?;
+        let _ = writeln!(
+            w,
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name} {{"
+        );
+        for (variant, _) in &variants {
+            let _ = writeln!(w, "    {variant},");
+        }
+        let _ = writeln!(
+            w,
+            "}}\nimpl ::db_orm::typed::IntoValue for {name} {{\n    fn into_value(self) -> ::db_orm::Value {{\n        ::db_orm::Value::Text(\n            match self {{"
+        );
+        for (variant, value) in &variants {
+            let _ = writeln!(w, "                Self::{variant} => \"{value}\",");
+        }
+        let _ = writeln!(
+            w,
+            "            }}\n            .to_string(),\n        )\n    }}\n}}\nimpl ::db_orm::typed::FromValue for {name} {{\n    fn from_value(value: ::db_orm::Value) -> ::db_orm::Result<Self> {{\n        match &value {{"
+        );
+        for (variant, value) in &variants {
+            let _ = writeln!(
+                w,
+                "            ::db_orm::Value::Text(text) if text == \"{value}\" => Ok(Self::{variant}),"
+            );
+        }
+        let _ = writeln!(
+            w,
+            "            other => Err(::db_orm::OrmError::Decode(format!(\"{name}: {{other:?}}\"))),\n        }}\n    }}\n}}\n"
+        );
+    }
+
+    let mut modules = Names::new(
+        "schema",
+        &[
+            "new",
+            "connect",
+            "transaction",
+            "orm",
+            "db_orm",
+            "std",
+            "core",
+        ],
+    );
+    let mut models = Vec::new();
+    for m in &schema.models {
+        models.push((
+            m,
+            types.claim(type_ident(&m.name))?,
+            modules.claim(ident(&m.name))?,
+        ));
+    }
+    let lookup = |name: &str| {
+        models
+            .iter()
+            .find(|(m, _, _)| m.name == name)
+            .map(|(_, ty, module)| (ty.clone(), module.clone()))
+            .ok_or_else(|| SchemaError::new(format!("unknown model `{name}`")))
+    };
+
+    for (m, ty, module) in &models {
+        let mut fields = Names::new(format!("model {}", m.name), &[]);
+        let idents: Vec<(String, &Field)> = m
+            .fields
+            .iter()
+            .map(|f| Ok((fields.claim(ident(&f.name))?, f)))
+            .collect::<Result<_>>()?;
+
+        let _ = writeln!(w, "#[derive(Debug, Clone, PartialEq)]\npub struct {ty} {{");
+        for (name, f) in &idents {
+            match &f.kind {
+                FieldKind::Scalar(s) => {
+                    let _ = writeln!(w, "    pub {name}: {},", field_type(s));
+                }
+                FieldKind::Relation(r) => {
+                    let target = lookup(&r.model)?.0;
+                    let shape = if r.arity == Arity::Many {
+                        format!("Vec<{target}>")
+                    } else {
+                        format!("Box<{target}>")
+                    };
+                    let _ = writeln!(
+                        w,
+                        "    /// Loaded only when included.\n    pub {name}: Option<{shape}>,"
+                    );
+                }
+            }
+        }
+        let _ = writeln!(
+            w,
+            "}}\nimpl ::db_orm::typed::Model for {ty} {{\n    const NAME: &'static str = \"{}\";\n    type Unique = {module}::Unique;\n    type Create = {module}::Create;\n    type Update = {module}::Update;\n    fn from_record(mut record: ::db_orm::Record) -> ::db_orm::Result<Self> {{\n        Ok(Self {{",
+            m.name
+        );
+        for (name, f) in &idents {
+            let reader = match &f.kind {
+                FieldKind::Scalar(_) => "take",
+                FieldKind::Relation(r) if r.arity == Arity::Many => "many",
+                FieldKind::Relation(_) => "one",
+            };
+            let _ = writeln!(
+                w,
+                "            {name}: ::db_orm::typed::{reader}(&mut record, \"{}\")?,",
+                f.name
+            );
+        }
+        let _ = writeln!(
+            w,
+            "        }})\n    }}\n}}\npub mod {module} {{\n    use super::*;\n"
+        );
+
+        for (name, f) in &idents {
+            match &f.kind {
+                FieldKind::Scalar(s) => {
+                    let _ = writeln!(
+                        w,
+                        "    pub fn {name}() -> ::db_orm::typed::Col<{ty}, {}> {{\n        ::db_orm::typed::Col::new(\"{}\")\n    }}",
+                        field_type(s),
+                        f.name
+                    );
+                }
+                FieldKind::Relation(r) => {
+                    let _ = writeln!(
+                        w,
+                        "    pub fn {name}() -> ::db_orm::typed::Rel<{ty}, {}> {{\n        ::db_orm::typed::Rel::new(\"{}\")\n    }}",
+                        lookup(&r.model)?.0,
+                        f.name
+                    );
+                }
+            }
+        }
+
+        // Unique keys: the primary key, then each distinct unique set.
+        let mut sets: Vec<&Vec<String>> = vec![&m.primary_key];
+        for set in m
+            .unique
+            .iter()
+            .chain(m.indexes.iter().filter(|i| i.unique).map(|i| &i.fields))
+        {
+            if !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
+        let mut variants = Names::new(format!("model {} unique keys", m.name), &[]);
+        let _ = writeln!(
+            w,
+            "\n    /// A key that identifies one record.\n    #[derive(Debug, Clone, PartialEq)]\n    pub enum Unique {{"
+        );
+        let mut arms = String::new();
+        for set in sets {
+            let variant = variants.claim(set.iter().map(|f| type_ident(f)).collect())?;
+            let scalars: Vec<&Scalar> = set.iter().filter_map(|f| m.scalar(f)).collect();
+            let tys: Vec<String> = scalars.iter().map(|s| field_type(s)).collect();
+            let binds: Vec<String> = (0..set.len()).map(|i| format!("k{i}")).collect();
+            let pairs: Vec<String> = set
+                .iter()
+                .zip(&binds)
+                .map(|(f, b)| {
+                    format!("(\"{f}\".to_string(), ::db_orm::typed::IntoValue::into_value({b}))")
+                })
+                .collect();
+            let _ = writeln!(w, "        {variant}({}),", tys.join(", "));
+            let _ = writeln!(
+                arms,
+                "                Self::{variant}({}) => vec![{}],",
+                binds.join(", "),
+                pairs.join(", ")
+            );
+        }
+        let _ = writeln!(
+            w,
+            "    }}\n    impl ::db_orm::typed::UniqueKey for Unique {{\n        fn into_key(self) -> ::db_orm::Key {{\n            match self {{\n{arms}            }}\n        }}\n    }}"
+        );
+
+        let owned: BTreeSet<&String> = m
+            .relations()
+            .filter(|(_, r)| r.owns_key())
+            .flat_map(|(_, r)| &r.fields)
+            .collect();
+        for update in [false, true] {
+            let name = if update { "Update" } else { "Create" };
+            let mut methods = Names::new(
+                format!("model {} {name} input", m.name),
+                &["new", "into_write"],
+            );
+            let required: Vec<&(String, &Field)> = idents
+                .iter()
+                .filter(|(_, f)| {
+                    matches!(&f.kind, FieldKind::Scalar(s) if !update && !s.nullable && s.default.is_none() && !owned.contains(&f.name))
+                })
+                .collect();
+            let doc = if update {
+                "Fields to change; untouched fields keep their value."
+            } else {
+                "A new record. `new` takes the fields that have no default; setters cover the rest."
+            };
+            let _ = writeln!(
+                w,
+                "\n    /// {doc}\n    #[derive(Debug, Clone, Default, PartialEq)]\n    pub struct {name}(::db_orm::Write);\n    impl {name} {{"
+            );
+            let args: Vec<String> = required
+                .iter()
+                .filter_map(|(id, f)| match &f.kind {
+                    FieldKind::Scalar(s) => Some(format!("{id}: {}", field_type(s))),
+                    FieldKind::Relation(_) => None,
+                })
+                .collect();
+            let _ = writeln!(w, "        pub fn new({}) -> Self {{", args.join(", "));
+            if required.is_empty() {
+                let _ = writeln!(w, "            Self::default()");
+            } else {
+                let _ = writeln!(w, "            let mut write = ::db_orm::Write::default();");
+                for (id, f) in &required {
+                    let _ = writeln!(
+                        w,
+                        "            ::db_orm::typed::set(&mut write, \"{}\", {id});",
+                        f.name
+                    );
+                }
+                let _ = writeln!(w, "            Self(write)");
+            }
+            let _ = writeln!(w, "        }}");
+            for (id, f) in &idents {
+                match &f.kind {
+                    FieldKind::Scalar(s) => {
+                        let in_new = required.iter().any(|(_, r)| r.name == f.name);
+                        if in_new || (update && m.primary_key.contains(&f.name)) {
+                            continue;
+                        }
+                        let method = methods.claim(id.clone())?;
+                        let _ = writeln!(
+                            w,
+                            "        pub fn {method}(mut self, value: {}) -> Self {{\n            ::db_orm::typed::set(&mut self.0, \"{}\", value);\n            self\n        }}",
+                            field_type(s),
+                            f.name
+                        );
+                    }
+                    FieldKind::Relation(r) => {
+                        let target = lookup(&r.model)?.1;
+                        let plain = snake(&f.name);
+                        let nullable = if r.owns_key() {
+                            r.arity == Arity::Optional
+                        } else {
+                            schema
+                                .owner(m, r)
+                                .is_some_and(|(_, owner)| owner.arity == Arity::Optional)
+                        };
+                        let method = |verb: &str,
+                                      arg: &str,
+                                      nested: &str,
+                                      methods: &mut Names,
+                                      w: &mut String|
+                         -> Result<()> {
+                            let method = methods.claim(format!("{verb}_{plain}"))?;
+                            let _ = writeln!(
+                                w,
+                                "        pub fn {method}(mut self{arg}) -> Self {{\n            ::db_orm::typed::nest(&mut self.0, \"{}\", ::db_orm::Nested::{nested});\n            self\n        }}",
+                                f.name
+                            );
+                            Ok(())
+                        };
+                        let key = format!("super::{target}::Unique");
+                        let input = format!("super::{target}::Create");
+                        if r.owns_key() {
+                            method(
+                                "connect",
+                                &format!(", key: {key}"),
+                                "Connect(vec![::db_orm::typed::UniqueKey::into_key(key)])",
+                                &mut methods,
+                                w,
+                            )?;
+                            method(
+                                "create",
+                                &format!(", input: {input}"),
+                                "Create(vec![::db_orm::typed::Input::into_write(input)])",
+                                &mut methods,
+                                w,
+                            )?;
+                            if update && nullable {
+                                method(
+                                    "disconnect",
+                                    "",
+                                    "Disconnect(Vec::new())",
+                                    &mut methods,
+                                    w,
+                                )?;
+                            }
+                        } else {
+                            let keys = format!(", keys: Vec<{key}>");
+                            method(
+                                "create",
+                                &format!(", inputs: Vec<{input}>"),
+                                "Create(::db_orm::typed::writes(inputs))",
+                                &mut methods,
+                                w,
+                            )?;
+                            method(
+                                "connect",
+                                &keys,
+                                "Connect(::db_orm::typed::keys(keys))",
+                                &mut methods,
+                                w,
+                            )?;
+                            if update {
+                                method(
+                                    "delete",
+                                    &keys,
+                                    "Delete(::db_orm::typed::keys(keys))",
+                                    &mut methods,
+                                    w,
+                                )?;
+                                if nullable {
+                                    method(
+                                        "disconnect",
+                                        &keys,
+                                        "Disconnect(::db_orm::typed::keys(keys))",
+                                        &mut methods,
+                                        w,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = writeln!(
+                w,
+                "    }}\n    impl ::db_orm::typed::Input for {name} {{\n        fn into_write(self) -> ::db_orm::Write {{\n            self.0\n        }}\n    }}"
+            );
+        }
+        let _ = writeln!(w, "}}\n");
+    }
+
+    let _ = writeln!(
+        w,
+        "/// The generated client: one delegate per model over a shared connection.\n\
+         pub struct UnifiedDb<E: ::db_orm::Executor = ::db_orm::Client> {{\n    pub orm: ::db_orm::Orm<E>,\n}}\n\
+         impl UnifiedDb<::db_orm::Client> {{\n    pub fn connect(config: &::db_orm::ClientConfig) -> ::db_orm::Result<Self> {{\n        Self::new(::db_orm::Client::connect(config)?)\n    }}\n}}\n\
+         impl<E: ::db_orm::Executor> UnifiedDb<E> {{\n    pub fn new(executor: E) -> ::db_orm::Result<Self> {{\n        Ok(Self {{\n            orm: ::db_orm::Orm::from_json(executor, SCHEMA)?,\n        }})\n    }}\n\
+         \x20   /// Runs `work` in one transaction: committed on `Ok`, rolled back on `Err`.\n\
+         \x20   pub fn transaction<T>(&mut self, work: impl FnOnce(&mut Self) -> ::db_orm::Result<T>) -> ::db_orm::Result<T> {{\n        let opened = self.orm.begin()?;\n        let result = work(self);\n        self.orm.finish(opened, result.is_ok())?;\n        result\n    }}"
+    );
+    for (_, ty, module) in &models {
+        let _ = writeln!(
+            w,
+            "    pub fn {module}(&mut self) -> ::db_orm::typed::Delegate<'_, {ty}, E> {{\n        ::db_orm::typed::Delegate::new(&mut self.orm)\n    }}"
+        );
+    }
+    let _ = writeln!(w, "}}");
+    Ok(out)
+}

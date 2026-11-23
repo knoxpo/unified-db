@@ -1,0 +1,202 @@
+//! Canonical schema text. `parse(print(schema)) == schema` for every valid schema.
+use crate::{ir::*, parse::default_index_name};
+use db_core::{ReferentialAction, StoragePolicy, Value};
+use std::fmt::Write;
+
+fn quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+fn list(names: &[String]) -> String {
+    format!("[{}]", names.join(", "))
+}
+fn action(action: ReferentialAction) -> &'static str {
+    match action {
+        ReferentialAction::Restrict => "Restrict",
+        ReferentialAction::Cascade => "Cascade",
+        ReferentialAction::SetNull => "SetNull",
+    }
+}
+pub(crate) fn type_name(ty: &Type) -> String {
+    match ty {
+        Type::Bool => "Bool".into(),
+        Type::Int => "Int".into(),
+        Type::Decimal { precision, scale } => format!("Decimal({precision}, {scale})"),
+        Type::Float => "Float".into(),
+        Type::Text => "Text".into(),
+        Type::Varchar(n) => format!("Varchar({n})"),
+        Type::Bytes => "Bytes".into(),
+        Type::File => "File".into(),
+        Type::Uuid => "Uuid".into(),
+        Type::Timestamp => "Timestamp".into(),
+        Type::Date => "Date".into(),
+        Type::Time => "Time".into(),
+        Type::Interval => "Interval".into(),
+        Type::Json => "Json".into(),
+        Type::Enum(name) => name.clone(),
+        Type::Array(inner) => format!("{}[]", type_name(inner)),
+        Type::Unsupported(data_type) => format!(
+            "Unsupported({})",
+            quote(&serde_json::to_string(data_type).unwrap_or_default())
+        ),
+    }
+}
+
+pub fn print(schema: &Schema) -> String {
+    let mut out = String::new();
+    for e in &schema.enums {
+        let _ = writeln!(out, "enum {} {{", e.name);
+        for value in &e.values {
+            let _ = writeln!(out, "  {value}");
+        }
+        out.push_str("}\n\n");
+    }
+    for m in &schema.models {
+        let _ = writeln!(out, "model {} {{", m.name);
+        let single_key = (m.primary_key.len() == 1).then(|| m.primary_key[0].as_str());
+        for f in &m.fields {
+            let mut line = format!("  {} ", f.name);
+            match &f.kind {
+                FieldKind::Scalar(s) => {
+                    line += &type_name(&s.ty);
+                    if s.nullable {
+                        line.push('?');
+                    }
+                    if single_key == Some(f.name.as_str()) {
+                        line += " @id";
+                    }
+                    if let Some(default) = &s.default {
+                        let value = match default {
+                            DefaultValue::Uuid => "uuid()".into(),
+                            DefaultValue::Now => "now()".into(),
+                            DefaultValue::Literal(Value::Text(t))
+                                if matches!(s.ty, Type::Enum(_)) =>
+                            {
+                                t.clone()
+                            }
+                            DefaultValue::Literal(Value::Text(t)) => quote(t),
+                            DefaultValue::Literal(Value::Int(i)) => i.to_string(),
+                            DefaultValue::Literal(Value::Float(v)) => format!("{v:?}"),
+                            DefaultValue::Literal(Value::Bool(b)) => b.to_string(),
+                            DefaultValue::Literal(_) => String::new(),
+                        };
+                        let _ = write!(line, " @default({value})");
+                    }
+                    if s.column != f.name {
+                        let _ = write!(line, " @map({})", quote(&s.column));
+                    }
+                    if let Some(was) = &s.was {
+                        let _ = write!(line, " @was({})", quote(was));
+                    }
+                }
+                FieldKind::Relation(r) => {
+                    line += &r.model;
+                    line += match r.arity {
+                        Arity::One => "",
+                        Arity::Optional => "?",
+                        Arity::Many => "[]",
+                    };
+                    let mut args = Vec::new();
+                    if let Some(name) = &r.name {
+                        args.push(quote(name));
+                    }
+                    if r.owns_key() {
+                        args.push(format!("fields: {}", list(&r.fields)));
+                        args.push(format!("references: {}", list(&r.references)));
+                        if r.on_delete != ReferentialAction::Restrict {
+                            args.push(format!("onDelete: {}", action(r.on_delete)));
+                        }
+                    }
+                    if !args.is_empty() {
+                        let _ = write!(line, " @relation({})", args.join(", "));
+                    }
+                }
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        let mut attrs = Vec::new();
+        if single_key.is_none() {
+            attrs.push(format!("@@id({})", list(&m.primary_key)));
+        }
+        attrs.extend(m.unique.iter().map(|u| format!("@@unique({})", list(u))));
+        for i in &m.indexes {
+            let mut attr = format!("@@index({}", list(&i.fields));
+            if i.name != default_index_name(m, &i.fields) {
+                let _ = write!(attr, ", name: {}", quote(&i.name));
+            }
+            if i.unique {
+                attr += ", unique: true";
+            }
+            attrs.push(attr + ")");
+        }
+        for i in &m.json_indexes {
+            attrs.push(format!(
+                "@@jsonIndex({}, {}, type: {}, name: {})",
+                i.field,
+                quote(&i.path),
+                type_name(&i.ty),
+                quote(&i.name)
+            ));
+        }
+        for s in &m.search {
+            let fields: Vec<String> = s
+                .fields
+                .iter()
+                .map(|(f, w)| format!("{f}: {w:?}"))
+                .collect();
+            let mut attr = format!(
+                "@@search(name: {}, fields: [{}]",
+                quote(&s.name),
+                fields.join(", ")
+            );
+            if s.k1 != 1.2 {
+                let _ = write!(attr, ", k1: {:?}", s.k1);
+            }
+            if s.b != 0.75 {
+                let _ = write!(attr, ", b: {:?}", s.b);
+            }
+            if s.analyzer != "unicode_v1" {
+                let _ = write!(attr, ", analyzer: {}", quote(&s.analyzer));
+            }
+            if !s.stop_words.is_empty() {
+                let words: Vec<String> = s.stop_words.iter().map(|w| quote(w)).collect();
+                let _ = write!(attr, ", stopWords: [{}]", words.join(", "));
+            }
+            attrs.push(attr + ")");
+        }
+        if let Some(e) = &m.edge {
+            let mut attr = format!(
+                "@@edge(from: {}, fromFields: {}, to: {}, toFields: {}",
+                e.from_model,
+                list(&e.from_fields),
+                e.to_model,
+                list(&e.to_fields)
+            );
+            if e.on_delete != ReferentialAction::Restrict {
+                let _ = write!(attr, ", onDelete: {}", action(e.on_delete));
+            }
+            attrs.push(attr + ")");
+        }
+        if m.table != m.name {
+            attrs.push(format!("@@map({})", quote(&m.table)));
+        }
+        if m.namespace != "public" {
+            attrs.push(format!("@@namespace({})", quote(&m.namespace)));
+        }
+        if m.storage == StoragePolicy::MemoryOnly {
+            attrs.push("@@storage(MemoryOnly)".into());
+        }
+        if let Some(was) = &m.was {
+            attrs.push(format!("@@was({})", quote(was)));
+        }
+        if !attrs.is_empty() {
+            out.push('\n');
+        }
+        for attr in attrs {
+            let _ = writeln!(out, "  {attr}");
+        }
+        out.push_str("}\n\n");
+    }
+    out.truncate(out.trim_end().len());
+    out.push('\n');
+    out
+}

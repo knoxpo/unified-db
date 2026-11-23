@@ -1,0 +1,53 @@
+// A schema that touches every construct.
+enum Role {
+  ADMIN
+  MEMBER
+}
+
+model User {
+  id        Uuid      @id @default(uuid())
+  email     Varchar(120) @unique
+  name      Text
+  role      Role      @default(MEMBER)
+  profile   Json?
+  score     Decimal(10, 2)?
+  tags      Text[]
+  createdAt Timestamp @default(now()) @map("created_at")
+  managerId Uuid?
+  manager   User?     @relation("management", fields: [managerId], references: [id], onDelete: SetNull)
+  reports   User[]    @relation("management")
+  posts     Post[]
+
+  @@map("users")
+  @@index([role, createdAt])
+  @@index([name], name: "users_by_name", unique: true)
+  @@jsonIndex(profile, "$.city", type: Text, name: "users_city")
+  @@search(name: "users_text", fields: [name: 2.0], stopWords: ["the"])
+}
+
+model Post {
+  id       Int  @id
+  authorId Uuid
+  title    Text @default("untitled")
+  views    Int  @default(0)
+  draft    Bool @default(true)
+  author   User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@namespace("blog")
+  @@unique([authorId, title])
+}
+
+model Follows {
+  followerId Uuid
+  followeeId Uuid
+  since      Timestamp
+
+  @@id([followerId, followeeId])
+  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
+}
+
+model Session {
+  token Text @id
+
+  @@storage(MemoryOnly)
+}

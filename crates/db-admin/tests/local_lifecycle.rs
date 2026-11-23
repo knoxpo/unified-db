@@ -507,3 +507,232 @@ fn persistent_studio_bridge_rejects_oversized_and_incomplete_input_frames() {
     assert_eq!(session.native(None, Operation::Capabilities)["ok"], true);
     assert!(session.eof().success());
 }
+
+/// The schema file workflow against a real server: push converges, diff is a dry run,
+/// pull round-trips, and data loss needs explicit consent.
+#[test]
+fn schema_push_diff_and_pull_work_over_the_native_protocol() {
+    let local = Local::new();
+    local.start();
+    let file = local.directory.path().join("schema.udb");
+    let path = file.to_str().unwrap();
+    let v1 = r#"
+        enum Role { ADMIN MEMBER }
+        model User {
+          id    Int  @id
+          email Text @unique
+          role  Role @default(MEMBER)
+          nick  Text?
+          posts Post[]
+          @@map("users")
+        }
+        model Post {
+          id       Int  @id
+          authorId Int
+          title    Text
+          author   User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+          @@namespace("blog")
+          @@index([title])
+        }
+    "#;
+    fs::write(&file, v1).unwrap();
+    assert!(success(local.command(&["schema", "validate", path])).contains("2 models, 1 enums"));
+
+    // A dry run reports the plan and leaves the database untouched.
+    let preview = success(local.command(&["schema", "diff", path]));
+    assert!(
+        preview.contains("would apply:") && preview.contains("create collection blog.Post"),
+        "{preview}"
+    );
+    assert!(
+        !local
+            .command(&["sql", "SELECT id FROM users"])
+            .status
+            .success()
+    );
+
+    let applied = local.command(&["schema", "push", path]);
+    assert!(String::from_utf8_lossy(&applied.stderr).contains("request_id="));
+    assert!(success(applied).contains("applied:"));
+    assert!(success(local.command(&["schema", "push", path])).contains("already matches"));
+    success(local.command(&["sql", "INSERT INTO users VALUES (1, 'a@x', 'ADMIN', NULL)"]));
+    success(local.command(&["sql", "INSERT INTO blog.\"Post\" VALUES (10, 1, 'hello')"]));
+    // The relation is enforced by the core, not by the tool.
+    assert!(
+        !local
+            .command(&["sql", "INSERT INTO blog.\"Post\" VALUES (11, 2, 'orphan')"])
+            .status
+            .success()
+    );
+
+    // Pulling prints a schema that plans nothing against the same database.
+    let pulled = local.directory.path().join("pulled.udb");
+    success(local.command(&["schema", "pull", pulled.to_str().unwrap()]));
+    let text = fs::read_to_string(&pulled).unwrap();
+    assert!(
+        text.contains("@relation(fields: [authorId], references: [id], onDelete: Cascade)"),
+        "{text}"
+    );
+    assert!(
+        success(local.command(&["schema", "diff", pulled.to_str().unwrap()]))
+            .contains("already matches")
+    );
+    assert!(
+        !local
+            .command(&["schema", "pull", pulled.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // Dropping a field is refused until the loss is accepted; rows and renames survive.
+    let v2 = v1
+        .replace("nick  Text?", "")
+        .replace("email Text @unique", "mail Text @unique @was(\"email\")");
+    fs::write(&file, v2).unwrap();
+    let refused = local.command(&["schema", "push", path]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--accept-data-loss"));
+    success(local.command(&["schema", "push", path, "--accept-data-loss"]));
+    let result: serde_json::Value =
+        serde_json::from_str(&success(local.command(&["sql", "SELECT mail FROM users"]))).unwrap();
+    assert_eq!(result["Rows"]["rows"][0][0]["Text"], "a@x");
+    assert!(
+        !local
+            .command(&["sql", "SELECT nick FROM users"])
+            .status
+            .success()
+    );
+
+    let invalid = local.directory.path().join("invalid.udb");
+    fs::write(&invalid, "model A {\n  id Money @id\n}\n").unwrap();
+    let rejected = local.command(&["schema", "validate", invalid.to_str().unwrap()]);
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("invalid.udb:2:3: unknown type `Money`")
+    );
+}
+
+/// The ORM runtime over the real protocol: a lone write returns only a receipt, so every
+/// write must run in an explicit transaction to see its rows; this proves it does.
+#[test]
+fn the_orm_runtime_works_over_the_native_protocol() {
+    use db_orm::{Filter, Nested, Node, Orm, OrmError, Quantifier, Query, Write};
+    let local = Local::new();
+    local.start();
+    let source = include_str!("../../db-orm/src/shop.udb");
+    let file = local.directory.path().join("shop.udb");
+    fs::write(&file, source).unwrap();
+    success(local.command(&["schema", "push", file.to_str().unwrap()]));
+    let out = local.directory.path().join("generated");
+    let generated = success(local.command(&[
+        "generate",
+        file.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--emit-ir",
+    ]));
+    assert!(generated.contains("5 models"));
+    assert!(
+        fs::read_to_string(out.join("unified_db.rs"))
+            .unwrap()
+            .starts_with("// @generated")
+    );
+
+    // The emitted schema model is all a client in any language needs to describe the data.
+    let client = Client::connect(&local.client()).unwrap();
+    let mut orm = Orm::from_json(
+        client,
+        &fs::read_to_string(out.join("schema.json")).unwrap(),
+    )
+    .unwrap();
+    let text = |value: &str| Value::Text(value.into());
+    let pairs = |pairs: &[(&str, Value)]| -> Vec<(String, Value)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    };
+    let ann = Write {
+        values: pairs(&[("email", text("ann@x")), ("name", text("Ann"))]),
+        nested: vec![(
+            "posts".into(),
+            Nested::Create(vec![
+                Write {
+                    values: pairs(&[("id", Value::Int(1)), ("title", text("native protocol"))]),
+                    nested: vec![],
+                },
+                Write {
+                    values: pairs(&[("id", Value::Int(2)), ("title", text("second"))]),
+                    nested: vec![],
+                },
+            ]),
+        )],
+    };
+    let created = orm.create("User", ann, &Query::default()).unwrap();
+    assert!(matches!(created["id"], Node::Value(Value::Uuid(_))));
+    assert_eq!(created["role"], Node::Value(text("MEMBER")));
+
+    let with_posts = Query {
+        filter: Some(Filter::Relation {
+            relation: "posts".into(),
+            quantifier: Quantifier::Some,
+            filter: Some(Box::new(Filter::eq("title", text("second")))),
+        }),
+        include: vec![(
+            "posts".into(),
+            Query {
+                order: vec![("id".into(), true)],
+                ..Query::default()
+            },
+        )],
+        ..Query::default()
+    };
+    let users = orm.find_many("User", &with_posts).unwrap();
+    let Node::Many(posts) = &users[0]["posts"] else {
+        panic!()
+    };
+    assert_eq!(
+        posts.iter().map(|p| p["id"].clone()).collect::<Vec<_>>(),
+        [Node::Value(Value::Int(2)), Node::Value(Value::Int(1))]
+    );
+    assert_eq!(
+        orm.update_many("Post", None, pairs(&[("views", Value::Int(3))]))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        orm.search("Post", "post_text", "protocol", 5)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A failed transaction leaves no rows, and the connection stays usable.
+    let failed: Result<(), OrmError> = orm.transaction(|orm| {
+        orm.create(
+            "User",
+            Write {
+                values: pairs(&[("email", text("bob@x")), ("name", text("Bob"))]),
+                nested: vec![],
+            },
+            &Query::default(),
+        )?;
+        orm.create(
+            "User",
+            Write {
+                values: pairs(&[("email", text("ann@x")), ("name", text("Duplicate"))]),
+                nested: vec![],
+            },
+            &Query::default(),
+        )?;
+        Ok(())
+    });
+    assert!(failed.is_err());
+    assert_eq!(orm.count("User", None).unwrap(), 1);
+    // Rows written through the ORM are ordinary rows to every other adapter.
+    let result: serde_json::Value = serde_json::from_str(&success(local.command(&[
+        "sql",
+        "SELECT \"title\" FROM blog.\"Post\" WHERE \"views\" = 3 ORDER BY \"id\"",
+    ])))
+    .unwrap();
+    assert_eq!(result["Rows"]["rows"][0][0]["Text"], "native protocol");
+}

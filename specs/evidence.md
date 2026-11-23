@@ -2,6 +2,49 @@
 
 Results below describe executed checks, not release certification.
 
+## Schema language, migration planner, client runtime and Rust generator: 23 November 2026
+
+New crates `db-schema` and `db-orm`, and `schema`/`generate` commands in
+`db-admin` ([schema-language.md](schema-language.md)). No core, SQL or server
+code changed. Tests added, all against the real engine or a real local server:
+
+- `db-schema` (9): print/parse identity and JSON identity of the schema model;
+  17 rejected constructs each with a source position; lowered tables accepted
+  by the engine and introspection inverting lowering; a pushed schema plans
+  nothing; a populated schema evolved through collection and column renames,
+  added and dropped fields, a widened enum and a new unique set keeps its rows;
+  refused changes (required field without backfill, storage change, an
+  unconvertible type); a plan made against an older catalog conflicts; 4,000
+  deterministically mutated sources never panic and accepted ones round-trip.
+- `db-orm` (10), through an in-process executor that uses the engine and
+  `db-sql` as the server does: nested creates and nested includes over single
+  and composite keys; every condition form including nested relation
+  quantifiers; values never appearing in statement text; nested connect,
+  disconnect and delete; bulk changes through a relation condition; a failed
+  nested write or caller transaction leaving nothing; paging and aggregates; a
+  default-deny session refused exactly as raw SQL is; graph traversal, text
+  search and JSON path patch; the checked-in generated client equal to current
+  generator output and exercised through its typed API.
+- `db-admin` lifecycle (2), over mutual TLS against a started local server:
+  `schema diff` as a dry run, `push`, convergence, `pull` round trip, refusal
+  of data loss without the flag, a rename preserving rows; then `generate
+  --emit-ir` and the runtime built from the emitted schema model doing nested
+  writes, a relation condition with an include, search and a rolled-back
+  transaction.
+
+Executed on the working tree, which also held unrelated uncommitted `db-core`
+and `db-sql` changes: `cargo fmt --all -- --check`, strict all-target workspace
+Clippy with `--locked`, and `cargo test --workspace --locked` (**472 passed,
+zero failed, three ignored** opt-in gates).
+
+Not done: no coverage-guided campaign on the new `schema` fuzz target
+(cargo-fuzz was not installed on this machine; the target was only type
+checked); no run on Linux; no timing or benchmark of the runtime; no test of
+`CommitUnknown` handling against an injected lost commit response; no client in
+a language other than Rust, so the wire protocol description has not been
+validated by an independent implementation; no security review of the new
+commands.
+
 ## Review fix for REGEXP_REPLACE result size: 23 November 2026
 
 A review of `00e6d99` found that `REGEXP_REPLACE` checked its result against

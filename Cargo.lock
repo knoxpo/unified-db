@@ -772,6 +772,8 @@ dependencies = [
  "ctrlc",
  "db-client",
  "db-core",
+ "db-orm",
+ "db-schema",
  "db-server",
  "fs2",
  "getrandom 0.2.17",
@@ -811,6 +813,29 @@ dependencies = [
  "thiserror",
  "unicode-normalization",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "db-orm"
+version = "0.1.0"
+dependencies = [
+ "db-client",
+ "db-core",
+ "db-schema",
+ "db-sql",
+ "getrandom 0.2.17",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "db-schema"
+version = "0.1.0"
+dependencies = [
+ "db-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

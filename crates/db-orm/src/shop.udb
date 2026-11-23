@@ -1,0 +1,49 @@
+enum Role { ADMIN MEMBER }
+model User {
+  id        Uuid      @id @default(uuid())
+  email     Text      @unique
+  name      Text
+  role      Role      @default(MEMBER)
+  age       Int?
+  createdAt Timestamp @default(now())
+  managerId Uuid?
+  manager   User?     @relation("management", fields: [managerId], references: [id], onDelete: SetNull)
+  reports   User[]    @relation("management")
+  posts     Post[]
+  profile   Profile?
+  likes     Like[]
+  meta      Json?
+}
+model Profile {
+  id     Int  @id
+  userId Uuid @unique
+  bio    Text
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+model Post {
+  id        Int   @id
+  authorId  Uuid
+  editorId  Uuid?
+  title     Text
+  views     Int   @default(0)
+  published Bool  @default(false)
+  author    User  @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  likes     Like[]
+  @@namespace("blog")
+  @@index([title])
+  @@search(name: "post_text", fields: [title])
+}
+model Follows {
+  followerId Uuid
+  followeeId Uuid
+  @@id([followerId, followeeId])
+  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
+}
+model Like {
+  userId Uuid
+  postId Int
+  stars  Int
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  @@id([userId, postId])
+}

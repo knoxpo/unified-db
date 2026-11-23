@@ -18,6 +18,8 @@ const HELP: &str = "Unified DB — local database, terminal interface, and web S
   unified-db studio          Start if needed and open the Bun/React web interface
   unified-db status          Check authenticated connectivity and database status
   unified-db sql SQL [JSON]  Run one SQL statement; optional tagged parameter array
+  unified-db schema ...      Validate, format, pull, diff or push a schema file
+  unified-db generate FILE --out DIR   Write a typed Rust client for a schema file
   unified-db stop            Stop gracefully, preserving durable records
   unified-db restart         Stop and start the local server
   unified-db init            Create a private local profile without starting it
@@ -96,7 +98,7 @@ impl Options {
                 }
                 value if command.is_none() => {
                     command = Some(value.to_string());
-                    if value == "sql" {
+                    if matches!(value, "sql" | "schema" | "generate") {
                         rest.extend(args.cloned());
                         break;
                     }
@@ -147,6 +149,8 @@ pub fn run(arguments: &[String]) -> Result<()> {
             | "tui"
             | "studio"
             | "sql"
+            | "schema"
+            | "generate"
             | "_serve"
     ) {
         return Err(format!(
@@ -231,6 +235,32 @@ pub fn run(arguments: &[String]) -> Result<()> {
                 status.records,
                 status.sequence
             );
+        }
+        "generate" => crate::schema::generate(&options.arguments)?,
+        "schema" => {
+            let offline = matches!(
+                options.arguments.first().map(String::as_str),
+                Some("validate" | "format")
+            );
+            if options.arguments.is_empty() {
+                return Err(crate::schema::USAGE.into());
+            }
+            let config = if offline {
+                None
+            } else {
+                Some(profile.client().map_err(|error| {
+                    format!("Local profile unavailable: {error}. Run 'unified-db start' first")
+                })?)
+            };
+            crate::schema::run(&options.arguments, &|| {
+                let config = config.as_ref().ok_or("this command does not connect")?;
+                Ok(Client::connect(config).map_err(|error| {
+                    format!(
+                        "Cannot connect to {}: {error}. Run 'unified-db start'",
+                        config.address
+                    )
+                })?)
+            })?;
         }
         "sql" => {
             if !(1..=2).contains(&options.arguments.len()) {

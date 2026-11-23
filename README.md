@@ -79,6 +79,48 @@ through their original terminal or service manager.
 This local lifecycle currently supports macOS and Linux. It uses the existing
 server and database core; there is one database model and commit boundary.
 
+## Schema file and typed client
+
+Describe collections, relations, graph edges and indexes in one file, make the
+database match it, and generate a typed Rust client:
+
+```prisma
+model User {
+  id    Uuid   @id @default(uuid())
+  email Text   @unique
+  posts Post[]
+}
+
+model Post {
+  id       Int  @id
+  authorId Uuid
+  title    Text
+  author   User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+}
+```
+
+```sh
+unified-db schema diff schema.udb      # what would change; runs and rolls back
+unified-db schema push schema.udb      # one transaction; refuses data loss without a flag
+unified-db schema pull pulled.udb      # write a new schema file from a live database
+unified-db generate schema.udb --out src
+```
+
+```rust
+let mut db = unified_db::UnifiedDb::connect(&client_config)?;
+let ann = db.user().create(user::Create::new("ann@example.com".into()).create_posts(vec![post::Create::new(1, "Hello".into())]))?;
+let authors = db.user().find_many(find().filter(user::posts().some(post::title().contains("Hello"))).include(user::posts().include()))?;
+```
+
+The client sends parameterized SQL and native operations over the ordinary protocol;
+core authorization, constraints and index maintenance apply unchanged. Limits that
+matter: `@default` values are applied by generated clients because the catalog stores
+no column defaults; a field type change converts no values; there is no migration
+history; only the Rust client exists. `generate --emit-ir` writes the language-neutral
+schema model other generators would consume. See the
+[schema language, commands and client API](specs/schema-language.md) and the
+[wire protocol description](specs/wire-protocol.md).
+
 ## Web Studio
 
 For Alpine/distroless database images and a separately hosted Studio with private user accounts and browser-uploaded mTLS credentials, see [container builds and hosted Studio](docker/README.md).

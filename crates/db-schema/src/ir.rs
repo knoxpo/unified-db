@@ -1,0 +1,535 @@
+//! Language-neutral schema model. The DSL parses into it, the catalog introspects into it,
+//! and every client generator reads it.
+use db_core::{DataType, ReferentialAction, StoragePolicy, Value};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, fmt};
+
+/// Scalar type names the schema language reserves.
+pub const SCALARS: [&str; 15] = [
+    "Bool",
+    "Int",
+    "Decimal",
+    "Float",
+    "Text",
+    "Varchar",
+    "Bytes",
+    "File",
+    "Uuid",
+    "Timestamp",
+    "Date",
+    "Time",
+    "Interval",
+    "Json",
+    "Unsupported",
+];
+const MAX_ARRAY_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaError {
+    /// One-based; zero when the error is not tied to a source position.
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+impl SchemaError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            line: 0,
+            column: 0,
+            message: message.into(),
+        }
+    }
+}
+impl fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line == 0 {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "{}:{}: {}", self.line, self.column, self.message)
+        }
+    }
+}
+impl std::error::Error for SchemaError {}
+pub type Result<T> = std::result::Result<T, SchemaError>;
+
+fn err<T>(message: impl Into<String>) -> Result<T> {
+    Err(SchemaError::new(message))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Schema {
+    pub enums: Vec<EnumDef>,
+    pub models: Vec<Model>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnumDef {
+    pub name: String,
+    pub values: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Model {
+    pub name: String,
+    /// Collection name inside `namespace`.
+    pub table: String,
+    pub namespace: String,
+    pub storage: StoragePolicy,
+    /// Earlier collection name inside the same namespace; turns a create into a rename.
+    pub was: Option<String>,
+    pub fields: Vec<Field>,
+    /// Field names.
+    pub primary_key: Vec<String>,
+    pub unique: Vec<Vec<String>>,
+    pub indexes: Vec<Index>,
+    pub json_indexes: Vec<JsonIndex>,
+    pub search: Vec<Search>,
+    pub edge: Option<Edge>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Field {
+    pub name: String,
+    pub kind: FieldKind,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FieldKind {
+    Scalar(Scalar),
+    Relation(Relation),
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Scalar {
+    pub column: String,
+    pub ty: Type,
+    pub nullable: bool,
+    /// Applied by generated clients on create. The database stores no column defaults.
+    pub default: Option<DefaultValue>,
+    /// Earlier column name; turns an add into a rename.
+    pub was: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Type {
+    Bool,
+    Int,
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
+    Float,
+    Text,
+    Varchar(i64),
+    Bytes,
+    File,
+    Uuid,
+    Timestamp,
+    Date,
+    Time,
+    Interval,
+    Json,
+    Enum(String),
+    Array(Box<Type>),
+    /// A catalog type the language cannot spell; carried verbatim.
+    Unsupported(DataType),
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DefaultValue {
+    Uuid,
+    Now,
+    Literal(Value),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Arity {
+    One,
+    Optional,
+    Many,
+}
+/// The side that lists `fields` owns the foreign key; the other side is a back-reference.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Relation {
+    pub model: String,
+    pub arity: Arity,
+    pub name: Option<String>,
+    pub fields: Vec<String>,
+    pub references: Vec<String>,
+    pub on_delete: ReferentialAction,
+}
+impl Relation {
+    pub fn owns_key(&self) -> bool {
+        !self.fields.is_empty()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Index {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub unique: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonIndex {
+    pub name: String,
+    pub field: String,
+    pub path: String,
+    /// `Int`, `Text` or `Bool`.
+    pub ty: Type,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Search {
+    pub name: String,
+    /// Field name and weight.
+    pub fields: Vec<(String, f64)>,
+    pub k1: f64,
+    pub b: f64,
+    pub analyzer: String,
+    pub stop_words: BTreeSet<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from_model: String,
+    pub from_fields: Vec<String>,
+    pub to_model: String,
+    pub to_fields: Vec<String>,
+    pub on_delete: ReferentialAction,
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl Model {
+    pub fn scalar(&self, field: &str) -> Option<&Scalar> {
+        self.scalars().find(|(n, _)| *n == field).map(|(_, s)| s)
+    }
+    pub fn scalars(&self) -> impl Iterator<Item = (&str, &Scalar)> {
+        self.fields.iter().filter_map(|f| match &f.kind {
+            FieldKind::Scalar(s) => Some((f.name.as_str(), s)),
+            FieldKind::Relation(_) => None,
+        })
+    }
+    pub fn relations(&self) -> impl Iterator<Item = (&str, &Relation)> {
+        self.fields.iter().filter_map(|f| match &f.kind {
+            FieldKind::Relation(r) => Some((f.name.as_str(), r)),
+            FieldKind::Scalar(_) => None,
+        })
+    }
+    /// Column names for field names; `None` when one is not a scalar field.
+    pub fn columns(&self, fields: &[String]) -> Option<Vec<String>> {
+        fields
+            .iter()
+            .map(|f| self.scalar(f).map(|s| s.column.clone()))
+            .collect()
+    }
+    /// The name the database knows the collection by.
+    pub fn canonical(&self) -> String {
+        canonical(&self.namespace, &self.table)
+    }
+    /// Whether these fields are the primary key or a declared unique set.
+    pub fn is_unique(&self, fields: &[String]) -> bool {
+        self.primary_key == fields
+            || self.unique.iter().any(|u| u == fields)
+            || self.indexes.iter().any(|i| i.unique && i.fields == fields)
+    }
+}
+pub fn canonical(namespace: &str, table: &str) -> String {
+    if namespace == "public" {
+        table.into()
+    } else {
+        format!("{namespace}.{table}")
+    }
+}
+
+impl Schema {
+    pub fn model(&self, name: &str) -> Option<&Model> {
+        self.models.iter().find(|m| m.name == name)
+    }
+    pub fn enum_def(&self, name: &str) -> Option<&EnumDef> {
+        self.enums.iter().find(|e| e.name == name)
+    }
+    /// The foreign-key side matching a back-reference declared on `model`.
+    pub fn owner<'a>(&'a self, model: &Model, back: &Relation) -> Option<(&'a str, &'a Relation)> {
+        self.model(&back.model)?
+            .relations()
+            .find(|(_, r)| r.owns_key() && r.model == model.name && r.name == back.name)
+    }
+
+    /// Every rule the language enforces beyond syntax. Lowering and generation assume it passed.
+    pub fn validate(&self) -> Result<()> {
+        let mut names = BTreeSet::new();
+        for name in self
+            .enums
+            .iter()
+            .map(|e| &e.name)
+            .chain(self.models.iter().map(|m| &m.name))
+        {
+            if !valid_name(name) || SCALARS.contains(&name.as_str()) {
+                return err(format!("`{name}` is not a usable type name"));
+            }
+            if !names.insert(name) {
+                return err(format!("`{name}` is declared twice"));
+            }
+        }
+        for e in &self.enums {
+            let mut seen = BTreeSet::new();
+            if e.values.is_empty() || e.values.iter().any(|v| !valid_name(v) || !seen.insert(v)) {
+                return err(format!(
+                    "enum `{}` needs distinct identifier values",
+                    e.name
+                ));
+            }
+        }
+        let mut tables = BTreeSet::new();
+        for m in &self.models {
+            self.validate_model(m)?;
+            if !tables.insert(m.canonical()) {
+                return err(format!("collection `{}` is mapped twice", m.canonical()));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_model(&self, m: &Model) -> Result<()> {
+        let at = |what: &str| SchemaError::new(format!("model `{}`: {what}", m.name));
+        if !valid_name(&m.table) || !valid_name(&m.namespace) {
+            return Err(at("collection and namespace names are ASCII identifiers"));
+        }
+        if m.was
+            .as_ref()
+            .is_some_and(|w| !valid_name(w) || *w == m.table)
+        {
+            return Err(at("@@was names a different earlier collection"));
+        }
+        let mut fields = BTreeSet::new();
+        let mut columns = BTreeSet::new();
+        for f in &m.fields {
+            if !valid_name(&f.name) || !fields.insert(&f.name) {
+                return Err(at(&format!("field `{}` is invalid or repeated", f.name)));
+            }
+            if let FieldKind::Scalar(s) = &f.kind {
+                if !valid_name(&s.column) || s.column == "__edge_id" || !columns.insert(&s.column) {
+                    return Err(at(&format!("column `{}` is invalid or repeated", s.column)));
+                }
+                if s.was
+                    .as_ref()
+                    .is_some_and(|w| !valid_name(w) || *w == s.column)
+                {
+                    return Err(at(&format!(
+                        "`{}`: @was names a different earlier column",
+                        f.name
+                    )));
+                }
+                self.validate_type(&s.ty, 0)
+                    .map_err(|e| at(&format!("`{}`: {}", f.name, e.message)))?;
+                if let Some(d) = &s.default {
+                    self.validate_default(&s.ty, d)
+                        .map_err(|e| at(&format!("`{}`: {}", f.name, e.message)))?;
+                }
+            }
+        }
+        let scalars =
+            |names: &[String]| !names.is_empty() && names.iter().all(|n| m.scalar(n).is_some());
+        let distinct =
+            |names: &[String]| names.iter().collect::<BTreeSet<_>>().len() == names.len();
+        if !scalars(&m.primary_key)
+            || !distinct(&m.primary_key)
+            || m.primary_key
+                .iter()
+                .any(|n| m.scalar(n).is_some_and(|s| s.nullable))
+        {
+            return Err(at(
+                "needs a primary key of non-null scalar fields (@id or @@id)",
+            ));
+        }
+        if m.unique.iter().any(|u| !scalars(u) || !distinct(u)) {
+            return Err(at("@@unique lists distinct scalar fields"));
+        }
+        let mut index_names = BTreeSet::new();
+        for i in &m.indexes {
+            if !valid_name(&i.name)
+                || !index_names.insert(&i.name)
+                || !scalars(&i.fields)
+                || !distinct(&i.fields)
+            {
+                return Err(at(&format!("index `{}` is invalid or repeated", i.name)));
+            }
+        }
+        for i in &m.json_indexes {
+            let json = m.scalar(&i.field).is_some_and(|s| {
+                matches!(s.ty, Type::Json | Type::Unsupported(DataType::Json { .. }))
+            });
+            if !valid_name(&i.name)
+                || !index_names.insert(&i.name)
+                || !json
+                || !matches!(i.ty, Type::Int | Type::Text | Type::Bool)
+            {
+                return Err(at(&format!(
+                    "JSON index `{}` needs a unique name, a Json field and type Int, Text or Bool",
+                    i.name
+                )));
+            }
+        }
+        for s in &m.search {
+            let text = |f: &str| m.scalar(f).is_some_and(|s| s.ty == Type::Text);
+            let mut seen = BTreeSet::new();
+            if !valid_name(&s.name)
+                || !index_names.insert(&s.name)
+                || s.fields.is_empty()
+                || s.fields
+                    .iter()
+                    .any(|(f, w)| !text(f) || !w.is_finite() || *w <= 0.0 || !seen.insert(f))
+                || !s.k1.is_finite()
+                || s.k1 <= 0.0
+                || !(0.0..=1.0).contains(&s.b)
+            {
+                return Err(at(&format!(
+                    "search index `{}` needs a unique name, Text fields and positive weights",
+                    s.name
+                )));
+            }
+        }
+        let mut owned = BTreeSet::new();
+        let mut backs = BTreeSet::new();
+        for (name, r) in m.relations() {
+            let rel = |what: &str| at(&format!("relation `{name}`: {what}"));
+            let target = self.model(&r.model).ok_or_else(|| rel("unknown model"))?;
+            if r.name.as_ref().is_some_and(|n| n.is_empty()) {
+                return Err(rel("name is empty"));
+            }
+            if r.owns_key() {
+                if r.arity == Arity::Many {
+                    return Err(rel("the side with `fields` is not a list"));
+                }
+                if !scalars(&r.fields)
+                    || !distinct(&r.fields)
+                    || r.fields.len() != r.references.len()
+                {
+                    return Err(rel("`fields` and `references` list matching scalar fields"));
+                }
+                if !target.is_unique(&r.references) {
+                    return Err(rel(
+                        "`references` is the target's primary key or a unique set",
+                    ));
+                }
+                for (local, remote) in r.fields.iter().zip(&r.references) {
+                    if m.scalar(local).map(|s| &s.ty) != target.scalar(remote).map(|s| &s.ty) {
+                        return Err(rel(&format!("`{local}` and `{remote}` differ in type")));
+                    }
+                }
+                let nullable = r
+                    .fields
+                    .iter()
+                    .any(|f| m.scalar(f).is_some_and(|s| s.nullable));
+                if nullable != (r.arity == Arity::Optional) {
+                    return Err(rel("is optional exactly when a key field is nullable"));
+                }
+                let all_nullable = r
+                    .fields
+                    .iter()
+                    .all(|f| m.scalar(f).is_some_and(|s| s.nullable));
+                if r.on_delete == ReferentialAction::SetNull
+                    && (!all_nullable || r.fields.iter().any(|f| m.primary_key.contains(f)))
+                {
+                    return Err(rel("onDelete: SetNull needs nullable non-key fields"));
+                }
+                if target.storage != m.storage {
+                    return Err(rel("both models need the same storage"));
+                }
+                if !owned.insert((&r.model, &r.name)) {
+                    return Err(rel("give each relation to the same model a distinct name"));
+                }
+            } else {
+                if r.arity == Arity::One || !r.references.is_empty() {
+                    return Err(rel(
+                        "needs `fields` and `references`, or is a list/optional back-reference",
+                    ));
+                }
+                if r.on_delete != ReferentialAction::Restrict {
+                    return Err(rel("onDelete belongs on the side with `fields`"));
+                }
+                if !backs.insert((&r.model, &r.name)) {
+                    return Err(rel("give each relation to the same model a distinct name"));
+                }
+                let owners = target
+                    .relations()
+                    .filter(|(_, o)| o.owns_key() && o.model == m.name && o.name == r.name)
+                    .count();
+                if owners != 1 {
+                    return Err(rel(&format!(
+                        "expects exactly one matching @relation(fields: …) on `{}`",
+                        target.name
+                    )));
+                }
+            }
+        }
+        if let Some(e) = &m.edge {
+            if !matches!(
+                e.on_delete,
+                ReferentialAction::Restrict | ReferentialAction::Cascade
+            ) {
+                return Err(at("@@edge onDelete is Restrict or Cascade"));
+            }
+            for (model, local) in [(&e.from_model, &e.from_fields), (&e.to_model, &e.to_fields)] {
+                let target = self
+                    .model(model)
+                    .ok_or_else(|| at("@@edge names an unknown model"))?;
+                if !scalars(local)
+                    || local.len() != target.primary_key.len()
+                    || target.storage != m.storage
+                {
+                    return Err(at(
+                        "@@edge fields match the endpoint's primary key and storage",
+                    ));
+                }
+                for (l, r) in local.iter().zip(&target.primary_key) {
+                    let (l, r) = (m.scalar(l), target.scalar(r));
+                    if l.map(|s| &s.ty) != r.map(|s| &s.ty) || l.is_some_and(|s| s.nullable) {
+                        return Err(at(
+                            "@@edge fields are non-null and typed like the endpoint key",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_type(&self, ty: &Type, depth: usize) -> Result<()> {
+        match ty {
+            Type::Decimal { precision, scale }
+                if *precision == 0 || *precision > 38 || scale > precision =>
+            {
+                err("Decimal(precision, scale) needs 1 <= precision <= 38 and scale <= precision")
+            }
+            Type::Varchar(n) if *n < 1 => err("Varchar(n) needs n >= 1"),
+            Type::Enum(name) if self.enum_def(name).is_none() => {
+                err(format!("unknown type `{name}`"))
+            }
+            Type::Array(_) if depth >= MAX_ARRAY_DEPTH => err("array nesting is too deep"),
+            Type::Array(inner) => self.validate_type(inner, depth + 1),
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_default(&self, ty: &Type, default: &DefaultValue) -> Result<()> {
+        let ok = match (default, ty) {
+            (DefaultValue::Uuid, Type::Uuid) | (DefaultValue::Now, Type::Timestamp) => true,
+            (DefaultValue::Literal(Value::Text(_)), Type::Text) => true,
+            (DefaultValue::Literal(Value::Text(v)), Type::Varchar(n)) => {
+                v.chars().count() as i64 <= *n
+            }
+            (DefaultValue::Literal(Value::Int(_)), Type::Int) => true,
+            (DefaultValue::Literal(Value::Float(v)), Type::Float) => v.is_finite(),
+            (DefaultValue::Literal(Value::Bool(_)), Type::Bool) => true,
+            (DefaultValue::Literal(Value::Text(v)), Type::Enum(name)) => {
+                self.enum_def(name).is_some_and(|e| e.values.contains(v))
+            }
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            err("@default does not fit the field type")
+        }
+    }
+}

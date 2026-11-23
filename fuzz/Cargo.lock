@@ -149,6 +149,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "db-schema"
+version = "0.1.0"
+dependencies = [
+ "db-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "db-sql"
 version = "0.1.0"
 dependencies = [
@@ -618,6 +627,7 @@ name = "unified-db-fuzz"
 version = "0.0.0"
 dependencies = [
  "db-core",
+ "db-schema",
  "db-sql",
  "libfuzzer-sys",
  "serde_json",

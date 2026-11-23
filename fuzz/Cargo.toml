@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "=0.4.13"
 db-core = { path = "../crates/db-core" }
 db-sql = { path = "../crates/db-sql" }
+db-schema = { path = "../crates/db-schema" }
 serde_json = { version = "1.0", features = ["arbitrary_precision", "raw_value"] }
 
 [workspace]
@@ -40,6 +41,13 @@ bench = false
 [[bin]]
 name = "search"
 path = "fuzz_targets/search.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema"
+path = "fuzz_targets/schema.rs"
 test = false
 doc = false
 bench = false

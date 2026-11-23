@@ -22,6 +22,11 @@ out of the server. Keep shared runtime package versions aligned with Cargo.lock.
 - `json`: parse/encode/parse identity, containment reflexivity, JSON path errors,
   and schema/instance pairs encoded as a two-element JSON array. Includes local
   reference, exact-number, reserved-key, and expansion regressions.
+- `schema`: schema language source; an accepted schema must print to text that
+  parses back to the same model, lower to catalog tables and plan against an
+  empty catalog. Added 23 November 2026 with two seeds. **No campaign has run
+  on this target yet**; only a deterministic 4,000-mutation smoke test in
+  `db-schema` and a type check of the target have.
 
 Inputs are capped at 16 KiB. This limit bounds campaign inputs, not all product
 request sizes. Neither fuzzing nor a clean run proves semantic completeness,
