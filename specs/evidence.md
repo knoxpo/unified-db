@@ -2,6 +2,18 @@
 
 Results below describe executed checks, not release certification.
 
+## `sql` fuzz campaign: 23 November 2026 (seventh)
+
+On a clean checkout of `8c84bf1`, so the two sections below (precision change
+of a stored column, USING and NATURAL onto UNNEST and LATERAL, backfill
+rounding) are included, with four seeds added to the local corpus for them
+and for `TIME(p)`/`TIMESTAMP(p)` casts (`seed-lateral-using`,
+`seed-unnest-natural`, `seed-time-precision`, `seed-alter-precision`):
+1,801 s, seed 20261126, 3,424,496 inputs, no crash, timeout or out-of-memory;
+peak memory 1374 MB. Whether the harness lets the ALTER seed reach the
+migration path was not checked. The "Not fuzzed" notes below describe the
+state when each was written.
+
 ## Backfill rounding and Studio forms for precision columns: 23 November 2026
 
 The value an `ADD COLUMN` backfills into a `TIME(p)` or `TIMESTAMP(p)` column
