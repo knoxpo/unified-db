@@ -187,6 +187,14 @@ fn field_value<'a>(row: &'a LabeledRow, field: &str) -> &'a Value {
     row.fields.get(field).map_or(&Value::Null, Datum::value)
 }
 
+/// A column of a match: from its stored record when its row was not built, else its row.
+fn hit_value<'a>(hit: &'a SearchHit, field: &str) -> &'a Value {
+    match &hit.stored {
+        Some(stored) => stored.row.get(field).unwrap_or(&Value::Null),
+        None => field_value(&hit.row, field),
+    }
+}
+
 /// A value usable as a facet bucket or sort key, with a total order through its encoding.
 fn bucket_key(value: &Value) -> Result<Vec<u8>> {
     encode_key(&vec![value.clone()])
@@ -203,8 +211,11 @@ impl SearchFilter {
     }
 
     /// NULL satisfies no filter, as in SQL comparisons.
+    #[cfg(test)]
     pub(super) fn accepts(&self, row: &LabeledRow) -> Result<bool> {
-        let actual = field_value(row, self.field());
+        self.accepts_value(field_value(row, self.field()))
+    }
+    fn accepts_value(&self, actual: &Value) -> Result<bool> {
         if actual == &Value::Null {
             return Ok(false);
         }
@@ -423,39 +434,61 @@ impl Transaction {
             );
         }
         used.extend(distinct.as_deref());
-        for field in used {
+        for field in &used {
             if !known(field) {
                 return Err(unknown());
             }
             self.check_field(&request.table, field)?;
         }
+        // A page ordered by score alone needs no value of any other match: the best
+        // `offset + limit` are enough and the rest are only counted.
+        let page_only = request.filters.is_empty()
+            && facets.is_empty()
+            && request.stats.is_empty()
+            && sort == SearchSort::Score
+            && !ranked
+            && distinct.is_none()
+            && request.after.is_none();
 
         // Filters an ordered index answers narrow the candidates before any record is
         // read; every filter is still checked on the matches below.
         // ponytail: other filters run over the scored matches, and composite indexes are
         // not used. Extend when such a filter shows up as the selective one.
-        let (results, _) = self.search_inner(
+        // Otherwise every match is kept, without building its row: the columns checked
+        // above are read from the stored records and rows are built for the page only.
+        let (results, from_postings) = self.search_inner(
             &request.table,
             &request.index,
             &request.query,
-            usize::MAX,
+            if page_only {
+                request.offset.saturating_add(limit)
+            } else {
+                usize::MAX
+            },
             false,
             &request.filters,
             true,
+            page_only,
         )?;
+        let _ = from_postings;
+        let matched = results.matched;
         let mut provenance = results.provenance;
         let mut hits = Vec::new();
         for hit in results.hits {
             self.charge(1)?;
             let mut keep = true;
             for filter in &request.filters {
-                keep &= filter.accepts(&hit.row)?;
+                keep &= filter.accepts_value(hit_value(&hit, filter.field()))?;
             }
             if keep {
                 hits.push(hit);
             }
         }
-        let mut total = hits.len() as u64;
+        let mut total = if page_only {
+            matched as u64
+        } else {
+            hits.len() as u64
+        };
 
         let resolved = facets;
         let mut facets = Vec::with_capacity(resolved.len());
@@ -476,9 +509,29 @@ impl Transaction {
                         }
                         Ok(())
                     };
+                    // Text and integer values, the usual facet columns, are tallied by
+                    // borrowed value and encoded once per distinct value afterwards.
+                    let mut texts: BTreeMap<&str, u64> = BTreeMap::new();
+                    let mut integers: BTreeMap<i64, u64> = BTreeMap::new();
                     for hit in &hits {
                         self.charge(1)?;
-                        match field_value(&hit.row, field) {
+                        match hit_value(hit, field) {
+                            Value::Text(text) => {
+                                *texts.entry(text.as_str()).or_default() += 1;
+                                if texts.len() > MAX_FACET_VALUES {
+                                    return Err(Error::ResourceLimit(
+                                        "distinct facet values".into(),
+                                    ));
+                                }
+                            }
+                            Value::Int(integer) => {
+                                *integers.entry(*integer).or_default() += 1;
+                                if integers.len() > MAX_FACET_VALUES {
+                                    return Err(Error::ResourceLimit(
+                                        "distinct facet values".into(),
+                                    ));
+                                }
+                            }
                             // A row counts once per distinct element it holds.
                             Value::Array(elements) => {
                                 let mut seen = BTreeSet::new();
@@ -492,8 +545,26 @@ impl Transaction {
                             value => count(value)?,
                         }
                     }
+                    let tallied = texts
+                        .into_iter()
+                        .map(|(text, rows)| (Value::Text(text.to_owned()), rows))
+                        .chain(
+                            integers
+                                .into_iter()
+                                .map(|(integer, rows)| (Value::Int(integer), rows)),
+                        );
+                    for (value, rows) in tallied {
+                        counts
+                            .entry(bucket_key(&value)?)
+                            .or_insert_with(|| (value, 0))
+                            .1 += rows;
+                        if counts.len() > MAX_FACET_VALUES {
+                            return Err(Error::ResourceLimit("distinct facet values".into()));
+                        }
+                    }
                     let mut buckets: Vec<_> = counts.into_iter().collect();
                     // The map is already in value order, which is the alphabetical one.
+
                     if *order == FacetOrder::Count {
                         buckets.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
                     }
@@ -516,7 +587,7 @@ impl Transaction {
                     let mut counts = vec![0u64; bounds.len() - 1];
                     for hit in &hits {
                         self.charge(1)?;
-                        let value = field_value(&hit.row, field);
+                        let value = hit_value(hit, field);
                         if value == &Value::Null {
                             continue;
                         }
@@ -547,7 +618,7 @@ impl Transaction {
                     let mut timestamps = false;
                     for hit in &hits {
                         self.charge(1)?;
-                        let value = match field_value(&hit.row, field) {
+                        let value = match hit_value(hit, field) {
                             Value::Int(value) => *value,
                             Value::Timestamp(value) => {
                                 timestamps = true;
@@ -603,7 +674,7 @@ impl Transaction {
             };
             for hit in &hits {
                 self.charge(1)?;
-                let value = field_value(&hit.row, field);
+                let value = hit_value(hit, field);
                 if value == &Value::Null {
                     continue;
                 }
@@ -631,7 +702,7 @@ impl Transaction {
             let mut keyed = Vec::with_capacity(hits.len());
             for hit in hits {
                 self.charge(1)?;
-                let value = field_value(&hit.row, field);
+                let value = hit_value(&hit, field);
                 let sort = if value == &Value::Null {
                     None
                 } else {
@@ -678,7 +749,7 @@ impl Transaction {
                 self.charge(work)?;
                 let mut custom = Vec::with_capacity(settings.custom_ranking.len());
                 for rank in &settings.custom_ranking {
-                    let value = field_value(&hit.row, &rank.field);
+                    let value = hit_value(&hit, &rank.field);
                     custom.push(if value == &Value::Null {
                         None
                     } else {
@@ -716,7 +787,7 @@ impl Transaction {
             let mut kept = Vec::with_capacity(hits.len());
             for hit in hits {
                 self.charge(1)?;
-                let value = field_value(&hit.row, field);
+                let value = hit_value(&hit, field);
                 if value == &Value::Null || seen.insert(bucket_key(value)?) {
                     kept.push(hit);
                 }
@@ -737,8 +808,13 @@ impl Transaction {
             None => request.offset,
         };
         let mut page = Vec::new();
-        for hit in hits.into_iter().skip(skip).take(limit) {
+        for mut hit in hits.into_iter().skip(skip).take(limit) {
             self.charge(1)?;
+            if hit.stored.take().is_some() {
+                hit.row = self
+                    .get(&request.table, &hit.key)?
+                    .ok_or(Error::Corruption)?;
+            }
             provenance = provenance.union(hit.row.provenance());
             let mut highlights = Vec::with_capacity(highlight.len());
             for field in &highlight {

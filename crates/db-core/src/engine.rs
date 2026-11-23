@@ -4729,11 +4729,16 @@ pub struct SearchHit {
     pub key: Key,
     pub row: LabeledRow,
     pub score: f64,
+    /// The stored record of a match whose `row` was not built: a structured request reads
+    /// the few columns it needs from here and builds rows for its page only.
+    stored: Option<Arc<StoredRow>>,
 }
 #[derive(Debug, Clone)]
 pub struct SearchResults {
     pub hits: Vec<SearchHit>,
     pub provenance: Provenance,
+    /// Records that matched, before `limit` cut the list to `hits`.
+    pub matched: usize,
 }
 /// Scores of one SQL search query, reused while a statement evaluates it row by row.
 struct SearchMemo {
@@ -4800,6 +4805,7 @@ impl Transaction {
         force_reference: bool,
         narrow: &[SearchFilter],
         settings: bool,
+        rows: bool,
     ) -> Result<(SearchResults, bool)> {
         // Read authority first: a caller without it learns nothing about index names.
         let t = self.readable_table(table)?;
@@ -4828,7 +4834,7 @@ impl Transaction {
                 candidates = candidates.intersection(allowed);
             }
             return Ok((
-                self.search_postings(&t, &i, &parsed, candidates, limit)?,
+                self.search_postings(&t, &i, &parsed, candidates, limit, rows)?,
                 true,
             ));
         }
@@ -4943,18 +4949,23 @@ impl Transaction {
         parsed: &SearchQuery,
         candidates: imbl::OrdSet<Identity>,
         limit: usize,
+        rows: bool,
     ) -> Result<SearchResults> {
         self.charge(1)?;
         self.read_tables.insert(t.name.clone());
+        // Terms joined by AND and OR are answered exactly by posting-set algebra; only a
+        // phrase or a negation leaves candidates that the matcher still has to confirm.
+        let confirm = !parsed.postings_are_exact();
         let mut matching = Vec::new();
         for key in &candidates {
             self.charge(1)?;
             if let Some(stored) = self.working.records.get(key)
-                && parsed.matches(i, &stored.derived)
+                && (!confirm || parsed.matches(i, &stored.derived))
             {
-                matching.push(stored.clone());
+                matching.push((key.clone(), stored.clone()));
             }
         }
+        let matched = matching.len();
         let stats = format!("{}:{}:", t.id, hex(self.session.tenant.as_bytes()));
         let n = self
             .working
@@ -4985,19 +4996,18 @@ impl Transaction {
             }
         }
         let mut scored = Vec::with_capacity(matching.len());
-        for stored in matching {
+        for (identity, stored) in matching {
             self.charge(1)?;
             let derived = &stored.derived;
             let mut score = 0.0;
             for (scope, weight, avg, terms) in &statistics {
                 let length = *derived.lengths.get(scope).unwrap_or(&0) as f64;
                 for (term, idf) in terms {
-                    let frequency = derived.terms.get(scope).map_or(0, |p| {
-                        p.iter()
-                            .filter(|(w, _)| term.matches(w))
-                            .map(|(_, v)| v.len())
-                            .sum::<usize>()
-                    }) as f64;
+                    let frequency = derived
+                        .terms
+                        .get(scope)
+                        .map_or(0, |postings| term.occurrences(postings))
+                        as f64;
                     if frequency == 0.0 {
                         continue;
                     }
@@ -5006,9 +5016,10 @@ impl Transaction {
                             / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0))));
                 }
             }
-            scored.push((score, encode_key(&stored.key).unwrap_or_default(), stored));
+            // Identities of one tenant's rows order as their encoded primary keys do.
+            scored.push((score, identity, stored));
         }
-        let order = |a: &(f64, Vec<u8>, Arc<StoredRow>), b: &(f64, Vec<u8>, Arc<StoredRow>)| {
+        let order = |a: &(f64, Identity, Arc<StoredRow>), b: &(f64, Identity, Arc<StoredRow>)| {
             b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
         };
         // Only the requested page is ordered and materialized.
@@ -5023,6 +5034,17 @@ impl Transaction {
         let mut hits = Vec::with_capacity(scored.len());
         for (score, _, stored) in scored {
             self.charge(1)?;
+            if !rows {
+                // This caller sees every row unmodified, so a column it may read has the
+                // stored value; the row itself is built only if the hit reaches the page.
+                hits.push(SearchHit {
+                    key: stored.key.clone(),
+                    row: LabeledRow::default(),
+                    score,
+                    stored: Some(stored),
+                });
+                continue;
+            }
             let row = self
                 .authorized(t, &stored, false)?
                 .ok_or(Error::Corruption)?;
@@ -5031,11 +5053,13 @@ impl Transaction {
                 key: stored.key.clone(),
                 row,
                 score,
+                stored: None,
             });
         }
         Ok(SearchResults {
             hits,
             provenance: provenance.union(self.control),
+            matched,
         })
     }
 
@@ -5126,6 +5150,7 @@ impl Transaction {
                 key: key.clone(),
                 row: row.clone(),
                 score,
+                stored: None,
             });
         }
         hits.sort_by(|a, b| {
@@ -5135,10 +5160,12 @@ impl Transaction {
                     .cmp(&encode_key(&b.key).unwrap_or_default())
             })
         });
+        let matched = hits.len();
         hits.truncate(limit);
         Ok(SearchResults {
             hits,
             provenance: relation.provenance,
+            matched,
         })
     }
     fn traverse_inner(
@@ -5294,6 +5321,29 @@ impl SearchTerm {
             slot: 0,
         }
     }
+    /// Whether a document's words in one field include a match, and how often they occur.
+    /// An exact word is one lookup; every other kind compares each distinct word.
+    fn one_word(&self) -> bool {
+        self.kind == TermKind::Exact && self.prefix.is_none()
+    }
+    fn found_in(&self, postings: &BTreeMap<String, Vec<usize>>) -> bool {
+        if self.one_word() {
+            postings.contains_key(self.word.as_str())
+        } else {
+            postings.keys().any(|word| self.matches(word))
+        }
+    }
+    fn occurrences(&self, postings: &BTreeMap<String, Vec<usize>>) -> usize {
+        if self.one_word() {
+            postings.get(self.word.as_str()).map_or(0, Vec::len)
+        } else {
+            postings
+                .iter()
+                .filter(|(word, _)| self.matches(word))
+                .map(|(_, positions)| positions.len())
+                .sum()
+        }
+    }
     fn matches(&self, word: &str) -> bool {
         (match self.kind {
             TermKind::Exact => word == self.word,
@@ -5344,7 +5394,29 @@ enum SearchQuery {
     Or(Box<Self>, Box<Self>),
     Not(Box<Self>),
 }
+/// The indexed words of one document in each field of `index` (limited to `field` when
+/// given), without building a scope name per document.
+fn field_postings<'a>(
+    index: &'a SearchIndex,
+    d: &'a Derived,
+    field: Option<&'a str>,
+) -> impl Iterator<Item = &'a BTreeMap<String, Vec<usize>>> + 'a {
+    d.terms.iter().filter_map(move |(scope, postings)| {
+        let name = scope.strip_prefix(index.name.as_str())?.strip_prefix(':')?;
+        (index.fields.contains_key(name) && field.is_none_or(|field| field == name))
+            .then_some(postings)
+    })
+}
+
 impl SearchQuery {
+    /// Whether `search_candidates` returns exactly the matching records for this query.
+    fn postings_are_exact(&self) -> bool {
+        match self {
+            Self::Term(_) => true,
+            Self::And(a, b) | Self::Or(a, b) => a.postings_are_exact() && b.postings_are_exact(),
+            Self::Phrase { .. } | Self::Not(_) => false,
+        }
+    }
     fn analyze(self, index: &SearchIndex) -> Option<Self> {
         match self {
             Self::Term(t) => {
@@ -5404,15 +5476,7 @@ impl SearchQuery {
     }
     fn matches(&self, index: &SearchIndex, d: &Derived) -> bool {
         match self {
-            Self::Term(t) => index
-                .fields
-                .keys()
-                .filter(|f| t.field.as_ref().is_none_or(|tf| tf == *f))
-                .any(|f| {
-                    d.terms
-                        .get(&format!("{}:{f}", index.name))
-                        .is_some_and(|p| p.keys().any(|w| t.matches(w)))
-                }),
+            Self::Term(t) => field_postings(index, d, t.field.as_deref()).any(|p| t.found_in(p)),
             Self::Phrase {
                 field, words, slop, ..
             } => {
@@ -5472,7 +5536,7 @@ impl Transaction {
     ) -> Result<SearchResults> {
         let p = self.table(table)?.storage.provenance();
         let result = self
-            .search_inner(table, index, query, limit, false, &[], false)
+            .search_inner(table, index, query, limit, false, &[], false, true)
             .map(|(results, _)| results);
         if result.is_err() {
             self.observe_control(p);

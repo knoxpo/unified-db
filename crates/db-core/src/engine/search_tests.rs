@@ -104,10 +104,10 @@ fn assert_paths_agree(tx: &mut Transaction, expect_postings: bool) -> usize {
     for query in QUERIES {
         for limit in [0, 1, 5, usize::MAX] {
             let (fast, postings) = tx
-                .search_inner("docs", "text", query, limit, false, &[], false)
+                .search_inner("docs", "text", query, limit, false, &[], false, true)
                 .unwrap();
             let (reference, forced) = tx
-                .search_inner("docs", "text", query, limit, true, &[], false)
+                .search_inner("docs", "text", query, limit, true, &[], false, true)
                 .unwrap();
             assert!(!forced);
             let shape = |results: &SearchResults| {
@@ -749,10 +749,10 @@ fn corpus(analyzer: &str, texts: &[&str], adjust: impl FnOnce(&mut SearchIndex))
 fn ids(db: &Database, query: &str) -> Vec<i64> {
     let mut tx = db.begin(&db.admin_session("t")).unwrap();
     let (fast, _) = tx
-        .search_inner("docs", "text", query, usize::MAX, false, &[], false)
+        .search_inner("docs", "text", query, usize::MAX, false, &[], false, true)
         .unwrap();
     let (reference, _) = tx
-        .search_inner("docs", "text", query, usize::MAX, true, &[], false)
+        .search_inner("docs", "text", query, usize::MAX, true, &[], false, true)
         .unwrap();
     let shape = |results: &SearchResults| {
         results
@@ -2313,14 +2313,23 @@ fn tolerant_and_prefix_queries_agree_on_both_paths() {
                 });
                 for query in queries {
                     let run = |tx: &mut Transaction, reference| {
-                        tx.search_inner("docs", "text", query, usize::MAX, reference, &[], true)
-                            .map(|(results, _)| {
-                                results
-                                    .hits
-                                    .iter()
-                                    .map(|hit| (hit.key.clone(), hit.score.to_bits()))
-                                    .collect::<Vec<_>>()
-                            })
+                        tx.search_inner(
+                            "docs",
+                            "text",
+                            query,
+                            usize::MAX,
+                            reference,
+                            &[],
+                            true,
+                            true,
+                        )
+                        .map(|(results, _)| {
+                            results
+                                .hits
+                                .iter()
+                                .map(|hit| (hit.key.clone(), hit.score.to_bits()))
+                                .collect::<Vec<_>>()
+                        })
                     };
                     let fast = run(&mut tx, false);
                     let reference = run(&mut tx, true);
@@ -2903,4 +2912,118 @@ fn proximity_is_the_smallest_gap_and_its_work_is_linear_in_the_row() {
         ),
     );
     assert!(work < 100_000, "{work}");
+}
+
+/// A structured request answered from postings keeps only the page as built rows, counts
+/// the other matches, and reads filter, facet, statistic and sort columns from the stored
+/// records. A session with a row condition that every row passes is answered by the scan
+/// instead and builds every row, so the two must return the same response.
+#[test]
+fn a_request_answered_from_postings_equals_the_same_request_answered_by_the_scan() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = items(directory.path());
+    let mut admin = db.begin(&db.admin_session("t")).unwrap();
+    admin
+        .grant(
+            "scanner",
+            "t",
+            "docs",
+            AccessPolicy {
+                read: true,
+                using: Some(Expr::Binary {
+                    left: Box::new(Expr::column("id")),
+                    op: BinaryOp::Ge,
+                    right: Box::new(Expr::Literal(Value::Int(0))),
+                }),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("scanner").unwrap();
+    let (first, second) = (WORDS[0], WORDS[1]);
+    let mut requests = Vec::new();
+    for query in [
+        first.to_owned(),
+        format!("{first} OR {second}"),
+        format!("{first} {second}"),
+        format!("\"{first} {second}\""),
+        format!("{first} NOT {second}"),
+        format!("{}*", &first[..2]),
+    ] {
+        // Page only: nothing but the best hits is needed.
+        for (offset, limit) in [(0, 5), (3, 4), (0, 1_000), (500, 10)] {
+            let mut paged = request(&query);
+            (paged.offset, paged.limit) = (offset, Some(limit));
+            requests.push(paged);
+        }
+        // Every match is needed: filters, counts, statistics, another order, a cursor.
+        let mut filtered = request(&query);
+        filtered.limit = Some(7);
+        filtered.filters = vec![SearchFilter::Equals {
+            field: "cat".into(),
+            value: text_value("c1"),
+        }];
+        requests.push(filtered.clone());
+        let mut counted = request(&query);
+        counted.limit = Some(3);
+        counted.facets = vec![
+            SearchFacet::Terms {
+                field: "cat".into(),
+                size: 3,
+            },
+            SearchFacet::Terms {
+                field: "n".into(),
+                size: 50,
+            },
+            SearchFacet::Histogram {
+                field: "n".into(),
+                interval: 4,
+            },
+        ];
+        counted.stats = vec!["n".into(), "price".into()];
+        requests.push(counted.clone());
+        counted.filters = filtered.filters.clone();
+        requests.push(counted);
+        let mut sorted = request(&query);
+        (sorted.offset, sorted.limit) = (2, Some(6));
+        sorted.sort = Some(SearchSort::Field {
+            field: "n".into(),
+            descending: true,
+        });
+        requests.push(sorted);
+    }
+    let answer = |session: &Session, request: &SearchRequest| {
+        let mut tx = db.begin(session).unwrap();
+        let response = tx.search_request(request).unwrap();
+        let hits: Vec<_> = response
+            .hits
+            .iter()
+            .map(|hit| (hit.hit.key.clone(), hit.hit.score, hit.hit.row.values()))
+            .collect();
+        (
+            hits,
+            response.total,
+            format!("{:?}", response.facets),
+            format!("{:?}", response.stats),
+        )
+    };
+    let (postings, scan) = (db.admin_session("t"), db.session("scanner", "t"));
+    let mut nonempty = 0;
+    for request in &requests {
+        let expected = answer(&scan, request);
+        assert_eq!(answer(&postings, request), expected, "{request:?}");
+        nonempty += usize::from(expected.1 > 0);
+        // A page never carries a row that was left unbuilt.
+        assert!(expected.0.iter().all(|(_, _, row)| row.len() == 8));
+    }
+    assert!(
+        nonempty > requests.len() / 2,
+        "the fixture must exercise real matches"
+    );
+    // Continuing after a key reads every match on both paths as well.
+    let mut cursor = request(first);
+    cursor.limit = Some(4);
+    let page = answer(&postings, &cursor);
+    cursor.after = Some(page.0[1].0.clone());
+    assert_eq!(answer(&postings, &cursor), answer(&scan, &cursor));
 }

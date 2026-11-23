@@ -198,6 +198,41 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
             .ok_or("SCALE_PROBE_SPIN=KIND:SECONDS")?;
         let seconds: f64 = seconds.parse()?;
         let admin = db.admin_session("probe");
+        if kind.starts_with("search") {
+            // `rows` documents of twelve words from a small vocabulary; "w3" is in most.
+            let mut docs = Table::new(
+                "docs",
+                vec![
+                    column("id", DataType::Int),
+                    column("body", DataType::Text),
+                    column("category", DataType::Text),
+                ],
+                vec!["id".into()],
+                StoragePolicy::MemoryOnly,
+            );
+            docs.search
+                .push(db_core::SearchIndex::new("text", [("body".into(), 1.0)]));
+            let mut tx = db.begin(&admin)?;
+            tx.create_table(docs)?;
+            tx.commit("docs")?;
+            for start in (0..rows).step_by(CHUNK) {
+                let mut tx = db.begin(&admin)?;
+                for id in start..start + CHUNK {
+                    let body: Vec<String> = (0..12)
+                        .map(|n| format!("w{}", (id * 31 + n * n * 7 + n) % (20 + n * 40)))
+                        .collect();
+                    tx.insert(
+                        "docs",
+                        Row::from([
+                            ("id".to_owned(), int(id)),
+                            ("body".to_owned(), Value::Text(body.join(" "))),
+                            ("category".to_owned(), Value::Text(format!("c{}", id % 20))),
+                        ]),
+                    )?;
+                }
+                tx.commit(format!("docs-{start}"))?;
+            }
+        }
         if kind == "sqlinsert" {
             let mut tx = db.begin(&admin)?;
             db_sql::execute(
@@ -227,6 +262,35 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
                         &[int(id), Value::Text(format!("changed {count}"))],
                     )?;
                     tx.commit(format!("spin-{count}"))?;
+                }
+                "search" | "searchfacet" => {
+                    let request = db_core::SearchRequest {
+                        table: "docs".into(),
+                        index: "text".into(),
+                        query: "w3".into(),
+                        filters: vec![],
+                        facets: if kind == "searchfacet" {
+                            vec![db_core::SearchFacet::Terms {
+                                field: "category".into(),
+                                size: 20,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        sort: None,
+                        offset: 0,
+                        limit: Some(20),
+                        after: None,
+                        highlight: Some(vec![]),
+                        snippets: None,
+                        distinct: None,
+                        stats: vec![],
+                    };
+                    let mut tx = db.begin(&admin)?;
+                    let response = tx.search_request(&request)?;
+                    if count == 0 {
+                        eprintln!("matches: {}", response.total);
+                    }
                 }
                 "sqlupdate" => {
                     // The same statement shape on a memory-only table: no log, no sync.

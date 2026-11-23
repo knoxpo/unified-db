@@ -525,3 +525,50 @@ of matches, about 3 µs each: it scores, orders and accounts for every match bef
 twenty, where the other two stop early. That, not the transport, is the gap: 45 to 60
 times slower than Elasticsearch on a common term and about 100 times slower than
 Meilisearch.
+
+### Search after keeping only the page (2026-11-24)
+
+The structured search path scored, ordered and built a full row for every match before
+keeping the page. Changes:
+
+- a request ordered by score with no filter, facet, statistic, distinct column or cursor
+  asks for the best `offset + limit` matches and takes the total from the match count;
+- any other request keeps every match as a reference to its stored record, reads the
+  columns it was already checked for from there, and builds rows for the page only (this
+  path is taken only for a caller who sees every row unmodified);
+- terms joined by AND and OR are answered exactly by posting-set algebra, so candidates are
+  re-confirmed against the document only for a phrase or a negation;
+- an exact word is found in a document by one lookup instead of comparing every word, and
+  per-document scope names are no longer formatted;
+- ties are ordered by the record identity instead of re-encoding each key;
+- term facets tally text and integer values by borrowed value;
+- the usage walk the server samples every second runs on a snapshot, not under the lock
+  every request takes.
+
+Same VM, 2 CPUs and 6 GiB, same 100,000 documents and 2,700 queries, median µs. Every query
+returned the same total and the same first ten as before the change. Output:
+[compare-after.txt](evidence/search-probe-2026-11-24/compare-after.txt).
+
+| Query shape | Before | After | Elasticsearch | Meilisearch | After / Elasticsearch |
+|---|---|---|---|---|---|
+| Common term (about 16,000 matches) | 44,463 | 14,865 | 981 | 438 | 15 |
+| Rare term | 668 | 376 | 785 | 376 | 0.5 |
+| Two terms, both required | 1,965 | 1,409 | 912 | 616 | 1.5 |
+| Two terms, either | 26,114 | 9,969 | 1,047 | not supported | 9.5 |
+| Prefix | 2,369 | 1,184 | 857 | 341 | 1.4 |
+| One typo | 9,831 | 6,125 | 1,002 | 325 | 6.1 |
+| Phrase | 6,399 | 5,724 | 1,026 | 313 | 5.6 |
+| Term with a category filter | 6,080 | 4,077 | 976 | 389 | 4.2 |
+| Term with category counts | 45,821 | 23,771 | 1,390 | 841 | 17 |
+
+Embedded and without the server, a term with 10,500 matches went from 7.0 to 3.3 ms and
+the same term with category counts from 14.2 to 5.8 ms.
+
+What remains is per match and structural. A posting holds record identities only, so each
+match still costs a lookup of its record by a long text key and a read of that record's
+term frequencies and field length before it can be scored: about 0.3 µs embedded and
+about 0.9 µs in the VM. Elasticsearch and Meilisearch keep frequencies with the posting and
+skip documents that cannot reach the page. Matching them on broad queries needs postings
+that carry what scoring reads and an upper bound per block, which is a change to the index
+structure rather than to this path. A typo-tolerant word still reads the field's whole
+term dictionary.

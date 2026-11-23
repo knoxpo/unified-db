@@ -333,9 +333,16 @@ impl Transaction {
 impl Database {
     pub fn collection_usage(&self, session: &Session) -> Result<Vec<CollectionUsage>> {
         self.admin(session)?;
-        let inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        // The walk below reads every record. It runs on a pinned snapshot, not under the
+        // lock every request and commit takes; the server samples this once a second.
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?
+            .state
+            .clone();
         let mut result = BTreeMap::new();
-        for table in inner.state.tables.values() {
+        for table in state.tables.values() {
             result.insert(
                 table.name.clone(),
                 CollectionUsage {
@@ -356,8 +363,8 @@ impl Database {
                 _ => (32, 0),
             }
         }
-        for row in inner.state.records.values() {
-            let table = &inner.state.tables[&row.table];
+        for row in state.records.values() {
+            let table = &state.tables[&row.table];
             let usage = result.get_mut(&row.table).ok_or(Error::Corruption)?;
             usage.records += 1;
             for (name, value) in &row.row {
