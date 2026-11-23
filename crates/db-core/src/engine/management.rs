@@ -39,6 +39,7 @@ impl Transaction {
                 "search_suggest",
                 "interval",
                 "date_time",
+                "time_precision",
                 "json",
                 "routines",
                 "indexes",

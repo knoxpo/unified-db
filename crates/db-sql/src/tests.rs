@@ -3967,6 +3967,12 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
             "SELECT c.id FROM customers c WHERE c.id IN (SELECT o.id, o.cid FROM orders o WHERE o.cid = c.id)",
             false,
         ),
+        // A nested subquery's column count, though no row makes the query around it run.
+        (
+            "SELECT e.id FROM nobody e WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = e.id AND o.id IN \
+             (SELECT x.id, x.cid FROM orders x WHERE x.cid = e.id))",
+            false,
+        ),
         // A name no enclosing query has, however deep the reference sits.
         (
             "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
@@ -7002,7 +7008,8 @@ fn dates_times_bytes_text_and_limited_text_work_as_column_types_and_casts() {
         "CREATE TABLE bad (id INTEGER PRIMARY KEY, c CHAR(3))",
         "CREATE TABLE bad (id INTEGER PRIMARY KEY, c VARCHAR(0))",
         "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME WITH TIME ZONE)",
-        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME(3))",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME(7))",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIMESTAMP(9))",
     ] {
         fails(sql);
     }
@@ -7217,6 +7224,15 @@ fn like_any_and_fixed_offset_time_zones_follow_their_rules() {
         ids("word LIKE ANY (SELECT p FROM pat WHERE pat.owner = w.id)"),
         [int(1)]
     );
+    // Inside a list a subquery is one pattern: a scalar.
+    assert_eq!(
+        ids("word LIKE ANY ('x', (SELECT p FROM pat WHERE id = 2))"),
+        [int(2)]
+    );
+    assert_eq!(
+        ids("word LIKE ANY (ARRAY[(SELECT p FROM pat WHERE id = 1)])"),
+        [int(1)]
+    );
     // No pattern: neither form holds for any row.
     for form in ["LIKE", "NOT LIKE"] {
         assert_eq!(
@@ -7388,4 +7404,113 @@ fn lateral_derived_tables_run_once_per_row_to_their_left() {
     ] {
         assert!(execute(&mut tx, sql, &[]).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn fractional_second_precision_rounds_on_every_assignment_and_cast() {
+    let (directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE tick (at TIMESTAMP(0) PRIMARY KEY, seen TIMESTAMP(3), slot TIME(1))",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T10:00:00.4Z', \
+         TIMESTAMP '2026-11-23T10:00:00.123456Z', TIME '10:15:30.25')",
+        &[],
+    );
+    let texts = |db: &Database, sql: &str| {
+        run(db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Text(text) => text,
+                        other => panic!("expected text, got {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let all = "SELECT CAST(at AS TEXT) AS a, CAST(seen AS TEXT) AS b, CAST(slot AS TEXT) AS c \
+               FROM tick ORDER BY at";
+    assert_eq!(
+        texts(&db, all),
+        [[
+            "2026-11-23T10:00:00Z",
+            "2026-11-23T10:00:00.123000Z",
+            "10:15:30.300000"
+        ]]
+    );
+    // The key is the rounded value: the same second again is the same row.
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T09:59:59.5Z', NULL, NULL)",
+            &[]
+        )
+        .unwrap_err(),
+        Error::Constraint
+    );
+    // No 24:00:00 and no wrap to midnight.
+    assert!(
+        execute(
+            &mut tx,
+            "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T11:00:00Z', NULL, TIME '23:59:59.96')",
+            &[]
+        )
+        .is_err()
+    );
+    tx.rollback().unwrap();
+    // UPDATE, INSERT ... SELECT and the clock round the same way.
+    run(
+        &db,
+        "UPDATE tick SET seen = TIMESTAMP '2026-11-23T10:00:00.9995Z', slot = TIME '00:00:00.04'",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO tick SELECT at + INTERVAL '1500 milliseconds', NOW(), slot FROM tick",
+        &[],
+    );
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT COUNT(*) FROM tick WHERE seen = CAST(seen AS TIMESTAMP(3)) \
+             AND at = CAST(at AS TIMESTAMP(0))",
+            &[]
+        )),
+        [[2]]
+    );
+    // What was stored survives a reopen with its precision.
+    drop(db);
+    let db = Database::open(directory.path(), [17; 32]).unwrap();
+    assert_eq!(
+        texts(
+            &db,
+            "SELECT CAST(at AS TEXT) AS a, CAST(seen AS TEXT) AS b, CAST(slot AS TEXT) AS c \
+             FROM tick WHERE at < TIMESTAMP '2026-11-23T10:00:01Z'"
+        ),
+        [["2026-11-23T10:00:00Z", "2026-11-23T10:00:01Z", "00:00:00"]]
+    );
+    run(
+        &db,
+        "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T12:00:00.5Z', NULL, NULL)",
+        &[],
+    );
+    assert_eq!(
+        texts(
+            &db,
+            "SELECT CAST(MAX(at) AS TEXT) AS a, CAST(CAST(TIMESTAMP '2026-11-23T10:00:00.0005Z' AS TIMESTAMP(3)) AS TEXT) AS b, \
+             CAST(CAST('10:15:30.96' AS TIME(1)) AS TEXT) AS c FROM tick"
+        ),
+        [[
+            "2026-11-23T12:00:01Z",
+            "2026-11-23T10:00:00.001000Z",
+            "10:15:31"
+        ]]
+    );
 }

@@ -1931,6 +1931,7 @@ fn select_body(
     }
     let aggregates = std::mem::take(&mut binder.aggregates);
     let missing = std::mem::take(&mut binder.missing);
+    let single = std::mem::take(&mut binder.single);
     let correlated = std::mem::take(&mut binder.correlated);
     let mut windows = std::mem::take(&mut binder.windows);
     drop(binder);
@@ -1947,7 +1948,12 @@ fn select_body(
                 fields: Default::default(),
                 parent: ctes.outer.clone(),
             }));
-            select_with(tx, nested, params, false, &probing)?;
+            let shape = select_with(tx, nested, params, false, &probing)?;
+            if shape.columns.len() != 1 && single.contains(&nested.to_string()) {
+                return Err(Error::Validation(
+                    "IN, LIKE ANY or scalar subquery must return one column".into(),
+                ));
+            }
         }
         return Ok(LabeledResult {
             columns: projections.into_iter().map(|p| p.name).collect(),

@@ -2,6 +2,38 @@
 
 Results below describe executed checks, not release certification.
 
+## Fractional-second precision rounded on assignment: 23 November 2026
+
+`TIME(p)` and `TIMESTAMP(p)` with p from 0 to 5 are accepted. A domain type
+gained an optional `round` field (absent from the stored form when unset, so
+existing schemas serialize as before); the core rounds a value, halves away
+from zero, in the one write path all row writes share, before the primary key
+is taken and again after BEFORE triggers, and when casting to the type. A
+value that is not rounded fails validation, so schema changes and any other
+path cannot store one. A time of day that would round up to 24:00:00 is an
+error. Capabilities list `time_precision`. Tests: a `db-core` cast test
+(rounding table, negative values, validation of an unrounded value, the
+24:00:00 and overflow refusals) and
+`fractional_second_precision_rounds_on_every_assignment_and_cast` in `db-sql`
+(INSERT, a key that rounds onto an existing row, UPDATE, INSERT ... SELECT
+with `NOW()`, reopen, casts).
+
+Also: a subquery inside a `LIKE ANY` list or ARRAY is one scalar pattern (a
+subquery standing alone is still the patterns), and the bind-only pass now
+checks that a nested IN, LIKE ANY or scalar subquery returns one column, so
+that error no longer waits for a row.
+
+Executed on a clean checkout of `bf272cd` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted) and the `db-sql` catalog example, all offline.
+
+Not built: `CHAR(n)` stays refused, because SQL compares its values ignoring
+trailing blanks and text comparison here does not; padding alone would be an
+approximation. Window `EXCLUDE` is not parsed by the pinned sqlparser. Studio
+shows a precision column as a domain; its record form was not checked for
+these types. Not fuzzed.
+
 ## Enclosing rows at any depth, LIKE ANY over a subquery, interval EPOCH: 23 November 2026
 
 A correlated subquery or LATERAL subquery may now name a column of any query
@@ -35,13 +67,9 @@ included and this change not: 1,801 s, seed 20261124, 3,072,638 inputs, no
 crash, timeout or out-of-memory; peak memory 1319 MB. Builds and the gate
 shared the machine for most of the run.
 
-Not built: `CHAR(n)` and `TIME`/`TIMESTAMP` precisions below 6 stay refused.
-Both need values changed on assignment (padding, rounding), including column
-defaults and native writes, which belongs in the core write path and its
-record model rather than in the SQL adapter; a checked-only form would refuse
-`NOW()` into `TIMESTAMP(3)` and compare CHAR values differently from SQL.
-Window `EXCLUDE` is not parsed by the pinned sqlparser. A nested subquery's
-column count is checked when it first runs, not during the bind-only pass.
+At the time of this change `CHAR(n)`, fractional-second precisions below 6
+and the bind-time column count of nested subqueries were not built; see the
+section above for what followed.
 
 ## Review fix for REGEXP_REPLACE result size: 23 November 2026
 

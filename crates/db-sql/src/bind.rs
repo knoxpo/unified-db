@@ -373,6 +373,8 @@ pub(crate) struct Binder<'a> {
     pub subqueries: Option<&'a Subqueries>,
     /// Subqueries met during binding that still have to be executed.
     pub missing: Vec<ast::Query>,
+    /// Text of the missing ones that must return exactly one column.
+    pub single: BTreeSet<String>,
     /// Enclosing row a correlated subquery may reference; unknown columns resolve there.
     pub outer: Option<&'a Outer>,
     /// Correlated subquery uses met during binding, in the order they must be computed.
@@ -395,6 +397,7 @@ impl<'a> Binder<'a> {
             raw_columns: false,
             subqueries: None,
             missing: vec![],
+            single: BTreeSet::new(),
             outer: None,
             correlated: vec![],
             depth: 0,
@@ -409,6 +412,9 @@ impl<'a> Binder<'a> {
         };
         let columns = match subqueries.get(&query.to_string()) {
             None => {
+                if !matches!(kind, SubqueryKind::Exists { .. }) {
+                    self.single.insert(query.to_string());
+                }
                 self.missing.push(query.clone());
                 return Ok(Expr::Literal(Value::Null));
             }
@@ -891,7 +897,11 @@ impl<'a> Binder<'a> {
                 }
                 let insensitive = matches!(expression, ast::Expr::ILike { .. });
                 let operand = self.bind(expr)?;
-                if let (true, [ast::Expr::Subquery(subquery)]) = (*any, patterns) {
+                // A subquery standing alone is the patterns; inside a list it is one.
+                if let (true, [ast::Expr::Subquery(subquery)]) = (*any, patterns)
+                    && !matches!(pattern.as_ref(), ast::Expr::Array(_) | ast::Expr::Tuple(_))
+                    && !matches!(pattern.as_ref(), ast::Expr::Nested(inner) if !matches!(inner.as_ref(), ast::Expr::Subquery(_)))
+                {
                     let escape = match escape_char {
                         Some(escape) => self.bind(escape)?,
                         None => Expr::Literal(Value::Text(String::new())),
@@ -904,9 +914,6 @@ impl<'a> Binder<'a> {
                             like: Some((Box::new(escape), insensitive)),
                         },
                     );
-                }
-                if patterns.iter().any(|p| matches!(p, ast::Expr::Subquery(_))) {
-                    return Err(unsupported("LIKE ANY of a subquery among other patterns"));
                 }
                 if !*any {
                     let mut args = vec![operand, self.bind(pattern)?];

@@ -786,6 +786,7 @@ mod tests {
             name: "identifier".into(),
             base: Box::new(DataType::Int),
             check: None,
+            round: None,
         };
         let alter = |table: &str, column: &str| SchemaChange::AlterColumn {
             table: table.into(),

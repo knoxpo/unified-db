@@ -523,7 +523,13 @@ pub(crate) fn cast(value: &Value, target: &DataType) -> Result<Value> {
             _ => return Err(refused(value, "BYTES")),
         }),
         // A domain is its base type plus a check, applied below like any stored value.
-        DataType::Domain { base, .. } => cast(value, base)?,
+        DataType::Domain { base, round, .. } => {
+            let value = cast(value, base)?;
+            match round {
+                Some(digits) => crate::model::round_time(&value, *digits)?,
+                None => value,
+            }
+        }
         DataType::Interval => match value {
             Value::Interval { .. } => value.clone(),
             Value::Text(text) => {
@@ -1163,7 +1169,50 @@ mod tests {
                 op: crate::BinaryOp::Le,
                 right: Box::new(crate::Expr::Literal(Value::Int(3))),
             })),
+            round: None,
         };
+        // Fewer fractional-second digits: a cast rounds, halves away from zero, and a
+        // value that is not rounded is never valid for the type.
+        let precise = |base: DataType, digits| DataType::Domain {
+            name: "precise".into(),
+            base: Box::new(base),
+            check: None,
+            round: Some(digits),
+        };
+        for (micros, digits, expected) in [
+            (1_234_567, 3, 1_235_000),
+            (1_234_500, 3, 1_235_000),
+            (1_234_499, 3, 1_234_000),
+            (-1_234_500, 3, -1_235_000),
+            (1_500_000, 0, 2_000_000),
+            (1_234_567, 5, 1_234_570),
+        ] {
+            let target = precise(DataType::Timestamp, digits);
+            let rounded = cast(&Value::Timestamp(micros), &target).unwrap();
+            assert_eq!(rounded, Value::Timestamp(expected), "{micros} to {digits}");
+            crate::model::validate_value(&target, &rounded).unwrap();
+        }
+        assert_eq!(
+            crate::model::validate_value(
+                &precise(DataType::Timestamp, 3),
+                &Value::Timestamp(1_234_567)
+            ),
+            Err(Error::Constraint)
+        );
+        assert_eq!(
+            cast(&text("10:15:30.6"), &precise(DataType::Time, 0)).unwrap(),
+            Value::Time(36_931_000_000)
+        );
+        // No 24:00:00, and no wrap to midnight.
+        assert!(cast(&Value::Time(86_399_600_000), &precise(DataType::Time, 0)).is_err());
+        assert!(
+            cast(
+                &Value::Timestamp(i64::MAX),
+                &precise(DataType::Timestamp, 0)
+            )
+            .is_err()
+        );
+        assert!(crate::model::round_time(&Value::Timestamp(1), 6).is_err());
         assert_eq!(cast(&text("héé"), &limited).unwrap(), text("héé"));
         assert_eq!(cast(&Value::Int(123), &limited).unwrap(), text("123"));
         assert!(cast(&text("héél"), &limited).is_err());
@@ -1172,6 +1221,7 @@ mod tests {
         let matching = DataType::Domain {
             name: "matching".into(),
             base: Box::new(DataType::Text),
+            round: None,
             check: Some(Box::new(crate::Expr::Call {
                 name: "regexp_like".into(),
                 args: vec![
