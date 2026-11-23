@@ -20,8 +20,10 @@ import {
   indexFromDraft,
   move,
   RANKING_RULES,
+  relationChoices,
   removeField,
   saveOperation,
+  toggleRelated,
   type PrefixMode,
   type SearchDraft,
 } from "./search-settings";
@@ -35,6 +37,7 @@ type Execute = (
 
 const SECTIONS = [
   ["searchable", "Attributes"],
+  ["related", "Related data"],
   ["facets", "Facets"],
   ["ranking", "Ranking"],
   ["typos", "Typos"],
@@ -46,7 +49,7 @@ const SECTIONS = [
 ] as const;
 type Section = (typeof SECTIONS)[number][0];
 /** Sections whose changes replace the index and rebuild its data. */
-const REBUILDS: Section[] = ["searchable", "language", "synonyms"];
+const REBUILDS: Section[] = ["searchable", "related", "language", "synonyms"];
 
 function Reorder({
   label,
@@ -178,12 +181,15 @@ function Labeled({
 /** The Search tab of a collection: index settings beside a live preview. */
 export function SearchSettingsPanel({
   table,
+  tables,
   execute,
   busy,
   canManage,
   cell,
 }: {
   table: NativeTable;
+  /** Every collection of the namespace, for the relations an index can read. */
+  tables: NativeTable[];
   execute: Execute;
   busy: boolean;
   canManage: boolean;
@@ -231,6 +237,7 @@ export function SearchSettingsPanel({
     )
     .map((column) => column.name);
   const indexed = draft.fields.map((field) => field.name);
+  const relations = relationChoices(table, tables);
 
   let pending: ReturnType<typeof saveOperation> = null;
   let invalid = "";
@@ -346,6 +353,78 @@ export function SearchSettingsPanel({
             change({ fields: [...draft.fields, { name, weight: "1" }] })
           }
         />
+      </>
+    ),
+    related: (
+      <>
+        <p className="ss-note">
+          Text from rows one relationship away, searched as if it were this
+          collection&apos;s own. It stays current: a write to either collection
+          updates the index in the same commit. Results still return only this
+          collection&apos;s rows.
+        </p>
+        {relations.length === 0 && (
+          <p className="mp-empty">
+            No relationship of this collection reaches a text column. Add a
+            foreign key in the Relationships tab first.
+          </p>
+        )}
+        {relations.map((relation) => {
+          const stored = draft.related.find(
+            (item) =>
+              item.table === relation.table &&
+              item.many === relation.many &&
+              item.columns.join() === relation.columns.join(),
+          );
+          const alias = stored?.alias ?? relation.alias;
+          return (
+            <fieldset
+              className="ss-checks ss-relation"
+              key={`${relation.table}:${relation.columns.join()}:${relation.many}`}
+            >
+              <legend>
+                {relation.many ? "Has many " : "Belongs to "}
+                <code>{relation.table}</code> via{" "}
+                <code>
+                  {relation.many ? `${relation.table}.` : ""}
+                  {relation.columns.join(", ")}
+                </code>
+              </legend>
+              {relation.textColumns.map((column) => (
+                <label key={column}>
+                  <input
+                    type="checkbox"
+                    checked={indexed.includes(`${alias}.${column}`)}
+                    onChange={(event) =>
+                      change(
+                        toggleRelated(
+                          draft,
+                          relation,
+                          column,
+                          event.target.checked,
+                        ),
+                      )
+                    }
+                  />
+                  <code>
+                    {alias}.{column}
+                  </code>
+                </label>
+              ))}
+              {relation.many && (
+                <small>
+                  Needs an ordered index on the referencing column. A record
+                  with more than 256 related rows refuses the write that adds
+                  one.
+                </small>
+              )}
+            </fieldset>
+          );
+        })}
+        <p className="ss-note">
+          Selected fields join the Attributes list, where order and weight are
+          set. Searching them needs read access to the related collection.
+        </p>
       </>
     ),
     facets: (

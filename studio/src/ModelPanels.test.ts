@@ -194,6 +194,7 @@ describe("workspace permission boundaries and usable forms", () => {
       "Duplicate text_search",
       "Delete text_search",
       "Searchable attributes",
+      "Related data",
       "Facets",
       "Ranking",
       "Typos",

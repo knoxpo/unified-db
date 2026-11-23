@@ -31,10 +31,20 @@ export const RANKING_RULES = [
 export type RankingRule = (typeof RANKING_RULES)[number]["id"];
 export type PrefixMode = "None" | "Last" | "All";
 
+/** One hop along a foreign key: the referenced row, or with `many` the referencing rows. */
+export type SearchRelation = {
+  alias: string;
+  table: string;
+  columns: string[];
+  many: boolean;
+};
+
 export type SearchDraft = {
   name: string;
-  /** Indexed text columns, most important first. */
+  /** Indexed text, most important first. A related field is named `alias.column`. */
   fields: { name: string; weight: string }[];
+  /** Rows one foreign key away whose text the index also searches. */
+  related: SearchRelation[];
   analyzer: string;
   /** One per line. */
   stopWords: string;
@@ -98,6 +108,14 @@ export function draftFromIndex(index?: unknown): SearchDraft {
   return {
     name: text(stored.name, ""),
     fields: names.map((name) => ({ name, weight: String(weights[name]) })),
+    related: Object.entries((stored.related ?? {}) as Loose).map(
+      ([alias, relation]) => ({
+        alias,
+        table: String(relation.table),
+        columns: [...(relation.columns ?? [])],
+        many: relation.many === true,
+      }),
+    ),
     analyzer: text(stored.analyzer, "unicode_v1"),
     stopWords: (stored.stop_words ?? []).join("\n"),
     k1: text(stored.k1, "1.2"),
@@ -222,6 +240,9 @@ export function indexFromDraft(draft: SearchDraft) {
     "Snippet attributes",
   );
   inIndex(draft.defaultHighlight, "Highlighted attributes");
+  for (const relation of draft.related)
+    if (!indexed.some((field) => field.startsWith(`${relation.alias}.`)))
+      throw Error(`Select at least one text column of ${relation.table}.`);
   return {
     name,
     fields: Object.fromEntries(
@@ -239,6 +260,13 @@ export function indexFromDraft(draft: SearchDraft) {
     b: exact(draft.b, (n) => n >= 0 && n <= 1, "BM25 b must be within 0..1."),
     analyzer: draft.analyzer,
     synonyms,
+    ...(draft.related.length
+      ? {
+          related: Object.fromEntries(
+            draft.related.map(({ alias, ...relation }) => [alias, relation]),
+          ),
+        }
+      : {}),
     settings: {
       facets: draft.facets.map((facet) => ({
         field: facet.field,
@@ -291,6 +319,7 @@ function structure(draft: SearchDraft) {
     fields: [...draft.fields]
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((field) => [field.name, Number(field.weight)]),
+    related: [...draft.related].sort((a, b) => a.alias.localeCompare(b.alias)),
     analyzer: draft.analyzer,
     stopWords: lines(draft.stopWords).sort(),
     k1: Number(draft.k1),
@@ -374,9 +403,14 @@ export function move<T>(items: T[], position: number, by: -1 | 1): T[] {
 
 /** Drops a searchable attribute together with every setting that names it. */
 export function removeField(draft: SearchDraft, name: string): SearchDraft {
+  const fields = draft.fields.filter((field) => field.name !== name);
   return {
     ...draft,
-    fields: draft.fields.filter((field) => field.name !== name),
+    fields,
+    // A relation with no field left is dropped with its last field.
+    related: draft.related.filter((relation) =>
+      fields.some((field) => field.name.startsWith(`${relation.alias}.`)),
+    ),
     typo: {
       ...draft.typo,
       disabledFields: draft.typo.disabledFields.filter(
@@ -411,4 +445,98 @@ export function freshDraft(
       ? draft.fields
       : textColumns.map((column) => ({ name: column, weight: "1" })),
   };
+}
+
+type Related = {
+  name: string;
+  columns: { name: string; data_type: unknown }[];
+  primary_key: string[];
+  foreign_keys?: {
+    columns: string[];
+    parent_table: string;
+    parent_columns: string[];
+  }[];
+};
+
+/**
+ * The relations an index on `table` can read: each of its foreign keys onto another
+ * collection's primary key, and each foreign key of another collection onto its own.
+ */
+export function relationChoices(table: Related, tables: Related[]) {
+  const same = (a: string[], b: string[]) => a.join("\0") === b.join("\0");
+  const text = (other: Related) =>
+    other.columns
+      .filter((column) => column.data_type === "Text")
+      .map((column) => column.name);
+  const choices: (Omit<SearchRelation, "alias"> & {
+    alias: string;
+    textColumns: string[];
+  })[] = [];
+  for (const key of table.foreign_keys ?? []) {
+    const parent = tables.find((other) => other.name === key.parent_table);
+    if (
+      parent &&
+      parent.name !== table.name &&
+      same(key.parent_columns, parent.primary_key)
+    )
+      choices.push({
+        alias: key.columns.join("_").replace(/_id$/, ""),
+        table: parent.name,
+        columns: key.columns,
+        many: false,
+        textColumns: text(parent),
+      });
+  }
+  for (const child of tables)
+    for (const key of child.foreign_keys ?? [])
+      if (
+        child.name !== table.name &&
+        key.parent_table === table.name &&
+        same(key.parent_columns, table.primary_key)
+      )
+        choices.push({
+          alias: child.name.replace(/\W/g, "_"),
+          table: child.name,
+          columns: key.columns,
+          many: true,
+          textColumns: text(child),
+        });
+  // Two relations may suggest one alias, and an alias may not look like an own column.
+  const taken = new Set(table.columns.map((column) => column.name));
+  for (const choice of choices) {
+    let alias = choice.alias;
+    for (let n = 2; taken.has(alias); n++) alias = `${choice.alias}_${n}`;
+    taken.add((choice.alias = alias));
+  }
+  return choices.filter((choice) => choice.textColumns.length);
+}
+
+/** Adds or removes one related text column, with its relation and every setting naming it. */
+export function toggleRelated(
+  draft: SearchDraft,
+  relation: SearchRelation,
+  column: string,
+  on: boolean,
+): SearchDraft {
+  const stored = draft.related.find(
+    (item) =>
+      item.table === relation.table &&
+      item.many === relation.many &&
+      item.columns.join("\0") === relation.columns.join("\0"),
+  ) ?? {
+    alias: relation.alias,
+    table: relation.table,
+    columns: relation.columns,
+    many: relation.many,
+  };
+  const name = `${stored.alias}.${column}`;
+  if (on)
+    return {
+      ...draft,
+      related: draft.related.includes(stored)
+        ? draft.related
+        : [...draft.related, stored],
+      fields: [...draft.fields, { name, weight: "1" }],
+    };
+  return removeField(draft, name);
 }

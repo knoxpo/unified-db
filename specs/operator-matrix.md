@@ -288,7 +288,28 @@ claimed.
   ranking or distinct column the caller may not read fails the request; asking
   for all configured facets leaves out the ones the caller may not read, and
   naming one is denied. Renaming a column a setting names renames it there, and
-  such a column is a dependency of the index. Settings cannot be given in SQL
+  such a column is a dependency of the index. An index may also search text
+  one declared foreign key away, as a field named `alias.column`: the row an
+  indexed row references, or every row that references it (the referencing
+  columns then need an ordered index, and the foreign key must target a primary
+  key between two collections of one storage policy). Such a field is scored,
+  scoped (`alias.column:word`), highlighted and excerpted like an own field;
+  for referencing rows the text is one value per line in primary-key order and
+  phrases and proximity never span two rows. It is not a column: filters,
+  facets, sorts, statistics, distinct and custom ranking reject it, and hits
+  return only the indexed collection's own row. Every write to a related row
+  re-derives the indexed rows it reaches in the same commit, without a trigger
+  firing or a write grant on the indexed collection; an update of referenced
+  text scans the indexed collection for referencing rows, and writers of rows
+  under one indexed collection conflict with each other. A row may gather at
+  most 256 referencing rows: the write that would add another is refused, as is
+  creating the index over data already past it. Searching or suggesting on
+  such an index needs read of the related collection without a row condition
+  or masked path, of the related column and of the joining columns; otherwise
+  the whole request is denied. Renaming or dropping a collection, column,
+  foreign key or ordered index a relation names is refused until the index is
+  dropped. Graph edges and more than one hop are not followed.
+  Settings cannot be given in SQL
   `CREATE FULLTEXT INDEX`. Not provided: phrase slop, spelling suggestions
   ("did you mean"), an optional-words ranking rule, per-request typo or prefix
   overrides, multi-word synonyms, whole-phrase or popularity-ranked suggestions,

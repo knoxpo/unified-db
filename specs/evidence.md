@@ -2,6 +2,71 @@
 
 Results below describe executed checks, not release certification.
 
+## Search fields read through one foreign key: 23 November 2026
+
+A search index may name `alias.column` fields over rows one declared foreign
+key away: the row an indexed row references, or the rows that reference it.
+`SearchIndex.related` maps each alias to the related collection, the
+foreign-key columns and the direction. The postings live in the indexed row's
+derived state; a write to a related row re-derives the indexed rows it reaches
+in the same commit. No new wire operation; `wire::VERSION` stays 3 (a server
+without this change rejects the dotted field as not a text column). Studio's
+Search tab gained a Related data section listing the collection's relationships
+with the text columns each reaches.
+
+Core tests added in `engine/related_tests.rs` (12): an index without relations
+serializes exactly as before; seven malformed relations (field without
+relation, relation without field, unknown collection, no such foreign key, self
+reference, non-text column, wrong direction) are each rejected and the ordered
+index a to-many relation stands on cannot be dropped; related text is indexed
+when the index is created over existing rows and, after a parent rename and a
+reopen, the integrity check passes and searches follow; after a parent text
+update, a child insert, move to another parent, rewording, delete, a savepoint
+rollback and a parent delete that sets references to NULL, every stored derived
+state equals a fresh derivation and postings and statistics equal a full
+rebuild; a phrase inside one referencing row matches and one spanning two does
+not, and the 257th referencing row is refused whole; six grant shapes show
+search and suggest need read of the related collection without a row condition,
+of the related column and of the joining column, and are otherwise denied
+whole, own fields included; a caller with a row condition on the indexed
+collection gets the same keys and score bits as the administrator for four
+queries including a scoped and a phrase query; a writer with no grant on the
+indexed collection can update a parent and the index follows; a concurrent
+writer of an indexed row conflicts with a parent rename; two tenants with equal
+keys share no related text; a related field is highlighted, excerpted and
+ranked by the attribute rule, to-many offsets index into one value per line,
+and sorting by it is rejected; two migrations that rebuild both collections'
+rows leave postings exact, and renaming the related column, the joining column
+or the related collection, or removing the foreign key, is refused.
+
+Studio tests added: a relation round-trips through the draft, saves as a
+rebuild, and leaves with its last field; one foreign key yields a to-one
+choice from its owner and a to-many choice from its target (153 passed).
+
+Gates run on this tree: `cargo fmt --all -- --check`; `cargo clippy --workspace
+--all-targets --locked -- -D warnings`; `cargo test --workspace --locked`
+(every suite passed, none failed; `db-core` lib 149). After that run one test
+type alias was added for Clippy and the migration test was moved to a durable
+database; fmt, Clippy and the 12 related tests were rerun, the full workspace
+suite was not. Studio `tsc --noEmit`, `bun test`, `bun run build`.
+
+Browser check against a throwaway profile: an index on `posts` with
+`author.name` through `posts.author_id` finds posts by the author's name and by
+`author.name:stone`; after `UPDATE person SET name` the old name finds nothing
+and the new one finds the same posts without a rebuild; an index on `person`
+with `posts.title` and `posts.body` finds the person by a post's word.
+
+Not done or limited: the search fuzz target has no related index; graph edges
+and more than one hop are not followed; renames of what a relation names are
+refused rather than followed; an update of referenced text scans the indexed
+collection, and every write walks the catalog for indexes that read its
+collection; the 256-row limit refuses writes; hits and the Studio preview do
+not return related text, the preview only says a related field matched;
+`specs/wire-protocol.md` has no row for `UpdateSearchSettings` or `related`.
+A foreign key onto an alternate unique key cannot carry a relation: updates of
+such a key are not checked against referencing rows today, a separate defect
+this change does not fix.
+
 ## Search indices workspace and per-index default sort: 23 November 2026
 
 `SearchSettings` gained `default_sort` (a column and a direction).

@@ -19,6 +19,9 @@ mod namespaces;
 mod object_storage;
 #[cfg(test)]
 mod object_storage_tests;
+mod related;
+#[cfg(test)]
+mod related_tests;
 mod roles;
 mod search;
 #[cfg(test)]
@@ -752,7 +755,7 @@ impl Database {
                 return Err(Error::Corruption);
             }
             if (t.storage == StoragePolicy::Durable && r.expires_unix_ms.is_some())
-                || derive(t, &r.row)? != r.derived
+                || related::derive_row(&i.state, t, &r.tenant, &r.row)?.0 != r.derived
             {
                 return Err(Error::Corruption);
             }
@@ -1338,6 +1341,7 @@ impl Transaction {
             tx.working.next_id += 1;
             table.id = tx.working.next_id;
             tx.working.tables.insert(table.name.clone(), table);
+            tx.check_relations()?;
             tx.metadata = true;
             Ok(())
         })
@@ -1422,7 +1426,12 @@ impl Transaction {
             {
                 return Err(Error::Validation("search index definition".into()));
             }
-            for f in index.fields.keys() {
+            // Related fields are checked with the relations, once the index is in place.
+            for f in index
+                .fields
+                .keys()
+                .filter(|f| related::related_field(f).is_none())
+            {
                 if !t
                     .columns
                     .iter()
@@ -1574,7 +1583,7 @@ impl Transaction {
             .collect::<Vec<_>>();
         for k in keys {
             let mut r = (*self.working.records[&k]).clone();
-            r.derived = derive(&t, &r.row)?;
+            r.derived = self.derive_written(&t, &r.tenant, &r.row)?;
             self.working.records.insert(k.clone(), Arc::new(r));
             self.writes.insert(k);
         }
@@ -1970,7 +1979,8 @@ impl Transaction {
             }
         }
         self.durable_effect(row.provenance(), t.storage)?;
-        let derived = derive(&t, &values)?;
+        let tenant = self.session.tenant.clone();
+        let derived = self.derive_written(&t, &tenant, &values)?;
         let r = StoredRow {
             table: table.into(),
             tenant: self.session.tenant.clone(),
@@ -1988,10 +1998,12 @@ impl Transaction {
         if self.bytes > self.database.limits.transaction_bytes {
             return Err(Error::ResourceLimit("transaction bytes".into()));
         }
-        replace_record(&mut self.working, k.clone(), Some(Arc::new(r)));
+        let candidate = Arc::new(r);
+        replace_record(&mut self.working, k.clone(), Some(candidate.clone()));
         self.writes.insert(k);
         self.write_tables.insert(table.into());
         self.validate_constraints_for(table)?;
+        self.refresh_related(&t, old.as_deref(), Some(&candidate))?;
         self.fire_triggers(
             table,
             event,
@@ -2067,6 +2079,7 @@ impl Transaction {
         replace_record(&mut self.working, k.clone(), None);
         self.writes.insert(k);
         self.write_tables.insert(table.into());
+        self.refresh_related(&t, Some(&r), None)?;
         self.referential_actions(&t.name, &r, pending)?;
         self.fire_triggers(
             table,
@@ -2292,6 +2305,7 @@ impl Transaction {
         }
     }
     fn validate_all_constraints(&mut self) -> Result<()> {
+        self.check_relations()?;
         cache::expiry_compatible(&self.working)?;
         let names = self.working.tables.keys().cloned().collect::<Vec<_>>();
         for name in names {
@@ -3299,9 +3313,10 @@ fn validate_initial_indexes(t: &mut Table) -> Result<()> {
             || i.fields.iter().any(|(f, w)| {
                 !w.is_finite()
                     || *w <= 0.0
-                    || !columns
-                        .iter()
-                        .any(|c| &c.name == f && c.data_type == DataType::Text)
+                    || (related::related_field(f).is_none()
+                        && !columns
+                            .iter()
+                            .any(|c| &c.name == f && c.data_type == DataType::Text))
             })
             || !i.k1.is_finite()
             || i.k1 <= 0.0
@@ -3344,7 +3359,12 @@ fn derive(t: &Table, row: &Row) -> Result<Derived> {
         }
     }
     for i in &t.search {
-        for f in i.fields.keys() {
+        // Related fields are derived from other rows, in `related::derive_row`.
+        for f in i
+            .fields
+            .keys()
+            .filter(|f| related::related_field(f).is_none())
+        {
             let text = row
                 .get(f)
                 .ok_or_else(|| Error::Validation("search field".into()))?;
@@ -3615,9 +3635,7 @@ impl Transaction {
             .find(|i| i.name == index)
             .cloned()
             .ok_or(Error::NotFound)?;
-        for f in i.fields.keys() {
-            self.check_field(table, f)?;
-        }
+        self.check_search_fields(&t, &i)?;
         let policy = self.policy(table, false)?;
         let parsed = SearchQuery::parse(&i, query, settings)?
             .analyze(&i)

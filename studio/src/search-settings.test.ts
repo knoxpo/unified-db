@@ -6,8 +6,10 @@ import {
   freshDraft,
   indexFromDraft,
   move,
+  relationChoices,
   removeField,
   saveOperation,
+  toggleRelated,
 } from "./search-settings";
 
 /** A stored definition as Studio receives it: numbers are lossless objects. */
@@ -192,6 +194,58 @@ describe("search settings draft", () => {
     const saved = saveOperation("notes", stored, resorted);
     expect(saved?.kind).toBe("settings");
     expect(indexFromDraft(resorted).settings.default_sort).toBeNull();
+  });
+  test("related fields round-trip, rebuild on change and leave with their relation", () => {
+    const people = {
+      name: "people",
+      columns: [
+        { name: "id", data_type: "Int" },
+        { name: "name", data_type: "Text" },
+      ],
+      primary_key: ["id"],
+    };
+    const notes = {
+      name: "notes",
+      columns: [
+        { name: "id", data_type: "Int" },
+        { name: "author_id", data_type: "Int" },
+        { name: "body", data_type: "Text" },
+      ],
+      primary_key: ["id"],
+      foreign_keys: [
+        {
+          columns: ["author_id"],
+          parent_table: "people",
+          parent_columns: ["id"],
+        },
+      ],
+    };
+    // One foreign key is a to-one relation from its owner and a to-many one from its target.
+    const [author] = relationChoices(notes, [people, notes]);
+    expect(author).toMatchObject({
+      alias: "author",
+      table: "people",
+      many: false,
+      textColumns: ["name"],
+    });
+    expect(relationChoices(people, [people, notes])[0]).toMatchObject({
+      alias: "notes",
+      table: "notes",
+      columns: ["author_id"],
+      many: true,
+      textColumns: ["body"],
+    });
+    const base = draftFromIndex(stored);
+    const draft = toggleRelated(base, author, "name", true);
+    const index = indexFromDraft(draft);
+    expect(json(index.related)).toEqual({
+      author: { table: "people", columns: ["author_id"], many: false },
+    });
+    expect(Object.keys(index.fields)).toContain("author.name");
+    expect(draftFromIndex(json(index))).toEqual(draft);
+    expect(saveOperation("notes", stored, draft)?.kind).toBe("rebuild");
+    expect(toggleRelated(draft, author, "name", false)).toEqual(base);
+    expect(removeField(draft, "author.name").related).toEqual([]);
   });
   test("a new index starts over the text columns under a valid free name", () => {
     const draft = freshDraft("shop.notes", [], ["title", "body"]);

@@ -357,6 +357,22 @@ pub struct SearchIndex {
     /// never touches postings.
     #[serde(default)]
     pub settings: SearchSettings,
+    /// Rows one declared foreign key away whose text this index also searches, by alias.
+    /// A related field is named `alias.column` in `fields`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub related: BTreeMap<String, SearchRelation>,
+}
+/// One hop along a foreign key from the indexed table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchRelation {
+    /// The related table.
+    pub table: String,
+    /// The foreign-key columns: on the indexed table, or on `table` when `many`.
+    pub columns: Vec<String>,
+    /// False: the one row the indexed row references. True: every row of `table`
+    /// that references the indexed row.
+    #[serde(default)]
+    pub many: bool,
 }
 fn default_search_analyzer() -> String {
     "unicode_v1".into()
@@ -513,6 +529,7 @@ impl SearchIndex {
             b: 0.75,
             analyzer: default_search_analyzer(),
             synonyms: BTreeMap::new(),
+            related: BTreeMap::new(),
             settings: SearchSettings::default(),
         }
     }

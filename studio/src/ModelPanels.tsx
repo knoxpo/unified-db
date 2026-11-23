@@ -735,6 +735,7 @@ export function ModelPanels({
               {workspace === "full-text" && (
                 <SearchSettingsPanel
                   table={table}
+                  tables={tables}
                   execute={execute}
                   busy={locked}
                   canManage={!!catalog}

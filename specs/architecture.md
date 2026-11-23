@@ -111,7 +111,11 @@ order. Schema and analyzer versions are immutable and rebuild into new index
 generations. Stored search settings are query-time: changing them never touches
 postings. Ranking rules read only a hit's own indexed terms and columns the
 caller may read, never corpus statistics, and rank every match rather than a
-truncated candidate set.
+truncated candidate set. A search field read through one foreign key keeps
+its postings in the indexed row's derived state: a write to a related row
+rewrites those rows in the same commit, so replay still copies stored postings
+and never re-derives them, and the integrity check derives them again from the
+current related rows.
 
 ## Formats and compatibility
 

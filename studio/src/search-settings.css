@@ -406,3 +406,20 @@
     white-space: nowrap;
   }
 }
+.ss-relation {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.ss-relation legend {
+  padding: 0 4px;
+}
+.ss-relation code {
+  font-family: var(--mono);
+  color: var(--ink);
+}
+.ss-relation small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}

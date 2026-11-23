@@ -407,7 +407,10 @@ impl Transaction {
                     "highlight and snippets need a field of this search index".into(),
                 ));
             }
-            used.push(field);
+            // A related field is authorized with the index itself, in `search_inner`.
+            if related::related_field(field).is_none() {
+                used.push(field);
+            }
         }
         // Ordering or folding by a column the caller may not read is refused, never done
         // silently: the order of the hits would describe the hidden values.
@@ -742,7 +745,7 @@ impl Transaction {
                 highlights.push(SearchHighlight {
                     field: field.clone(),
                     ranges: self
-                        .located_words(&index, &terms, &hit, field)?
+                        .located_words(&table, &index, &terms, &hit, field)?
                         .into_iter()
                         .filter(|word| word.2)
                         .map(|word| (word.0, word.1))
@@ -751,7 +754,7 @@ impl Transaction {
             }
             let mut excerpts = Vec::with_capacity(snippets.len());
             for (field, length) in &snippets {
-                let words = self.located_words(&index, &terms, &hit, field)?;
+                let words = self.located_words(&table, &index, &terms, &hit, field)?;
                 excerpts.push(snippet(field, &words, usize::from(*length)));
             }
             page.push(SearchResponseHit {
@@ -811,9 +814,7 @@ impl Transaction {
             .find(|i| i.name == index)
             .cloned()
             .ok_or(Error::NotFound)?;
-        for f in i.fields.keys() {
-            self.check_field(table, f)?;
-        }
+        self.check_search_fields(&t, &i)?;
         if field.is_some_and(|field| !i.fields.contains_key(field)) {
             return Err(Error::Validation(
                 "suggest needs a field of this search index".into(),
@@ -922,14 +923,30 @@ impl Transaction {
     /// are all located. Words of a phrase are located individually.
     fn located_words(
         &mut self,
+        table: &Table,
         index: &SearchIndex,
         terms: &[SearchTerm],
         hit: &SearchHit,
         field: &str,
     ) -> Result<Vec<(usize, usize, bool)>> {
         let mut words = Vec::new();
-        let Value::Text(text) = field_value(&hit.row, field) else {
-            return Ok(words);
+        // A related field has no column on the hit: its text is read through the relation.
+        let related = if related::related_field(field).is_some() {
+            self.charge(1)?;
+            let stored = self
+                .working
+                .records
+                .get(&record_key(table, &self.session.tenant, &hit.key)?)
+                .cloned()
+                .ok_or(Error::Corruption)?;
+            related::related_text(&self.working, table, index, &stored, field)?
+        } else {
+            None
+        };
+        let text = match (&related, field_value(&hit.row, field)) {
+            (Some(text), _) => text.as_str(),
+            (None, Value::Text(text)) => text.as_str(),
+            _ => return Ok(words),
         };
         let analyzer = Analyzer::named(&index.analyzer)?;
         let scoped: Vec<&SearchTerm> = terms
@@ -1575,7 +1592,14 @@ impl QueryParser<'_> {
             None => (chunk, None),
         };
         let (field, body) = match chunk.split_once(':') {
-            Some((field, body)) if valid_name(field) => (Some(field.to_owned()), body),
+            // A dotted scope is a field only when the index has that related field.
+            Some((field, body))
+                if valid_name(field)
+                    || (related::related_field(field).is_some()
+                        && self.index.fields.contains_key(field)) =>
+            {
+                (Some(field.to_owned()), body)
+            }
             _ => (None, chunk),
         };
         let one = |words: Vec<String>| -> Result<String> {

@@ -452,6 +452,14 @@ export function SearchView({
                   <span>score {Number(String(hit.score)).toFixed(3)}</span>
                 </div>
                 {hit.highlights.map((highlight) => {
+                  // A related field is searched but not returned: hits hold only own columns.
+                  if (!(highlight.field in hit.row))
+                    return highlight.ranges.length ? (
+                      <p key={highlight.field} className="sv-field">
+                        <span>{highlight.field}</span>
+                        matched in related data
+                      </p>
+                    ) : null;
                   const text = cell(hit.row[highlight.field]);
                   const ranges = highlight.ranges.map(
                     ([start, end]) =>
