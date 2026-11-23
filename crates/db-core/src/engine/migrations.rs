@@ -225,7 +225,15 @@ impl Transaction {
                         return Err(Error::Validation("new column name".into()));
                     }
                     validate_type_definition(&column.data_type, 0)?;
-                    let value = default.clone().unwrap_or(Value::Null);
+                    let mut value = default.clone().unwrap_or(Value::Null);
+                    // The backfill is an assignment like any other: it rounds.
+                    if let DataType::Domain {
+                        round: Some(digits),
+                        ..
+                    } = &column.data_type
+                    {
+                        value = crate::model::round_time(&value, *digits)?;
+                    }
                     if value == Value::Null && !column.nullable {
                         return Err(Error::Validation(
                             "non-nullable added column requires a typed backfill value".into(),
@@ -286,7 +294,23 @@ impl Transaction {
                         .iter_mut()
                         .find(|c| c.name == *column)
                         .ok_or(Error::NotFound)?;
-                    if changing && conversion.is_none() {
+                    // A change of fractional-second precision alone needs no conversion:
+                    // assignment to the new type rounds, as it does for every later write.
+                    fn clock(t: &DataType) -> &DataType {
+                        match t {
+                            DataType::Domain {
+                                base,
+                                round: Some(_),
+                                ..
+                            } => base,
+                            other => other,
+                        }
+                    }
+                    let precision_only = data_type.as_ref().is_some_and(|new| {
+                        clock(new) == clock(&old_type)
+                            && matches!(clock(new), DataType::Time | DataType::Timestamp)
+                    });
+                    if changing && conversion.is_none() && !precision_only {
                         return Err(Error::Validation(
                             "type changes require an explicit conversion expression over value"
                                 .into(),
@@ -335,6 +359,22 @@ impl Transaction {
                                 )?
                                 .value()
                                 .clone();
+                            row.row.insert(column.clone(), value);
+                        }
+                    }
+                    if changing
+                        && let Some(DataType::Domain {
+                            round: Some(digits),
+                            ..
+                        }) = data_type
+                    {
+                        // Keys and indexes are rebuilt from these values below, so two
+                        // rows rounding onto one key fail the whole migration.
+                        for row in rows.values_mut().filter(|r| r.table == name) {
+                            self.charge(1)?;
+                            let row = Arc::make_mut(row);
+                            let value = row.row.get(column).ok_or(Error::Corruption)?;
+                            let value = crate::model::round_time(value, *digits)?;
                             row.row.insert(column.clone(), value);
                         }
                     }
@@ -788,6 +828,7 @@ mod tests {
             name: "identifier".into(),
             base: Box::new(DataType::Int),
             check: None,
+            round: None,
         };
         let alter = |table: &str, column: &str| SchemaChange::AlterColumn {
             table: table.into(),

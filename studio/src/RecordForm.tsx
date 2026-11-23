@@ -42,6 +42,10 @@ function parseValue(text: string, limit = 1024 * 1024): unknown {
   });
 }
 export function recordFieldKind(column: RecordColumn): string {
+  // TIME(p) and TIMESTAMP(p) are edited as their base type; the server rounds.
+  const domain = (column.data_type as any)?.Domain;
+  if (domain && domain.round != null)
+    return recordFieldKind({ ...column, data_type: domain.base });
   return typeof column.data_type === "string"
     ? column.data_type
     : column.data_type && typeof column.data_type === "object"
@@ -97,6 +101,28 @@ function timeMicros(text: string): number {
   return (
     (+match[1] * 3600 + +match[2] * 60 + +(match[3] ?? 0)) * 1_000_000 +
     +(match[4] ?? "").padEnd(6, "0")
+  );
+}
+/** Microseconds since 1970 as `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`; the integer itself outside years 0001 to 9999. */
+export function timestampText(micros: bigint): string {
+  const day = 86_400_000_000n;
+  const rest = ((micros % day) + day) % day;
+  const days = (micros - rest) / day;
+  return days < dateMin || days > dateMax
+    ? String(micros)
+    : `${dateText(Number(days))}T${timeText(Number(rest))}Z`;
+}
+/** The exact microseconds of a UTC date and time, or of a plain integer. */
+function timestampMicros(text: string): bigint {
+  const trimmed = text.trim();
+  if (/^-?\d+$/.test(trimmed)) return BigInt(trimmed);
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](.+?)Z?$/.exec(trimmed);
+  if (!match)
+    throw Error(
+      "Enter a UTC timestamp as YYYY-MM-DDTHH:MM:SSZ, or whole microseconds since 1970.",
+    );
+  return (
+    BigInt(dateDays(match[1])) * 86_400_000_000n + BigInt(timeMicros(match[2]))
   );
 }
 function validateTaggedValue(value: unknown, depth = 0): void {
@@ -209,7 +235,12 @@ export function decodeRecordField(
     return {
       present: true,
       sqlNull: false,
-      text: tagged[kind] === undefined ? "" : String(tagged[kind]),
+      text:
+        tagged[kind] === undefined
+          ? ""
+          : kind === "Timestamp" && /^-?\d+$/.test(String(tagged[kind]))
+            ? timestampText(BigInt(String(tagged[kind])))
+            : String(tagged[kind]),
       boolean: false,
     };
   if (kind === "Date" || kind === "Time")
@@ -263,7 +294,15 @@ export function encodeRecordField(
   }
   if (kind === "Bool") return { Bool: draft.boolean };
   if (kind === "Int" || kind === "Timestamp")
-    return { [kind]: numericValue(draft.text.trim(), i64min, i64max) };
+    return {
+      [kind]: numericValue(
+        kind === "Int"
+          ? draft.text.trim()
+          : String(timestampMicros(draft.text)),
+        i64min,
+        i64max,
+      ),
+    };
   if (kind === "Date")
     return {
       Date: numericValue(String(dateDays(draft.text)), dateMin, dateMax),
@@ -771,7 +810,7 @@ export function RecordForm({
                             : kind === "Decimal"
                               ? "Exact coefficient and scale as a tagged Decimal value."
                               : kind === "Timestamp"
-                                ? "Enter the UTC timestamp as whole microseconds since 1970-01-01T00:00:00Z."
+                                ? "UTC date and time as YYYY-MM-DDTHH:MM:SSZ with up to six fraction digits, or whole microseconds since 1970."
                                 : kind === "Date"
                                   ? "Calendar date, years 0001 to 9999; no time zone."
                                   : kind === "Time"

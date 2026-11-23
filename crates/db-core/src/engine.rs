@@ -2414,6 +2414,7 @@ impl Transaction {
         self.charge(1)?;
         let t = self.table(table)?;
         let policy = self.policy(table, true)?;
+        t.assign(&mut row)?;
         self.durable_effect(row.provenance(), t.storage)?;
         let mut values = row.values();
         if let Some(v) = values.get("tenant_id")
@@ -2470,6 +2471,8 @@ impl Transaction {
             old.as_ref().map(|r| r.row.as_ref().clone()),
             &mut row,
         )?;
+        // A BEFORE trigger may have assigned to the row as well.
+        t.assign(&mut row)?;
         self.durable_effect(row.provenance(), t.storage)?;
         self.prepare_files(&t, &mut row, old.as_deref())?;
         values = row.values();
@@ -4091,9 +4094,22 @@ fn validate_type_definition(t: &DataType, depth: usize) -> Result<()> {
             return Err(Error::Validation("decimal precision or scale".into()));
         }
         DataType::Array(t) => validate_type_definition(t, depth + 1)?,
-        DataType::Domain { name, base, check } => {
+        DataType::Domain {
+            name,
+            base,
+            check,
+            round,
+        } => {
             if !valid_name(name) {
                 return Err(Error::Validation("domain name".into()));
+            }
+            if round.is_some_and(|digits| {
+                digits > 5 || !matches!(**base, DataType::Time | DataType::Timestamp)
+            }) {
+                return Err(Error::Validation(
+                    "fractional-second precision needs a TIME or TIMESTAMP base and 0 to 5 digits"
+                        .into(),
+                ));
             }
             validate_type_definition(base, depth + 1)?;
             if let Some(e) = check {

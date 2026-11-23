@@ -302,6 +302,7 @@ pub(crate) fn try_execute(tx: &mut Transaction, input: &str) -> Result<Option<La
                 name: name.clone(),
                 base: Box::new(base),
                 check,
+                round: None,
             },
         )?;
     } else if tokens.eat("JSON") {

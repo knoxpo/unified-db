@@ -369,11 +369,25 @@ pub(crate) fn data_type(kind: &ast::DataType) -> Result<DataType> {
                     op: db_core::BinaryOp::Le,
                     right: Box::new(Expr::Literal(Value::Int(limit))),
                 })),
+                round: None,
             }
         }
         S::Date => DataType::Date,
         // Microseconds are the only precision stored.
         S::Time(None | Some(6), ast::TimezoneInfo::None) => DataType::Time,
+        // Fewer digits: the same type, rounded on assignment and cast by the core.
+        S::Time(Some(digits @ 0..=5), ast::TimezoneInfo::None) => DataType::Domain {
+            name: format!("time_{digits}"),
+            base: Box::new(DataType::Time),
+            check: None,
+            round: Some(*digits as u8),
+        },
+        S::Timestamp(Some(digits @ 0..=5), _) => DataType::Domain {
+            name: format!("timestamp_{digits}"),
+            base: Box::new(DataType::Timestamp),
+            check: None,
+            round: Some(*digits as u8),
+        },
         S::Bytea | S::Binary(None) => DataType::Bytes,
         S::Uuid => DataType::Uuid,
         S::Timestamp(None | Some(6), _) => DataType::Timestamp,

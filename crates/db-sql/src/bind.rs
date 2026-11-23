@@ -35,9 +35,17 @@ pub(crate) enum Resolved {
 pub(crate) type Subqueries = BTreeMap<String, Resolved>;
 
 pub(crate) enum SubqueryKind {
-    Exists { negated: bool },
+    Exists {
+        negated: bool,
+    },
     Scalar,
-    In { value: Expr, negated: bool },
+    /// `like` turns the membership test into `LIKE ANY`: its escape (empty text for
+    /// none) and whether it ignores case.
+    In {
+        value: Expr,
+        negated: bool,
+        like: Option<(Box<Expr>, bool)>,
+    },
 }
 
 /// One use of a correlated subquery. The executor runs `query` for every outer row and
@@ -60,6 +68,15 @@ pub(crate) struct Outer {
     pub used: Cell<bool>,
     /// Positions in `scope.fields` the subquery referenced while binding.
     pub fields: std::cell::RefCell<BTreeSet<usize>>,
+    /// The row enclosing that one, whose values sit earlier in the same parameters.
+    pub parent: Option<std::rc::Rc<Outer>>,
+}
+
+impl Outer {
+    /// Whether this row or one enclosing it is only being bound, so has no values.
+    pub fn probing(&self) -> bool {
+        self.probe || self.parent.as_ref().is_some_and(|parent| parent.probing())
+    }
 }
 
 /// The expression a subquery use stands for, given its executed result.
@@ -83,7 +100,35 @@ pub(crate) fn subquery_value(kind: &SubqueryKind, result: &Precomputed) -> Resul
         // ponytail: lowered to the bounded IN-list form, so at most 1,024 values;
         // join against a derived table for larger sets (hash join).
         // An empty result is false for every row and keeps the subquery's label.
-        SubqueryKind::In { value, negated } => membership(
+        // The rows are the patterns; none is false for every row, under the subquery's label.
+        SubqueryKind::In {
+            value,
+            negated,
+            like: Some((escape, insensitive)),
+        } => {
+            if result.values.len() > 64 {
+                return Err(Error::ResourceLimit("LIKE ANY patterns".into()));
+            }
+            if result.values.is_empty() {
+                return Ok(Expr::Param(result.exists));
+            }
+            let mut args = vec![
+                value.clone(),
+                (**escape).clone(),
+                Expr::Literal(Value::Bool(*negated)),
+                Expr::Literal(Value::Bool(*insensitive)),
+            ];
+            args.extend(result.values.clone().map(Expr::Param));
+            Ok(Expr::Call {
+                name: "LIKE_ANY".into(),
+                args,
+            })
+        }
+        SubqueryKind::In {
+            value,
+            negated,
+            like: None,
+        } => membership(
             value.clone(),
             result.values.clone().map(Expr::Param).collect(),
             result.values.len(),
@@ -328,6 +373,8 @@ pub(crate) struct Binder<'a> {
     pub subqueries: Option<&'a Subqueries>,
     /// Subqueries met during binding that still have to be executed.
     pub missing: Vec<ast::Query>,
+    /// Text of the missing ones that must return exactly one column.
+    pub single: BTreeSet<String>,
     /// Enclosing row a correlated subquery may reference; unknown columns resolve there.
     pub outer: Option<&'a Outer>,
     /// Correlated subquery uses met during binding, in the order they must be computed.
@@ -350,6 +397,7 @@ impl<'a> Binder<'a> {
             raw_columns: false,
             subqueries: None,
             missing: vec![],
+            single: BTreeSet::new(),
             outer: None,
             correlated: vec![],
             depth: 0,
@@ -364,6 +412,9 @@ impl<'a> Binder<'a> {
         };
         let columns = match subqueries.get(&query.to_string()) {
             None => {
+                if !matches!(kind, SubqueryKind::Exists { .. }) {
+                    self.single.insert(query.to_string());
+                }
                 self.missing.push(query.clone());
                 return Ok(Expr::Literal(Value::Null));
             }
@@ -545,7 +596,14 @@ impl<'a> Binder<'a> {
             } => {
                 let value = self.bind(expr)?;
                 let negated = *negated;
-                self.subquery(subquery, SubqueryKind::In { value, negated })
+                self.subquery(
+                    subquery,
+                    SubqueryKind::In {
+                        value,
+                        negated,
+                        like: None,
+                    },
+                )
             }
             ast::Expr::Exists { subquery, negated } => {
                 self.subquery(subquery, SubqueryKind::Exists { negated: *negated })
@@ -831,16 +889,32 @@ impl<'a> Binder<'a> {
                         _ => std::slice::from_ref(inner.as_ref()),
                     },
                     (true, ast::Expr::Array(array)) => &array.elem,
+                    (true, subquery @ ast::Expr::Subquery(_)) => std::slice::from_ref(subquery),
                     (true, _) => return Err(unsupported("LIKE ANY of anything but a list")),
                 };
                 if patterns.len() > 64 {
                     return Err(Error::ResourceLimit("LIKE ANY patterns".into()));
                 }
-                if patterns.iter().any(|p| matches!(p, ast::Expr::Subquery(_))) {
-                    return Err(unsupported("LIKE ANY of a subquery"));
-                }
                 let insensitive = matches!(expression, ast::Expr::ILike { .. });
                 let operand = self.bind(expr)?;
+                // A subquery standing alone is the patterns; inside a list it is one.
+                if let (true, [ast::Expr::Subquery(subquery)]) = (*any, patterns)
+                    && !matches!(pattern.as_ref(), ast::Expr::Array(_) | ast::Expr::Tuple(_))
+                    && !matches!(pattern.as_ref(), ast::Expr::Nested(inner) if !matches!(inner.as_ref(), ast::Expr::Subquery(_)))
+                {
+                    let escape = match escape_char {
+                        Some(escape) => self.bind(escape)?,
+                        None => Expr::Literal(Value::Text(String::new())),
+                    };
+                    return self.subquery(
+                        subquery,
+                        SubqueryKind::In {
+                            value: operand,
+                            negated: *negated,
+                            like: Some((Box::new(escape), insensitive)),
+                        },
+                    );
+                }
                 if !*any {
                     let mut args = vec![operand, self.bind(pattern)?];
                     if let Some(escape) = escape_char {
@@ -951,23 +1025,33 @@ impl<'a> Binder<'a> {
     }
 
     fn column(&self, name: &str) -> Result<Expr> {
-        match (self.scope.resolve(name, self.tx), self.outer) {
-            // The subquery's own columns win; only an unknown name reaches the outer row.
-            // Field authorization is checked by the outer scope like any other reference.
-            (Err(Error::Validation(reason)), Some(outer)) if reason == "unknown column" => {
-                let field = outer.scope.resolve(name, self.tx)?;
-                let index = outer
-                    .scope
-                    .fields
-                    .iter()
-                    .position(|candidate| *candidate == field)
-                    .ok_or_else(|| Error::Validation("unknown column".into()))?;
-                outer.used.set(true);
-                outer.fields.borrow_mut().insert(index);
-                Ok(Expr::Param(outer.base + index))
-            }
-            (resolved, _) => Ok(Expr::Column(resolved?)),
+        let unknown = |result: &Result<String>| matches!(result, Err(Error::Validation(reason)) if reason == "unknown column");
+        let mut resolved = self.scope.resolve(name, self.tx);
+        if !unknown(&resolved) {
+            return Ok(Expr::Column(resolved?));
         }
+        // The subquery's own columns win; only an unknown name reaches an enclosing row,
+        // the nearest first. Field authorization is checked by that row's scope like any
+        // other reference.
+        let mut next = self.outer;
+        while let Some(outer) = next {
+            resolved = outer.scope.resolve(name, self.tx);
+            if unknown(&resolved) {
+                next = outer.parent.as_deref();
+                continue;
+            }
+            let field = resolved?;
+            let index = outer
+                .scope
+                .fields
+                .iter()
+                .position(|candidate| *candidate == field)
+                .ok_or_else(|| Error::Validation("unknown column".into()))?;
+            outer.used.set(true);
+            outer.fields.borrow_mut().insert(index);
+            return Ok(Expr::Param(outer.base + index));
+        }
+        Err(Error::Validation("unknown column".into()))
     }
 
     /// A literal row count in a window frame or LAG/LEAD offset.

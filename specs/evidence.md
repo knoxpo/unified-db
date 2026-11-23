@@ -2,6 +2,204 @@
 
 Results below describe executed checks, not release certification.
 
+## Merge of `main` into `schema-and-typed-client`: 23 November 2026
+
+Branch `merge-main-schema` merges `main` (`b184ded`) into
+`schema-and-typed-client` (`1f82976`). Two files conflicted and both sides
+were kept whole: `crates/db-sql/src/tests.rs` (two tests appended at the same
+place) and this file (sections of both branches). One compile fix: the
+`VARCHAR(n)` domain built in `db-schema` gained `round: None`. The schema
+language has no `TIME(p)` or `TIMESTAMP(p)`: a table with such a column is
+read back as an unsupported type, not approximated. Uncommitted work in the
+branch's working folder at the time is not part of the merge.
+
+Executed on the merged tree: `cargo fmt --all -- --check`, strict
+all-target workspace Clippy, `cargo test --workspace --locked` (**529 passed,
+zero failed, four ignored**, no test binary aborted) and the `db-sql` catalog
+example, all offline; Studio `tsc --noEmit` and `bun test` (155 passed); the
+TypeScript client `node --test` (five passed, one skipped, reason not
+looked into). Not run: the tree-sitter and editor package checks, Prettier,
+any fuzz campaign on the merged tree, a browser check.
+
+## Studio shows and takes times as text: 23 November 2026
+
+Studio's result and data grids show a timestamp, date, time of day and
+interval as `CAST(value AS TEXT)` does, through one new public core function
+(`cast_text`); the cell's raw value still carries the exact integers and a
+value with no text form falls back to them. The record form takes and shows a
+timestamp as `YYYY-MM-DDTHH:MM:SS[.ffffff]Z` (a space for `T` and a missing
+`Z` are accepted; whole microseconds still are), converted exactly with
+integer arithmetic over years 0001 to 9999; outside them it shows the integer.
+Tests: one more block in `exact_values_are_displayed_without_javascript_rounding`
+(`db-admin`) and `timestamps round-trip exactly between UTC text and
+microseconds` (Studio).
+
+Checked in a browser against a throwaway profile built from this tree, dark
+theme: the grid listed `2026-11-23T10:00:01Z`, `10:15:30.300000`,
+`2026-11-23` and `1 month`; editing an existing record showed the timestamp
+as text, and saving `2026-11-24 08:30:15.7` into a `TIMESTAMP(0)` column
+listed `2026-11-24T08:30:16Z`. A tab left open from before the rebuild kept
+showing integers until reloaded. Not checked: light theme, the interval input
+with a changed value, the SQL console grid. Time zones are not offered: text
+is UTC only.
+
+Search extras (phrase slop, per-field analyzers, index-time synonyms,
+aggregations, vector search) were not built here: newer search work (stored
+search settings, a Studio search tab) is in progress on the
+`schema-and-typed-client` branch, which another writer owns, and search
+changes on this branch would collide with it.
+
+Executed on a clean checkout of `60abaed` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted), the `db-sql` catalog example, all offline; Studio `tsc
+--noEmit`, `bun test` (145 passed) and Prettier on the two changed files.
+Not fuzzed.
+
+## `sql` fuzz campaign: 23 November 2026 (seventh)
+
+On a clean checkout of `8c84bf1`, so the two sections below (precision change
+of a stored column, USING and NATURAL onto UNNEST and LATERAL, backfill
+rounding) are included, with four seeds added to the local corpus for them
+and for `TIME(p)`/`TIMESTAMP(p)` casts (`seed-lateral-using`,
+`seed-unnest-natural`, `seed-time-precision`, `seed-alter-precision`):
+1,801 s, seed 20261126, 3,424,496 inputs, no crash, timeout or out-of-memory;
+peak memory 1374 MB. Whether the harness lets the ALTER seed reach the
+migration path was not checked. The "Not fuzzed" notes below describe the
+state when each was written.
+
+## Backfill rounding and Studio forms for precision columns: 23 November 2026
+
+The value an `ADD COLUMN` backfills into a `TIME(p)` or `TIMESTAMP(p)` column
+is rounded like any assignment (one more case in
+`fractional_second_precision_rounds_on_every_assignment_and_cast`). Studio's
+record form edits such a column as its base type (microseconds for a
+timestamp, `HH:MM:SS` for a time) instead of a tagged JSON value; the server
+does the rounding. One Studio unit test covers encode, decode and that other
+domains keep the tagged input.
+
+Checked in a browser against a throwaway profile built from this tree: the
+insert form for a table with `TIMESTAMP(0)`, `TIME(1)`, `DATE` and `INTERVAL`
+columns showed the timestamp, time, date and interval inputs; a record saved
+with `...00.4` seconds and `08:00:00.26` was listed as the rounded
+`1795428000000000` and `28800300000`. Not checked in the browser: editing an
+existing record, the interval input with a value, light theme. The grid still
+shows these types as raw integers.
+
+Executed on a clean checkout of `d4795d5` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted), the `db-sql` catalog example, all offline; Studio `tsc
+--noEmit`, `bun test` (144 passed) and Prettier on the two changed files.
+Not fuzzed.
+
+## Precision change of a stored column, USING onto UNNEST and LATERAL: 23 November 2026
+
+A column may change between `TIME`/`TIMESTAMP` precisions of one base type
+without a conversion expression, from SQL (`ALTER COLUMN ... SET DATA TYPE`)
+or a native AlterColumn: the migration rounds the stored values, and the
+existing rebuild of keys and indexes fails the whole change when two rows
+round onto one key. Any other type change still needs a conversion. `USING`
+and `NATURAL` are accepted on joins onto UNNEST and LATERAL (INNER and LEFT),
+with the same merged column as other joins. RIGHT and FULL joins onto them
+stay refused: the kept side cannot depend on the other, as in PostgreSQL.
+
+Tests: `fractional_second_precision_rounds_on_every_assignment_and_cast`
+(narrowing rounds stored values, a key collision is a constraint error that
+leaves the rows as they were, another base type is refused, widening keeps
+values and stops rounding) and
+`lateral_derived_tables_run_once_per_row_to_their_left` (USING onto LATERAL
+inner and left, NATURAL and LEFT ... USING onto UNNEST, a USING name the
+subquery does not return).
+
+Executed on a clean checkout of `5aee3c9` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted) and the `db-sql` catalog example, all offline.
+
+Not done: an `ADD COLUMN` backfill value is not rounded; no test covers a
+native AlterColumn precision change apart from the SQL path that issues one;
+Studio was not checked; not fuzzed.
+
+## `sql` fuzz campaign: 23 November 2026 (sixth)
+
+On a clean checkout of `50dd3c7`, so the two sections below (enclosing rows at
+any depth, LIKE ANY over a subquery, interval EPOCH, TIME(p) and TIMESTAMP(p))
+are included, with the local corpus including `seed-correlated-deep` and
+`seed-like-any-subquery`: 1,801 s, seed 20261125, 2,538,857 inputs, no crash,
+timeout or out-of-memory; peak memory 1496 MB. No seed uses `TIME(p)` or
+`TIMESTAMP(p)`, so that syntax was reached only by mutation. Their "Not
+fuzzed" notes describe the state when each was written.
+
+## Fractional-second precision rounded on assignment: 23 November 2026
+
+`TIME(p)` and `TIMESTAMP(p)` with p from 0 to 5 are accepted. A domain type
+gained an optional `round` field (absent from the stored form when unset, so
+existing schemas serialize as before); the core rounds a value, halves away
+from zero, in the one write path all row writes share, before the primary key
+is taken and again after BEFORE triggers, and when casting to the type. A
+value that is not rounded fails validation, so schema changes and any other
+path cannot store one. A time of day that would round up to 24:00:00 is an
+error. Capabilities list `time_precision`. Tests: a `db-core` cast test
+(rounding table, negative values, validation of an unrounded value, the
+24:00:00 and overflow refusals) and
+`fractional_second_precision_rounds_on_every_assignment_and_cast` in `db-sql`
+(INSERT, a key that rounds onto an existing row, UPDATE, INSERT ... SELECT
+with `NOW()`, reopen, casts).
+
+Also: a subquery inside a `LIKE ANY` list or ARRAY is one scalar pattern (a
+subquery standing alone is still the patterns), and the bind-only pass now
+checks that a nested IN, LIKE ANY or scalar subquery returns one column, so
+that error no longer waits for a row.
+
+Executed on a clean checkout of `bf272cd` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**436 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted) and the `db-sql` catalog example, all offline.
+
+Not built: `CHAR(n)` stays refused, because SQL compares its values ignoring
+trailing blanks and text comparison here does not; padding alone would be an
+approximation. Window `EXCLUDE` is not parsed by the pinned sqlparser. Studio
+shows a precision column as a domain; its record form was not checked for
+these types. Not fuzzed.
+
+## Enclosing rows at any depth, LIKE ANY over a subquery, interval EPOCH: 23 November 2026
+
+A correlated subquery or LATERAL subquery may now name a column of any query
+around it, not only the directly enclosing one: a name resolves in its own
+query, then outward to the nearest query that has it. The bind-only pass that
+classifies a subquery now also binds the subqueries nested in it, so a query
+that only passes a reference inward is still run once per row of the query
+referenced, and unknown names are reported before any row is read. `LIKE ANY`
+and `ILIKE ANY` accept a one-column subquery whose rows are the patterns (at
+most 64 per evaluation; none is false for both forms). `EXTRACT(EPOCH FROM
+interval)` returns whole seconds with a year as 365.25 days and a further
+month as 30.
+
+New cases in `correlated_subqueries_run_per_outer_row_under_scoping_and_authorization`
+(two-level reference alone, with the middle row, from a LATERAL subquery,
+nearest-name shadowing, unknown name three levels down, denied field two
+levels up), `like_any_and_fixed_offset_time_zones_follow_their_rules`
+(uncorrelated, correlated, negated, empty, 65 rows refused, two columns
+refused) and `time_arithmetic_interval_fields_regex_replace_and_names_are_exact`.
+
+Executed on a clean checkout of `2f902a0` plus only this change: `cargo fmt
+--all -- --check`, strict all-target workspace Clippy, `cargo test --workspace
+--locked` (**435 passed, zero failed, three ignored** opt-in gates, no test
+binary aborted) and the `db-sql` catalog example, all offline. A first gate
+run failed Clippy (`large_enum_variant`); the escape expression was boxed and
+the whole gate run again. Not fuzzed.
+
+`sql` fuzz campaign (fifth) on a clean checkout of `2f902a0`, so LATERAL,
+LIKE ANY over a list, REGEXP_REPLACE, AT TIME ZONE and time arithmetic
+included and this change not: 1,801 s, seed 20261124, 3,072,638 inputs, no
+crash, timeout or out-of-memory; peak memory 1319 MB. Builds and the gate
+shared the machine for most of the run.
+
+At the time of this change `CHAR(n)`, fractional-second precisions below 6
+and the bind-time column count of nested subqueries were not built; see the
+section above for what followed.
+
 ## Search fields read through one foreign key: 23 November 2026
 
 A search index may name `alias.column` fields over rows one declared foreign

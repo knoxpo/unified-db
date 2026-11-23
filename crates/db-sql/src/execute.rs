@@ -632,6 +632,7 @@ fn query_factor(
             probe: true,
             used: Cell::new(false),
             fields: Default::default(),
+            parent: ctes.outer.clone(),
         }));
         let shape = select_with(tx, subquery, params, false, &probing)?;
         let alias = ident(&alias.name);
@@ -777,7 +778,7 @@ fn sources(
                 JoinConstraint::On(expr) => {
                     Some(Binder::new(&next_scope, Some(tx), params).bind(expr)?)
                 }
-                JoinConstraint::Using(_) | JoinConstraint::Natural if !source.reads_left() => {
+                JoinConstraint::Using(_) | JoinConstraint::Natural => {
                     // NATURAL is USING over every column name the two sides share.
                     let columns = match constraint {
                         JoinConstraint::Using(names) => names
@@ -833,9 +834,7 @@ fn sources(
                     condition
                 }
                 _ => {
-                    return Err(unsupported(
-                        "join requires ON, USING or NATURAL; USING and NATURAL on UNNEST or LATERAL are unsupported",
-                    ));
+                    return Err(unsupported("join requires ON, USING or NATURAL"));
                 }
             };
             source.join = Some((kind, condition));
@@ -1267,11 +1266,13 @@ fn load_sources(
         if let SourceKind::Unnest { .. } = &source.kind {
             result = expand_array(tx, result, source, params)?;
             left_fields.extend(source.scope.fields.iter().cloned());
+            merge_using(tx, &mut result, source, &mut left_fields)?;
             continue;
         }
         if let SourceKind::Lateral { .. } = &source.kind {
             result = expand_lateral(tx, result, source, params)?;
             left_fields.extend(source.scope.fields.iter().cloned());
+            merge_using(tx, &mut result, source, &mut left_fields)?;
             continue;
         }
         let mut right = if let SourceKind::Derived(result) = &source.kind {
@@ -1364,33 +1365,44 @@ fn load_sources(
         }
         .execute(tx, result, right, params)?;
         left_fields.extend(source.scope.fields.iter().cloned());
-        let mut bytes = 0usize;
-        for (name, first, fallback) in &source.merged {
-            for row in &mut result.rows {
-                tx.charge(1)?;
-                let value = row.fields.get(first).ok_or(Error::Corruption)?;
-                let value = if *value.value() == Value::Null {
-                    // Only an outer join leaves the first side NULL where the other is not.
-                    let other = row.fields.get(fallback).ok_or(Error::Corruption)?;
-                    Datum::derived(
-                        other.value().clone(),
-                        [value.provenance(), other.provenance()],
-                    )
-                } else {
-                    value.clone()
-                };
-                bytes = bytes.saturating_add(value_bytes(value.value()));
-                if bytes > tx.limits().transaction_bytes {
-                    return Err(Error::ResourceLimit("SQL join memory".into()));
-                }
-                row.fields.insert(name.clone(), value);
-            }
-            if !left_fields.contains(name) {
-                left_fields.push(name.clone());
-            }
-        }
+        merge_using(tx, &mut result, source, &mut left_fields)?;
     }
     Ok(result)
+}
+
+/// Adds the merged column of each `USING` name of `source` to every joined row.
+fn merge_using(
+    tx: &mut Transaction,
+    result: &mut Relation,
+    source: &Source,
+    left_fields: &mut Vec<String>,
+) -> Result<()> {
+    let mut bytes = 0usize;
+    for (name, first, fallback) in &source.merged {
+        for row in &mut result.rows {
+            tx.charge(1)?;
+            let value = row.fields.get(first).ok_or(Error::Corruption)?;
+            let value = if *value.value() == Value::Null {
+                // Only an outer join leaves the first side NULL where the other is not.
+                let other = row.fields.get(fallback).ok_or(Error::Corruption)?;
+                Datum::derived(
+                    other.value().clone(),
+                    [value.provenance(), other.provenance()],
+                )
+            } else {
+                value.clone()
+            };
+            bytes = bytes.saturating_add(value_bytes(value.value()));
+            if bytes > tx.limits().transaction_bytes {
+                return Err(Error::ResourceLimit("SQL join memory".into()));
+            }
+            row.fields.insert(name.clone(), value);
+        }
+        if !left_fields.contains(name) {
+            left_fields.push(name.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Joins each row with the rows its LATERAL subquery returns for it.
@@ -1428,6 +1440,7 @@ fn expand_lateral(
         probe: false,
         used: Cell::new(false),
         fields: Default::default(),
+        parent: ctes.outer.clone(),
     }));
     let mut provenance = source.provenance;
     let mut rows = Vec::new();
@@ -1866,6 +1879,7 @@ fn resolve_subqueries(
                 probe: true,
                 used: Cell::new(false),
                 fields: Default::default(),
+                parent: ctes.outer.clone(),
             });
             let mut probing = ctes.clone();
             probing.outer = Some(probe.clone());
@@ -1960,6 +1974,7 @@ fn correlate(
         probe: false,
         used: Cell::new(false),
         fields: Default::default(),
+        parent: ctes.outer.clone(),
     }));
     for row in rows {
         let mut extended = params.to_vec();
@@ -2181,10 +2196,30 @@ fn select_body(
     }
     let aggregates = std::mem::take(&mut binder.aggregates);
     let missing = std::mem::take(&mut binder.missing);
+    let single = std::mem::take(&mut binder.single);
     let correlated = std::mem::take(&mut binder.correlated);
     let mut windows = std::mem::take(&mut binder.windows);
     drop(binder);
-    if ctes.outer.as_ref().is_some_and(|outer| outer.probe) {
+    if ctes.outer.as_ref().is_some_and(|outer| outer.probing()) {
+        // Nested subqueries are bound too: one may read a row further out, which makes
+        // this query correlated with it, and its unknown names are reported now.
+        for nested in &missing {
+            let mut probing = ctes.clone();
+            probing.outer = Some(Rc::new(Outer {
+                scope: scope.clone(),
+                base: params.len(),
+                probe: true,
+                used: Cell::new(false),
+                fields: Default::default(),
+                parent: ctes.outer.clone(),
+            }));
+            let shape = select_with(tx, nested, params, false, &probing)?;
+            if shape.columns.len() != 1 && single.contains(&nested.to_string()) {
+                return Err(Error::Validation(
+                    "IN, LIKE ANY or scalar subquery must return one column".into(),
+                ));
+            }
+        }
         return Ok(LabeledResult {
             columns: projections.into_iter().map(|p| p.name).collect(),
             relation: Relation {

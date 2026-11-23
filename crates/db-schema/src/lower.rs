@@ -19,6 +19,7 @@ fn varchar(limit: i64) -> DataType {
             op: BinaryOp::Le,
             right: Box::new(Expr::Literal(Value::Int(limit))),
         })),
+        round: None,
     }
 }
 

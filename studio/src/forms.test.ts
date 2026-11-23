@@ -489,6 +489,55 @@ describe("date, time and interval fields", () => {
       );
     }
   });
+  test("timestamps round-trip exactly between UTC text and microseconds", () => {
+    const at = column("at", "Timestamp");
+    for (const [text, micros, shown] of [
+      ["2026-11-23T10:00:00Z", "1795428000000000", "2026-11-23T10:00:00Z"],
+      [
+        "2026-11-23 10:00:00.25",
+        "1795428000250000",
+        "2026-11-23T10:00:00.250000Z",
+      ],
+      ["1969-12-31T23:59:59.999999Z", "-1", "1969-12-31T23:59:59.999999Z"],
+      [
+        "9999-12-31T23:59:59.999999Z",
+        "253402300799999999",
+        "9999-12-31T23:59:59.999999Z",
+      ],
+      ["0001-01-01T00:00Z", "-62135596800000000", "0001-01-01T00:00:00Z"],
+      ["9223372036854775807", "9223372036854775807", "9223372036854775807"],
+    ] as const) {
+      expect(stringify(encodeRecordField(at, draft(text)))).toBe(
+        `{"Timestamp":${micros}}`,
+      );
+      expect(decodeRecordField(at, parse(`{"Timestamp":${micros}}`)).text).toBe(
+        shown,
+      );
+    }
+    for (const text of [
+      "2026-02-30T10:00:00Z",
+      "2026-11-23",
+      "2026-11-23T24:00:00Z",
+      "noon",
+    ])
+      expect(() => encodeRecordField(at, draft(text))).toThrow();
+  });
+  test("a fractional-second precision column is edited as its base type", () => {
+    const precise = (base: string, check: unknown = null, round?: number) =>
+      column("at", { Domain: { name: "d", base, check, round } });
+    const slot1 = precise("Time", null, 1);
+    expect(stringify(encodeRecordField(slot1, draft("10:15")))).toBe(
+      '{"Time":36900000000}',
+    );
+    expect(decodeRecordField(slot1, parse('{"Time":36900000000}')).text).toBe(
+      "10:15:00",
+    );
+    expect(
+      stringify(encodeRecordField(precise("Timestamp", null, 0), draft("5"))),
+    ).toBe('{"Timestamp":5}');
+    // Any other domain keeps the tagged-value input.
+    expect(() => encodeRecordField(precise("Time"), draft("10:15"))).toThrow();
+  });
   test("impossible dates and times are refused, never rolled over", () => {
     for (const text of ["2026-02-30", "2025-02-29", "26-1-1", ""])
       expect(() => encodeRecordField(day, draft(text))).toThrow("YYYY-MM-DD");

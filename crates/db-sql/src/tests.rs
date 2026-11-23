@@ -4138,6 +4138,31 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
             "SELECT e.id FROM nobody e WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = e.id)",
             vec![],
         ),
+        // Two levels up: the innermost query reads the outermost row, alone, ...
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
+             (SELECT 1 FROM orders x WHERE x.cid = c.id)) ORDER BY c.id",
+            vec![vec![1], vec![2], vec![4]],
+        ),
+        // ... together with the row between them (orders no other of the customer beats), ...
+        (
+            "SELECT c.id, (SELECT COUNT(*) FROM orders o WHERE o.cid = c.id AND NOT EXISTS \
+             (SELECT 1 FROM orders x WHERE x.cid = c.id AND x.amount > o.amount)) AS n \
+             FROM customers c ORDER BY c.id",
+            vec![vec![1, 1], vec![2, 1], vec![3, 0], vec![4, 1]],
+        ),
+        // ... and from a LATERAL subquery inside the correlated one.
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o, LATERAL \
+             (SELECT x.id AS id FROM orders x WHERE x.cid = c.id AND x.id > o.id) t WHERE o.cid = c.id)",
+            vec![vec![1]],
+        ),
+        // The nearest enclosing row wins a name both have: `amount` is o's, not c's.
+        (
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = c.id AND EXISTS \
+             (SELECT 1 FROM customers k WHERE k.id = c.id AND amount > 60))",
+            vec![vec![1]],
+        ),
     ] {
         assert_eq!(ids(sql, &[]), expected, "{sql}");
     }
@@ -4170,10 +4195,16 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
             "SELECT c.id FROM customers c WHERE c.id IN (SELECT o.id, o.cid FROM orders o WHERE o.cid = c.id)",
             false,
         ),
-        // Only the directly enclosing query is in reach.
+        // A nested subquery's column count, though no row makes the query around it run.
+        (
+            "SELECT e.id FROM nobody e WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cid = e.id AND o.id IN \
+             (SELECT x.id, x.cid FROM orders x WHERE x.cid = e.id))",
+            false,
+        ),
+        // A name no enclosing query has, however deep the reference sits.
         (
             "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
-             (SELECT 1 FROM orders x WHERE x.cid = c.id))",
+             (SELECT 1 FROM orders x WHERE x.cid = c.nope))",
             false,
         ),
         (
@@ -4228,6 +4259,18 @@ fn correlated_subqueries_run_per_outer_row_under_scoping_and_authorization() {
         execute(
             &mut tx,
             "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount = c.secret)",
+            &[]
+        )
+        .unwrap_err(),
+        Error::Denied
+    );
+    // The same from two levels down: the field's own query refuses it.
+    let mut tx = db.begin(&db.session("reader", "catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "SELECT c.id FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE EXISTS \
+             (SELECT 1 FROM orders x WHERE x.amount = c.secret))",
             &[]
         )
         .unwrap_err(),
@@ -7193,7 +7236,8 @@ fn dates_times_bytes_text_and_limited_text_work_as_column_types_and_casts() {
         "CREATE TABLE bad (id INTEGER PRIMARY KEY, c CHAR(3))",
         "CREATE TABLE bad (id INTEGER PRIMARY KEY, c VARCHAR(0))",
         "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME WITH TIME ZONE)",
-        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME(3))",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIME(7))",
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY, t TIMESTAMP(9))",
     ] {
         fails(sql);
     }
@@ -7274,7 +7318,19 @@ fn time_arithmetic_interval_fields_regex_replace_and_names_are_exact() {
         value("EXTRACT(DAY FROM INTERVAL '-25 hours')"),
         Value::Int(-1)
     );
-    assert!(fails("EXTRACT(EPOCH FROM INTERVAL '1 day')"));
+    // A year is 365.25 days and a further month 30, as in PostgreSQL.
+    for (interval, seconds) in [
+        ("1 day", 86_400),
+        ("14 months 1 second", 31_557_600 + 2 * 2_592_000 + 1),
+        ("-1500 milliseconds", -2),
+    ] {
+        assert_eq!(
+            value(&format!("EXTRACT(EPOCH FROM INTERVAL '{interval}')")),
+            Value::Int(seconds),
+            "{interval}"
+        );
+    }
+    assert!(fails("EXTRACT(WEEK FROM INTERVAL '1 day')"));
 
     // The first match unless `g`; groups, the whole match and escapes in the replacement.
     for (expression, expected) in [
@@ -7371,6 +7427,74 @@ fn like_any_and_fixed_offset_time_zones_follow_their_rules() {
         );
     }
     assert_eq!(ids(&format!("{nested} = 'true'")), [int(1)]);
+
+    // The patterns may be a subquery's rows, the same for every row or per row.
+    run(
+        &db,
+        "CREATE TABLE pat (id INTEGER PRIMARY KEY, p TEXT, owner INTEGER)",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO pat VALUES (1, 'a%', 1), (2, '%rry', 1), (3, 'x%', 2)",
+        &[],
+    );
+    assert_eq!(ids("word LIKE ANY (SELECT p FROM pat)"), [int(1), int(2)]);
+    assert_eq!(
+        ids("word ILIKE ANY (SELECT UPPER(p) FROM pat WHERE id = 2)"),
+        [int(2)]
+    );
+    assert_eq!(
+        ids("word NOT LIKE ANY (SELECT p FROM pat WHERE id < 3)"),
+        [int(1), int(2)]
+    );
+    assert_eq!(
+        ids("word LIKE ANY (SELECT p FROM pat WHERE pat.owner = w.id)"),
+        [int(1)]
+    );
+    // Inside a list a subquery is one pattern: a scalar.
+    assert_eq!(
+        ids("word LIKE ANY ('x', (SELECT p FROM pat WHERE id = 2))"),
+        [int(2)]
+    );
+    assert_eq!(
+        ids("word LIKE ANY (ARRAY[(SELECT p FROM pat WHERE id = 1)])"),
+        [int(1)]
+    );
+    // No pattern: neither form holds for any row.
+    for form in ["LIKE", "NOT LIKE"] {
+        assert_eq!(
+            ids(&format!("word {form} ANY (SELECT p FROM pat WHERE id < 0)")),
+            Vec::<Value>::new()
+        );
+    }
+    // The pattern bound of a written list holds for a subquery's rows too.
+    for id in 4..=66 {
+        run(&db, &format!("INSERT INTO pat VALUES ({id}, 'q', 9)"), &[]);
+    }
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for (sql, limit) in [
+        (
+            "SELECT id FROM w WHERE word LIKE ANY (SELECT p FROM pat)",
+            true,
+        ),
+        (
+            "SELECT id FROM w WHERE word LIKE ANY (SELECT p, id FROM pat)",
+            false,
+        ),
+        (
+            "SELECT id FROM w WHERE word LIKE ANY ('a', (SELECT p FROM pat))",
+            false,
+        ),
+    ] {
+        let error = execute(&mut tx, sql, &[]).unwrap_err();
+        assert_eq!(
+            matches!(error, Error::ResourceLimit(_)),
+            limit,
+            "{sql}: {error:?}"
+        );
+    }
+    tx.rollback().unwrap();
 
     let at = |zone: &str| {
         run(
@@ -7495,8 +7619,58 @@ fn lateral_derived_tables_run_once_per_row_to_their_left() {
             "SELECT m.id, (SELECT COUNT(*) FROM item i WHERE i.maker = m.id) AS n FROM maker m ORDER BY m.id"
         )
     );
+    // USING and NATURAL onto LATERAL and UNNEST: the equality, and one merged column.
+    let priced = "SELECT i.maker AS id, i.price AS price FROM item i WHERE i.price > 6";
+    assert_eq!(
+        rows(&format!(
+            "SELECT id, name, t.price FROM maker m JOIN LATERAL ({priced}) t USING (id) ORDER BY t.price"
+        )),
+        [[int(1), text("a"), int(7)], [int(1), text("a"), int(9)]]
+    );
+    assert_eq!(
+        rows(&format!(
+            "SELECT id, t.price FROM maker m LEFT JOIN LATERAL ({priced} AND i.maker <= m.id) t USING (id) \
+             ORDER BY id, t.price"
+        )),
+        [
+            [int(1), int(7)],
+            [int(1), int(9)],
+            [int(2), Value::Null],
+            [int(3), Value::Null],
+        ]
+    );
+    let array = |items: &[i64]| [Value::Array(items.iter().map(|item| int(*item)).collect())];
+    assert_eq!(
+        run(
+            &db,
+            "SELECT id, name FROM maker m NATURAL JOIN UNNEST($1) AS u(id) ORDER BY id",
+            &array(&[3, 2, 9, 2])
+        )
+        .rows,
+        [
+            [int(2), text("b")],
+            [int(2), text("b")],
+            [int(3), text("c")]
+        ]
+    );
+    assert_eq!(
+        run(
+            &db,
+            "SELECT * FROM maker m LEFT JOIN UNNEST($1) AS u(id) USING (id) ORDER BY id",
+            &array(&[3, 3])
+        )
+        .rows,
+        [
+            [int(1), text("a")],
+            [int(2), text("b")],
+            [int(3), text("c")],
+            [int(3), text("c")]
+        ]
+    );
     let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
     for sql in [
+        // A USING name the lateral subquery does not return.
+        "SELECT m.id FROM maker m JOIN LATERAL (SELECT i.price AS price FROM item i) t USING (id)",
         // The kept side cannot depend on the other side.
         "SELECT m.id FROM maker m RIGHT JOIN LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id) t ON TRUE",
         "SELECT m.id FROM maker m FULL JOIN LATERAL (SELECT i.id AS id FROM item i WHERE i.maker = m.id) t ON TRUE",
@@ -7743,4 +7917,196 @@ fn a_repeated_statement_text_follows_schema_changes_and_rechecks_parameters() {
         execute(&mut tx, text, &[Value::Int(1)]),
         Err(Error::Denied)
     ));
+}
+
+#[test]
+fn fractional_second_precision_rounds_on_every_assignment_and_cast() {
+    let (directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE tick (at TIMESTAMP(0) PRIMARY KEY, seen TIMESTAMP(3), slot TIME(1))",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T10:00:00.4Z', \
+         TIMESTAMP '2026-11-23T10:00:00.123456Z', TIME '10:15:30.25')",
+        &[],
+    );
+    let texts = |db: &Database, sql: &str| {
+        run(db, sql, &[])
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Text(text) => text,
+                        other => panic!("expected text, got {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let all = "SELECT CAST(at AS TEXT) AS a, CAST(seen AS TEXT) AS b, CAST(slot AS TEXT) AS c \
+               FROM tick ORDER BY at";
+    assert_eq!(
+        texts(&db, all),
+        [[
+            "2026-11-23T10:00:00Z",
+            "2026-11-23T10:00:00.123000Z",
+            "10:15:30.300000"
+        ]]
+    );
+    // The key is the rounded value: the same second again is the same row.
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert_eq!(
+        execute(
+            &mut tx,
+            "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T09:59:59.5Z', NULL, NULL)",
+            &[]
+        )
+        .unwrap_err(),
+        Error::Constraint
+    );
+    // No 24:00:00 and no wrap to midnight.
+    assert!(
+        execute(
+            &mut tx,
+            "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T11:00:00Z', NULL, TIME '23:59:59.96')",
+            &[]
+        )
+        .is_err()
+    );
+    tx.rollback().unwrap();
+    // UPDATE, INSERT ... SELECT and the clock round the same way.
+    run(
+        &db,
+        "UPDATE tick SET seen = TIMESTAMP '2026-11-23T10:00:00.9995Z', slot = TIME '00:00:00.04'",
+        &[],
+    );
+    run(
+        &db,
+        "INSERT INTO tick SELECT at + INTERVAL '1500 milliseconds', NOW(), slot FROM tick",
+        &[],
+    );
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT COUNT(*) FROM tick WHERE seen = CAST(seen AS TIMESTAMP(3)) \
+             AND at = CAST(at AS TIMESTAMP(0))",
+            &[]
+        )),
+        [[2]]
+    );
+    // What was stored survives a reopen with its precision.
+    drop(db);
+    let db = Database::open(directory.path(), [17; 32]).unwrap();
+    assert_eq!(
+        texts(
+            &db,
+            "SELECT CAST(at AS TEXT) AS a, CAST(seen AS TEXT) AS b, CAST(slot AS TEXT) AS c \
+             FROM tick WHERE at < TIMESTAMP '2026-11-23T10:00:01Z'"
+        ),
+        [["2026-11-23T10:00:00Z", "2026-11-23T10:00:01Z", "00:00:00"]]
+    );
+    run(
+        &db,
+        "INSERT INTO tick VALUES (TIMESTAMP '2026-11-23T12:00:00.5Z', NULL, NULL)",
+        &[],
+    );
+    assert_eq!(
+        texts(
+            &db,
+            "SELECT CAST(MAX(at) AS TEXT) AS a, CAST(CAST(TIMESTAMP '2026-11-23T10:00:00.0005Z' AS TIMESTAMP(3)) AS TEXT) AS b, \
+             CAST(CAST('10:15:30.96' AS TIME(1)) AS TEXT) AS c FROM tick"
+        ),
+        [[
+            "2026-11-23T12:00:01Z",
+            "2026-11-23T10:00:00.001000Z",
+            "10:15:31"
+        ]]
+    );
+
+    // A change of precision alone needs no conversion and rounds what is stored.
+    run(
+        &db,
+        "ALTER TABLE tick ALTER COLUMN seen SET DATA TYPE TIMESTAMP(0)",
+        &[],
+    );
+    assert_eq!(
+        ints(run(
+            &db,
+            "SELECT COUNT(*), COUNT(seen) FROM tick WHERE seen IS NULL OR seen = CAST(seen AS TIMESTAMP(0))",
+            &[]
+        )),
+        [[3, 2]]
+    );
+    run(&db, "CREATE TABLE raw (at TIMESTAMP PRIMARY KEY)", &[]);
+    run(
+        &db,
+        "INSERT INTO raw VALUES (TIMESTAMP '2026-11-23T10:00:00.2Z'), (TIMESTAMP '2026-11-23T10:00:00.4Z')",
+        &[],
+    );
+    // Two rows that would round onto one key fail the change and stay as they were.
+    let alter = |db: &Database, sql: &str| {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        execute(&mut tx, sql, &[]).and_then(|_| tx.commit(sql).map(|_| ()))
+    };
+    assert_eq!(
+        alter(
+            &db,
+            "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIMESTAMP(0)"
+        )
+        .unwrap_err(),
+        Error::Constraint
+    );
+    // Another base type still needs a conversion.
+    assert!(matches!(
+        alter(&db, "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIME(0)").unwrap_err(),
+        Error::Validation(_)
+    ));
+    let raw = "SELECT CAST(at AS TEXT) AS a FROM raw ORDER BY at";
+    assert_eq!(
+        texts(&db, raw),
+        [
+            ["2026-11-23T10:00:00.200000Z"],
+            ["2026-11-23T10:00:00.400000Z"]
+        ]
+    );
+    run(
+        &db,
+        "DELETE FROM raw WHERE at = TIMESTAMP '2026-11-23T10:00:00.4Z'",
+        &[],
+    );
+    alter(
+        &db,
+        "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIMESTAMP(0)",
+    )
+    .unwrap();
+    assert_eq!(texts(&db, raw), [["2026-11-23T10:00:00Z"]]);
+    // Back to full precision: stored values are kept, later ones are no longer rounded.
+    alter(
+        &db,
+        "ALTER TABLE raw ALTER COLUMN at SET DATA TYPE TIMESTAMP",
+    )
+    .unwrap();
+    run(
+        &db,
+        "INSERT INTO raw VALUES (TIMESTAMP '2026-11-23T10:00:00.5Z')",
+        &[],
+    );
+    assert_eq!(
+        texts(&db, raw),
+        [["2026-11-23T10:00:00Z"], ["2026-11-23T10:00:00.500000Z"]]
+    );
+    // The value an added column backfills is rounded like any assignment.
+    alter(
+        &db,
+        "ALTER TABLE raw ADD COLUMN seen TIMESTAMP(0) NOT NULL DEFAULT TIMESTAMP '2026-11-23T10:00:00.6Z'",
+    )
+    .unwrap();
+    assert_eq!(
+        texts(&db, "SELECT DISTINCT CAST(seen AS TEXT) AS s FROM raw"),
+        [["2026-11-23T10:00:01Z"]]
+    );
 }

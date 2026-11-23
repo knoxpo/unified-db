@@ -288,6 +288,10 @@ pub enum DataType {
         name: String,
         base: Box<DataType>,
         check: Option<Box<Expr>>,
+        /// Fractional-second digits (0 to 5) a TIME or TIMESTAMP base keeps: a value is
+        /// rounded to them when assigned or cast, and no other value is ever stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round: Option<u8>,
     },
     Interval,
     Date,
@@ -637,6 +641,52 @@ impl Table {
         Ok(())
     }
 }
+/// `value` rounded to `digits` fractional-second digits, halves away from zero. A time
+/// of day that would round up to 24:00:00 is refused rather than wrapped.
+pub(crate) fn round_time(value: &Value, digits: u8) -> Result<Value> {
+    if digits > 5 {
+        return Err(Error::Validation("fractional-second precision".into()));
+    }
+    let unit = 10i64.pow(6 - u32::from(digits));
+    let round = |micros: i64| {
+        let half = if micros < 0 { -(unit / 2) } else { unit / 2 };
+        micros
+            .checked_add(half)
+            .map(|shifted| shifted / unit * unit)
+            .ok_or_else(|| Error::Validation("timestamp out of range".into()))
+    };
+    Ok(match value {
+        Value::Timestamp(micros) => Value::Timestamp(round(*micros)?),
+        Value::Time(micros) => {
+            let rounded = round(*micros)?;
+            if rounded >= 86_400_000_000 {
+                return Err(Error::Validation("time of day out of range".into()));
+            }
+            Value::Time(rounded)
+        }
+        other => other.clone(),
+    })
+}
+
+impl Table {
+    /// Applies what assignment to a column does to a value before it is checked:
+    /// rounding to the column's fractional-second precision. Labels are kept.
+    pub(crate) fn assign(&self, row: &mut LabeledRow) -> Result<()> {
+        for column in &self.columns {
+            if let DataType::Domain {
+                round: Some(digits),
+                ..
+            } = &column.data_type
+                && let Some(datum) = row.fields.get_mut(&column.name)
+            {
+                let rounded = round_time(datum.value(), *digits)?;
+                *datum = Datum::derived(rounded, [datum.provenance()]);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn validate_value(t: &DataType, v: &Value) -> Result<()> {
     match (t, v) {
         (DataType::ObjectStorage { .. }, Value::File(crate::FileValue::Inline(bytes)))
@@ -685,8 +735,18 @@ pub fn validate_value(t: &DataType, v: &Value) -> Result<()> {
             }
             Ok(())
         }
-        (DataType::Domain { base, check, .. }, v) => {
+        (
+            DataType::Domain {
+                base, check, round, ..
+            },
+            v,
+        ) => {
             validate_value(base, v)?;
+            if let Some(digits) = round
+                && round_time(v, *digits)? != *v
+            {
+                return Err(Error::Constraint);
+            }
             if let Some(check) = check {
                 let result = domain_expression(check, v, 0)?;
                 if result != Value::Null && !result.as_bool()? {
