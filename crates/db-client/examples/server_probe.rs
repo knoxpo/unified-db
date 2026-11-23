@@ -8,6 +8,10 @@ use db_client::{Client, ClientConfig, request_id};
 use db_core::{Row, Value, wire::Operation};
 use std::{error::Error, time::Instant};
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const ROWS: usize = 100_000;
 const SIDE_ROWS: usize = 20_000;
 const CHUNK: usize = 1000;

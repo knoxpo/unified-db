@@ -927,6 +927,9 @@ fn exact_value(data_type: &DataType, value: &Value, ordering: bool) -> bool {
 /// the lookup could hide an error the reference scan reports. The complete predicate is
 /// still rechecked on the rows the lookup returns.
 ///
+/// `covered` is set when an exact lookup was chosen and its key states the whole predicate,
+/// so the recheck would evaluate to true on every returned row.
+///
 /// `others` are the tables joined after `source`. A comparison of one of their columns with
 /// a constant cannot fail either; it narrows nothing here and is rechecked after the join.
 fn access_path(
@@ -934,10 +937,14 @@ fn access_path(
     predicate: Option<&Expr>,
     params: &[Datum],
     others: &[Source],
+    covered: &mut bool,
 ) -> Option<Access> {
     let table = source.table().ok()?;
     let mut parts = Vec::new();
     conjuncts(predicate?, &mut parts);
+    // Whether any conjunct asks for more than the equalities and `IN` list a lookup key is
+    // built from. With none, every row the lookup returns already satisfies the predicate.
+    let mut residual = false;
     let foreign = |expression: &Expr| -> Option<(&Table, &str)> {
         let Expr::Column(name) = expression else {
             return None;
@@ -994,6 +1001,7 @@ fn access_path(
                             }
                             values.push(value.clone());
                         }
+                        residual |= members.is_some();
                         members.get_or_insert((column?, values));
                         continue;
                     }
@@ -1016,13 +1024,16 @@ fn access_path(
                             _ => return None,
                         };
                         exact_constant(other.0, other.1, value, params, ordering)?;
+                        residual = true;
                         continue;
                     }
                 };
                 match (op, flipped) {
-                    (BinaryOp::Eq, _) => {
-                        equalities.entry(column).or_insert_with(|| value.clone());
+                    (BinaryOp::Eq, _) if !equalities.contains_key(&column) => {
+                        equalities.insert(column, value.clone());
+                        continue;
                     }
+                    (BinaryOp::Eq, _) => {}
                     (BinaryOp::Gt, false) | (BinaryOp::Lt, true) => {
                         lowers.entry(column).or_insert((value.clone(), false));
                     }
@@ -1037,8 +1048,10 @@ fn access_path(
                     }
                     _ => {}
                 }
+                residual = true;
             }
             Expr::IsNull(inner) => {
+                residual = true;
                 if local(inner).is_none() {
                     foreign(inner)?;
                 }
@@ -1047,6 +1060,7 @@ fn access_path(
                 let Expr::IsNull(inner) = inner.as_ref() else {
                     return None;
                 };
+                residual = true;
                 if local(inner).is_none() {
                     foreign(inner)?;
                 }
@@ -1054,6 +1068,13 @@ fn access_path(
             _ => return None,
         }
     }
+    let covers = |columns: &[String]| {
+        !residual
+            && equalities.keys().all(|column| columns.contains(column))
+            && members.as_ref().is_none_or(|(column, _)| {
+                columns.contains(column) && !equalities.contains_key(column)
+            })
+    };
     // Every key the equalities allow for `columns`: one, or one per `IN` value when exactly
     // the `IN` column is not fixed by an equality.
     let keys = |columns: &[String]| -> Option<Vec<Key>> {
@@ -1080,6 +1101,7 @@ fn access_path(
         distinct_keys(keys)
     };
     if let Some(mut keys) = keys(&table.primary_key) {
+        *covered = covers(&table.primary_key);
         return Some(if keys.len() == 1 {
             Access::Primary(keys.remove(0))
         } else {
@@ -1117,6 +1139,7 @@ fn access_path(
         .max_by_key(|(index, keys)| (index.unique, keys[0].len()))
     {
         let name = index.name.clone();
+        *covered = covers(&index.columns);
         return Some(if keys.len() == 1 {
             Access::Index {
                 name,
@@ -1285,8 +1308,10 @@ fn load_sources(
         } else {
             let table = &source.table()?.name;
             match access {
-                Some(Access::Primary(key)) => tx.lookup_primary(table, key)?,
-                Some(Access::PrimaryAny(keys)) => tx.lookup_primary_any(table, keys)?,
+                Some(Access::Primary(key)) => {
+                    tx.lookup_primary_any(table, std::slice::from_ref(key), fields)?
+                }
+                Some(Access::PrimaryAny(keys)) => tx.lookup_primary_any(table, keys, fields)?,
                 Some(Access::IndexAny { name, keys }) => {
                     let mut found =
                         lookup_each(tx, keys, |tx, key| tx.lookup_index(table, name, key))?;
@@ -1326,7 +1351,9 @@ fn load_sources(
                     )?;
                     Relation { rows, provenance }
                 }
-                Some(Access::Index { name, key }) => tx.lookup_index(table, name, key)?,
+                Some(Access::Index { name, key }) => {
+                    tx.lookup_index_projected(table, name, key, fields)?
+                }
                 Some(Access::Range {
                     name,
                     prefix,
@@ -2310,10 +2337,17 @@ fn select_body(
     } else if having.is_some() {
         return Err(unsupported("HAVING requires GROUP BY or an aggregate"));
     }
+    let mut covered = false;
     let point = if sources.len() == 1 {
-        access_path(&sources[0], predicate.as_ref(), params, &[])
+        access_path(&sources[0], predicate.as_ref(), params, &[], &mut covered)
     } else if joins_cannot_fail(&sources) {
-        access_path(&sources[0], predicate.as_ref(), params, &sources[1..])
+        access_path(
+            &sources[0],
+            predicate.as_ref(),
+            params,
+            &sources[1..],
+            &mut false,
+        )
     } else {
         None
     };
@@ -2470,12 +2504,18 @@ fn select_body(
         } else {
             None
         };
+    // Only rows read here by the chosen lookup, with no subquery value in the predicate.
+    let rows_are_lookup_rows = streamed.is_none() && before.is_empty();
     let mut relation = match streamed {
         Some(relation) => relation,
         None => load_sources(tx, &sources, params, point.as_ref(), fields.as_ref())?,
     };
     correlate(tx, &mut relation.rows, &before, &scope, params, ctes)?;
-    if let Some(predicate) = predicate.filter(|_| !already_aggregated) {
+    if covered && rows_are_lookup_rows && predicate.is_some() && !already_aggregated {
+        // The lookup key is the predicate: the rows are exactly those it accepts, and its
+        // operands carry no label the relation does not already have.
+        tx.observe_control(relation.provenance);
+    } else if let Some(predicate) = predicate.filter(|_| !already_aggregated) {
         tx.observe_control(relation.provenance);
         let mut retained = Vec::new();
         for mut row in relation.rows {
@@ -3514,7 +3554,7 @@ fn update_rows(
     let params = extended.as_slice();
     let access = correlated
         .is_empty()
-        .then(|| access_path(&source, predicate.as_ref(), params, &[]))
+        .then(|| access_path(&source, predicate.as_ref(), params, &[], &mut false))
         .flatten();
     let mut relation = load_sources(
         tx,
@@ -3619,7 +3659,7 @@ fn delete_rows(
     let params = extended.as_slice();
     let access = correlated
         .is_empty()
-        .then(|| access_path(&source, predicate.as_ref(), params, &[]))
+        .then(|| access_path(&source, predicate.as_ref(), params, &[], &mut false))
         .flatten();
     let mut relation = load_sources(
         tx,

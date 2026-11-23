@@ -181,7 +181,7 @@ pub(super) fn index_probe(
     };
     if index.is_none() {
         let keys: Vec<Key> = keys.into_iter().map(|key| vec![key]).collect();
-        return tx.lookup_primary_any(&table.name, &keys).map(Some);
+        return tx.lookup_primary_any(&table.name, &keys, None).map(Some);
     }
     let lookup = |tx: &mut Transaction, key: &Value| match index {
         Some(index) => tx.lookup_index(&table.name, index, &vec![key.clone()]),

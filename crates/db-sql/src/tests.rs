@@ -7744,3 +7744,169 @@ fn a_repeated_statement_text_follows_schema_changes_and_rechecks_parameters() {
         Err(Error::Denied)
     ));
 }
+
+/// A lookup whose key states the whole predicate skips the recheck. The rows, their labels
+/// must be what the recheck would have left.
+#[test]
+fn a_lookup_that_states_the_whole_predicate_keeps_rows_and_volatile_labels() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE covered_kv (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, v TEXT) WITH (STORAGE = MEMORY_ONLY)",
+        &[],
+    );
+    run(&db, "CREATE INDEX covered_kv_grp ON covered_kv (grp)", &[]);
+    for id in 0..40 {
+        run(
+            &db,
+            "INSERT INTO covered_kv VALUES ($1,$2,$3)",
+            &[
+                Value::Int(id),
+                Value::Int(id % 4),
+                Value::Text(format!("v{id}")),
+            ],
+        );
+    }
+    for (covered, reference, rows) in [
+        (
+            "SELECT id, v FROM covered_kv WHERE id = 7",
+            "SELECT id, v FROM covered_kv WHERE id + 0 = 7",
+            1,
+        ),
+        (
+            "SELECT id, v FROM covered_kv WHERE id IN (3, 9, 9, 500)",
+            "SELECT id, v FROM covered_kv WHERE id + 0 IN (3, 9, 9, 500)",
+            2,
+        ),
+        (
+            "SELECT id, v FROM covered_kv WHERE grp = 2",
+            "SELECT id, v FROM covered_kv WHERE grp + 0 = 2",
+            10,
+        ),
+        (
+            "SELECT id, v FROM covered_kv WHERE grp IN (1, 3)",
+            "SELECT id, v FROM covered_kv WHERE grp + 0 IN (1, 3)",
+            20,
+        ),
+        // Not the whole predicate: a second condition on the key, or one beside it.
+        (
+            "SELECT id, v FROM covered_kv WHERE id = 7 AND id = 8",
+            "SELECT id, v FROM covered_kv WHERE id + 0 = 7 AND id + 0 = 8",
+            0,
+        ),
+        (
+            "SELECT id, v FROM covered_kv WHERE id IN (3, 9) AND id IN (9, 11)",
+            "SELECT id, v FROM covered_kv WHERE id + 0 IN (3, 9) AND id + 0 IN (9, 11)",
+            1,
+        ),
+        (
+            "SELECT id, v FROM covered_kv WHERE grp = 2 AND v <> 'v6'",
+            "SELECT id, v FROM covered_kv WHERE grp + 0 = 2 AND v <> 'v6'",
+            9,
+        ),
+    ] {
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let expected = execute_labeled(&mut tx, reference, &[]).unwrap();
+        let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+        let actual = execute_labeled(&mut tx, covered, &[]).unwrap();
+        assert_eq!(actual.relation.rows.len(), rows, "{covered}");
+        assert_eq!(actual.relation.rows, expected.relation.rows, "{covered}");
+        assert_eq!(
+            actual.relation.provenance,
+            Provenance::Volatile,
+            "{covered}"
+        );
+    }
+}
+
+/// Lookups return only the columns a query names. A row policy still sees the whole row,
+/// and a column the session may not read is still refused, not silently left out.
+#[test]
+fn pruned_lookups_still_apply_row_policies_and_field_denials() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE pruned (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, owner TEXT NOT NULL, secret TEXT NOT NULL)",
+        &[],
+    );
+    run(&db, "CREATE INDEX pruned_grp ON pruned (grp)", &[]);
+    for id in 0..12 {
+        run(
+            &db,
+            "INSERT INTO pruned VALUES ($1,$2,$3,'s')",
+            &[
+                Value::Int(id),
+                Value::Int(id % 3),
+                Value::Text(if id % 2 == 0 { "ann" } else { "bob" }.into()),
+            ],
+        );
+    }
+    let mut admin = db.begin(&db.admin_session("catalog")).unwrap();
+    admin
+        .grant(
+            "ann",
+            "catalog",
+            "pruned",
+            AccessPolicy {
+                read: true,
+                // The policy reads a column none of the queries below select.
+                using: Some(db_core::Expr::eq(
+                    db_core::Expr::column("owner"),
+                    db_core::Expr::Literal(Value::Text("ann".into())),
+                )),
+                denied_fields: ["secret".into()].into_iter().collect(),
+                ..AccessPolicy::default()
+            },
+        )
+        .unwrap();
+    admin.commit("pruned-grant").unwrap();
+    let ann = db.session("ann", "catalog");
+    let query = |sql: &str| {
+        let mut tx = db.begin(&ann).unwrap();
+        execute(&mut tx, sql, &[]).map(|result| result.rows)
+    };
+    let ints = |values: &[i64]| -> Vec<Vec<Value>> {
+        values
+            .iter()
+            .map(|value| vec![Value::Int(*value)])
+            .collect()
+    };
+    assert_eq!(
+        query("SELECT id FROM pruned WHERE id = 4").unwrap(),
+        ints(&[4])
+    );
+    assert!(
+        query("SELECT id FROM pruned WHERE id = 5")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        query("SELECT id FROM pruned WHERE id IN (1, 2, 3, 6)").unwrap(),
+        ints(&[2, 6])
+    );
+    assert_eq!(
+        query("SELECT id FROM pruned WHERE grp = 0").unwrap(),
+        ints(&[0, 6])
+    );
+    assert_eq!(
+        query("SELECT grp FROM pruned WHERE id = 4").unwrap(),
+        ints(&[1])
+    );
+    for sql in [
+        "SELECT secret FROM pruned WHERE id = 4",
+        "SELECT id FROM pruned WHERE id = 4 AND secret = 's'",
+        "SELECT * FROM pruned WHERE id IN (2, 4)",
+    ] {
+        assert!(query(sql).is_err(), "{sql}");
+    }
+    // The administrator's `SELECT *` through the same lookups returns every column.
+    assert_eq!(
+        run(&db, "SELECT * FROM pruned WHERE id = 5", &[]).rows,
+        [[
+            Value::Int(5),
+            Value::Int(2),
+            Value::Text("bob".into()),
+            Value::Text("s".into())
+        ]]
+    );
+}

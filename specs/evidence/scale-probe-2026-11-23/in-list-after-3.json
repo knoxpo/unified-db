@@ -1,0 +1,75 @@
+{
+  "build_profile": "release",
+  "experimental": true,
+  "results": {
+    "durable_update_commit": {
+      "mean_us": 234.20930333333337,
+      "operations": 300,
+      "per_second": 4269.685216461156
+    },
+    "load_foreign_key": {
+      "rows": 20000,
+      "rows_per_second": 18326.152593908104
+    },
+    "load_memory_only": {
+      "rows": 20000,
+      "rows_per_second": 19837.499456849266
+    },
+    "load_plain_1000_inserts_per_transaction": {
+      "rows": 100000,
+      "rows_per_second": 17175.390760183473
+    },
+    "load_plain_one_request_per_1000_rows": {
+      "rows": 20000,
+      "rows_per_second": 47882.926207117256
+    },
+    "load_small": {
+      "rows": 100,
+      "rows_per_second": 19325.224984269265
+    },
+    "load_unique": {
+      "rows": 20000,
+      "rows_per_second": 17320.741769530578
+    },
+    "memory_only_get": {
+      "mean_us": 44.57502295,
+      "operations": 20000,
+      "per_second": 22434.08828127143
+    },
+    "memory_only_put": {
+      "mean_us": 66.8505292,
+      "operations": 20000,
+      "per_second": 14958.74470953328
+    },
+    "select_in_list_10": {
+      "mean_us": 82.2409375,
+      "operations": 2000,
+      "per_second": 12159.394462155784
+    },
+    "select_index_10_rows": {
+      "mean_us": 86.49710400000001,
+      "operations": 2000,
+      "per_second": 11561.080703927382
+    },
+    "select_join_by_key": {
+      "mean_us": 53.547417,
+      "operations": 2000,
+      "per_second": 18675.037117103147
+    },
+    "select_order_limit_10": {
+      "mean_us": 55.6344375,
+      "operations": 2000,
+      "per_second": 17974.478487357763
+    },
+    "select_primary_key": {
+      "mean_us": 50.81215,
+      "operations": 5000,
+      "per_second": 19680.33236145292
+    }
+  },
+  "rows": {
+    "plain": 100000,
+    "uniq_child_kv_batched": 20000
+  },
+  "transport": "one mutual-TLS connection, one request at a time, loopback"
+}
