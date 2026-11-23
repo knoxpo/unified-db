@@ -2,6 +2,16 @@
 
 Results below describe executed checks, not release certification.
 
+## `sql` fuzz campaign: 23 November 2026 (sixth)
+
+On a clean checkout of `50dd3c7`, so the two sections below (enclosing rows at
+any depth, LIKE ANY over a subquery, interval EPOCH, TIME(p) and TIMESTAMP(p))
+are included, with the local corpus including `seed-correlated-deep` and
+`seed-like-any-subquery`: 1,801 s, seed 20261125, 2,538,857 inputs, no crash,
+timeout or out-of-memory; peak memory 1496 MB. No seed uses `TIME(p)` or
+`TIMESTAMP(p)`, so that syntax was reached only by mutation. Their "Not
+fuzzed" notes describe the state when each was written.
+
 ## Fractional-second precision rounded on assignment: 23 November 2026
 
 `TIME(p)` and `TIMESTAMP(p)` with p from 0 to 5 are accepted. A domain type
