@@ -14,6 +14,8 @@ use unicode_segmentation::UnicodeSegmentation;
 mod cache;
 mod dependencies;
 #[cfg(test)]
+mod group_commit_tests;
+#[cfg(test)]
 mod insert_constraint_tests;
 mod management;
 mod migrations;
@@ -314,6 +316,9 @@ struct Inner {
     state: Arc<State>,
     store: Option<storage::Store>,
     stopped: bool,
+    /// A batch is being synced without the lock. `state` is the last durable one meanwhile,
+    /// and the log must not be touched: take the lock through `Database::settled`.
+    syncing: bool,
     durable_since_checkpoint: usize,
     /// Log bytes appended since the last checkpoint.
     wal_since_checkpoint: usize,
@@ -331,54 +336,119 @@ pub struct Database {
     file_gate: Arc<Mutex<()>>,
     /// Commits waiting for the commit lock. Whoever holds it runs them all.
     commits: Arc<Mutex<VecDeque<Pending>>>,
+    /// Signalled when a batch sync taken outside the lock has finished.
+    synced: Arc<std::sync::Condvar>,
+    /// Tests hold this to gather several commits into one batch.
+    #[cfg(test)]
+    commit_gate: Arc<std::sync::RwLock<()>>,
+    /// Tests hold this to keep a batch sync in flight.
+    #[cfg(test)]
+    sync_gate: Arc<std::sync::RwLock<()>>,
 }
+
+type CommitRun = Box<dyn FnOnce(&mut Inner) -> Result<CommitReceipt> + Send>;
 
 /// A commit ready to run under the commit lock, and where its outcome goes.
 struct Pending {
-    run: Box<dyn FnOnce(&mut Inner) -> Result<CommitReceipt> + Send>,
+    run: CommitRun,
     reply: std::sync::mpsc::SyncSender<Result<CommitReceipt>>,
 }
 
-/// Runs every waiting commit under the one lock, then makes the batch durable with a single
-/// sync. No commit is reported successful, and none of the batch is visible to a reader,
-/// before that sync returns. If it fails the outcome of the whole batch is unknown: writes
-/// stop and readers keep the last state known to be durable.
-fn lead(database: &Database, inner: &mut Inner) {
-    let Ok(mut waiting) = database.commits.lock().map(|mut queue| std::mem::take(&mut *queue))
-    else {
-        return;
-    };
-    let before = (
+/// What a commit changes in `Inner`. A batch's result is held here while its sync runs.
+type Published = (Arc<State>, Option<u64>, u64, usize, usize);
+
+fn published(inner: &Inner) -> Published {
+    (
         inner.state.clone(),
         inner.next_expiry,
         inner.receipt_prune_at,
         inner.durable_since_checkpoint,
         inner.wal_since_checkpoint,
+    )
+}
+
+fn publish(inner: &mut Inner, to: Published) {
+    (
+        inner.state,
+        inner.next_expiry,
+        inner.receipt_prune_at,
+        inner.durable_since_checkpoint,
+        inner.wal_since_checkpoint,
+    ) = to;
+}
+
+/// Runs every waiting commit under the commit lock, then makes the batch durable with a single
+/// sync taken without the lock, so the commits that arrive meanwhile form the next batch.
+///
+/// While that sync runs readers keep the last durable state: nothing of the batch is visible,
+/// and no commit is reported successful, before the sync returns. Every other user of the log
+/// waits for it (`Database::settled`). If it fails the outcome of the whole batch is unknown:
+/// writes stop and the published state does not move.
+fn lead<'a>(
+    database: &'a Database,
+    mut inner: std::sync::MutexGuard<'a, Inner>,
+) -> Result<std::sync::MutexGuard<'a, Inner>> {
+    let waiting = std::mem::take(
+        &mut *database
+            .commits
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?,
     );
+    let before = published(&inner);
     let outcomes: Vec<_> = waiting
-        .drain(..)
-        .map(|pending| ((pending.run)(inner), pending.reply))
+        .into_iter()
+        .map(|pending| ((pending.run)(&mut inner), pending.reply))
         .collect();
-    let durable = inner
+    // With nothing left unsynced the batch is already durable, even if the store has since
+    // failed at a checkpoint. Otherwise only a sync that returns settles it.
+    let unsynced = inner
         .store
-        .as_mut()
-        .is_none_or(|store| store.sync().is_ok());
-    if !durable {
-        inner.stopped = true;
-        (
-            inner.state,
-            inner.next_expiry,
-            inner.receipt_prune_at,
-            inner.durable_since_checkpoint,
-            inner.wal_since_checkpoint,
-        ) = before;
-    }
+        .as_ref()
+        .is_some_and(|store| store.has_unsynced());
+    let durable = if unsynced {
+        let batch = published(&inner);
+        publish(&mut inner, before);
+        let log = inner
+            .store
+            .as_mut()
+            .ok_or(Error::StorageUnavailable)
+            .and_then(|store| Ok(store.begin_sync()?));
+        let durable = match log {
+            Ok(log) => {
+                inner.syncing = true;
+                drop(inner);
+                #[cfg(test)]
+                drop(database.sync_gate.read());
+                let synced = log.sync_data().is_ok();
+                inner = database
+                    .inner
+                    .lock()
+                    .map_err(|_| Error::StorageUnavailable)?;
+                inner.syncing = false;
+                database.synced.notify_all();
+                inner
+                    .store
+                    .as_mut()
+                    .is_some_and(|store| store.finish_sync(synced).is_ok())
+            }
+            Err(_) => false,
+        };
+        if durable {
+            publish(&mut inner, batch);
+        } else {
+            inner.stopped = true;
+        }
+        durable
+    } else {
+        true
+    };
     for (outcome, reply) in outcomes {
         let _ = reply.send(match outcome {
             Ok(_) if !durable => Err(Error::CommitUnknown),
             settled => settled,
         });
     }
+    Ok(inner)
 }
 
 /// Operating-system entropy, drawn 64 identifiers at a time: one system call per written
@@ -686,6 +756,7 @@ impl Database {
                 state: Arc::new(State::default()),
                 store: None,
                 stopped: false,
+                syncing: false,
                 durable_since_checkpoint: 0,
                 wal_since_checkpoint: 0,
                 next_expiry: None,
@@ -697,6 +768,11 @@ impl Database {
             object_storage: None,
             file_gate: Arc::new(Mutex::new(())),
             commits: Arc::default(),
+            synced: Arc::default(),
+            #[cfg(test)]
+            commit_gate: Arc::default(),
+            #[cfg(test)]
+            sync_gate: Arc::default(),
         })
     }
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
@@ -771,6 +847,7 @@ impl Database {
                 state: Arc::new(state),
                 store: Some(store),
                 stopped: false,
+                syncing: false,
                 durable_since_checkpoint: 0,
                 wal_since_checkpoint: 0,
                 next_expiry: None,
@@ -782,6 +859,11 @@ impl Database {
             object_storage: None,
             file_gate: Arc::new(Mutex::new(())),
             commits: Arc::default(),
+            synced: Arc::default(),
+            #[cfg(test)]
+            commit_gate: Arc::default(),
+            #[cfg(test)]
+            sync_gate: Arc::default(),
         };
         db.check_integrity()?;
         Ok(db)
@@ -823,6 +905,19 @@ impl Database {
             revalidate: None,
         }
     }
+    /// The commit lock once no batch sync is in flight: for anything that touches the log or
+    /// replaces the state outside a commit.
+    fn settled(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        while inner.syncing {
+            inner = self
+                .synced
+                .wait(inner)
+                .map_err(|_| Error::StorageUnavailable)?;
+        }
+        Ok(inner)
+    }
+
     pub fn begin(&self, session: &Session) -> Result<Transaction> {
         if session.database != self.incarnation || !session.valid() {
             return Err(Error::Denied);
@@ -831,7 +926,11 @@ impl Database {
         if inner.stopped {
             return Err(Error::StorageUnavailable);
         }
-        cache::purge_expired(&mut inner, cache::now_ms()?)?;
+        // Expiry replaces the state, which a batch being synced is about to do as well: it
+        // waits for the next call, a few milliseconds later.
+        if !inner.syncing {
+            cache::purge_expired(&mut inner, cache::now_ms()?)?;
+        }
         inner.snapshots.retain(|s| s.strong_count() != 0);
         let snapshot = Arc::downgrade(&inner.state);
         if !inner
@@ -902,7 +1001,7 @@ impl Database {
         self.require_writable()?;
         self.admin(session)?;
         let result = (|| {
-            let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+            let mut inner = self.settled()?;
             let state = durable_state(&inner.state);
             if let Some(store) = inner.store.as_mut() {
                 store.checkpoint_with(|writer| {
@@ -922,7 +1021,7 @@ impl Database {
         self.require_writable()?;
         self.admin(session)?;
         let result = (|| {
-            let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+            let mut inner = self.settled()?;
             let state = durable_state(&inner.state);
             let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
             store.checkpoint_with(|writer| {
@@ -942,7 +1041,7 @@ impl Database {
         self.require_writable()?;
         self.admin(session)?;
         let result = (|| {
-            let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+            let mut inner = self.settled()?;
             let state = durable_state(&inner.state);
             let result = inner
                 .store
@@ -965,7 +1064,7 @@ impl Database {
     }
     #[cfg(any(test, feature = "simulation"))]
     pub fn inject_storage_fault(&self, point: Option<storage::FaultPoint>) -> Result<()> {
-        let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        let mut inner = self.settled()?;
         inner
             .store
             .as_mut()
@@ -3252,16 +3351,14 @@ impl Transaction {
                 run: Box::new(move |inner| self.commit_locked(inner, id, digest, scope_id)),
                 reply,
             });
-        let mut inner = database
-            .inner
-            .lock()
-            .map_err(|_| Error::StorageUnavailable)?;
+        #[cfg(test)]
+        drop(database.commit_gate.read());
+        let inner = database.settled()?;
         // Whoever held the lock before may already have run this commit with its own.
         if let Ok(settled) = outcome.try_recv() {
             return settled;
         }
-        lead(&database, &mut inner);
-        drop(inner);
+        drop(lead(&database, inner)?);
         outcome.recv().map_err(|_| Error::StorageUnavailable)?
     }
 
@@ -3540,9 +3637,13 @@ impl Transaction {
             } else {
                 checkpointed = true;
                 let state = durable_state(&next);
-                store.checkpoint_with(|writer| {
-                    serde_json::to_writer(writer, &state_snapshot(&state))
-                        .map_err(std::io::Error::other)
+                // Earlier commits of this batch are made durable first, so a failed snapshot
+                // cannot take them with it.
+                store.sync().and_then(|()| {
+                    store.checkpoint_with(|writer| {
+                        serde_json::to_writer(writer, &state_snapshot(&state))
+                            .map_err(std::io::Error::other)
+                    })
                 })
             };
             if let Err(e) = result {
@@ -3570,14 +3671,15 @@ impl Transaction {
                 && inner.wal_since_checkpoint >= inner.state.totals.resident_bytes
             {
                 let state = durable_state(&inner.state);
-                let result = inner
-                    .store
-                    .as_mut()
-                    .ok_or(Error::StorageUnavailable)?
-                    .checkpoint_with(|writer| {
+                let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+                // This commit and the batch before it are made durable first: a checkpoint
+                // fault then stops service without losing them.
+                let result = store.sync().and_then(|()| {
+                    store.checkpoint_with(|writer| {
                         serde_json::to_writer(writer, &state_snapshot(&state))
                             .map_err(std::io::Error::other)
-                    });
+                    })
+                });
                 if result.is_err() {
                     inner.stopped = true;
                 } else {

@@ -246,6 +246,38 @@ impl Store {
         self.syncs
     }
 
+    /// Whether a written record is not yet known to be on stable storage.
+    pub fn has_unsynced(&self) -> bool {
+        self.unsynced
+    }
+
+    /// Starts a sync the caller performs on the returned handle, without holding the store.
+    /// Nothing else may use the store until `finish_sync`.
+    pub fn begin_sync(&mut self) -> Result<File, StorageError> {
+        self.require_healthy()?;
+        if self.take_fault(FaultPoint::BeforeSync) {
+            return self.unknown();
+        }
+        match self.wal.try_clone() {
+            Ok(log) => Ok(log),
+            Err(_) => self.unknown(),
+        }
+    }
+
+    /// Records how a sync started with `begin_sync` ended. Anything but a sync that returned
+    /// leaves the records of unknown outcome and the store unusable.
+    pub fn finish_sync(&mut self, synced: bool) -> Result<(), StorageError> {
+        if !synced {
+            return self.unknown();
+        }
+        self.syncs += 1;
+        if self.take_fault(FaultPoint::AfterSync) {
+            return self.unknown();
+        }
+        self.unsynced = false;
+        Ok(())
+    }
+
     /// Makes every record written so far durable, with one sync for all of them.
     pub fn sync(&mut self) -> Result<(), StorageError> {
         self.require_healthy()?;
@@ -259,11 +291,12 @@ impl Store {
         if self.wal.sync_data().is_err() {
             return self.unknown();
         }
-        self.unsynced = false;
         self.syncs += 1;
         if self.take_fault(FaultPoint::AfterSync) {
             return self.unknown();
         }
+        // Cleared only on success: after any failure the records stay of unknown outcome.
+        self.unsynced = false;
         Ok(())
     }
 

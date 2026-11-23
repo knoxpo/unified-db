@@ -348,7 +348,7 @@ impl Database {
         if id.is_empty() || id.len() > 256 {
             return Err(Error::Validation("request ID length".into()));
         }
-        let mut inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        let mut inner = self.settled()?;
         if inner.stopped {
             return Err(Error::StorageUnavailable);
         }

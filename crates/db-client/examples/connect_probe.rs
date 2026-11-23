@@ -96,7 +96,8 @@ fn main() -> Res<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().ok_or("usage: connect_probe CLIENT_JSON")?;
     let config: ClientConfig = serde_json::from_slice(&std::fs::read(path)?)?;
-    if args.next().as_deref() == Some("idle") {
+    let mode = args.next();
+    if mode.as_deref() == Some("idle") {
         let count: usize = args.next().ok_or("idle COUNT SECONDS")?.parse()?;
         let seconds: u64 = args.next().ok_or("idle COUNT SECONDS")?.parse()?;
         let mut held = Vec::new();
@@ -108,6 +109,60 @@ fn main() -> Res<()> {
         }
         println!("holding {}", held.len());
         std::thread::sleep(std::time::Duration::from_secs(seconds));
+        return Ok(());
+    }
+    if let Some("storm") = mode.as_deref() {
+        // Concurrent durable commits, then concurrent new connections (each audited durably).
+        let threads: usize = args.next().ok_or("storm THREADS COUNT")?.parse()?;
+        let count: usize = args.next().ok_or("storm THREADS COUNT")?.parse()?;
+        let _ = Client::connect(&config)?.sql(
+            None,
+            "CREATE TABLE connect_probe (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+            vec![],
+        );
+        let rate = |work: &(dyn Fn(usize, usize) -> Res<()> + Sync), each: usize| {
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                for thread in 0..threads {
+                    scope.spawn(move || (0..each).for_each(|n| work(thread, n).unwrap()));
+                }
+            });
+            (threads * each) as f64 / started.elapsed().as_secs_f64()
+        };
+        let clients: Vec<_> = (0..threads)
+            .map(|_| Client::connect(&config).map(std::sync::Mutex::new))
+            .collect::<Result<_, _>>()?;
+        let run = std::process::id() as i64 * 1_000_000_000;
+        let commits = rate(
+            &|thread, n| {
+                let row = Row::from([
+                    (
+                        "id".into(),
+                        Value::Int(run + (thread * 1_000_000 + n) as i64),
+                    ),
+                    ("v".into(), Value::Text("v".into())),
+                ]);
+                let table = "connect_probe".into();
+                let put = Operation::Put { table, row };
+                clients[thread]
+                    .lock()
+                    .unwrap()
+                    .execute(None, request_id(), put)?;
+                Ok(())
+            },
+            count,
+        );
+        let connects = rate(
+            &|_, _| {
+                Client::connect(&config)?.execute(None, request_id(), Operation::Capabilities)?;
+                Ok(())
+            },
+            count / 10,
+        );
+        println!(
+            "{}",
+            serde_json::json!({"threads": threads, "commits_per_second": commits, "new_connections_per_second": connects})
+        );
         return Ok(());
     }
     let mut report = serde_json::Map::new();
