@@ -649,6 +649,7 @@ pub(super) fn top_rows(
         position: usize,
         values: Vec<Datum>,
         provenance: Provenance,
+        bytes: usize,
     }
     let before = |a: (&[Datum], usize), b: (&[Datum], usize)| {
         for ((x, y), spec) in a.0.iter().zip(b.0).zip(order) {
@@ -660,6 +661,8 @@ pub(super) fn top_rows(
         a.1.cmp(&b.1)
     };
     let mut kept: Vec<Kept> = Vec::new();
+    // Bytes of every row in `kept`, charged against the same budget the general path uses.
+    let mut held = 0usize;
     // Once `wanted` rows are held, the last of them in order: later rows must beat it.
     let mut bar: Option<(Vec<Datum>, usize)> = None;
     let mut position = 0usize;
@@ -674,7 +677,10 @@ pub(super) fn top_rows(
             let last = &kept[wanted - 1];
             *bar = Some((last.values.clone(), last.position));
         }
+        kept.iter()
+            .fold(0usize, |sum, row| sum.saturating_add(row.bytes))
     };
+    let budget = tx.limits().transaction_bytes;
     let scanned = tx.visit_values(&table.name, &fields, None, None, |_, values, provenance| {
         position += 1;
         if let Some((bar, bar_position)) = &bar
@@ -682,13 +688,21 @@ pub(super) fn top_rows(
         {
             return Ok(true);
         }
+        let bytes = values.iter().fold(128usize, |sum, value| {
+            sum.saturating_add(value_bytes(value.value()))
+        });
+        held = held.saturating_add(bytes);
         kept.push(Kept {
             position,
             values: values.to_vec(),
             provenance,
+            bytes,
         });
-        if kept.len() >= wanted.saturating_mul(2).max(64) {
-            prune(&mut kept, &mut bar);
+        if held > budget || kept.len() >= wanted.saturating_mul(2).max(64) {
+            held = prune(&mut kept, &mut bar);
+            if held > budget {
+                return Err(Error::ResourceLimit("SQL ordered limit memory".into()));
+            }
         }
         Ok(true)
     })?;

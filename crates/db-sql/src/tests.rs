@@ -8406,3 +8406,55 @@ fn limited_ordering_returns_the_same_rows_as_the_full_sort() {
     assert!(as_viewer("SELECT id FROM ranked ORDER BY weight LIMIT 5").is_err());
     assert!(as_viewer("SELECT id, weight FROM ranked ORDER BY score LIMIT 5").is_err());
 }
+
+#[test]
+fn limited_ordering_holds_its_rows_within_the_byte_budget() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE wide (id INTEGER PRIMARY KEY, pad TEXT NOT NULL)",
+        &[],
+    );
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    for id in 0..200i64 {
+        execute(
+            &mut tx,
+            "INSERT INTO wide VALUES ($1, $2)",
+            &[Value::Int(id), Value::Text("x".repeat(8 * 1024))],
+        )
+        .unwrap();
+    }
+    tx.commit("wide-rows").unwrap();
+    let narrow = db.clone().with_limits(db_core::Limits {
+        transaction_bytes: 128 * 1024,
+        ..db_core::Limits::default()
+    });
+    let query = |limit: usize| {
+        let mut tx = narrow.begin(&narrow.admin_session("catalog")).unwrap();
+        let result = execute(
+            &mut tx,
+            &format!("SELECT id, pad FROM wide ORDER BY id DESC LIMIT {limit}"),
+            &[],
+        );
+        tx.rollback().unwrap();
+        result
+    };
+    // Two 8 KiB rows fit: candidates beyond them are pruned before the budget is passed,
+    // even though the scan would otherwise collect 64 before its first pruning.
+    let ids: Vec<i64> = query(2)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::Int(id) => *id,
+            other => panic!("expected integer, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, [199, 198]);
+    // Thirty of them do not, and the scan itself refuses to hold them: before this was
+    // charged, the candidates were only noticed once the finished result was.
+    assert!(matches!(
+        query(30),
+        Err(Error::ResourceLimit(message)) if message == "SQL ordered limit memory"
+    ));
+}

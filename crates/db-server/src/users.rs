@@ -51,12 +51,81 @@ const ATTEMPTS: u32 = 10;
 const WINDOW: Duration = Duration::from_secs(60);
 /// Password verifications at once; each is slow and memory-hard by design.
 const VERIFICATIONS: usize = 4;
+/// Addresses tracked one by one, and wider networks tracked for addresses that do not fit.
 const SOURCES: usize = 4096;
+/// Login attempts per `WINDOW` from one wider network (IPv4 /16, IPv6 /32) whose addresses
+/// no longer fit in the address table. Shared by everyone there, so larger than `ATTEMPTS`.
+const SHARED_ATTEMPTS: u32 = ATTEMPTS * 16;
 /// Nobody is known yet when the login is read, so it may hold only a small buffer.
 const LOGIN_BYTES: usize = 4096;
 
 /// When a window started, and the attempts counted in it.
 type Count = (Instant, u32);
+
+/// Login attempts by where they come from, in bounded memory. A full table never evicts a
+/// live entry, since that would hand its owner fresh attempts. An address that does not fit
+/// is counted with its wider network instead, so filling the table from a few networks
+/// cannot lock out everyone else. Only when the network table is full too do the rest share
+/// one count: that takes `SOURCES` distinct IPv4 /16 or IPv6 /32 networks at once.
+struct SourceLimiter {
+    addresses: BTreeMap<IpAddr, Count>,
+    networks: BTreeMap<IpAddr, Count>,
+    rest: Count,
+}
+
+impl SourceLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            addresses: BTreeMap::new(),
+            networks: BTreeMap::new(),
+            rest: (now, 0),
+        }
+    }
+
+    fn allow(&mut self, peer: IpAddr, now: Instant) -> bool {
+        // An IPv4 address carried inside IPv6 is that IPv4 address. An IPv6 /64 is one
+        // address: its holder has all of it.
+        let (address, network) = match peer.to_canonical() {
+            IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                (IpAddr::V4(v4), IpAddr::V4((bits & 0xffff_0000).into()))
+            }
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                (
+                    IpAddr::V6((bits & (u128::MAX << 64)).into()),
+                    IpAddr::V6((bits & (u128::MAX << 96)).into()),
+                )
+            }
+        };
+        if let Some(seen) = slot(&mut self.addresses, address, now) {
+            return spend(seen, now, ATTEMPTS);
+        }
+        if let Some(seen) = slot(&mut self.networks, network, now) {
+            return spend(seen, now, SHARED_ATTEMPTS);
+        }
+        spend(&mut self.rest, now, SHARED_ATTEMPTS)
+    }
+}
+
+/// The count for `key`, making room only by dropping entries whose window has passed.
+fn slot(table: &mut BTreeMap<IpAddr, Count>, key: IpAddr, now: Instant) -> Option<&mut Count> {
+    if table.len() >= SOURCES && !table.contains_key(&key) {
+        table.retain(|_, (at, _)| now.duration_since(*at) < WINDOW);
+        if table.len() >= SOURCES {
+            return None;
+        }
+    }
+    Some(table.entry(key).or_insert((now, 0)))
+}
+
+fn spend(seen: &mut Count, now: Instant, limit: u32) -> bool {
+    if now.duration_since(seen.0) >= WINDOW {
+        *seen = (now, 0);
+    }
+    seen.1 = seen.1.saturating_add(1);
+    seen.1 <= limit
+}
 
 pub(crate) struct Door {
     tls: Arc<TlsConfig>,
@@ -68,8 +137,7 @@ pub(crate) struct Door {
     /// Verified for an unknown name, so a missing user costs the same time as a wrong password.
     dummy: String,
     failures: Mutex<BTreeMap<String, (Instant, u32)>>,
-    /// Attempts by address, and one shared count for addresses that do not fit.
-    sources: Mutex<(BTreeMap<IpAddr, Count>, Count)>,
+    sources: Mutex<SourceLimiter>,
     pub(crate) refused_logins: AtomicU64,
 }
 
@@ -144,7 +212,7 @@ impl Door {
                 verifying: AtomicUsize::new(0),
                 dummy: password::hash(&unguessable).map_err(io::Error::other)?,
                 failures: Mutex::new(BTreeMap::new()),
-                sources: Mutex::new((BTreeMap::new(), (Instant::now(), 0))),
+                sources: Mutex::new(SourceLimiter::new(Instant::now())),
                 refused_logins: AtomicU64::new(0),
             },
             listener,
@@ -153,32 +221,9 @@ impl Door {
 
     /// Counts the attempt against where it came from. This refusal says nothing about a name.
     fn source_allowed(&self, peer: IpAddr) -> bool {
-        // An IPv4 address carried inside IPv6 is that IPv4 address. A real IPv6 network is
-        // one source: its holder has all of its addresses.
-        let peer = match peer.to_canonical() {
-            IpAddr::V6(address) => IpAddr::V6((u128::from(address) & !u128::from(u64::MAX)).into()),
-            address => address,
-        };
-        let now = Instant::now();
-        let Ok(mut guard) = self.sources.lock() else {
-            return false;
-        };
-        let (sources, overflow) = &mut *guard;
-        if sources.len() >= SOURCES && !sources.contains_key(&peer) {
-            sources.retain(|_, (at, _)| now.duration_since(*at) < WINDOW);
-        }
-        // Still full of live entries: none is evicted, since that would hand its owner fresh
-        // attempts. Sources that do not fit share one allowance instead.
-        let seen = if sources.len() >= SOURCES && !sources.contains_key(&peer) {
-            overflow
-        } else {
-            sources.entry(peer).or_insert((now, 0))
-        };
-        if now.duration_since(seen.0) >= WINDOW {
-            *seen = (now, 0);
-        }
-        seen.1 += 1;
-        seen.1 <= ATTEMPTS
+        self.sources
+            .lock()
+            .is_ok_and(|mut sources| sources.allow(peer, Instant::now()))
     }
 
     /// Counts an attempt on an existing user before its password is checked, so attempts made
@@ -377,4 +422,81 @@ fn login(
         response_reservation: None,
     };
     Ok((state, gate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn v6(bits: u128) -> IpAddr {
+        IpAddr::V6(Ipv6Addr::from(bits))
+    }
+
+    #[test]
+    fn one_address_is_limited_until_its_window_passes() {
+        let now = Instant::now();
+        let mut limiter = SourceLimiter::new(now);
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        for _ in 0..ATTEMPTS {
+            assert!(limiter.allow(peer, now));
+        }
+        assert!(!limiter.allow(peer, now));
+        // The same address carried inside IPv6 is the same source.
+        assert!(!limiter.allow(
+            IpAddr::V6(Ipv4Addr::new(192, 0, 2, 7).to_ipv6_mapped()),
+            now
+        ));
+        assert!(limiter.allow(peer, now + WINDOW));
+    }
+
+    #[test]
+    fn filling_the_table_from_one_network_does_not_lock_out_others() {
+        let now = Instant::now();
+        let mut limiter = SourceLimiter::new(now);
+        // One holder of 2001:db8:1::/48 fills every address slot with a distinct /64.
+        let attacker = 0x2001_0db8_0001_u128 << 80;
+        for n in 0..SOURCES as u128 {
+            assert!(limiter.allow(v6(attacker | (n << 64)), now));
+        }
+        // Its next /64s share one count for its /32, which runs out.
+        let mut fresh = (SOURCES as u128..).map(|n| v6(attacker | (n << 64)));
+        for _ in 0..SHARED_ATTEMPTS {
+            assert!(limiter.allow(fresh.next().unwrap(), now));
+        }
+        assert!(!limiter.allow(fresh.next().unwrap(), now));
+        // A tracked address keeps its count: being crowded out gave it no fresh attempts.
+        let tracked = v6(attacker | (5 << 64));
+        for _ in 1..ATTEMPTS {
+            assert!(limiter.allow(tracked, now));
+        }
+        assert!(!limiter.allow(tracked, now));
+        // Someone in another network still logs in, at an IPv6 and an IPv4 address.
+        let other = v6(0x2001_0db9_u128 << 96 | 1);
+        let office = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4));
+        for _ in 0..ATTEMPTS {
+            assert!(limiter.allow(other, now));
+            assert!(limiter.allow(office, now));
+        }
+        // After the window everything tracked can be replaced, so slots free up again.
+        assert!(limiter.allow(fresh.next().unwrap(), now + WINDOW));
+    }
+
+    #[test]
+    fn only_a_full_network_table_falls_back_to_one_shared_count() {
+        let now = Instant::now();
+        let mut limiter = SourceLimiter::new(now);
+        for n in 0..SOURCES as u32 {
+            assert!(limiter.allow(IpAddr::V4(Ipv4Addr::from(n)), now));
+        }
+        // Each of these is in a distinct /16, filling the network table.
+        for n in 0..SOURCES as u32 {
+            assert!(limiter.allow(IpAddr::V4(Ipv4Addr::from((n + 1) << 16)), now));
+        }
+        let mut rest = (0..).map(|n: u32| IpAddr::V4(Ipv4Addr::from(0xf000_0000 | n)));
+        for _ in 0..SHARED_ATTEMPTS {
+            assert!(limiter.allow(rest.next().unwrap(), now));
+        }
+        assert!(!limiter.allow(rest.next().unwrap(), now));
+    }
 }
