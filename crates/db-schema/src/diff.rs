@@ -8,10 +8,14 @@ use crate::{
     lower::{lower, managed, rename_settings},
 };
 use db_core::{
-    AdminCatalog, DataType, Expr, ForeignKey, SchemaChange, SchemaMigration, Table, Value,
-    wire::Operation,
+    AdminCatalog, Column, DataType, Expr, ForeignKey, SchemaChange, SchemaMigration, StoragePolicy,
+    Table, Value, wire::Operation,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The collection that records every applied push: when, what changed, and the schema
+/// text that was pushed. The tool owns it; a schema file cannot declare or drop it.
+pub const LEDGER: &str = "_schema_migrations";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
@@ -62,6 +66,11 @@ fn rename_in(names: &mut [String], old: &str, new: &str) {
 /// The plan that makes `catalog` match `schema`. Empty when they already agree.
 pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result<Plan> {
     let desired = lower(schema)?;
+    if desired.iter().any(|t| t.name == LEDGER) {
+        return Err(SchemaError::new(format!(
+            "{LEDGER} is reserved for the migration history"
+        )));
+    }
     let mut plan = Plan::default();
     // The catalog as it will look once the steps planned so far have run.
     let mut live: BTreeMap<String, Table> = catalog
@@ -394,6 +403,7 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
         if have.primary_key != want.primary_key
             || sorted(&have.unique) != sorted(&unique)
             || !same_keys(&have.foreign_keys, &want.foreign_keys)
+            || (!want.checks.is_empty() && have.checks != want.checks)
         {
             plan.summary
                 .push(format!("set keys and relations of {}", want.name));
@@ -402,7 +412,12 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
                 primary_key: want.primary_key.clone(),
                 unique,
                 foreign_keys: want.foreign_keys.clone(),
-                checks: have.checks.clone(),
+                // A schema that declares no check leaves existing ones alone.
+                checks: if want.checks.is_empty() {
+                    have.checks.clone()
+                } else {
+                    want.checks.clone()
+                },
             });
         }
         if have.edge != want.edge {
@@ -423,7 +438,7 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
 
     let mut extra: Vec<&Table> = live
         .values()
-        .filter(|t| !wanted.contains(t.name.as_str()))
+        .filter(|t| !wanted.contains(t.name.as_str()) && t.name != LEDGER)
         .collect();
     if options.prune {
         // Referencing collections go first so no drop leaves a dangling reference.
@@ -477,6 +492,43 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
 }
 
 impl Plan {
+    /// Appends the history entry for this plan, creating the ledger on first use. The entry
+    /// is part of the plan, so it commits or rolls back with the change it describes.
+    pub fn record(&mut self, catalog: &AdminCatalog, source: &str, label: &str, now_micros: i64) {
+        if !catalog.tables.iter().any(|t| t.name == LEDGER) {
+            let column = |name: &str, data_type| Column {
+                name: name.into(),
+                data_type,
+                nullable: false,
+            };
+            self.operations.push(Operation::CreateTable(Table::new(
+                LEDGER,
+                vec![
+                    column("applied_at", DataType::Timestamp),
+                    column("summary", DataType::Text),
+                    column("destructive", DataType::Bool),
+                    column("schema", DataType::Text),
+                ],
+                vec!["applied_at".into()],
+                StoragePolicy::Durable,
+            )));
+        }
+        let mut lines = self.summary.clone();
+        if !label.is_empty() {
+            lines.insert(0, label.to_string());
+        }
+        let row = [
+            ("applied_at", Value::Timestamp(now_micros)),
+            ("summary", Value::Text(lines.join("\n"))),
+            ("destructive", Value::Bool(!self.destructive.is_empty())),
+            ("schema", Value::Text(source.into())),
+        ];
+        self.operations.push(Operation::Insert {
+            table: LEDGER.into(),
+            row: row.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        });
+    }
+
     /// Runs the plan on an open transaction of an embedded database, through the same
     /// engine entry points the server uses for these operations.
     pub fn apply(&self, tx: &mut db_core::Transaction) -> db_core::Result<Vec<String>> {
@@ -501,6 +553,7 @@ impl Plan {
                     index,
                     settings,
                 } => tx.update_search_settings(&table, &index, settings)?,
+                Operation::Insert { table, row } if table == LEDGER => tx.insert(&table, row)?,
                 _ => {
                     return Err(db_core::Error::Unsupported(
                         "operation outside a schema plan".into(),

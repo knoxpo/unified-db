@@ -339,6 +339,64 @@ save without rebuild, delete through the dialog, no page scroll at any width.
 Limits: switching index is blocked while a draft is unsaved rather than
 offering to keep it; the preview still runs against saved settings only.
 
+## Migration history, check constraints and TypeScript member filters: 24 November 2026
+
+- **History.** `schema push` records itself in the `_schema_migrations`
+  collection in the same transaction (time, changes, whether data was
+  discarded, the schema text). `schema history` lists the entries and `schema
+  rollback` pushes the schema recorded before the latest one, pruning what was
+  added since. The planner, `pull` and `--prune` ignore the collection, and a
+  schema file cannot map a model to it.
+- **Checks.** `@@check("…")` compiles SQL over the column names with
+  `db_sql::compile_expression` (`db-schema` now depends on `db-sql`) and sets
+  the collection's checks. A file that declares none leaves existing checks
+  alone.
+- **Core fix.** A migration that replaced a collection's checks did not test
+  the rows already stored, so a tightened check was accepted over rows that
+  break it. `apply_migration` now evaluates the new checks for every row of a
+  collection whose checks changed (`crates/db-core/src/engine/migrations.rs`).
+  No SQL statement reaches this path; it was found by the new test.
+- **TypeScript member filters.** `where: { field: { member: { … } } }` on a
+  field of a declared type, with generated `…Where` types; the path is checked
+  against the schema model before it is written into the statement.
+
+Tests added:
+
+- `db-admin` lifecycle (1): through the built binary and a real server, a dry
+  run records nothing, two pushes give two entries, a no-op push adds none,
+  pull does not show the record and a prune keeps it, a rollback is refused
+  without consent, then drops what the later push added and keeps the
+  surviving rows, and a schema that claims the record is refused.
+- `db-schema` (1): checks printed and parsed back, two bad expressions refused
+  with a position; against the real engine, rows refused by each check, a
+  loosened check planned as one constraint change, a tightened check refused
+  while a stored row breaks it (this failed before the core fix), and a file
+  without checks leaving them in force.
+- TypeScript (1 unit, plus the end-to-end case): the exact statement and
+  parameters for four member conditions including a nested float and a null
+  test, five refused member requests, and three member filters against a real
+  server.
+
+Executed on a clean checkout of `main` (82a50b1) holding only this change:
+`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked
+-- -D warnings`, and `cargo test --workspace --locked --no-fail-fast` (**535
+passed, zero failed, four ignored**, before the TypeScript filter was added).
+After it, on the shared working tree: `db-schema`, `db-orm` and the `db-admin`
+lifecycle suite with `--include-ignored` (13 passed, including the TypeScript
+end-to-end test on Node 24.17), and `node --test` (6 passed, 1 skipped).
+
+A final `cargo test --workspace --locked --no-fail-fast` and strict Clippy on
+the shared working tree, after every change here and with other sessions'
+uncommitted work present: **536 passed, zero failed, four ignored**.
+
+Not executed: `tsc`.
+The opt-in container image, hosted HTTP and 10 GiB fixture tests need Docker,
+installed Studio dependencies and a Linux reference host and were not run.
+
+Limits: a rollback restores structure, not dropped values; pushes made before
+this change are not in the record; checks are not printed by `pull`; list and
+free `Json` members have no member filter.
+
 ## Type bounds, pulled type blocks and JSON member filters: 23 November 2026
 
 Three additions on `main`, in `db-schema` and `db-orm` only; no core, SQL or

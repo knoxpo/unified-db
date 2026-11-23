@@ -590,6 +590,21 @@ impl Transaction {
                 .ok_or(Error::Corruption)?;
             let mut row = (**original_row).clone();
             table.validate(&row.row)?;
+            // Replaced checks must hold for the rows already stored, as they would on write.
+            if original
+                .tables
+                .iter()
+                .find(|t| t.id == table.id)
+                .is_none_or(|old| old.checks != table.checks)
+            {
+                let labeled = LabeledRow::input((*row.row).clone());
+                for check in &table.checks {
+                    let outcome = self.evaluate(check, &labeled, &[])?;
+                    if outcome.value() != &Value::Null && !outcome.value().as_bool()? {
+                        return Err(Error::Constraint);
+                    }
+                }
+            }
             row.key = table.key(&row.row)?;
             row.derived = derive(table, &row.row)?;
             let key = record_key(table, &row.tenant, &row.key)?;

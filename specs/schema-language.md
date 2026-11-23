@@ -109,6 +109,7 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […], …)` | full-text index over `Text` fields; query-time arguments below |
 | `@@edge(from: M, fromFields: […], to: M, toFields: […], onDelete: Restrict \| Cascade)` | makes the model a graph edge collection |
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |
+| `@@check("age >= 0")` | a condition every row satisfies, as SQL over the column names; repeatable |
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |
 | `@@was("old_collection")` | the collection's earlier name in the same namespace |
 
@@ -181,21 +182,32 @@ switches have no syntax; a push keeps whatever the database holds for them.
   stored value already fits (widening an enum, `Text` to a long enough `Varchar`).
   The one exception is a change of `Timestamp` or `Time` precision, where the core
   rounds the stored values and fails the push if two rows round onto one key.
-- **Kept but not shown.** Check constraints, hidden fields and search-index synonyms
-  and related fields have no syntax. A push preserves them; a pull notes them.
+- **Checks are written, not read.** `@@check` names columns the way SQL does, so a
+  mixed-case column is quoted inside the string. A file that declares at least one
+  check owns the collection's checks and replaces them; the stored rows must satisfy
+  the new ones. A file that declares none leaves existing checks alone, and a pull
+  notes them instead of printing them.
+- **Kept but not shown.** Hidden fields and search-index synonyms and related fields
+  have no syntax. A push preserves them; a pull notes them.
 - **Pulled types are renamed.** `schema pull` turns a bound JSON schema back into
   `type` blocks named after the collection and field (`CustomerAddress`), with members
   in name order; the original type names are not stored. A schema the language cannot
   say exactly stays `Unsupported("…")` and pushes back unchanged.
 - **Types are checked by the database, not the client.** Generated clients give a
   declared type a struct or interface, but only the database refuses a value of the
-  wrong shape. The Rust client filters on Bool, Int, Float, Text and enum members,
-  also through nested types (`Geo::lat(Contact::home(profile::contact())).gte(48.5)`);
-  list members and the TypeScript client have no member filter.
+  wrong shape. Both clients filter on Bool, Int, Float, Text and enum members, also
+  through nested types: `Geo::lat(Contact::home(profile::contact())).gte(48.5)` in
+  Rust, `where: { contact: { member: { home: { lat: { gte: 48.5 } } } } }` in
+  TypeScript. List and free `Json` members have no member filter.
 - **Storage.** A collection is durable unless it says `@@storage(MemoryOnly)`. The
   policy of an existing collection cannot change.
-- **No migration history.** A push compares the file with the live catalog. There is
-  no ledger of applied migrations and no down migration.
+- **History is a record, not a script.** A push compares the file with the live
+  catalog and records itself in the `_schema_migrations` collection, in the same
+  transaction: time, the changes, whether data was discarded, and the schema text.
+  `schema rollback` pushes the schema recorded before the latest entry, pruning what
+  was added since. It restores structure only; dropped values are gone. There are no
+  hand-written up or down migrations, and pushes made before this, or by another tool,
+  are not in the record.
 - **Blocking.** Schema changes rewrite and revalidate affected rows inside the
   transaction. There are no online builds.
 - Routines, triggers, grants, roles and policies are outside the language.
@@ -209,6 +221,8 @@ unified-db schema lsp                       # language server for editors
 unified-db schema pull [new-file.udb]       # live catalog to schema text
 unified-db schema diff schema.udb           # what push would do
 unified-db schema push schema.udb [--accept-data-loss] [--prune]
+unified-db schema history                   # recorded pushes, oldest first
+unified-db schema rollback [--accept-data-loss]  # push the schema before the latest push
 unified-db generate schema.udb --out src [--lang rust|typescript] [--emit-ir]
 ```
 

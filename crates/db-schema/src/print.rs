@@ -269,6 +269,7 @@ pub fn print(schema: &Schema) -> String {
         if m.namespace != "public" {
             attrs.push(format!("@@namespace({})", quote(&m.namespace)));
         }
+        attrs.extend(m.checks.iter().map(|c| format!("@@check({})", quote(c))));
         if m.storage == StoragePolicy::MemoryOnly {
             attrs.push("@@storage(MemoryOnly)".into());
         }

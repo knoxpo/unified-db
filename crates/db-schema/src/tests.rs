@@ -891,3 +891,105 @@ fn mutated_schema_sources_never_panic_and_accepted_ones_round_trip() {
         "accepted {accepted}, rejected {rejected}"
     );
 }
+
+/// Declared checks are enforced by the core, replaced when the file changes them, and left
+/// alone by a schema that declares none.
+#[test]
+fn declared_checks_are_enforced_and_replaced() {
+    use crate::diff::{Options, plan};
+    use db_core::{Row, Value};
+    let source = r#"
+model Person {
+  id Int @id
+  age Int
+  nickName Text? @map("nick")
+
+  @@check("age >= 0 AND age < 150")
+  @@check("nick IS NULL OR LENGTH(nick) > 1")
+}
+"#;
+    let schema = parse(source).unwrap();
+    assert_eq!(print(&schema).trim(), source.trim());
+    for (bad, expected) in [
+        ("@@check(\"nope > 1\")", "@@check `nope > 1`"),
+        ("@@check(\"age >\")", "@@check `age >`"),
+    ] {
+        let error = parse(&source.replace("@@check(\"age >= 0 AND age < 150\")", bad)).unwrap_err();
+        assert!(error.message.contains(expected), "{error}");
+        assert!(error.line >= 1);
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path(), [7; 32]).unwrap();
+    let session = db.admin_session("tenant");
+    let pushes = std::cell::Cell::new(0);
+    let push = |text: &str| {
+        pushes.set(pushes.get() + 1);
+        let mut tx = db.begin(&session).unwrap();
+        let planned = plan(
+            &parse(text).unwrap(),
+            &tx.admin_catalog().unwrap(),
+            Options::default(),
+        )
+        .unwrap();
+        planned.apply(&mut tx).unwrap();
+        if !planned.is_empty() {
+            tx.commit(format!("check-push-{}", pushes.get())).unwrap();
+        }
+        let tx = db.begin(&session).unwrap();
+        let again = plan(
+            &parse(text).unwrap(),
+            &tx.admin_catalog().unwrap(),
+            Options::default(),
+        )
+        .unwrap();
+        assert!(again.is_empty(), "{:#?}", again.summary);
+        planned.summary
+    };
+    let insert = |id: i64, age: i64, nick: Value| {
+        let mut tx = db.begin(&session).unwrap();
+        let row: Row = [
+            ("id", Value::Int(id)),
+            ("age", Value::Int(age)),
+            ("nick", nick),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        tx.insert("Person", row)
+            .and_then(|()| tx.commit(format!("row-{id}")).map(drop))
+    };
+    push(source);
+    insert(1, 30, Value::Null).unwrap();
+    assert!(insert(2, -1, Value::Null).is_err());
+    assert!(insert(3, 30, Value::Text("x".into())).is_err());
+
+    // Loosening one check is a constraint change, and the new bound applies.
+    let looser = source.replace("age < 150", "age < 200");
+    assert_eq!(push(&looser), ["set keys and relations of Person"]);
+    insert(4, 170, Value::Null).unwrap();
+    // A tighter check that stored rows break is refused.
+    let tighter = source.replace("age < 150", "age < 100");
+    let mut tx = db.begin(&session).unwrap();
+    let planned = plan(
+        &parse(&tighter).unwrap(),
+        &tx.admin_catalog().unwrap(),
+        Options::default(),
+    )
+    .unwrap();
+    let outcome = planned
+        .apply(&mut tx)
+        .and_then(|_| tx.commit("tighter").map(drop));
+    assert!(
+        outcome.is_err(),
+        "a tightened check must not be accepted over rows that break it"
+    );
+    // A file without checks keeps the ones the database has.
+    let silent: String = looser
+        .lines()
+        .filter(|l| !l.contains("@@check"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(push(&silent).is_empty());
+    assert!(insert(5, 250, Value::Null).is_err());
+}

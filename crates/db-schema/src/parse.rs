@@ -595,6 +595,7 @@ fn build_model(
         indexes: Vec::new(),
         json_indexes: Vec::new(),
         search: Vec::new(),
+        checks: Vec::new(),
         edge: None,
     };
     // Default index names need the mapped collection name.
@@ -688,8 +689,10 @@ fn build_model(
     for attr in raw.attrs {
         let pos = attr.pos;
         let kind = attr.name.clone();
-        if !matches!(kind.as_str(), "unique" | "index" | "jsonIndex" | "search")
-            && !seen.insert(kind.clone())
+        if !matches!(
+            kind.as_str(),
+            "unique" | "index" | "jsonIndex" | "search" | "check"
+        ) && !seen.insert(kind.clone())
         {
             return at(pos, format!("`@@{kind}` appears twice"));
         }
@@ -770,6 +773,7 @@ fn build_model(
                     settings: search_settings(&mut args)?,
                 });
             }
+            "check" => model.checks.push(string(args.need("expression")?)?),
             "map" => model.table = string(args.need("name")?)?,
             "namespace" => model.namespace = string(args.need("name")?)?,
             "was" => model.was = Some(string(args.need("name")?)?),

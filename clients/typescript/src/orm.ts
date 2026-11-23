@@ -36,6 +36,8 @@ interface ModelDef {
 }
 export interface Schema {
   enums: { name: string; values: string[] }[];
+  /** Declared JSON types. Absent in schema models written before types existed. */
+  types?: { name: string; fields: { name: string; ty: Type; nullable: boolean }[] }[];
   models: ModelDef[];
 }
 
@@ -68,6 +70,8 @@ type Cond =
   | { or: Cond[] }
   | { not: Cond }
   | { field: string; op: string; value: Value }
+  /** A member inside a declared JSON type; `cast` is how it is read before comparing. */
+  | { field: string; path: string[]; cast: string; op: string; value: Value }
   | { field: string; values: Value[]; negated: boolean }
   | { field: string; mode: string; text: string; insensitive: boolean }
   | { relation: string; quantifier: string; filter: Cond };
@@ -351,7 +355,9 @@ export class Orm {
     const parts: Cond[] = [];
     for (const [op, operand] of Object.entries(value)) {
       if (operand === undefined || op === "mode") continue;
-      if (Object.hasOwn(SIGNS, op)) {
+      if (op === "member") {
+        parts.push(...this.members(field, type, [], operand, what));
+      } else if (Object.hasOwn(SIGNS, op)) {
         parts.push({ field, op, value: encode(type, operand, what) });
       } else if (op === "in" || op === "notIn") {
         if (!Array.isArray(operand)) throw invalid(`${what}: \`${op}\` takes a list`);
@@ -361,6 +367,36 @@ export class Orm {
         parts.push({ field, mode: op, text: operand, insensitive });
       } else {
         throw invalid(`${what}: unknown operator \`${op}\``);
+      }
+    }
+    return parts;
+  }
+  /** Conditions on members of a declared type. Every name is checked against the schema,
+   *  because the path is written into the statement. */
+  private members(field: string, type: Type, path: string[], value: unknown, what: string): Cond[] {
+    const name = typeof type === "object" && "Composite" in type ? type.Composite : undefined;
+    const def = (this.schema.types ?? []).find((t) => t.name === name);
+    if (!def || !isPlain(value)) throw invalid(`${what}: \`member\` takes members of a declared type`);
+    const parts: Cond[] = [];
+    for (const [member, operand] of Object.entries(value)) {
+      if (operand === undefined) continue;
+      const found = def.fields.find((f) => f.name === member);
+      const at = `${what}.${member}`;
+      if (!found) throw invalid(`${at}: no such member`);
+      const inner = [...path, member];
+      const ty = found.ty;
+      if (typeof ty === "object" && "Composite" in ty) {
+        parts.push(...this.members(field, ty, inner, operand, at));
+        continue;
+      }
+      const cast =
+        ty === "Bool" ? "BOOLEAN" : ty === "Int" ? "INTEGER" : ty === "Float" ? "DOUBLE" : ty === "Text" || (typeof ty === "object" && "Enum" in ty) ? "TEXT" : undefined;
+      if (!cast) throw invalid(`${at}: only Bool, Int, Float, Text and enum members can be filtered`);
+      const ops = isPlain(operand) ? operand : { equals: operand };
+      for (const [op, item] of Object.entries(ops)) {
+        if (item === undefined) continue;
+        if (!Object.hasOwn(SIGNS, op)) throw invalid(`${at}: unknown operator \`${op}\``);
+        parts.push({ field, path: inner, cast, op, value: encode(ty, item, at) });
       }
     }
     return parts;
@@ -454,7 +490,12 @@ export class Orm {
       const exists = filter.quantifier === "some" || filter.quantifier === "is";
       return `${exists ? "" : "NOT "}EXISTS (SELECT ${column(link.target, inner, link.target.def.primary_key[0])} FROM ${table(link.target)} AS ${inner} WHERE ${conditions.join(" AND ")})`;
     }
-    const name = column(info, alias, filter.field);
+    let name = column(info, alias, filter.field);
+    if ("path" in filter) {
+      // A JSON number reads as an integer or exact decimal, so a float member is cast.
+      const json = `'$.${filter.path.join(".")}'`;
+      name = filter.cast === "DOUBLE" ? `CAST(JSON_VALUE(${name}, ${json}) AS DOUBLE)` : `JSON_VALUE(${name}, ${json} RETURNING ${filter.cast})`;
+    }
     if ("values" in filter) {
       if (filter.values.length > MAX_IN) throw invalid(`\`${filter.field}\`: an IN list holds at most ${MAX_IN} values`);
       if (filter.values.length === 0) return filter.negated ? "1 = 1" : "1 = 0";
@@ -934,6 +975,8 @@ export interface Ops<T> {
   gt?: NonNullable<T>;
   gte?: NonNullable<T>;
 }
+/** A condition on one member of a declared JSON type. A missing member compares as null. */
+export type MemberFilter<T> = T | null | { equals?: T | null; not?: T | null; lt?: T; lte?: T; gt?: T; gte?: T };
 /** A value (equality) or operators. Object-shaped values always go through `equals`. */
 export type Filter<T> = T | Ops<T>;
 export interface TextOps<T> extends Ops<T> {

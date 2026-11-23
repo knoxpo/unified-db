@@ -128,6 +128,30 @@ test("conditions become parameterized SQL; user text never enters the statement"
   assert.deepEqual(fake.names(), ["Sql"], "a read without include is one statement, no transaction");
 });
 
+test("members of a declared type are filtered through a path the schema declares", async () => {
+  const fake = new Fake();
+  const db = new UnifiedDb(new Orm(fake, SCHEMA));
+  await db.profile.findMany({
+    where: { contact: { member: { phone: "555", visits: { gt: 2 }, vip: null, home: { lat: { gte: 48.5 } } } } },
+  });
+  const { query, params } = fake.statements()[0];
+  assert.ok(
+    query.endsWith(
+      `WHERE (JSON_VALUE(t0."contact", '$.phone' RETURNING TEXT) = $1 ` +
+        `AND JSON_VALUE(t0."contact", '$.visits' RETURNING INTEGER) > $2 ` +
+        `AND JSON_VALUE(t0."contact", '$.vip' RETURNING BOOLEAN) IS NULL ` +
+        `AND CAST(JSON_VALUE(t0."contact", '$.home.lat') AS DOUBLE) >= $3) ORDER BY t0."id" ASC`,
+    ),
+    query,
+  );
+  assert.deepEqual(params, [{ Text: "555" }, { Int: 2n }, { Float: 48.5 }]);
+  const orm = new Orm(fake, SCHEMA);
+  for (const member of [{ "nope' OR 1=1 --": 1 }, { tags: ["a"] }, { phone: { near: "5" } }, { home: 1 }]) {
+    await assert.rejects(orm.findMany("Profile", { where: { contact: { member } } }), invalid, JSON.stringify(member));
+  }
+  await assert.rejects(orm.findMany("User", { where: { meta: { member: { a: 1 } } } }), invalid);
+});
+
 test("requests that do not fit the schema are rejected before anything is sent", async () => {
   const fake = new Fake();
   const orm = new Orm(fake, SCHEMA);
@@ -282,6 +306,10 @@ test("the generated client works over the native protocol", { skip: !config && "
     assert.deepEqual(profile.contact, contact);
     assert.deepEqual(profile.places, [{ lat: 0, lon: 3 }]);
     await assert.rejects(db.profile.update({ where: { id: 1 }, data: { contact: { tags: [] } as any } }));
+    const member = async (m: object) => (await db.profile.findMany({ where: { contact: { member: m } } })).map((p) => p.id);
+    assert.deepEqual(await member({ role: "ADMIN", visits: { gte: 3 } }), [1n]);
+    assert.deepEqual(await member({ visits: { gt: 3 } }), []);
+    assert.deepEqual(await member({ phone: null }), [1n]);
 
     // A failed transaction leaves no rows, the database's error is reported by name,
     // and the connection stays usable.

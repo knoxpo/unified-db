@@ -834,6 +834,7 @@ name = "db-schema"
 version = "0.1.0"
 dependencies = [
  "db-core",
+ "db-sql",
  "serde",
  "serde_json",
  "tempfile",

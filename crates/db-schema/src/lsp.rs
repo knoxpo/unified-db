@@ -283,7 +283,7 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 16] = [
+const ATTRIBUTES: [Attribute; 17] = [
     attribute("id", false, "id", &[], "Single-field primary key."),
     attribute(
         "unique",
@@ -395,6 +395,13 @@ const ATTRIBUTES: [Attribute; 16] = [
         "namespace(\"$1\")",
         &[],
         "Namespace of the collection; `public` when absent.",
+    ),
+    attribute(
+        "check",
+        true,
+        "check(\"$1\")",
+        &[],
+        "A condition every row satisfies, written as SQL over the column names: `@@check(\"age >= 0\")`.",
     ),
     attribute(
         "storage",

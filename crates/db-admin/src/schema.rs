@@ -1,12 +1,12 @@
 //! Schema file commands: validate, format, pull, diff and push.
 use db_client::{Client, request_id};
 use db_core::{
-    AdminCatalog,
+    AdminCatalog, Value,
     wire::{Operation, Output},
 };
 use db_schema::{
     Schema,
-    diff::{Options, Plan, plan},
+    diff::{LEDGER, Options, Plan, plan},
     introspect, parse, print,
 };
 use std::{fs, path::Path};
@@ -20,7 +20,10 @@ pub const USAGE: &str = "schema commands:
   schema pull [FILE]         Write the database's schema to a new FILE, or print it
   schema diff FILE           Show what push would change; runs it and rolls back
   schema push FILE [--accept-data-loss] [--prune]
-                             Make the database match FILE in one transaction";
+                             Make the database match FILE in one transaction
+  schema history             List the pushes recorded in the database
+  schema rollback [--accept-data-loss]
+                             Push the schema recorded before the latest push";
 
 fn load(path: &str) -> Result<Schema> {
     let source = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
@@ -63,6 +66,60 @@ fn execute(client: &mut Client, plan: &Plan, commit: bool) -> Result<Vec<String>
     Ok(warnings)
 }
 
+fn now_micros() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_micros()
+        .try_into()?)
+}
+
+/// One recorded push.
+struct Entry {
+    at: String,
+    destructive: bool,
+    summary: String,
+    schema: String,
+}
+
+/// The recorded pushes, oldest first. Empty when nothing was ever pushed with history.
+fn history(client: &mut Client) -> Result<Vec<Entry>> {
+    if !catalog(client)?.tables.iter().any(|t| t.name == LEDGER) {
+        return Ok(Vec::new());
+    }
+    let query = format!(
+        "SELECT CAST(applied_at AS TEXT) AS at, destructive, summary, schema FROM \"{LEDGER}\" ORDER BY applied_at"
+    );
+    let Output::Rows { rows, .. } = client.execute(
+        None,
+        request_id(),
+        Operation::Sql {
+            query,
+            params: Vec::new(),
+        },
+    )?
+    else {
+        return Err("unexpected history response".into());
+    };
+    rows.into_iter()
+        .map(|row| match <[Value; 4]>::try_from(row) {
+            Ok(
+                [
+                    Value::Text(at),
+                    Value::Bool(destructive),
+                    Value::Text(summary),
+                    Value::Text(schema),
+                ],
+            ) => Ok(Entry {
+                at,
+                destructive,
+                summary,
+                schema,
+            }),
+            _ => Err("unexpected history row".into()),
+        })
+        .collect()
+}
+
 fn report(plan: &Plan, warnings: &[String]) {
     for line in &plan.summary {
         println!("  {line}");
@@ -90,10 +147,10 @@ pub fn run(args: &[String], connect: &dyn Fn() -> Result<Client>) -> Result<()> 
         .filter(|a| !a.starts_with("--"))
         .collect();
     let command = args.first().map(String::as_str).ok_or(USAGE)?;
-    let allowed: &[&str] = if command == "push" {
-        &["--accept-data-loss", "--prune"]
-    } else {
-        &[]
+    let allowed: &[&str] = match command {
+        "push" => &["--accept-data-loss", "--prune"],
+        "rollback" => &["--accept-data-loss"],
+        _ => &[],
     };
     if flags.iter().any(|flag| !allowed.contains(flag)) {
         return Err(USAGE.into());
@@ -137,17 +194,64 @@ pub fn run(args: &[String], connect: &dyn Fn() -> Result<Client>) -> Result<()> 
                 None => print!("{text}"),
             }
         }
+        ("history", []) => {
+            let entries = history(&mut connect()?)?;
+            if entries.is_empty() {
+                println!("no pushes recorded");
+            }
+            for entry in entries {
+                let lost = if entry.destructive {
+                    "  (discarded data)"
+                } else {
+                    ""
+                };
+                println!("{}{lost}", entry.at);
+                for line in entry.summary.lines() {
+                    println!("  {line}");
+                }
+            }
+        }
+        ("rollback", []) => {
+            let mut client = connect()?;
+            let entries = history(&mut client)?;
+            let [.., target, _] = entries.as_slice() else {
+                return Err("there is no earlier push to roll back to".into());
+            };
+            let schema = parse(&target.schema).map_err(|e| format!("recorded schema: {e}"))?;
+            // Collections added since then are dropped, which is why this prunes.
+            let options = Options {
+                prune: true,
+                now_micros: now_micros()?,
+            };
+            let live = catalog(&mut client)?;
+            let mut planned = plan(&schema, &live, options)?;
+            if planned.is_empty() {
+                println!("database already matches the schema of {}", target.at);
+                return Ok(());
+            }
+            if !planned.destructive.is_empty() && !flags.contains(&"--accept-data-loss") {
+                report(&planned, &[]);
+                return Err(
+                    "this rollback discards data; rerun with --accept-data-loss to allow it".into(),
+                );
+            }
+            let label = format!("rollback to {}", target.at);
+            planned.record(&live, &target.schema, &label, options.now_micros);
+            let warnings =
+                execute(&mut client, &planned, true).inspect_err(|_| report(&planned, &[]))?;
+            println!("rolled back to {}:", target.at);
+            report(&planned, &warnings);
+        }
         ("diff" | "push", [file]) => {
             let schema = load(file)?;
+            let source = fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
             let mut client = connect()?;
             let options = Options {
                 prune: flags.contains(&"--prune"),
-                now_micros: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_micros()
-                    .try_into()?,
+                now_micros: now_micros()?,
             };
-            let planned = plan(&schema, &catalog(&mut client)?, options)?;
+            let live = catalog(&mut client)?;
+            let mut planned = plan(&schema, &live, options)?;
             if planned.is_empty() {
                 println!("database already matches {file}");
                 report(&planned, &[]);
@@ -159,6 +263,9 @@ pub fn run(args: &[String], connect: &dyn Fn() -> Result<Client>) -> Result<()> 
                 return Err(
                     "this push discards data; rerun with --accept-data-loss to allow it".into(),
                 );
+            }
+            if push {
+                planned.record(&live, &source, "", options.now_micros);
             }
             let warnings =
                 execute(&mut client, &planned, push).inspect_err(|_| report(&planned, &[]))?;

@@ -757,7 +757,7 @@ fn the_typescript_client_works_over_the_native_protocol() {
     let report = success(output);
     // The end-to-end case ran rather than being skipped, and nothing else was skipped either.
     assert!(
-        report.contains("pass 7") && report.contains("skipped 0"),
+        report.contains("pass 8") && report.contains("skipped 0"),
         "{report}"
     );
     // Rows written by the TypeScript client are ordinary rows to every other adapter.
@@ -891,4 +891,76 @@ fn json_types_and_search_settings_are_pushed_over_the_native_protocol() {
         "{text}"
     );
     assert!(success(local.command(&["schema", "diff", pulled])).contains("already matches"));
+}
+
+/// Every push is recorded in the database in the same transaction, and a rollback pushes the
+/// schema recorded before the latest one. Neither pull nor prune touches the record.
+#[test]
+fn pushes_are_recorded_and_can_be_rolled_back() {
+    let local = Local::new();
+    local.start();
+    let file = local.directory.path().join("schema.udb");
+    let path = file.to_str().unwrap();
+    let v1 = "model Item {\n  id Int @id\n  name Text\n}\n";
+    let v2 =
+        "model Item {\n  id Int @id\n  name Text\n  note Text?\n}\nmodel Tag {\n  id Int @id\n}\n";
+    assert!(success(local.command(&["schema", "history"])).contains("no pushes recorded"));
+    assert!(
+        !local.command(&["schema", "rollback"]).status.success(),
+        "nothing to roll back to"
+    );
+
+    fs::write(&file, v1).unwrap();
+    // A dry run records nothing.
+    success(local.command(&["schema", "diff", path]));
+    assert!(success(local.command(&["schema", "history"])).contains("no pushes recorded"));
+    success(local.command(&["schema", "push", path]));
+    success(local.command(&["sql", "INSERT INTO \"Item\" VALUES (1, 'one')"]));
+    fs::write(&file, v2).unwrap();
+    success(local.command(&["schema", "push", path]));
+    // A push that changes nothing adds no entry.
+    success(local.command(&["schema", "push", path]));
+    let history = success(local.command(&["schema", "history"]));
+    assert_eq!(history.matches("create collection").count(), 2, "{history}");
+    assert!(history.contains("add Item.note"), "{history}");
+
+    // The record is invisible to pull and survives a prune.
+    let pulled = local.directory.path().join("pulled.udb");
+    success(local.command(&["schema", "pull", pulled.to_str().unwrap()]));
+    assert!(
+        !fs::read_to_string(&pulled)
+            .unwrap()
+            .contains("_schema_migrations")
+    );
+    assert!(
+        success(local.command(&["schema", "push", path, "--prune"])).contains("already matches")
+    );
+
+    // Going back drops what the later push added, so it needs consent.
+    let refused = local.command(&["schema", "rollback"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--accept-data-loss"));
+    let rolled = success(local.command(&["schema", "rollback", "--accept-data-loss"]));
+    assert!(
+        rolled.contains("drop collection Tag") && rolled.contains("drop Item.note"),
+        "{rolled}"
+    );
+    fs::write(&file, v1).unwrap();
+    assert!(success(local.command(&["schema", "push", path])).contains("already matches"));
+    // Rows of the surviving collection are kept.
+    assert!(success(local.command(&["sql", "SELECT name FROM \"Item\""])).contains("one"));
+    let history = success(local.command(&["schema", "history"]));
+    assert!(
+        history.contains("rollback to ") && history.contains("(discarded data)"),
+        "{history}"
+    );
+
+    // A schema file cannot claim the record.
+    fs::write(
+        &file,
+        "model Ledger {\n  id Int @id\n  @@map(\"_schema_migrations\")\n}\n",
+    )
+    .unwrap();
+    let claimed = local.command(&["schema", "push", path]);
+    assert!(String::from_utf8_lossy(&claimed.stderr).contains("reserved"));
 }

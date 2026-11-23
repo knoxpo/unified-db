@@ -263,6 +263,13 @@ pub fn lower(schema: &Schema) -> Result<Vec<Table>> {
                 });
                 table.search.push(index);
             }
+            let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+            for check in &m.checks {
+                table.checks.push(
+                    db_sql::compile_expression(check, &names, 0)
+                        .map_err(|e| SchemaError::new(format!("@@check `{check}`: {e}")))?,
+                );
+            }
             if let Some(e) = &m.edge {
                 table.edge = Some(EdgeType {
                     from_table: target(&e.from_model)?.canonical(),
@@ -487,7 +494,12 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
     let mut notes = Vec::new();
     let mut taken: BTreeSet<String> = SCALARS.iter().map(|s| s.to_string()).collect();
     let mut model_of = BTreeMap::new();
-    let mut tables: Vec<&Table> = catalog.tables.iter().collect();
+    // The migration history is the tool's, not part of the schema.
+    let mut tables: Vec<&Table> = catalog
+        .tables
+        .iter()
+        .filter(|t| t.name != crate::diff::LEDGER)
+        .collect();
     tables.sort_by(|a, b| a.name.cmp(&b.name));
     for t in &tables {
         let local = t.name.rsplit('.').next().unwrap_or(&t.name);
@@ -600,6 +612,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
                 })
                 .collect(),
             search,
+            checks: Vec::new(),
             edge: match &t.edge {
                 Some(e) => match (model_of.get(&e.from_table), model_of.get(&e.to_table)) {
                     (Some(from), Some(to)) => Some(Edge {

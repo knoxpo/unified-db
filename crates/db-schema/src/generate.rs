@@ -686,7 +686,11 @@ fn ts_filter(scalar: &Scalar) -> String {
         ty if ty.is_composite() => "Ops",
         _ => "Filter",
     };
-    format!("rt.{wrapper}<{}>", ts_field(scalar, true))
+    let filter = format!("rt.{wrapper}<{}>", ts_field(scalar, true));
+    match &scalar.ty {
+        Type::Composite(name) => format!("{filter} & {{ member?: {}Where }}", type_ident(name)),
+        _ => filter,
+    }
 }
 
 /// A TypeScript module with typed models, inputs and one delegate per schema model. It
@@ -725,6 +729,16 @@ pub fn typescript(schema: &Schema) -> Result<String> {
                 ty => format!(": {ty}"),
             };
             let _ = writeln!(w, "  {member}{ty};");
+        }
+        // Conditions on members, for `where: {{ field: {{ member: … }} }}`.
+        let _ = writeln!(w, "}}\nexport interface {name}Where {{");
+        for f in &t.fields {
+            let condition = match &f.ty {
+                Type::Composite(inner) => format!("{}Where", type_ident(inner)),
+                Type::Array(_) | Type::Json => continue,
+                other => format!("rt.MemberFilter<{}>", ts_type(other, true)),
+            };
+            let _ = writeln!(w, "  {}?: {condition};", f.name);
         }
         let _ = writeln!(w, "}}\n");
     }

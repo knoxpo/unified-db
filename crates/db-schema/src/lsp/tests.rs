@@ -27,6 +27,7 @@ model User {
   @@index([role], name: "by_role", unique: true)
   @@jsonIndex(meta, "$.age", type: Int, name: "by_age")
   @@search(name: "user_text", fields: [email: 2.0], k1: 1.5, b: 0.5, analyzer: "unicode_v1", stopWords: ["the"], facets: [role], sort: [email: Desc], rank: [email: Asc], ranking: [Typo, Score], typo: true, prefix: Last, distinct: email, limit: 20, highlight: [email], attributeOrder: [email], snippets: [email: 30])
+  @@check("LENGTH(mail) > 3")
   @@map("users")
   @@namespace("app")
   @@was("people")

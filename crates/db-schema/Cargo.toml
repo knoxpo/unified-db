@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 db-core = { path = "../db-core" }
+db-sql = { path = "../db-sql" }
 serde.workspace = true
 serde_json.workspace = true
 

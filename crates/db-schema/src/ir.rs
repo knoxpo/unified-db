@@ -120,6 +120,9 @@ pub struct Model {
     pub json_indexes: Vec<JsonIndex>,
     pub search: Vec<Search>,
     pub edge: Option<Edge>,
+    /// Conditions every row satisfies, as SQL over the collection's column names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Field {
@@ -600,6 +603,11 @@ impl Schema {
                     )));
                 }
             }
+        }
+        let columns: Vec<String> = m.scalars().map(|(_, s)| s.column.clone()).collect();
+        for check in &m.checks {
+            db_sql::compile_expression(check, &columns, 0)
+                .map_err(|e| at(&format!("@@check `{check}`: {e}")))?;
         }
         if let Some(e) = &m.edge {
             if !matches!(

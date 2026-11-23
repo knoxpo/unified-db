@@ -10,6 +10,10 @@ export interface Geo {
   lat: number;
   lon: number;
 }
+export interface GeoWhere {
+  lat?: rt.MemberFilter<number>;
+  lon?: rt.MemberFilter<number>;
+}
 
 export interface Contact {
   phone?: string | null;
@@ -20,6 +24,13 @@ export interface Contact {
   extra?: rt.Json | null;
   home?: Geo | null;
   vip?: boolean | null;
+}
+export interface ContactWhere {
+  phone?: rt.MemberFilter<string>;
+  role?: rt.MemberFilter<Role>;
+  visits?: rt.MemberFilter<rt.IntInput>;
+  home?: GeoWhere;
+  vip?: rt.MemberFilter<boolean>;
 }
 
 export interface User {
@@ -126,7 +137,7 @@ export interface ProfileWhere {
   id?: rt.Filter<rt.IntInput>;
   userId?: rt.Filter<string>;
   bio?: rt.TextFilter<string>;
-  contact?: rt.Ops<Contact | null>;
+  contact?: rt.Ops<Contact | null> & { member?: ContactWhere };
   places?: rt.Ops<Geo[] | null>;
   user?: rt.OneFilter<UserWhere>;
 }
