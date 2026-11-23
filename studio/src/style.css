@@ -1,3 +1,4 @@
+@layer ui-sdk;
 :root {
   font-family:
     Inter,
@@ -1289,24 +1290,32 @@ kbd {
   color: var(--muted);
   text-align: left;
 }
-.select-trigger > span {
+.select-trigger > [data-slot="select-value"] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .select-trigger:hover,
-.select-trigger[aria-expanded="true"] {
+.select-trigger[data-open] {
   border-color: var(--line-strong);
   background: var(--surface-2);
 }
-.select-trigger[aria-expanded="true"] > svg {
+.select-trigger > svg {
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+.select-trigger[data-open] > svg {
   transform: rotate(180deg);
 }
 .select-menu {
-  position: fixed;
-  z-index: 1000;
+  box-sizing: border-box;
+  min-width: max(var(--anchor-width), 180px);
+  max-width: calc(100vw - 16px);
+  max-height: min(280px, var(--available-height));
+  margin: 0;
   overflow: auto;
   padding: 4px;
+  color: var(--ink);
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -1314,12 +1323,34 @@ kbd {
     0 8px 28px var(--shadow),
     0 2px 5px var(--shadow);
   overscroll-behavior: contain;
+  transform-origin: var(--transform-origin);
+  transition:
+    opacity 0.12s ease,
+    transform 0.12s ease;
+}
+.select-menu[data-starting-style],
+.select-menu[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.97);
+}
+.select-menu:not([hidden]):has(> .select-search) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .select-search {
+  flex-shrink: 0;
   margin: 4px 4px 6px;
   font: inherit;
 }
-.select-menu [role="option"] {
+.select-options {
+  min-height: 0;
+  overflow: auto;
+}
+.select-empty:not([data-empty], [data-loading]) {
+  display: none;
+}
+.select-menu [data-slot="select-item"]:not([hidden]) {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1332,17 +1363,28 @@ kbd {
   cursor: pointer;
   white-space: nowrap;
 }
-.select-menu [role="option"] > span {
+.select-menu [data-slot="select-item"] > span {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.select-menu [role="option"] svg {
+.select-menu [data-slot="select-item-indicator"] {
+  display: inline-flex;
   flex-shrink: 0;
   color: #2d8664;
 }
-.select-menu [data-active="true"] {
+.select-menu [data-slot="select-item"][data-highlighted] {
   background: var(--surface-3);
   color: var(--green-text);
+}
+.select-menu [data-slot="select-item"][data-disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  .select-menu,
+  .select-trigger > svg {
+    transition: none;
+  }
 }
 .spin {
   animation: spin 1s linear infinite;

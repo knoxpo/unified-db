@@ -9,7 +9,7 @@ import {
   buildCollectionDraft,
 } from "./CollectionForm";
 import { indexOperation, IndexManager, replaceIndex } from "./IndexManager";
-import { filterSelectOptions } from "./Select";
+import { Select, selectItems } from "./Select";
 const table: any = {
   name: "reports.items",
   namespace: "reports",
@@ -209,9 +209,38 @@ test("search filtering preserves exact values and performs no remote work", () =
     { value: "reports", label: "Reports" },
     { value: "public", label: "public" },
   ];
-  expect(filterSelectOptions(choices, "REP")).toEqual([choices[0]]);
-  expect(filterSelectOptions(choices, "")).toEqual(choices);
-  expect(choices).toHaveLength(2);
+  expect(selectItems(choices)).toEqual([
+    { value: "reports", label: "Reports", keywords: ["reports"] },
+    { value: "public", label: "public", keywords: ["public"] },
+  ]);
+  expect(choices).toEqual([
+    { value: "reports", label: "Reports" },
+    { value: "public", label: "public" },
+  ]);
+});
+test("select trigger is named, shows the chosen label, and falls back to the placeholder", () => {
+  const options = [
+    { value: "default", label: "default (default)" },
+    { value: "audit", label: "audit" },
+  ];
+  const render = (value: string, choices = options) =>
+    renderToStaticMarkup(
+      createElement(Select, {
+        label: "Database",
+        value,
+        options: choices,
+        onChange: () => {},
+        placeholder: "Choose database",
+        searchable: true,
+      }),
+    );
+  const chosen = render("audit");
+  expect(chosen).toContain('aria-label="Database"');
+  expect(chosen).toContain('class="select-trigger"');
+  expect(chosen).toContain(">audit<");
+  expect(chosen).not.toContain("Choose database");
+  expect(render("missing")).toContain("Choose database");
+  expect(render("audit", [])).toMatch(/<button[^>]*disabled/);
 });
 
 test("collection-scoped Logic keeps authoritative categories and excludes unrelated native and trigger definitions", () => {
