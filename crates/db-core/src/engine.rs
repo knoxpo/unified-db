@@ -42,7 +42,7 @@ pub use search::{
     SearchRequest, SearchResponse, SearchResponseHit, SearchSnippet, SearchSort, SearchSuggestion,
     search_analyzers,
 };
-use shared_state::{Access, Records, Shared, TextStats, retain_audit, retain_map};
+use shared_state::{Access, Identity, Records, Shared, TextStats, retain_audit, retain_map};
 
 #[derive(Clone)]
 pub struct Session {
@@ -154,8 +154,8 @@ struct State {
     storage_connections: Shared<BTreeMap<String, StorageConnection>>,
     #[serde(default)]
     object_namespace: Option<[u8; 16]>,
-    receipts: imbl::OrdMap<String, CommitReceipt>,
-    audit: Shared<imbl::Vector<AuditEvent>>,
+    receipts: imbl::OrdMap<Identity, Arc<CommitReceipt>>,
+    audit: Shared<imbl::Vector<Arc<AuditEvent>>>,
     expired_receipts: Shared<Vec<u8>>,
     #[serde(skip)]
     access: Access,
@@ -173,20 +173,41 @@ struct Totals {
     /// Admission estimate: `resident_estimate` summed over all records.
     resident_bytes: usize,
     /// `(deadline, record key)` of every record that carries an expiry.
-    expiring: imbl::OrdSet<(u64, String)>,
+    expiring: imbl::OrdSet<(u64, Identity)>,
     /// Record count per table and tenant, for choosing between a scan and lookups.
-    rows: imbl::OrdMap<(String, String), u64>,
+    rows: imbl::OrdMap<Identity, imbl::OrdMap<Identity, u64>>,
 }
 impl Totals {
     fn count(&mut self, row: &StoredRow, added: bool) {
-        let entry = (row.table.clone(), row.tenant.clone());
+        // Looked up by borrowed names: this runs for every written row and must not allocate
+        // once the table and tenant are known.
+        let (table, tenant) = (row.table.as_str(), row.tenant.as_str());
         if added {
-            *self.rows.entry(entry).or_default() += 1;
-        } else if self.rows.get_mut(&entry).is_some_and(|rows| {
+            match self.rows.get_mut(table) {
+                Some(tenants) => match tenants.get_mut(tenant) {
+                    Some(rows) => *rows += 1,
+                    None => {
+                        tenants.insert(tenant.into(), 1);
+                    }
+                },
+                None => {
+                    self.rows
+                        .insert(table.into(), imbl::OrdMap::unit(tenant.into(), 1));
+                }
+            }
+            return;
+        }
+        let Some(tenants) = self.rows.get_mut(table) else {
+            return;
+        };
+        if tenants.get_mut(tenant).is_some_and(|rows| {
             *rows = rows.saturating_sub(1);
             *rows == 0
         }) {
-            self.rows.remove(&entry);
+            tenants.remove(tenant);
+        }
+        if tenants.is_empty() {
+            self.rows.remove(table);
         }
     }
 }
@@ -282,7 +303,7 @@ struct PersistentBatch {
     catalog_epoch: u64,
     security_epoch: u64,
     next_id: u64,
-    writes: Vec<(String, Option<Arc<StoredRow>>)>,
+    writes: Vec<(Identity, Option<Arc<StoredRow>>)>,
     receipt_scope: String,
     receipt: CommitReceipt,
     audit: Vec<AuditEvent>,
@@ -511,7 +532,7 @@ impl<'de> Deserialize<'de> for RestoredSnapshot {
 fn scope(principal: &str, tenant: &str) -> String {
     format!("{}:{principal}{tenant}", principal.len())
 }
-fn receipt_key(s: &Session, id: &str) -> String {
+fn receipt_key(s: &Session, id: &str) -> Identity {
     format!(
         "{}:{}:{}:{}:{}:{}",
         s.principal.len(),
@@ -521,8 +542,9 @@ fn receipt_key(s: &Session, id: &str) -> String {
         id.len(),
         id
     )
+    .into()
 }
-fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<String> {
+fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<Identity> {
     // The table id in sixteen hex digits, a colon, then the hex of the tenant and the key
     // values encoded as one key. Built in place: this runs for every row read or written.
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -537,7 +559,7 @@ fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<String> {
         identity.push(DIGITS[(byte >> 4) as usize] as char);
         identity.push(DIGITS[(byte & 15) as usize] as char);
     }
-    Ok(identity)
+    Ok(identity.into())
 }
 
 /// Every tenant's records of one table: record keys start with the table's fixed-width id.
@@ -547,7 +569,7 @@ fn table_rows<'a>(
 ) -> impl Iterator<Item = &'a Arc<StoredRow>> + 'a {
     let prefix = format!("{:016x}:", table.id);
     records
-        .range(prefix.clone()..format!("{prefix}g"))
+        .range(Identity::from(prefix.as_str())..Identity::from(format!("{prefix}g")))
         .map(|(_, row)| row)
 }
 
@@ -821,7 +843,7 @@ impl Database {
         {
             return Err(Error::ReceiptExpired);
         }
-        Ok(inner.state.receipts.get(&key).cloned())
+        Ok(inner.state.receipts.get(&key).map(|r| r.as_ref().clone()))
     }
     pub fn checkpoint(&self, session: &Session) -> Result<()> {
         self.require_writable()?;
@@ -914,7 +936,7 @@ impl Database {
             .state
             .audit
             .iter()
-            .cloned()
+            .map(|event| event.as_ref().clone())
             .collect())
     }
     /// Trusted adapter audit entry; operation names are fixed metadata, never client payloads.
@@ -1137,9 +1159,10 @@ fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
             s.table_versions.insert(r.table.clone(), b.sequence);
         }
     }
-    s.receipts.insert(b.receipt_scope, b.receipt);
+    s.receipts
+        .insert(b.receipt_scope.into(), Arc::new(b.receipt));
     s.expired_receipts = b.expired_receipts.into();
-    s.audit.extend(b.audit);
+    s.audit.extend(b.audit.into_iter().map(Arc::new));
     Ok(())
 }
 
@@ -1148,7 +1171,7 @@ struct Savepoint {
     id: u64,
     working: WorkingState,
     /// Persistent set: a savepoint shares it instead of copying every written key.
-    writes: imbl::OrdSet<String>,
+    writes: imbl::OrdSet<Identity>,
     write_tables: BTreeSet<String>,
     mode: Option<StoragePolicy>,
     metadata: bool,
@@ -1164,9 +1187,9 @@ pub struct Transaction {
     snapshot: Arc<State>,
     working: WorkingState,
     read_tables: BTreeSet<String>,
-    read_records: BTreeSet<String>,
+    read_records: BTreeSet<Identity>,
     read_record_bytes: usize,
-    writes: imbl::OrdSet<String>,
+    writes: imbl::OrdSet<Identity>,
     write_tables: BTreeSet<String>,
     mode: Option<StoragePolicy>,
     metadata: bool,
@@ -1824,6 +1847,18 @@ impl Transaction {
         let policy = self.row_policy(&t.name, write)?;
         self.authorized_projected(t, r, &policy, None)
     }
+    /// Whether this session may write `r`: what `authorized(.., true)` decides, without
+    /// building the row when no row policy or denied path has to read it.
+    fn writable(&mut self, t: &Table, r: &StoredRow) -> Result<bool> {
+        if r.tenant != self.session.tenant {
+            return Ok(false);
+        }
+        let policy = self.row_policy(&t.name, true)?;
+        if policy.using.is_none() && policy.denied_paths.is_empty() {
+            return Ok(true);
+        }
+        Ok(self.authorized_projected(t, r, &policy, None)?.is_some())
+    }
     /// The policy for the rows of one table inside a statement. Grants cannot change under a
     /// statement that has not edited them, so the policy is resolved once per table; the
     /// session and security epoch are rechecked every 1,024 rows and when the statement ends.
@@ -2059,9 +2094,9 @@ impl Transaction {
             let hi = match upper {
                 Some((key, true)) => Bound::Included(bound(key)?),
                 Some((key, false)) => Bound::Excluded(bound(key)?),
-                None => Bound::Excluded(format!("{prefix}g")),
+                None => Bound::Excluded(format!("{prefix}g").into()),
             };
-            fn value(b: &Bound<String>) -> &String {
+            fn value(b: &Bound<Identity>) -> &Identity {
                 match b {
                     Bound::Included(v) | Bound::Excluded(v) => v,
                     Bound::Unbounded => unreachable!(),
@@ -2099,7 +2134,7 @@ impl Transaction {
         }
         result
     }
-    fn read_record(&mut self, table: &str, key: &str) {
+    fn read_record(&mut self, table: &str, key: &Identity) {
         if self.read_tables.contains(table) {
             return;
         }
@@ -2113,7 +2148,7 @@ impl Transaction {
                 self.read_tables.insert(table.into());
                 return;
             }
-            self.read_records.insert(key.into());
+            self.read_records.insert(key.clone());
             self.read_record_bytes = bytes;
         }
     }
@@ -2131,7 +2166,8 @@ impl Transaction {
         self.working
             .totals
             .rows
-            .get(&(table.to_owned(), self.session.tenant.clone()))
+            .get(table)
+            .and_then(|tenants| tenants.get(self.session.tenant.as_str()))
             .copied()
             .unwrap_or(0)
     }
@@ -2152,7 +2188,7 @@ impl Transaction {
         let records = self
             .working
             .records
-            .range(prefix.clone()..format!("{prefix}g"))
+            .range(prefix.clone()..Identity::from(format!("{prefix}g")))
             .map(|(_, r)| r.clone())
             .collect::<Vec<_>>();
         if records.len() > self.database.limits.rows {
@@ -2318,7 +2354,7 @@ impl Transaction {
             let upper = end
                 .map(|key| record_key(&t, &self.session.tenant, key))
                 .transpose()?
-                .unwrap_or_else(|| format!("{prefix}g"));
+                .unwrap_or_else(|| format!("{prefix}g").into());
             let mut relation = Relation {
                 rows: Vec::new(),
                 provenance,
@@ -2378,7 +2414,7 @@ impl Transaction {
             let k = record_key(&t, &tx.session.tenant, key)?;
             tx.read_record(table, &k);
             let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
-            if tx.authorized(&t, &old, true)?.is_none() {
+            if !tx.writable(&t, &old)? {
                 return Err(Error::NotFound);
             }
             let mut merged = LabeledRow::input(old.row.as_ref().clone());
@@ -2447,7 +2483,7 @@ impl Transaction {
             let k = record_key(&t, &tx.session.tenant, key)?;
             tx.read_record(table, &k);
             let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
-            if tx.authorized(&t, &old, true)?.is_none() {
+            if !tx.writable(&t, &old)? {
                 return Err(Error::NotFound);
             }
             let Some(Value::Json(value)) = old.row.get(field) else {
@@ -2496,7 +2532,7 @@ impl Transaction {
             return Err(Error::Constraint);
         }
         if let Some(old) = &old
-            && self.authorized(&t, old, true)?.is_none()
+            && !self.writable(&t, old)?
         {
             return Err(Error::Denied);
         }
@@ -2596,7 +2632,7 @@ impl Transaction {
         replace_record(&mut self.working, k.clone(), Some(candidate.clone()));
         self.writes.insert(k);
         self.write_tables.insert(table.into());
-        if !self.validate_insert_constraints(table, &candidate)? {
+        if !self.validate_insert_constraints(&t, &candidate)? {
             self.validate_constraints_for(table)?;
         }
         if let Some(old) = &old {
@@ -2670,7 +2706,7 @@ impl Transaction {
         let Some(r) = self.working.records.get(&k).cloned() else {
             return Ok(false);
         };
-        if self.authorized(&t, &r, true)?.is_none() {
+        if !self.writable(&t, &r)? {
             // A cascade never skips a referencing row this session may not delete.
             return if cascaded {
                 Err(Error::Constraint)
@@ -2753,7 +2789,7 @@ impl Transaction {
             let rows = self
                 .working
                 .records
-                .range(prefix.clone()..format!("{prefix}g"))
+                .range(prefix.clone()..Identity::from(format!("{prefix}g")))
                 .map(|(_, r)| r.clone())
                 .collect::<Vec<_>>();
             for candidate in rows {
@@ -2804,11 +2840,10 @@ impl Transaction {
             Ok(true)
         })
     }
-    fn validate_insert_constraints(&mut self, table: &str, row: &StoredRow) -> Result<bool> {
+    fn validate_insert_constraints(&mut self, table: &Table, row: &StoredRow) -> Result<bool> {
         if self.deferred_constraints {
             return Ok(true);
         }
-        let table = self.table(table)?;
         // Schema edits in this transaction leave alternate-key entries to the commit rebuild.
         if self.metadata {
             return Ok(false);
@@ -2835,17 +2870,17 @@ impl Transaction {
         if !table.unique.is_empty() || table.edge.is_some() {
             self.read_tables.insert(table.name.clone());
         }
-        let identity = record_key(&table, &row.tenant, &row.key)?;
+        let identity = record_key(table, &row.tenant, &row.key)?;
         for columns in &table.unique {
             self.charge(1)?;
             let Some(entry) = unique_entry(columns, &row.row)? else {
                 continue;
             };
-            let entry = format!("{}{entry}", access_prefix(&table, &row.tenant, "unique"));
+            let entry = format!("{}{entry}", access_prefix(table, &row.tenant, "unique"));
             if self
                 .working
                 .access
-                .get(&entry)
+                .get(entry.as_str())
                 .is_some_and(|holders| holders.iter().any(|holder| *holder != identity))
             {
                 return Err(Error::Constraint);
@@ -2873,7 +2908,7 @@ impl Transaction {
                     foreign.parent_columns.join(","),
                     hex(&encode_key(&key)?)
                 );
-                self.working.access.contains_key(&entry)
+                self.working.access.contains_key(entry.as_str())
             };
             if !found {
                 return Err(Error::Constraint);
@@ -2950,7 +2985,7 @@ impl Transaction {
                 let rows = self
                     .working
                     .records
-                    .range(prefix.clone()..format!("{prefix}g"))
+                    .range(prefix.clone()..Identity::from(format!("{prefix}g")))
                     .map(|(_, row)| row.clone())
                     .collect::<Vec<_>>();
                 for row in rows {
@@ -3109,7 +3144,7 @@ impl Transaction {
                 {
                     continue;
                 }
-                h.update(k);
+                h.update(k.as_bytes());
                 if let Some(r) = self.working.records.get(k) {
                     h.update(encode(&self.file_digest_row(&r.row)).unwrap_or_default());
                     if self.mode == Some(StoragePolicy::MemoryOnly) {
@@ -3171,7 +3206,7 @@ impl Transaction {
             .filter(|r| r.expires_unix > now())
         {
             return if r.digest == digest {
-                Ok(r.clone())
+                Ok(r.as_ref().clone())
             } else {
                 Err(Error::RequestMismatch)
             };
@@ -3277,8 +3312,9 @@ impl Transaction {
             success: self.audit_success,
             timestamp_unix: now(),
         }];
-        next.receipts.insert(scope_id.clone(), receipt.clone());
-        next.audit.extend(audit.clone());
+        next.receipts
+            .insert(scope_id.clone(), Arc::new(receipt.clone()));
+        next.audit.extend(audit.iter().cloned().map(Arc::new));
         // Retention walks every receipt, so it runs when the earliest one falls due rather
         // than on each commit. Readers already treat a receipt past its expiry as expired.
         let receipt_prune_at = if now() >= inner.receipt_prune_at {
@@ -3387,7 +3423,7 @@ impl Transaction {
                 security_epoch: next.security_epoch,
                 next_id: next.next_id,
                 writes,
-                receipt_scope: scope_id,
+                receipt_scope: scope_id.as_ref().to_owned(),
                 receipt: receipt.clone(),
                 audit,
                 expired_receipts: next.expired_receipts.as_ref().clone(),
@@ -4402,7 +4438,7 @@ fn build_access(s: &State) -> Access {
             continue;
         };
         visit_access_keys(t, r, |key| {
-            access.entry(key).or_default().insert(k.clone());
+            access.entry(key.into()).or_default().insert(k.clone());
         });
     }
     access
@@ -4434,6 +4470,10 @@ fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
 /// Search statistics one row contributes: one document for its table and tenant, and its
 /// token count for every indexed text field. Zero lengths are not recorded.
 fn visit_text_stats(t: &Table, r: &StoredRow, mut visit: impl FnMut(String, u64)) {
+    // Only a search over this table reads them; a schema edit that adds an index rebuilds.
+    if t.search.is_empty() {
+        return;
+    }
     let prefix = format!("{}:{}:", t.id, hex(r.tenant.as_bytes()));
     visit(format!("{prefix}n"), 1);
     for (scope, length) in &r.derived.lengths {
@@ -4447,7 +4487,7 @@ fn build_text_stats(s: &State) -> TextStats {
     for r in s.records.values() {
         if let Some(t) = s.tables.get(&r.table) {
             visit_text_stats(t, r, |entry, amount| {
-                *stats.entry(entry).or_default() += amount
+                *stats.entry(entry.into()).or_default() += amount
             });
         }
     }
@@ -4455,7 +4495,7 @@ fn build_text_stats(s: &State) -> TextStats {
 }
 
 /// Canonical row and its mandatory derived references always change together.
-fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
+fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>) {
     let old = if let Some(row) = &row {
         state.records.insert(key.clone(), row.clone())
     } else {
@@ -4485,21 +4525,27 @@ fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
         && let Some(table) = state.tables.get(&old.table)
     {
         visit_text_stats(table, &old, |entry, amount| {
-            let empty = state.text_stats.get_mut(&entry).is_some_and(|total| {
-                *total = total.saturating_sub(amount);
-                *total == 0
-            });
+            let empty = state
+                .text_stats
+                .get_mut(entry.as_str())
+                .is_some_and(|total| {
+                    *total = total.saturating_sub(amount);
+                    *total == 0
+                });
             if empty {
-                state.text_stats.remove(&entry);
+                state.text_stats.remove(entry.as_str());
             }
         });
         visit_access_keys(table, &old, |entry| {
-            let empty = state.access.get_mut(&entry).is_some_and(|references| {
-                references.remove(&key);
-                references.is_empty()
-            });
+            let empty = state
+                .access
+                .get_mut(entry.as_str())
+                .is_some_and(|references| {
+                    references.remove(&key);
+                    references.is_empty()
+                });
             if empty {
-                state.access.remove(&entry);
+                state.access.remove(entry.as_str());
             }
         });
     }
@@ -4507,10 +4553,14 @@ fn replace_record(state: &mut State, key: String, row: Option<Arc<StoredRow>>) {
         && let Some(table) = state.tables.get(&row.table)
     {
         visit_text_stats(table, &row, |entry, amount| {
-            *state.text_stats.entry(entry).or_default() += amount;
+            *state.text_stats.entry(entry.into()).or_default() += amount;
         });
         visit_access_keys(table, &row, |entry| {
-            state.access.entry(entry).or_default().insert(key.clone());
+            state
+                .access
+                .entry(entry.into())
+                .or_default()
+                .insert(key.clone());
         });
     }
 }
@@ -4561,7 +4611,7 @@ impl Transaction {
         let refs = self
             .working
             .access
-            .get(&lookup)
+            .get(lookup.as_str())
             .cloned()
             .unwrap_or_default();
         for k in &refs {
@@ -4698,7 +4748,7 @@ impl Transaction {
         i: &SearchIndex,
         field: &str,
         term: &SearchTerm,
-    ) -> Result<imbl::OrdSet<String>> {
+    ) -> Result<imbl::OrdSet<Identity>> {
         let base = format!(
             "{}{}:{field}:",
             access_prefix(t, &self.session.tenant, "text"),
@@ -4707,13 +4757,18 @@ impl Transaction {
         let start = format!("{base}{}", term.literal_prefix());
         self.charge(1)?;
         if term.kind == TermKind::Exact && term.prefix.is_none() {
-            return Ok(self.working.access.get(&start).cloned().unwrap_or_default());
+            return Ok(self
+                .working
+                .access
+                .get(start.as_str())
+                .cloned()
+                .unwrap_or_default());
         }
         // Every other kind reads the field's term dictionary from the literal prefix on and
         // keeps the words the term matches; the read is charged per dictionary entry.
         let mut found = imbl::OrdSet::new();
         let mut entries = 0u64;
-        for (entry, references) in self.working.access.range(start.clone()..) {
+        for (entry, references) in self.working.access.range(Identity::from(start.as_str())..) {
             if !entry.starts_with(&start) {
                 break;
             }
@@ -4733,7 +4788,7 @@ impl Transaction {
         t: &Table,
         i: &SearchIndex,
         query: &SearchQuery,
-    ) -> Result<Option<imbl::OrdSet<String>>> {
+    ) -> Result<Option<imbl::OrdSet<Identity>>> {
         let fields = |scope: &Option<String>| -> Vec<String> {
             i.fields
                 .keys()
@@ -4792,7 +4847,7 @@ impl Transaction {
         t: &Table,
         i: &SearchIndex,
         parsed: &SearchQuery,
-        candidates: imbl::OrdSet<String>,
+        candidates: imbl::OrdSet<Identity>,
         limit: usize,
     ) -> Result<SearchResults> {
         self.charge(1)?;
@@ -4810,7 +4865,7 @@ impl Transaction {
         let n = self
             .working
             .text_stats
-            .get(&format!("{stats}n"))
+            .get(format!("{stats}n").as_str())
             .copied()
             .unwrap_or(0) as f64;
         let terms = parsed.terms();
@@ -4821,7 +4876,7 @@ impl Transaction {
                 let total_length = self
                     .working
                     .text_stats
-                    .get(&format!("{stats}l:{scope}"))
+                    .get(format!("{stats}l:{scope}").as_str())
                     .copied()
                     .unwrap_or(0) as f64;
                 let mut idfs = Vec::new();
@@ -5392,8 +5447,8 @@ impl Transaction {
         &mut self,
         t: &Table,
         filters: &[SearchFilter],
-    ) -> Result<Option<imbl::OrdSet<String>>> {
-        let mut allowed: Option<imbl::OrdSet<String>> = None;
+    ) -> Result<Option<imbl::OrdSet<Identity>>> {
+        let mut allowed: Option<imbl::OrdSet<Identity>> = None;
         for filter in filters {
             let field = filter.field();
             let Some(column) = t.columns.iter().find(|c| c.name == field) else {
@@ -5414,13 +5469,18 @@ impl Transaction {
             match filter {
                 SearchFilter::Equals { value, .. } if exact(value, false) => {
                     let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
-                    found = self.working.access.get(&entry).cloned().unwrap_or_default();
+                    found = self
+                        .working
+                        .access
+                        .get(entry.as_str())
+                        .cloned()
+                        .unwrap_or_default();
                 }
                 SearchFilter::In { values, .. } if values.iter().all(|v| exact(v, false)) => {
                     for value in values {
                         self.charge(1)?;
                         let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
-                        if let Some(references) = self.working.access.get(&entry) {
+                        if let Some(references) = self.working.access.get(entry.as_str()) {
                             found = found.union(references.clone());
                         }
                     }
@@ -5437,7 +5497,11 @@ impl Transaction {
                     )?;
                     if start < end {
                         let mut entries = 0u64;
-                        for (_, references) in self.working.access.range(start..end) {
+                        for (_, references) in self
+                            .working
+                            .access
+                            .range(Identity::from(start.as_str())..Identity::from(end.as_str()))
+                        {
                             entries += 1;
                             found = found.union(references.clone());
                         }
@@ -5496,7 +5560,11 @@ impl Transaction {
         };
         if start < end {
             let mut refs = Vec::new();
-            for (_, entries) in self.working.access.range(start..end) {
+            for (_, entries) in self
+                .working
+                .access
+                .range(Identity::from(start.as_str())..Identity::from(end.as_str()))
+            {
                 refs.extend(entries.iter().cloned());
                 if refs.len() > self.database.limits.rows {
                     return Err(Error::ResourceLimit("index range rows".into()));

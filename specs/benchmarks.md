@@ -408,3 +408,50 @@ about 3 µs per row over a one-row select, against under 1 µs for PostgreSQL. A
 built as a name-keyed map, rebuilt with qualified names, projected into a third map, and
 encoded as JSON twice on the server. Raw output: `in-list-*` in
 [scale-probe-2026-11-23](evidence/scale-probe-2026-11-23/).
+
+### Write path: shared map keys, receipts and audit events (2026-11-23)
+
+Profiling a per-row write showed about 45% of its time in the persistent maps copying
+`String` keys: a tree node holds dozens of them, and every statement's savepoint makes the
+next write copy the path to its leaf. Changes:
+
+- record and index-entry identities, search-statistic keys and receipt keys are `Arc<str>`;
+  receipts and audit events are held behind `Arc`. A node copy now bumps reference counts.
+  Persisted and wire forms are unchanged.
+- per-table row counts are updated by borrowed name with no allocation; search statistics
+  are kept only for tables that have a search index;
+- a write checks permission on the row it replaces without building that row when no row
+  policy or denied path has to read it; the constraint check no longer re-clones the table.
+
+Embedded, native macOS, administrative session, memory-only table of 10,000 rows, mean µs
+(host busy, load average 7 to 17, so compare within the table):
+
+| Operation | Before | After |
+|---|---|---|
+| Put and commit, one row | 23.0 | 10.9 |
+| Put, per row of a 1,000-row transaction | 10.2 | 6.3 |
+| SQL insert, per row of a 1,000-row transaction | 11.4 | 7.7 |
+
+Same VM, 2 CPUs and 6 GiB, through the server, three interleaved rounds, mean of rounds;
+"before" is commit `f36895a`. The durable row uses rounds 2 and 3: in round 1 every engine,
+PostgreSQL included, took over 2 ms per durable commit.
+
+| Operation | Before | After | PostgreSQL 17 | Redis 7 | After / PostgreSQL |
+|---|---|---|---|---|---|
+| Load, 1,000 inserts per transaction (rows/s) | 20,815 | 23,861 | 37,700 | | 1.6 |
+| Load, table with UNIQUE (rows/s) | 21,159 | 24,246 | 35,000 | | 1.4 |
+| Load, table with a foreign key (rows/s) | 22,370 | 24,531 | 26,300 | | 1.1 |
+| Load, memory-only / UNLOGGED (rows/s) | 25,670 | 26,278 | 37,000 | | 1.4 |
+| Load, one request per 1,000 rows (rows/s, rounds 2 and 3) | 54,445 | 93,261 | | | |
+| Memory-only put | 47 µs | 42 µs | 35 µs | 27 µs | 1.2 |
+| Memory-only get | 33 µs | 31 µs | 29 µs | 27 µs | 1.1 |
+| Select by primary key | 36 µs | 36 µs | 30 µs | | 1.2 |
+| Select `IN` list of 10 keys | 57 µs | 57 µs | 34 µs | | 1.7 |
+| Durable single-row update | 159 µs | 164 µs | 108 µs | | 1.5 |
+
+Per-row loads are bound by one round trip per row: 42 µs for Unified DB against 27 µs for
+PostgreSQL, which is what a Redis round trip costs in this VM. `pgbench` talks to PostgreSQL
+over a unix socket without encryption; Unified DB's only listener is mutual TLS over TCP.
+Part of each remaining per-request gap is that transport and not the engine, and this run
+does not separate the two. Raw output: `write-path-*` in
+[scale-probe-2026-11-23](evidence/scale-probe-2026-11-23/).

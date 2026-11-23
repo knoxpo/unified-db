@@ -57,7 +57,7 @@ pub(super) fn expiry_compatible(state: &State) -> Result<()> {
 /// Checks the named records; absent ones and ones without a deadline pass.
 pub(super) fn expiry_compatible_rows<'a>(
     state: &State,
-    keys: impl Iterator<Item = &'a String>,
+    keys: impl Iterator<Item = &'a Identity>,
 ) -> Result<()> {
     let mut blocked = BTreeSet::new();
     for table in state.tables.values() {
@@ -99,7 +99,7 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
     expiry_compatible(&inner.state)?;
     let mut next = (*inner.state).clone();
     let mut tables = BTreeSet::new();
-    let due: Vec<String> = next
+    let due: Vec<Identity> = next
         .totals
         .expiring
         .iter()

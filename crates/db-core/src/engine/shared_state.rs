@@ -1,9 +1,12 @@
 use super::*;
 use std::ops::{Deref, DerefMut};
 
-pub(super) type Records = imbl::OrdMap<String, Arc<StoredRow>>;
-pub(super) type Access = imbl::OrdMap<String, imbl::OrdSet<String>>;
-pub(super) type TextStats = imbl::OrdMap<String, u64>;
+/// Record and index-entry identities. A persistent-map node holds dozens of them and is
+/// copied on every write under a savepoint, so a copy must share the text, not duplicate it.
+pub(super) type Identity = Arc<str>;
+pub(super) type Records = imbl::OrdMap<Identity, Arc<StoredRow>>;
+pub(super) type Access = imbl::OrdMap<Identity, imbl::OrdSet<Identity>>;
+pub(super) type TextStats = imbl::OrdMap<Identity, u64>;
 type Schemas = BTreeMap<String, BTreeMap<u64, serde_json::Value>>;
 
 /// Metadata is shared by ordinary writes; explicit metadata edits detach their own container.
@@ -98,7 +101,7 @@ pub(super) fn retain_map<K: Ord + Clone, V: Clone>(
 }
 
 pub(super) fn retain_audit(
-    audit: &mut imbl::Vector<AuditEvent>,
+    audit: &mut imbl::Vector<Arc<AuditEvent>>,
     mut keep: impl FnMut(&AuditEvent) -> bool,
 ) {
     let removed: Vec<_> = audit
@@ -226,6 +229,7 @@ mod tests {
                 success: true,
                 timestamp_unix: if n % 2 == 0 { 0 } else { 10 },
             })
+            .map(Arc::new)
             .collect();
         let mut retained = audit.clone();
         retain_audit(&mut retained, |_| true);

@@ -130,7 +130,7 @@ fn related_rows(
         index.name,
         hex(&encode_key(&t.key(row)?)?)
     );
-    let Some(children) = s.access.get(&entry) else {
+    let Some(children) = s.access.get(entry.as_str()) else {
         return Ok(Vec::new());
     };
     if children.len() > MAX_RELATED_CHILDREN {
@@ -315,7 +315,7 @@ impl Transaction {
                     let rows = self
                         .working
                         .records
-                        .range(prefix.clone()..)
+                        .range(Identity::from(prefix.as_str())..)
                         .take_while(|(key, _)| key.starts_with(&prefix))
                         .map(|(key, row)| (key.clone(), row.clone()))
                         .collect::<Vec<_>>();
@@ -380,7 +380,7 @@ impl Transaction {
             let rows = self
                 .working
                 .records
-                .range(prefix.clone()..)
+                .range(Identity::from(prefix.as_str())..)
                 .take_while(|(key, _)| key.starts_with(&prefix))
                 .map(|(key, row)| (key.clone(), row.clone()))
                 .collect::<Vec<_>>();

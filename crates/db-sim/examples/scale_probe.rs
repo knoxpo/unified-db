@@ -189,6 +189,85 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     report.insert("bulk_insert_unique".into(), load(&db, s, "uniq", rows));
     report.insert("volatile_bulk_insert".into(), load(&db, s, "kv", rows));
 
+    // `SCALE_PROBE_SPIN=in|index|point:SECONDS` repeats one query for a profiler, then stops.
+    if let Ok(spin) = std::env::var("SCALE_PROBE_SPIN") {
+        let (kind, seconds) = spin
+            .split_once(':')
+            .ok_or("SCALE_PROBE_SPIN=KIND:SECONDS")?;
+        let seconds: f64 = seconds.parse()?;
+        let admin = db.admin_session("probe");
+        if kind == "sqlinsert" {
+            let mut tx = db.begin(&admin)?;
+            db_sql::execute(
+                &mut tx,
+                "CREATE TABLE spun (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, body TEXT NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
+                &[],
+            )?;
+            tx.commit("spun")?;
+        }
+        let started = Instant::now();
+        let mut count = 0usize;
+        while started.elapsed().as_secs_f64() < seconds {
+            let id = (count * 7919 + 13) % rows;
+            match kind {
+                "in" => {
+                    let keys: Vec<Value> = (0..10).map(|n| int((id + n * 31) % rows)).collect();
+                    let text = "SELECT id FROM plain WHERE id IN ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)";
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(&mut tx, text, &keys)?;
+                }
+                "put" => {
+                    // One memory-only row replaced and committed, as a key-value write.
+                    let mut tx = db.begin(&admin)?;
+                    tx.put("kv", row("kv", id))?;
+                    tx.commit(format!("spin-{count}"))?;
+                }
+                "insert" => {
+                    // A thousand memory-only inserts per transaction: the per-row write path.
+                    let mut tx = db.begin(&admin)?;
+                    for offset in 0..1000 {
+                        tx.put("kv", row("kv", (id + offset) % rows))?;
+                    }
+                    tx.commit(format!("spin-{count}"))?;
+                    count += 999;
+                }
+                "sqlinsert" => {
+                    let mut tx = db.begin(&admin)?;
+                    for offset in 0..1000 {
+                        let key = rows + count + offset;
+                        db_sql::execute(
+                            &mut tx,
+                            "INSERT INTO spun VALUES ($1,$2,$3)",
+                            &[
+                                int(key),
+                                int(key / 10),
+                                Value::Text(format!("body of row {key}")),
+                            ],
+                        )?;
+                    }
+                    tx.commit(format!("spin-{count}"))?;
+                    count += 999;
+                }
+                "index" => {
+                    let group = [int((id / 10).min(rows / 10 - 1))];
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(&mut tx, "SELECT id FROM plain WHERE grp = $1", &group)?;
+                }
+                _ => {
+                    let mut tx = db.begin(&admin)?;
+                    db_sql::execute(
+                        &mut tx,
+                        "SELECT id, body FROM plain WHERE id = $1",
+                        &[int(id)],
+                    )?;
+                }
+            }
+            count += 1;
+        }
+        let mean = started.elapsed().as_secs_f64() * 1e6 / count as f64;
+        report.insert(format!("spin_{kind}_mean_us"), mean.into());
+        return Ok(report.into());
+    }
     let mut add = |name: &str, value: serde_json::Value| report.insert(name.into(), value);
     add(
         "volatile_get",

@@ -844,7 +844,7 @@ impl Transaction {
             self.charge(1)?;
             self.read_tables.insert(t.name.clone());
             // A row holding the term in several fields counts once: union the postings.
-            let mut holders: BTreeMap<String, imbl::OrdSet<String>> = BTreeMap::new();
+            let mut holders: BTreeMap<String, imbl::OrdSet<Identity>> = BTreeMap::new();
             for f in &fields {
                 let base = format!(
                     "{}{}:{f}:",
@@ -853,7 +853,9 @@ impl Transaction {
                 );
                 let start = format!("{base}{prefix}");
                 let mut entries = 0u64;
-                for (entry, references) in self.working.access.range(start.clone()..) {
+                for (entry, references) in
+                    self.working.access.range(Identity::from(start.as_str())..)
+                {
                     if !entry.starts_with(&start) {
                         break;
                     }

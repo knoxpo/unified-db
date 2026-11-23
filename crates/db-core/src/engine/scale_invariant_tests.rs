@@ -417,8 +417,8 @@ fn record_identities_keep_their_exact_text_form() {
         let mut whole = vec![text(tenant)];
         whole.extend(key.iter().cloned());
         assert_eq!(
-            record_key(&table, tenant, &key).unwrap(),
-            format!("{id:016x}:{}", hex(&encode_key(&whole).unwrap()))
+            &*record_key(&table, tenant, &key).unwrap(),
+            format!("{id:016x}:{}", hex(&encode_key(&whole).unwrap())).as_str()
         );
     }
     assert_eq!(
