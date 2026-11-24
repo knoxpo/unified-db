@@ -331,10 +331,22 @@ impl Transaction {
 }
 
 impl Database {
+    /// The sequence of the last commit. Cheap, unlike `status`, which counts the records:
+    /// for callers that recompute a whole-database figure only after something changed.
+    pub fn commit_sequence(&self, session: &Session) -> Result<u64> {
+        self.admin(session)?;
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Error::StorageUnavailable)?
+            .state
+            .sequence)
+    }
     pub fn collection_usage(&self, session: &Session) -> Result<Vec<CollectionUsage>> {
         self.admin(session)?;
-        // The walk below reads every record. It runs on a pinned snapshot, not under the
-        // lock every request and commit takes; the server samples this once a second.
+        // The walk below reads every record, decoding the ones kept in runs. It runs on a
+        // pinned snapshot, not under the lock every request and commit takes; the server
+        // walks again only after a commit, and then at most every 30 seconds.
         let state = self
             .inner
             .lock()

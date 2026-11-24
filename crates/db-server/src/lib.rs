@@ -2591,15 +2591,18 @@ fn resource_sample(
         .samplers
         .lock()
         .map_err(|_| Error::StorageUnavailable)?;
-    let mut sample = samplers
+    let sampler = samplers
         .entry(hosted.directory.to_string_lossy().into_owned())
-        .or_insert_with(|| telemetry::Sampler::new(hosted.directory.clone(), core.admission_limit))
-        .sample();
-    drop(samplers);
+        .or_insert_with(|| telemetry::Sampler::new(hosted.directory.clone(), core.admission_limit));
+    let mut sample = sampler.sample();
     let session = hosted
         .database
         .administrative_session("@telemetry", "@system");
-    sample.collections = hosted.database.collection_usage(&session)?;
+    let sequence = hosted.database.commit_sequence(&session)?;
+    sample.collections = sampler.collections(sequence, Instant::now(), || {
+        hosted.database.collection_usage(&session)
+    })?;
+    drop(samplers);
     sample.active_connections = core.active.load(Ordering::Relaxed) as u64;
     sample.max_connections = core.max_connections as u64;
     sample.active_transactions = core

@@ -206,12 +206,26 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
                     column("category", DataType::Text),
                 ],
                 vec!["id".into()],
-                StoragePolicy::MemoryOnly,
+                // `SCALE_PROBE_DURABLE=1` keeps the documents on the durable path.
+                if std::env::var_os("SCALE_PROBE_DURABLE").is_some() {
+                    StoragePolicy::Durable
+                } else {
+                    StoragePolicy::MemoryOnly
+                },
             );
             docs.search
                 .push(db_core::SearchIndex::new("text", [("body".into(), 1.0)]));
             let mut tx = db.begin(&admin)?;
             tx.create_table(docs)?;
+            tx.create_index(
+                "docs",
+                db_core::OrderedIndex {
+                    name: "docs_category".into(),
+                    columns: vec!["category".into()],
+                    unique: false,
+                    state: db_core::IndexState::Ready,
+                },
+            )?;
             tx.commit("docs")?;
             for start in (0..rows).step_by(CHUNK) {
                 let mut tx = db.begin(&admin)?;
@@ -229,6 +243,10 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
                     )?;
                 }
                 tx.commit(format!("docs-{start}"))?;
+            }
+            // Durable documents then live in a run on disk, as a long-running server holds them.
+            if std::env::var_os("SCALE_PROBE_DURABLE").is_some() {
+                db.checkpoint(&admin)?;
             }
         }
         if kind == "sqlinsert" {
@@ -261,12 +279,19 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
                     )?;
                     tx.commit(format!("spin-{count}"))?;
                 }
-                "search" | "searchfacet" => {
+                "search" | "searchfacet" | "searchfilter" => {
                     let request = db_core::SearchRequest {
                         table: "docs".into(),
                         index: "text".into(),
                         query: "w3".into(),
-                        filters: vec![],
+                        filters: if kind == "searchfilter" {
+                            vec![db_core::SearchFilter::Equals {
+                                field: "category".into(),
+                                value: Value::Text("c3".into()),
+                            }]
+                        } else {
+                            vec![]
+                        },
                         facets: if kind == "searchfacet" {
                             vec![db_core::SearchFacet::Terms {
                                 field: "category".into(),

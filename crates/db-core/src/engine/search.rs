@@ -866,9 +866,16 @@ impl Transaction {
         let mut page = Vec::new();
         for mut hit in hits.into_iter().skip(skip).take(limit) {
             self.charge(1)?;
-            if hit.stored.take().is_some() {
+            if let Some(stored) = hit.stored.take() {
+                // The hit holds the current record (its posting is rewritten with every write
+                // of it), so this reads it as `get` would without looking it up again: a
+                // record kept in a run would otherwise be read and decrypted a second time.
+                self.charge(1)?;
+                self.policy(&request.table, false)?;
+                let key = record_key(&table, &self.session.tenant, &hit.key)?;
+                self.read_record(&request.table, &key);
                 hit.row = self
-                    .get(&request.table, &hit.key)?
+                    .authorized(&table, &stored, false)?
                     .ok_or(Error::Corruption)?;
             }
             provenance = provenance.union(hit.row.provenance());

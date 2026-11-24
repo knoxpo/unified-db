@@ -1,5 +1,5 @@
 //! Read-only server-process samples. No queries, record contents, or samples are persisted.
-use db_core::ResourceSample;
+use db_core::{CollectionUsage, ResourceSample};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -12,6 +12,9 @@ use sysinfo::{
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const FOOTPRINT_INTERVAL: Duration = Duration::from_secs(10);
+/// Collection sizes come from a walk of every record, which reads and decrypts the ones
+/// kept in runs: repeated only after a commit, and then at most this often.
+const COLLECTION_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_ENTRIES: usize = 100_000;
 const MAX_SCAN_TIME: Duration = Duration::from_millis(250);
 
@@ -40,6 +43,8 @@ pub(crate) struct Sampler {
     cached_sample: ResourceSample,
     last_footprint: Option<Instant>,
     footprint: Option<Footprint>,
+    /// The last collection walk: the commit sequence it saw, when, and its result.
+    collections: Option<(u64, Instant, Vec<CollectionUsage>)>,
 }
 
 impl Sampler {
@@ -57,7 +62,29 @@ impl Sampler {
             cached_sample: ResourceSample::default(),
             last_footprint: None,
             footprint: None,
+            collections: None,
         }
+    }
+
+    /// Collection sizes as of commit `sequence`. The last walk is reused while nothing has
+    /// committed since, and while commits arrive it is repeated at most every
+    /// `COLLECTION_INTERVAL`, so a write-heavy database reports sizes up to that old.
+    // ponytail: a periodic whole-database walk; per-table running totals kept at commit
+    // would make sizes exact and free, at the cost of a persisted format change.
+    pub(crate) fn collections<E>(
+        &mut self,
+        sequence: u64,
+        now: Instant,
+        walk: impl FnOnce() -> Result<Vec<CollectionUsage>, E>,
+    ) -> Result<Vec<CollectionUsage>, E> {
+        if let Some((seen, at, usage)) = &self.collections
+            && (*seen == sequence || now.saturating_duration_since(*at) < COLLECTION_INTERVAL)
+        {
+            return Ok(usage.clone());
+        }
+        let usage = walk()?;
+        self.collections = Some((sequence, now, usage.clone()));
+        Ok(usage)
     }
 
     pub(crate) fn sample(&mut self) -> ResourceSample {
@@ -215,6 +242,40 @@ fn measure_directory(root: &Path, limit: usize) -> io::Result<Footprint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn collection_sizes_are_walked_again_only_after_a_commit_and_an_interval() {
+        let mut sampler = Sampler::new(PathBuf::from("."), 0);
+        let start = Instant::now();
+        let mut walks = 0;
+        let mut at = |sampler: &mut Sampler, sequence, after: Duration| {
+            sampler
+                .collections(sequence, start + after, || {
+                    walks += 1;
+                    Ok::<_, ()>(vec![CollectionUsage {
+                        records: sequence,
+                        ..CollectionUsage::default()
+                    }])
+                })
+                .unwrap()[0]
+                .records
+        };
+        assert_eq!(at(&mut sampler, 1, Duration::ZERO), 1);
+        // Nothing committed: never walked again, however long it has been.
+        assert_eq!(at(&mut sampler, 1, COLLECTION_INTERVAL * 10), 1);
+        // A commit inside the interval keeps the last walk.
+        assert_eq!(at(&mut sampler, 2, COLLECTION_INTERVAL / 2), 1);
+        // A commit after the interval walks again.
+        assert_eq!(at(&mut sampler, 2, COLLECTION_INTERVAL), 2);
+        assert_eq!(walks, 2);
+        // A failed walk is reported and leaves the last result in place.
+        let failed = sampler.collections(3, start + COLLECTION_INTERVAL * 3, || Err("io"));
+        assert_eq!(failed.unwrap_err(), "io");
+        let kept = sampler
+            .collections::<()>(2, start, || unreachable!())
+            .unwrap();
+        assert_eq!(kept[0].records, 2);
+    }
+
     #[test]
     fn unavailable_vm_counters_are_distinct_from_a_measured_zero_available() {
         assert_eq!(available_ram(1024, 0, 0, 0), None);

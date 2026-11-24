@@ -3072,3 +3072,50 @@ fn every_posting_a_search_copies_is_charged_as_work() {
         );
     }
 }
+
+#[test]
+fn page_rows_built_from_postings_equal_point_reads_over_runs_and_later_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let admin = db.admin_session("t");
+    // The documents move into a run on disk; later writes and deletes sit above it.
+    db.checkpoint(&admin).unwrap();
+    let mut tx = db.begin(&admin).unwrap();
+    for id in (0..150).step_by(5) {
+        let mut row = document(id);
+        row.insert(
+            "title".into(),
+            Value::Text(format!("cotton rewritten {id}")),
+        );
+        tx.put("docs", row).unwrap();
+    }
+    for id in (1..150).step_by(11) {
+        tx.delete("docs", &vec![Value::Int(id)]).unwrap();
+    }
+    tx.commit("rewrite").unwrap();
+    let mut tx = db.begin(&admin).unwrap();
+    // And one write inside the reading transaction itself.
+    let mut row = document(3);
+    row.insert("title".into(), Value::Text("cotton seen only here".into()));
+    tx.put("docs", row).unwrap();
+    let mut filtered = request("cotton");
+    filtered.limit = Some(40);
+    filtered.filters = vec![SearchFilter::Equals {
+        field: "kind".into(),
+        value: text_value("k0"),
+    }];
+    let mut faceted = request("cotton");
+    faceted.limit = Some(40);
+    faceted.facets = vec![SearchFacet::Terms {
+        field: "kind".into(),
+        size: 3,
+    }];
+    for request in [request("cotton"), filtered, faceted] {
+        let response = tx.search_request(&request).unwrap();
+        assert!(!response.hits.is_empty());
+        for hit in response.hits {
+            let read = tx.get("docs", &hit.hit.key).unwrap().unwrap();
+            assert_eq!(hit.hit.row.values(), read.values(), "{:?}", hit.hit.key);
+        }
+    }
+}
