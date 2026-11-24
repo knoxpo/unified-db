@@ -1,7 +1,9 @@
 //! Authentication failures before admission, counted by source network instead of audited
 //! one by one. A peer that cannot authenticate must not be able to drive durable writes, so
-//! each network's failures become one audit event per window, and a network that keeps
-//! failing has its new connections refused before any TLS work.
+//! each network's failures become one audit event per window, and a source address that keeps
+//! failing has its new connections refused before any TLS work. Refusal is per address (an
+//! IPv6 /64), never per network or from the shared tally, so failures from one host cannot
+//! shut out its neighbours, and filling the tables cannot shut out anyone.
 //!
 //! Memory is bounded: networks past `NETWORKS` share one tally. A live tally is never
 //! evicted, since that would drop failures that have not been audited yet.
@@ -13,10 +15,10 @@ use std::{
 };
 
 pub(crate) const WINDOW: Duration = Duration::from_secs(60);
-/// Failed handshakes from one network in one window before its new connections are
+/// Failed handshakes from one source address in one window before its new connections are
 /// refused until the window ends.
 pub(crate) const REFUSE_AFTER: u64 = 256;
-/// Networks tallied one by one; the rest share one tally.
+/// Networks tallied one by one; the rest share one tally. Also the size of the address table.
 const NETWORKS: usize = 4096;
 
 /// The failures of one network (or of every network past the table) in one window.
@@ -61,6 +63,14 @@ impl Tally {
 
 /// The IPv4 /16 or IPv6 /32 a peer belongs to. An IPv4 address carried inside IPv6 is that
 /// IPv4 address.
+/// The address a refusal applies to: an IPv4 address, or the IPv6 /64 its holder has whole.
+fn address(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+    }
+}
+
 pub(crate) fn network(peer: IpAddr) -> IpAddr {
     match peer.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) & 0xffff_0000).into()),
@@ -72,12 +82,17 @@ pub(crate) fn network(peer: IpAddr) -> IpAddr {
 pub(crate) struct Failures {
     networks: BTreeMap<IpAddr, Tally>,
     rest: Option<Tally>,
+    /// Failures by source address in the current window, only to decide refusals. A full
+    /// table makes room only from ended windows; an address that does not fit is never
+    /// refused.
+    addresses: BTreeMap<IpAddr, (Instant, u64)>,
 }
 
 impl Failures {
     /// Counts one failure. A tally whose window had ended is handed back to be audited,
     /// and counting starts again.
     pub(crate) fn record(&mut self, peer: IpAddr, now: Instant, unix: u64) -> Option<Tally> {
+        self.count_address(peer, now);
         let key = network(peer);
         let fits = self.networks.len() < NETWORKS || self.networks.contains_key(&key);
         let (slot, network) = if fits {
@@ -101,11 +116,30 @@ impl Failures {
         ended.filter(|t| t.count > 0)
     }
 
-    /// Whether new connections from `peer` are refused before TLS: its network has failed
-    /// `REFUSE_AFTER` times in the current window.
+    fn count_address(&mut self, peer: IpAddr, now: Instant) {
+        let key = address(peer);
+        if self.addresses.len() >= NETWORKS && !self.addresses.contains_key(&key) {
+            self.addresses
+                .retain(|_, (started, _)| now.duration_since(*started) < WINDOW);
+            if self.addresses.len() >= NETWORKS {
+                return;
+            }
+        }
+        let seen = self.addresses.entry(key).or_insert((now, 0));
+        if now.duration_since(seen.0) >= WINDOW {
+            *seen = (now, 0);
+        }
+        seen.1 += 1;
+    }
+
+    /// Whether new connections from `peer` are refused before TLS: that address itself has
+    /// failed `REFUSE_AFTER` times in the current window.
     pub(crate) fn refuses(&self, peer: IpAddr, now: Instant) -> bool {
-        let tally = self.networks.get(&network(peer)).or(self.rest.as_ref());
-        tally.is_some_and(|t| !t.ended(now) && t.count >= REFUSE_AFTER)
+        self.addresses
+            .get(&address(peer))
+            .is_some_and(|(started, count)| {
+                now.duration_since(*started) < WINDOW && *count >= REFUSE_AFTER
+            })
     }
 
     /// Removes and returns every tally whose window has ended, freeing its place.
@@ -143,14 +177,23 @@ mod tests {
     }
 
     #[test]
-    fn one_network_flooding_becomes_one_tally_per_window_and_is_refused_before_tls() {
+    fn one_network_flooding_becomes_one_tally_and_only_the_failing_address_is_refused() {
         let mut failures = Failures::default();
         let start = Instant::now();
         for n in 0..10_000u32 {
-            let address = IpAddr::V4((0x0a00_0000 | (n & 0xffff)).into());
+            // Most failures come from one host; the rest are spread over its /16.
+            let address = if n % 10 == 0 {
+                IpAddr::V4((0x0a00_0000 | (n & 0xffff)).into())
+            } else {
+                peer("10.0.200.1")
+            };
             assert_eq!(failures.record(address, start, 100), None);
         }
         assert!(failures.refuses(peer("10.0.200.1"), start));
+        assert!(
+            !failures.refuses(peer("10.0.200.2"), start),
+            "a neighbour in the same /16 is not shut out"
+        );
         assert!(!failures.refuses(peer("10.1.0.1"), start));
         let later = start + WINDOW;
         assert!(!failures.refuses(peer("10.0.200.1"), later));
@@ -186,6 +229,16 @@ mod tests {
         }
         assert_eq!(failures.networks.len(), NETWORKS);
         assert_eq!(failures.rest.as_ref().unwrap().count, 10);
+        // The shared tally and a full address table never refuse anyone.
+        for _ in 0..REFUSE_AFTER * 2 {
+            failures.record(peer("203.0.113.9"), now, 0);
+        }
+        assert!(failures.rest.as_ref().unwrap().count > REFUSE_AFTER);
+        assert!(!failures.refuses(peer("198.51.100.1"), now));
+        assert!(
+            !failures.refuses(peer("203.0.113.9"), now),
+            "an address that did not fit the full table is never refused"
+        );
         let v6 = peer("2001:db8:1:2::1");
         assert_eq!(network(v6), peer("2001:db8::"));
         assert_eq!(network(peer("::ffff:10.0.3.4")), peer("10.0.0.0"));
