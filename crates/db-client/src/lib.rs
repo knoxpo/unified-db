@@ -21,7 +21,7 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -245,33 +245,7 @@ fn open(config: &Endpoint) -> Result<Stream> {
             "timeout_ms must be between 1 and 600000",
         ));
     }
-    let mut roots = RootCertStore::empty();
-    for cert in certificates(&config.ca_cert)? {
-        roots
-            .add(cert)
-            .map_err(|_| ClientError::Configuration("invalid CA certificate"))?;
-    }
-    if roots.is_empty() {
-        return Err(ClientError::Configuration("empty CA certificate file"));
-    }
-    // Dependencies may enable another provider; native TLS always uses Ring.
-    let tls = TlsConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| ClientError::Configuration("TLS protocol versions"))?
-        .with_root_certificates(roots);
-    let tls = match &config.client {
-        Some((certificate, key)) => {
-            let certificates = certificates(certificate)?;
-            if certificates.is_empty() {
-                return Err(ClientError::Configuration("empty client certificate file"));
-            }
-            let private_key = PrivateKeyDer::from_pem_file(key)
-                .map_err(|_| ClientError::Configuration("invalid or missing client private key"))?;
-            tls.with_client_auth_cert(certificates, private_key)
-                .map_err(|_| ClientError::Configuration("client certificate/key mismatch"))?
-        }
-        None => tls.with_no_client_auth(),
-    };
+    let tls = tls_config(config)?;
     let name = ServerName::try_from(config.server_name.clone())
         .map_err(|_| ClientError::Configuration("invalid server_name"))?;
     let addresses = config
@@ -304,7 +278,7 @@ fn open(config: &Endpoint) -> Result<Stream> {
         .set_write_timeout(Some(timeout))
         .map_err(connection_error)?;
     socket.set_nodelay(true).map_err(connection_error)?;
-    let mut connection = ClientConnection::new(Arc::new(tls), name)
+    let mut connection = ClientConnection::new(tls, name)
         .map_err(|_| ClientError::Configuration("TLS initialization"))?;
     while connection.is_handshaking() {
         connection
@@ -810,9 +784,67 @@ pub fn request_id() -> String {
     )
 }
 
-fn certificates(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
-    CertificateDer::pem_file_iter(path)
-        .map_err(|_| ClientError::Configuration("cannot read certificate PEM"))?
+/// The files a TLS configuration is built from, as read now.
+type Material = (Vec<u8>, Option<(Vec<u8>, Vec<u8>)>);
+
+/// One TLS configuration per set of certificate files, shared by every connection in the
+/// process, so a reconnect skips parsing them and resumes the earlier TLS session. The files
+/// are read on every connect and compared whole, so replacing them takes effect at once.
+fn tls_config(config: &Endpoint) -> Result<Arc<TlsConfig>> {
+    // ponytail: a few entries, oldest dropped; a process rarely holds more identities.
+    static SHARED: Mutex<Vec<(Material, Arc<TlsConfig>)>> = Mutex::new(Vec::new());
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|_| ClientError::Configuration("cannot read certificate PEM"))
+    };
+    let material: Material = (
+        read(&config.ca_cert)?,
+        match &config.client {
+            Some((certificate, key)) => Some((read(certificate)?, read(key)?)),
+            None => None,
+        },
+    );
+    let mut shared = SHARED
+        .lock()
+        .map_err(|_| ClientError::Configuration("TLS configuration cache"))?;
+    if let Some((_, tls)) = shared.iter().find(|(known, _)| *known == material) {
+        return Ok(tls.clone());
+    }
+    let mut roots = RootCertStore::empty();
+    for cert in certificates(&material.0)? {
+        roots
+            .add(cert)
+            .map_err(|_| ClientError::Configuration("invalid CA certificate"))?;
+    }
+    if roots.is_empty() {
+        return Err(ClientError::Configuration("empty CA certificate file"));
+    }
+    // Dependencies may enable another provider; native TLS always uses Ring.
+    let tls = TlsConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ClientError::Configuration("TLS protocol versions"))?
+        .with_root_certificates(roots);
+    let tls = Arc::new(match &material.1 {
+        Some((certificate, key)) => {
+            let certificates = certificates(certificate)?;
+            if certificates.is_empty() {
+                return Err(ClientError::Configuration("empty client certificate file"));
+            }
+            let private_key = PrivateKeyDer::from_pem_slice(key)
+                .map_err(|_| ClientError::Configuration("invalid or missing client private key"))?;
+            tls.with_client_auth_cert(certificates, private_key)
+                .map_err(|_| ClientError::Configuration("client certificate/key mismatch"))?
+        }
+        None => tls.with_no_client_auth(),
+    });
+    if shared.len() >= 8 {
+        shared.remove(0);
+    }
+    shared.push((material, tls.clone()));
+    Ok(tls)
+}
+
+fn certificates(pem: &[u8]) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    CertificateDer::pem_slice_iter(pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| ClientError::Configuration("invalid certificate PEM"))
 }

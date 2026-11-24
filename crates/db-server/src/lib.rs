@@ -1289,23 +1289,33 @@ fn serve(
         request_id: request.request_id,
         result,
     };
-    let mut count = BoundedCount(0);
-    if serde_json::to_writer(&mut count, &response).is_err() {
-        response.result = Err(Error::ResourceLimit(
-            "response frame bytes; narrow the query".into(),
-        ));
-    } else if output_reservation.is_none() {
-        match reserve_frame(core, count.0) {
-            Ok(reservation) => output_reservation = Some(reservation),
-            Err(_) => {
-                response.result = Err(Error::ResourceLimit("in-flight response buffers".into()))
+    // An output measured while it ran already holds its buffers; only the rest are measured
+    // here, before their frame is built.
+    if output_reservation.is_none() {
+        let mut count = BoundedCount(0);
+        if serde_json::to_writer(&mut count, &response).is_err() {
+            response.result = Err(Error::ResourceLimit(
+                "response frame bytes; narrow the query".into(),
+            ));
+        } else {
+            match reserve_frame(core, count.0) {
+                Ok(reservation) => output_reservation = Some(reservation),
+                Err(_) => {
+                    response.result = Err(Error::ResourceLimit("in-flight response buffers".into()))
+                }
             }
         }
     }
     let mut frame = Vec::new();
-    let frame = wire::write_frame(&mut frame, &response)
-        .is_ok()
-        .then_some(frame);
+    if wire::write_frame(&mut frame, &response).is_err() {
+        // Too large once wrapped: the reply says so instead of being dropped.
+        frame.clear();
+        response.result = Err(Error::ResourceLimit(
+            "response frame bytes; narrow the query".into(),
+        ));
+    }
+    let frame =
+        (!frame.is_empty() || wire::write_frame(&mut frame, &response).is_ok()).then_some(frame);
     Outgoing {
         close: !authorized || frame.is_none(),
         frame,
