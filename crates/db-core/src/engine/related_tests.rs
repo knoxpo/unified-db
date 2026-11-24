@@ -131,7 +131,7 @@ fn found(tx: &mut Transaction, table: &str, index: &str, query: &str) -> Vec<i64
 
 /// Stored derived state, postings and statistics all equal a fresh derivation.
 fn exact(tx: &Transaction) {
-    for (key, stored) in &tx.working.records {
+    for (key, stored) in tx.working.records.iter() {
         let t = &tx.working.tables[&stored.table];
         let (derived, _) =
             related::derive_row(&tx.working, t, &stored.tenant, &stored.row).unwrap();

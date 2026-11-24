@@ -4,7 +4,71 @@ use std::ops::{Deref, DerefMut};
 /// Record and index-entry identities. A persistent-map node holds dozens of them and is
 /// copied on every write under a savepoint, so a copy must share the text, not duplicate it.
 pub(super) type Identity = Arc<str>;
-pub(super) type Records = imbl::OrdMap<Identity, Arc<StoredRow>>;
+/// The canonical records, by identity: the one place the engine reads and writes rows.
+///
+/// Every access goes through these methods and returns owned handles (`Arc`s and owned
+/// identities), never references into the map, so the map can later be replaced by a store
+/// that keeps most records on disk (a memtable over sorted runs) without touching callers.
+/// Today it is one persistent in-memory map; clones share it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Records(imbl::OrdMap<Identity, Arc<StoredRow>>);
+
+impl Records {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+    pub(super) fn get(&self, key: &Identity) -> Option<Arc<StoredRow>> {
+        self.0.get(key).cloned()
+    }
+    pub(super) fn contains_key(&self, key: &Identity) -> bool {
+        self.0.contains_key(key)
+    }
+    pub(super) fn insert(&mut self, key: Identity, row: Arc<StoredRow>) -> Option<Arc<StoredRow>> {
+        self.0.insert(key, row)
+    }
+    pub(super) fn remove(&mut self, key: &Identity) -> Option<Arc<StoredRow>> {
+        self.0.remove(key)
+    }
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+    /// Records with identities in `range`, in identity order.
+    pub(super) fn range<R: std::ops::RangeBounds<Identity>>(
+        &self,
+        range: R,
+    ) -> impl DoubleEndedIterator<Item = (Identity, Arc<StoredRow>)> + '_ {
+        self.0.range(range).map(|(k, v)| (k.clone(), v.clone()))
+    }
+    /// Every record, in identity order. A full pass; callers are rebuilds and checks.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Identity, Arc<StoredRow>)> + '_ {
+        self.0.iter().map(|(k, v)| (k.clone(), v.clone()))
+    }
+    pub(super) fn values(&self) -> impl Iterator<Item = Arc<StoredRow>> + '_ {
+        self.0.values().cloned()
+    }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> impl Iterator<Item = Identity> + '_ {
+        self.0.keys().cloned()
+    }
+    /// Whether two handles share one map, as after a clone with no write since.
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+    pub(super) fn retain(&mut self, keep: impl FnMut(&Identity, &Arc<StoredRow>) -> bool) {
+        retain_map(&mut self.0, keep);
+    }
+}
+
+impl FromIterator<(Identity, Arc<StoredRow>)> for Records {
+    fn from_iter<I: IntoIterator<Item = (Identity, Arc<StoredRow>)>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
 pub(super) type Access = imbl::OrdMap<Identity, imbl::OrdSet<Identity>>;
 pub(super) type TextStats = imbl::OrdMap<Identity, u64>;
 type Schemas = BTreeMap<String, BTreeMap<u64, serde_json::Value>>;

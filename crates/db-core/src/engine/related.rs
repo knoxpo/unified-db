@@ -117,7 +117,6 @@ fn related_rows(
         return Ok(s
             .records
             .get(&record_key(other, tenant, &key)?)
-            .cloned()
             .into_iter()
             .collect());
     }
@@ -138,7 +137,7 @@ fn related_rows(
     }
     Ok(children
         .iter()
-        .filter_map(|key| s.records.get(key).cloned())
+        .filter_map(|key| s.records.get(key))
         .collect())
 }
 
@@ -334,7 +333,7 @@ impl Transaction {
                 }
             }
             for key in targets {
-                let Some(stored) = self.working.records.get(&key).cloned() else {
+                let Some(stored) = self.working.records.get(&key) else {
                     continue;
                 };
                 let derived = self.derive_written(&a, &stored.tenant, &stored.row)?;

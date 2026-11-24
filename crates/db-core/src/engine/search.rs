@@ -1074,7 +1074,6 @@ impl Transaction {
                 .working
                 .records
                 .get(&record_key(table, &self.session.tenant, &hit.key)?)
-                .cloned()
                 .ok_or(Error::Corruption)?;
             related::related_text(&self.working, table, index, &stored, field)?
         } else {

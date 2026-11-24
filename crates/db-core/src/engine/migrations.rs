@@ -641,8 +641,8 @@ impl Transaction {
             self.write_tables.insert(table.name.clone());
         }
         let original_records = self.working.records.clone();
-        for (key, row) in &original_records {
-            if rebuilt.get(key).is_none_or(|new| {
+        for (key, row) in original_records.iter() {
+            if rebuilt.get(&key).is_none_or(|new| {
                 new.table != row.table
                     || new.row != row.row
                     || new.key != row.key
@@ -662,7 +662,7 @@ impl Transaction {
             }
         }
         self.working.namespaces = catalog.namespaces.into();
-        self.working.records = rebuilt.into();
+        self.working.records = rebuilt.into_iter().collect();
         self.working.tables = catalog
             .tables
             .into_iter()

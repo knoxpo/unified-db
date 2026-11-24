@@ -328,14 +328,16 @@ fn resident_estimate(row: &StoredRow) -> usize {
 }
 fn build_totals(s: &State) -> Totals {
     let mut totals = Totals::default();
-    for (key, row) in &s.records {
-        totals.resident_bytes = totals.resident_bytes.saturating_add(resident_estimate(row));
-        totals.count(row, true);
+    for (key, row) in s.records.iter() {
+        totals.resident_bytes = totals
+            .resident_bytes
+            .saturating_add(resident_estimate(&row));
+        totals.count(&row, true);
         if let Some(deadline) = row.expires_unix_ms {
             totals.expiring.insert((deadline, key.clone()));
         }
         if let Some(table) = s.tables.get(&row.table) {
-            visit_impacts(table, row, |entry, packed| {
+            visit_impacts(table, &row, |entry, packed| {
                 let record = row.clone();
                 totals
                     .impacts
@@ -859,7 +861,7 @@ fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<Identity> {
 fn table_rows<'a>(
     records: &'a Records,
     table: &Table,
-) -> impl Iterator<Item = &'a Arc<StoredRow>> + 'a {
+) -> impl Iterator<Item = Arc<StoredRow>> + 'a {
     let prefix = format!("{:016x}:", table.id);
     records
         .range(Identity::from(prefix.as_str())..Identity::from(format!("{prefix}g")))
@@ -1360,10 +1362,10 @@ impl Database {
     }
     pub fn check_integrity(&self) -> Result<()> {
         let i = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
-        for (identity, r) in &i.state.records {
+        for (identity, r) in i.state.records.iter() {
             let t = i.state.tables.get(&r.table).ok_or(Error::Corruption)?;
             t.validate(&r.row).map_err(|_| Error::Corruption)?;
-            if t.key(&r.row)? != r.key || record_key(t, &r.tenant, &r.key)? != *identity {
+            if t.key(&r.row)? != r.key || record_key(t, &r.tenant, &r.key)? != identity {
                 return Err(Error::Corruption);
             }
             if (t.storage == StoragePolicy::Durable && r.expires_unix_ms.is_some())
@@ -1482,8 +1484,9 @@ impl PartialEq for Derived {
 
 fn durable_state(s: &State) -> State {
     let mut s = s.clone();
-    retain_map(&mut s.records, |_, r| {
-        s.tables
+    let tables = s.tables.clone();
+    s.records.retain(|_, r| {
+        tables
             .get(&r.table)
             .is_some_and(|t| t.storage == StoragePolicy::Durable)
     });
@@ -2295,7 +2298,7 @@ impl Transaction {
             .map(|(k, _)| k.clone())
             .collect::<Vec<_>>();
         for k in keys {
-            let mut r = (*self.working.records[&k]).clone();
+            let mut r = (*self.working.records.get(&k).ok_or(Error::Corruption)?).clone();
             r.derived = self.derive_written(&t, &r.tenant, &r.row)?;
             r.version = self.snapshot.sequence.saturating_add(1);
             self.working.records.insert(k.clone(), Arc::new(r));
@@ -2588,7 +2591,7 @@ impl Transaction {
                 if record.tenant != self.session.tenant {
                     continue;
                 }
-                let (keep_going, row_provenance) = visit(self, &t, record, &policy)?;
+                let (keep_going, row_provenance) = visit(self, &t, &record, &policy)?;
                 provenance = provenance.union(row_provenance).union(self.control);
                 if !keep_going {
                     break;
@@ -2745,7 +2748,7 @@ impl Transaction {
                 }
                 let k = record_key(&t, &self.session.tenant, key)?;
                 self.read_record(table, &k);
-                let Some(stored) = self.working.records.get(&k).cloned() else {
+                let Some(stored) = self.working.records.get(&k) else {
                     continue;
                 };
                 let policy = self.row_policy(&t.name, false)?;
@@ -2777,7 +2780,7 @@ impl Transaction {
         self.policy(table, false)?;
         let k = record_key(&t, &self.session.tenant, key)?;
         self.read_record(table, &k);
-        if let Some(r) = self.working.records.get(&k).cloned() {
+        if let Some(r) = self.working.records.get(&k) {
             Ok(self.authorized(&t, &r, false)?.map(|row| VersionedRow {
                 row,
                 version: VersionToken {
@@ -2839,7 +2842,7 @@ impl Transaction {
                     if bytes > self.database.limits.transaction_bytes {
                         return Err(Error::ResourceLimit("range memory".into()));
                     }
-                    if let Some(row) = self.authorized(&t, record, false)? {
+                    if let Some(row) = self.authorized(&t, &record, false)? {
                         relation.provenance = relation.provenance.union(row.provenance);
                         relation.rows.push(row);
                         if relation.rows.len() == limit {
@@ -2881,7 +2884,7 @@ impl Transaction {
             tx.check_write_targets(table, changes.fields.keys())?;
             let k = record_key(&t, &tx.session.tenant, key)?;
             tx.read_record(table, &k);
-            let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
+            let old = tx.working.records.get(&k).ok_or(Error::NotFound)?;
             if !tx.writable(&t, &old)? {
                 return Err(Error::NotFound);
             }
@@ -2950,7 +2953,7 @@ impl Transaction {
             }
             let k = record_key(&t, &tx.session.tenant, key)?;
             tx.read_record(table, &k);
-            let old = tx.working.records.get(&k).cloned().ok_or(Error::NotFound)?;
+            let old = tx.working.records.get(&k).ok_or(Error::NotFound)?;
             if !tx.writable(&t, &old)? {
                 return Err(Error::NotFound);
             }
@@ -2995,7 +2998,7 @@ impl Transaction {
         let key = t.key(&values)?;
         let k = record_key(&t, &self.session.tenant, &key)?;
         self.read_record(table, &k);
-        let old = self.working.records.get(&k).cloned();
+        let old = self.working.records.get(&k);
         if insert_only && old.is_some() {
             return Err(Error::Constraint);
         }
@@ -3171,7 +3174,7 @@ impl Transaction {
         self.durable_effect(p, t.storage)?;
         let k = record_key(&t, &self.session.tenant, key)?;
         self.read_record(table, &k);
-        let Some(r) = self.working.records.get(&k).cloned() else {
+        let Some(r) = self.working.records.get(&k) else {
             return Ok(false);
         };
         if !self.writable(&t, &r)? {
@@ -3271,7 +3274,7 @@ impl Transaction {
                 }
                 // An earlier action in this delete may already have removed or changed it.
                 let k = record_key(&t, &candidate.tenant, &candidate.key)?;
-                let Some(current) = self.working.records.get(&k).cloned() else {
+                let Some(current) = self.working.records.get(&k) else {
                     continue;
                 };
                 if action == ReferentialAction::Cascade {
@@ -3472,9 +3475,7 @@ impl Transaction {
             return Ok(());
         }
         let t = self.table(table)?;
-        let rows = table_rows(&self.working.records, &t)
-            .cloned()
-            .collect::<Vec<_>>();
+        let rows = table_rows(&self.working.records, &t).collect::<Vec<_>>();
         self.read_tables.insert(table.into());
         for cols in &t.unique {
             let mut seen = BTreeSet::new();
@@ -3767,7 +3768,7 @@ impl Transaction {
                 if r.version == seq {
                     r.clone()
                 } else {
-                    let mut r = (**r).clone();
+                    let mut r = (*r).clone();
                     r.version = seq;
                     Arc::new(r)
                 }
@@ -3876,7 +3877,7 @@ impl Transaction {
         let mut appended = 0;
         if durable {
             writes.retain(|(k, r)| {
-                r.as_ref()
+                r.clone()
                     .or_else(|| self.snapshot.records.get(k))
                     .is_some_and(|r| {
                         next.tables
@@ -4933,11 +4934,11 @@ fn unique_entry(columns: &[String], row: &Row) -> Result<Option<String>> {
 }
 fn build_access(s: &State) -> Access {
     let mut access = Access::new();
-    for (k, r) in &s.records {
+    for (k, r) in s.records.iter() {
         let Some(t) = s.tables.get(&r.table) else {
             continue;
         };
-        visit_access_keys(t, r, |key| {
+        visit_access_keys(t, &r, |key| {
             access.entry(key.into()).or_default().insert(k.clone());
         });
     }
@@ -4979,7 +4980,7 @@ fn build_text_stats(s: &State) -> TextStats {
     let mut stats = TextStats::new();
     for r in s.records.values() {
         if let Some(t) = s.tables.get(&r.table) {
-            visit_text_stats(t, r, |entry, amount| {
+            visit_text_stats(t, &r, |entry, amount| {
                 *stats.entry(entry.into()).or_default() += amount
             });
         }
@@ -5131,7 +5132,7 @@ impl Transaction {
             .unwrap_or_default();
         for k in &refs {
             self.charge(1)?;
-            let Some(r) = self.working.records.get(k).cloned() else {
+            let Some(r) = self.working.records.get(k) else {
                 continue;
             };
             let policy = self.row_policy(&t.name, false)?;
@@ -6471,7 +6472,7 @@ impl Transaction {
             let mut bytes = 0usize;
             for k in &refs {
                 self.charge(1)?;
-                let Some(r) = self.working.records.get(k).cloned() else {
+                let Some(r) = self.working.records.get(k) else {
                     continue;
                 };
                 bytes = bytes.saturating_add(crate::model::estimate_row(&r.row));

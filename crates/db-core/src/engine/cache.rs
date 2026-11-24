@@ -22,8 +22,8 @@ pub(super) fn next_expiry(state: &State) -> Option<u64> {
 fn memory_only(state: &State, key: &str) -> bool {
     state
         .records
-        .get(key)
-        .and_then(|row| state.tables.get(&row.table))
+        .get(&Identity::from(key))
+        .and_then(|row| state.tables.get(&row.table).cloned())
         .is_some_and(|table| table.storage == StoragePolicy::MemoryOnly)
 }
 fn table_compatible(state: &State, name: &str) -> Result<()> {
@@ -169,8 +169,8 @@ impl Transaction {
             let identity = record_key(&descriptor, &tx.session.tenant, key)?;
             let added_bytes = {
                 let row = tx.working.records.get(&identity).ok_or(Error::NotFound)?;
-                let before = encode(row)?.len();
-                let mut updated = (**row).clone();
+                let before = encode(&row)?.len();
+                let mut updated = (*row).clone();
                 updated.expires_unix_ms = deadline;
                 let after = encode(&updated)?.len();
                 // The deadline index changes with the row, as every derived entry does.
@@ -440,10 +440,11 @@ mod tests {
         {
             let mut inner = db.inner.lock().unwrap();
             let mut next = (*inner.state).clone();
-            let keys: Vec<_> = next.records.keys().cloned().collect();
+            let keys: Vec<_> = next.records.keys().collect();
             for key in keys {
-                let record = next.records.get_mut(&key).unwrap();
-                Arc::make_mut(record).expires_unix_ms = Some(0);
+                let mut record = (*next.records.get(&key).unwrap()).clone();
+                record.expires_unix_ms = Some(0);
+                next.records.insert(key, Arc::new(record));
             }
             // The injection edits records directly, so their derived totals follow by hand.
             next.totals = build_totals(&next);
