@@ -4076,6 +4076,8 @@ impl Transaction {
             next.catalog_epoch += 1;
         }
         let mut writes = Vec::new();
+        // Records written and the index entries they left or joined, for range readers.
+        let mut changed = Vec::new();
         for k in &self.writes {
             let r = self.working.records.get(k)?.map(|r| {
                 if r.version == seq {
@@ -4086,20 +4088,23 @@ impl Transaction {
                     Arc::new(r)
                 }
             });
-            if self.metadata {
+            let old = if self.metadata {
                 // Canonical access roots are rebuilt below before any publication.
                 if let Some(row) = &r {
-                    next.records.insert(k.clone(), row.clone())?;
+                    next.records.insert(k.clone(), row.clone())?
                 } else {
-                    next.records.remove(k)?;
+                    next.records.remove(k)?
                 }
             } else {
-                replace_record(&mut next, k.clone(), r.clone())?;
+                replace_record_returning(&mut next, k.clone(), r.clone())?
+            };
+            changed.push(k.clone());
+            for row in old.iter().chain(&r) {
+                changed_entries(&next, row, &mut changed);
             }
             writes.push((k.clone(), r));
         }
-        next.recent_writes
-            .record(seq, writes.iter().map(|(k, _)| k.clone()));
+        next.recent_writes.record(seq, changed);
         for t in &self.write_tables {
             next.table_versions.insert(t.clone(), seq);
         }
@@ -5309,6 +5314,20 @@ fn build_access(s: &State) -> Result<Access> {
     Ok(access)
 }
 
+/// An index entry as the recent-writes window and read footprints name it: behind `~`,
+/// which sorts after every hex digit a record identity starts with, so a record range never
+/// takes in an entry and an entry range never takes in a record.
+fn entry_footprint(entry: &str) -> Identity {
+    format!("~{entry}").into()
+}
+
+/// Adds the index entries `row` holds (unique, ordered and adjacency) to `out`, as footprints.
+fn changed_entries(state: &State, row: &StoredRow, out: &mut Vec<Identity>) {
+    if let Some(table) = state.tables.get(&row.table) {
+        visit_access_keys(table, row, |entry| out.push(entry_footprint(&entry)));
+    }
+}
+
 fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
     for columns in &t.unique {
         // A key that cannot be encoded was already refused by the write's own probe.
@@ -5355,6 +5374,15 @@ fn build_text_stats(s: &State) -> Result<TextStats> {
 
 /// Canonical row and its mandatory derived references always change together.
 fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>) -> Result<()> {
+    replace_record_returning(state, key, row).map(drop)
+}
+
+/// `replace_record`, returning the record replaced.
+fn replace_record_returning(
+    state: &mut State,
+    key: Identity,
+    row: Option<Arc<StoredRow>>,
+) -> Result<Option<Arc<StoredRow>>> {
     let old = if let Some(row) = &row {
         state.records.insert(key.clone(), row.clone())?
     } else {
@@ -5380,10 +5408,10 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
             state.totals.expiring.insert((deadline, key.clone()));
         }
     }
-    if let Some(old) = old
+    if let Some(old) = &old
         && let Some(table) = state.tables.get(&old.table)
     {
-        visit_text_stats(table, &old, |entry, amount| {
+        visit_text_stats(table, old, |entry, amount| {
             let empty = state
                 .text_stats
                 .get_mut(entry.as_str())
@@ -5395,10 +5423,10 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
                 state.text_stats.remove(entry.as_str());
             }
         });
-        visit_access_keys(table, &old, |entry| {
+        visit_access_keys(table, old, |entry| {
             state.access.remove_reference(entry.as_str(), &key);
         });
-        visit_impacts(table, &old, |entry, _| {
+        visit_impacts(table, old, |entry, _| {
             let empty = state
                 .totals
                 .impacts
@@ -5431,7 +5459,7 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
                 .insert(key.clone(), Impact { packed, record });
         });
     }
-    Ok(())
+    Ok(old)
 }
 
 impl Transaction {
@@ -5464,7 +5492,6 @@ impl Transaction {
             return Err(Error::NotFound);
         }
         self.policy(table, false)?;
-        self.read_tables.insert(table.into());
         let mut result = Relation {
             rows: vec![],
             provenance: t.storage.provenance(),
@@ -5476,6 +5503,13 @@ impl Transaction {
             "{}{index}:{}",
             access_prefix(&t, &self.session.tenant, "ordered"),
             hex(&encode_key(key)?)
+        );
+        // The entry, and so every record that holds or comes to hold the key.
+        let footprint = entry_footprint(&lookup);
+        self.read_range(
+            table,
+            std::ops::Bound::Included(footprint.clone()),
+            std::ops::Bound::Included(footprint),
         );
         let refs = self.working.access.get(lookup.as_str()).unwrap_or_default();
         for k in &refs {
@@ -6784,7 +6818,6 @@ impl Transaction {
             self.check_field(table, c)?;
         }
         self.policy(table, false)?;
-        self.read_tables.insert(table.into());
         if prefix.contains(&Value::Null)
             || lower.is_some_and(|(v, _)| v == &Value::Null)
             || upper.is_some_and(|(v, _)| v == &Value::Null)
@@ -6796,6 +6829,11 @@ impl Transaction {
             access_prefix(&t, &self.session.tenant, "ordered")
         );
         let (start, end) = ordered_bounds(&base, prefix, lower, upper)?;
+        self.read_range(
+            table,
+            std::ops::Bound::Included(entry_footprint(&start)),
+            std::ops::Bound::Excluded(entry_footprint(&end)),
+        );
         let mut result = Relation {
             rows: vec![],
             provenance: t.storage.provenance(),

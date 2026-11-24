@@ -270,3 +270,118 @@ fn an_expiry_inside_the_range_aborts_the_reader() {
     drop(other);
     assert!(matches!(reader.commit(label()), Err(Error::Conflict)));
 }
+
+/// `items` with an ordered index on `v`; rows 0..100 hold v = id * 10.
+fn indexed() -> (tempfile::TempDir, Database) {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path(), [33; 32]).unwrap();
+    let session = db.admin_session("a");
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(items()).unwrap();
+    let mut log = items();
+    log.name = "log".into();
+    tx.create_table(log).unwrap();
+    tx.create_index(
+        "items",
+        OrderedIndex {
+            name: "by_v".into(),
+            columns: vec!["v".into()],
+            unique: false,
+            state: IndexState::Ready,
+        },
+    )
+    .unwrap();
+    tx.commit(label()).unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..100 {
+        tx.put("items", row(id, id * 10)).unwrap();
+    }
+    tx.commit(label()).unwrap();
+    (directory, db)
+}
+
+/// Reads v in 200..=300 by the index (ids 20..=30), then writes elsewhere.
+fn index_range_reader(db: &Database) -> Transaction {
+    let mut tx = db.begin(&db.admin_session("a")).unwrap();
+    let rows = tx
+        .range_index(
+            "items",
+            "by_v",
+            &vec![],
+            Some((&Value::Int(200), true)),
+            Some((&Value::Int(300), true)),
+        )
+        .unwrap();
+    assert_eq!(rows.rows.len(), 11);
+    assert!(
+        tx.read_tables.is_empty(),
+        "an entry range, not a table fence"
+    );
+    tx.put("log", row(1, 1)).unwrap();
+    tx
+}
+
+#[test]
+fn an_index_range_reader_survives_writes_outside_its_entries() {
+    let (_dir, db) = indexed();
+    let session = db.admin_session("a");
+    let reader = index_range_reader(&db);
+    concurrent(&db, &session, |tx| {
+        tx.put("items", row(50, 999)).unwrap(); // v 500 -> 999
+        tx.put("items", row(1_000, 5)).unwrap(); // new row, v 5
+        tx.delete("items", &vec![Value::Int(90)]).unwrap();
+    });
+    reader.commit(label()).unwrap();
+}
+
+#[test]
+fn an_index_range_reader_conflicts_with_rows_joining_leaving_or_changing_in_range() {
+    let writes: [fn(&mut Transaction); 4] = [
+        // A row moves into the range.
+        |tx| tx.put("items", row(60, 250)).unwrap(),
+        // A row moves out of it.
+        |tx| tx.put("items", row(25, 999)).unwrap(),
+        // A row in it is rewritten with its indexed value unchanged (its entry stays put).
+        |tx| tx.put("items", row(22, 220)).unwrap(),
+        // A row in it is deleted.
+        |tx| {
+            tx.delete("items", &vec![Value::Int(30)]).unwrap();
+        },
+    ];
+    for (case, write) in writes.into_iter().enumerate() {
+        let (_dir, db) = indexed();
+        let session = db.admin_session("a");
+        let reader = index_range_reader(&db);
+        concurrent(&db, &session, write);
+        assert!(
+            matches!(reader.commit(label()), Err(Error::Conflict)),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn an_index_lookup_conflicts_only_with_its_key() {
+    let (_dir, db) = indexed();
+    let session = db.admin_session("a");
+    let mut reader = db.begin(&session).unwrap();
+    let found = reader
+        .lookup_index("items", "by_v", &vec![Value::Int(70)])
+        .unwrap();
+    assert_eq!(found.rows.len(), 1);
+    reader.put("log", row(1, 1)).unwrap();
+    concurrent(&db, &session, |tx| tx.put("items", row(8, 81)).unwrap());
+    reader.commit(label()).unwrap();
+    let mut reader = db.begin(&session).unwrap();
+    // Absent key: a row arriving with it is a phantom.
+    assert!(
+        reader
+            .lookup_index("items", "by_v", &vec![Value::Int(75)])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    reader.put("log", row(2, 1)).unwrap();
+    concurrent(&db, &session, |tx| tx.put("items", row(9, 75)).unwrap());
+    assert!(matches!(reader.commit(label()), Err(Error::Conflict)));
+}

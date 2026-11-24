@@ -111,12 +111,14 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
             due.push(key.clone());
         }
     }
+    let mut changed = Vec::new();
     for key in &due {
-        if let Some(row) = next.records.get(key)? {
-            tables.insert(row.table.clone());
-        }
         // Derived references and totals leave with the row; nothing else is rebuilt.
-        replace_record(&mut next, key.clone(), None)?;
+        if let Some(row) = replace_record_returning(&mut next, key.clone(), None)? {
+            tables.insert(row.table.clone());
+            changed.push(key.clone());
+            changed_entries(&next, &row, &mut changed);
+        }
     }
     if tables.is_empty() {
         inner.next_expiry = next_expiry(&next)?;
@@ -131,7 +133,7 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
     }
     // Expiry removes rows like a commit does, so range readers see it.
     let sequence = next.sequence;
-    next.recent_writes.record(sequence, due);
+    next.recent_writes.record(sequence, changed);
     let deadline = next_expiry(&next)?;
     // Publication is one in-memory snapshot swap. No WAL, receipt, audit, or checkpoint operation.
     inner.state = Arc::new(next);
