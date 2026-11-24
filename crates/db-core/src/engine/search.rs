@@ -187,6 +187,47 @@ fn field_value<'a>(row: &'a LabeledRow, field: &str) -> &'a Value {
     row.fields.get(field).map_or(&Value::Null, Datum::value)
 }
 
+/// Counts per distinct value: a list while there are few, a hash table after.
+enum Tally<K> {
+    Few(Vec<(K, u64)>),
+    Many(FastMap<K, u64>),
+}
+impl<K> Default for Tally<K> {
+    fn default() -> Self {
+        Self::Few(Vec::new())
+    }
+}
+impl<K: Eq + std::hash::Hash + Copy> Tally<K> {
+    fn add(&mut self, key: K) {
+        match self {
+            Self::Few(list) => {
+                if let Some(entry) = list.iter_mut().find(|entry| entry.0 == key) {
+                    entry.1 += 1;
+                } else if list.len() < 8 {
+                    list.push((key, 1));
+                } else {
+                    let mut map: FastMap<K, u64> = list.drain(..).collect();
+                    map.insert(key, 1);
+                    *self = Self::Many(map);
+                }
+            }
+            Self::Many(map) => *map.entry(key).or_default() += 1,
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Few(list) => list.len(),
+            Self::Many(map) => map.len(),
+        }
+    }
+    fn drain(self) -> Vec<(K, u64)> {
+        match self {
+            Self::Few(list) => list,
+            Self::Many(map) => map.into_iter().collect(),
+        }
+    }
+}
+
 /// A column of a match: from its stored record when its row was not built, else its row.
 fn hit_value<'a>(hit: &'a SearchHit, field: &str) -> &'a Value {
     match &hit.stored {
@@ -215,7 +256,7 @@ impl SearchFilter {
     pub(super) fn accepts(&self, row: &LabeledRow) -> Result<bool> {
         self.accepts_value(field_value(row, self.field()))
     }
-    fn accepts_value(&self, actual: &Value) -> Result<bool> {
+    pub(super) fn accepts_value(&self, actual: &Value) -> Result<bool> {
         if actual == &Value::Null {
             return Ok(false);
         }
@@ -456,7 +497,16 @@ impl Transaction {
         // not used. Extend when such a filter shows up as the selective one.
         // Otherwise every match is kept, without building its row: the columns checked
         // above are read from the stored records and rows are built for the page only.
-        let (results, from_postings) = self.search_inner(
+        // Only a cursor or a distinct column needs every match in score order; another sort
+        // or the ranking rules order the hits again below; otherwise only the page does.
+        let ordered = if request.after.is_some() || distinct.is_some() {
+            usize::MAX
+        } else if ranked || sort != SearchSort::Score {
+            0
+        } else {
+            request.offset.saturating_add(limit)
+        };
+        let (results, from_postings) = self.search_inner_ordered(
             &request.table,
             &request.index,
             &request.query,
@@ -469,6 +519,7 @@ impl Transaction {
             &request.filters,
             true,
             page_only,
+            ordered,
         )?;
         let _ = from_postings;
         let matched = results.matched;
@@ -511,13 +562,16 @@ impl Transaction {
                     };
                     // Text and integer values, the usual facet columns, are tallied by
                     // borrowed value and encoded once per distinct value afterwards.
-                    let mut texts: BTreeMap<&str, u64> = BTreeMap::new();
-                    let mut integers: BTreeMap<i64, u64> = BTreeMap::new();
+                    // A facet column usually holds a few distinct values: a short list
+                    // searched in place beats hashing every value; it moves to a hash
+                    // table past 64. The buckets are ordered once below.
+                    let mut texts: Tally<&str> = Tally::default();
+                    let mut integers: Tally<i64> = Tally::default();
                     for hit in &hits {
                         self.charge(1)?;
                         match hit_value(hit, field) {
                             Value::Text(text) => {
-                                *texts.entry(text.as_str()).or_default() += 1;
+                                texts.add(text.as_str());
                                 if texts.len() > MAX_FACET_VALUES {
                                     return Err(Error::ResourceLimit(
                                         "distinct facet values".into(),
@@ -525,7 +579,7 @@ impl Transaction {
                                 }
                             }
                             Value::Int(integer) => {
-                                *integers.entry(*integer).or_default() += 1;
+                                integers.add(*integer);
                                 if integers.len() > MAX_FACET_VALUES {
                                     return Err(Error::ResourceLimit(
                                         "distinct facet values".into(),
@@ -546,10 +600,12 @@ impl Transaction {
                         }
                     }
                     let tallied = texts
+                        .drain()
                         .into_iter()
                         .map(|(text, rows)| (Value::Text(text.to_owned()), rows))
                         .chain(
                             integers
+                                .drain()
                                 .into_iter()
                                 .map(|(integer, rows)| (Value::Int(integer), rows)),
                         );
@@ -929,8 +985,11 @@ impl Transaction {
                 );
                 let start = format!("{base}{prefix}");
                 let mut entries = 0u64;
-                for (entry, references) in
-                    self.working.access.range(Identity::from(start.as_str())..)
+                for (entry, records) in self
+                    .working
+                    .totals
+                    .impacts
+                    .range(Identity::from(start.as_str())..)
                 {
                     if !entry.starts_with(&start) {
                         break;
@@ -941,10 +1000,10 @@ impl Transaction {
                         continue;
                     }
                     if fields.len() == 1 {
-                        count(term, references.len() as u64)?;
+                        count(term, records.len() as u64)?;
                     } else {
                         let held = holders.entry(term.to_owned()).or_default();
-                        *held = std::mem::take(held).union(references.clone());
+                        held.extend(records.keys().cloned());
                         if holders.len() > MAX_FACET_VALUES {
                             return Err(Error::ResourceLimit("distinct suggested terms".into()));
                         }

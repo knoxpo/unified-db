@@ -178,6 +178,101 @@ struct Totals {
     expiring: imbl::OrdSet<(u64, Identity)>,
     /// Record count per table and tenant, for choosing between a scan and lookups.
     rows: imbl::OrdMap<Identity, imbl::OrdMap<Identity, u64>>,
+    /// Beside every text posting: how often the word occurs in each record's field and how
+    /// long that field is, with the record itself. A match is scored, and its columns read,
+    /// from here without looking its record up.
+    impacts: imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>,
+}
+
+/// What one text posting says about one record.
+#[derive(Debug, Clone)]
+struct Impact {
+    /// Occurrences and field length, packed by `impact`.
+    packed: u64,
+    /// The record as stored when the posting was written; every write of a record
+    /// rewrites its postings, so this is always the current one.
+    record: Arc<StoredRow>,
+}
+impl PartialEq for Impact {
+    fn eq(&self, other: &Self) -> bool {
+        self.packed == other.packed && Arc::ptr_eq(&self.record, &other.record)
+    }
+}
+
+/// FNV-1a: a fast hash for short keys that only this process sees.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Fnv(u64);
+impl std::hash::Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+pub(super) type FastSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Fnv>>;
+pub(super) type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Fnv>>;
+
+/// One record's share of the score for one query term, and the record it belongs to.
+type Share = (Identity, f64, Arc<StoredRow>);
+
+/// A match kept for a search page. Ordered so that the greatest is the worst kept: the
+/// lowest score, and among equal scores the one that arrived last.
+struct Kept {
+    score: f64,
+    arrival: usize,
+    stored: Arc<StoredRow>,
+}
+impl Ord for Kept {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.arrival.cmp(&other.arrival))
+    }
+}
+impl PartialOrd for Kept {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Kept {}
+
+/// Occurrences in the high half, field length in words in the low half.
+fn impact(occurrences: usize, length: usize) -> u64 {
+    let half = |n: usize| n.min(u32::MAX as usize) as u64;
+    half(occurrences) << 32 | half(length)
+}
+/// The text postings of one record with their `impact`, under the same entry names
+/// `visit_access_keys` gives them.
+fn visit_impacts(t: &Table, r: &StoredRow, mut visit: impl FnMut(String, u64)) {
+    if r.derived.terms.is_empty() {
+        return;
+    }
+    let prefix = access_prefix(t, &r.tenant, "text");
+    for (scope, terms) in &r.derived.terms {
+        let length = r.derived.lengths.get(scope).copied().unwrap_or(0);
+        for (term, positions) in terms {
+            visit(
+                format!("{prefix}{scope}:{term}"),
+                impact(positions.len(), length),
+            );
+        }
+    }
 }
 impl Totals {
     fn count(&mut self, row: &StoredRow, added: bool) {
@@ -223,6 +318,16 @@ fn build_totals(s: &State) -> Totals {
         totals.count(row, true);
         if let Some(deadline) = row.expires_unix_ms {
             totals.expiring.insert((deadline, key.clone()));
+        }
+        if let Some(table) = s.tables.get(&row.table) {
+            visit_impacts(table, row, |entry, packed| {
+                let record = row.clone();
+                totals
+                    .impacts
+                    .entry(entry.into())
+                    .or_default()
+                    .insert(key.clone(), Impact { packed, record });
+            });
         }
     }
     totals
@@ -4653,14 +4758,7 @@ fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
     for key in &r.derived.adjacency {
         visit(format!("{}{key}", access_prefix(t, &r.tenant, "adjacency")));
     }
-    for (field, terms) in &r.derived.terms {
-        for term in terms.keys() {
-            visit(format!(
-                "{}{field}:{term}",
-                access_prefix(t, &r.tenant, "text")
-            ));
-        }
-    }
+    // Text postings live in `Totals::impacts`, with what scoring reads beside each record.
 }
 
 /// Search statistics one row contributes: one document for its table and tenant, and its
@@ -4744,6 +4842,19 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
                 state.access.remove(entry.as_str());
             }
         });
+        visit_impacts(table, &old, |entry, _| {
+            let empty = state
+                .totals
+                .impacts
+                .get_mut(entry.as_str())
+                .is_some_and(|records| {
+                    records.remove(&key);
+                    records.is_empty()
+                });
+            if empty {
+                state.totals.impacts.remove(entry.as_str());
+            }
+        });
     }
     if let Some(row) = row
         && let Some(table) = state.tables.get(&row.table)
@@ -4757,6 +4868,15 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
                 .entry(entry.into())
                 .or_default()
                 .insert(key.clone());
+        });
+        visit_impacts(table, &row, |entry, packed| {
+            let record = row.clone();
+            state
+                .totals
+                .impacts
+                .entry(entry.into())
+                .or_default()
+                .insert(key.clone(), Impact { packed, record });
         });
     }
 }
@@ -4909,6 +5029,33 @@ impl Transaction {
         settings: bool,
         rows: bool,
     ) -> Result<(SearchResults, bool)> {
+        self.search_inner_ordered(
+            table,
+            index,
+            query,
+            limit,
+            force_reference,
+            narrow,
+            settings,
+            rows,
+            usize::MAX,
+        )
+    }
+    /// `search_inner` where only the first `ordered` hits need to be in score order; the
+    /// rest may come in any order. Other paths order every hit, which also satisfies it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn search_inner_ordered(
+        &mut self,
+        table: &str,
+        index: &str,
+        query: &str,
+        limit: usize,
+        force_reference: bool,
+        narrow: &[SearchFilter],
+        settings: bool,
+        rows: bool,
+        ordered: usize,
+    ) -> Result<(SearchResults, bool)> {
         // Read authority first: a caller without it learns nothing about index names.
         let t = self.readable_table(table)?;
         let i = t
@@ -4926,6 +5073,13 @@ impl Transaction {
         // are exact only for a caller who sees every row unmodified; a row condition, a
         // masked JSON path or a hidden key column keeps the scan over the authorized subset.
         let whole_corpus = search::sees_whole_corpus(&t, &policy);
+        if whole_corpus
+            && !force_reference
+            && let Some(results) =
+                self.search_merged(&t, &i, &parsed, limit, rows, narrow, ordered)?
+        {
+            return Ok((results, true));
+        }
         if whole_corpus
             && !force_reference
             && let Some(mut candidates) = self.search_candidates(&t, &i, &parsed)?
@@ -4958,25 +5112,31 @@ impl Transaction {
         );
         let start = format!("{base}{}", term.literal_prefix());
         self.charge(1)?;
-        if term.kind == TermKind::Exact && term.prefix.is_none() {
+        if term.one_word() {
             return Ok(self
                 .working
-                .access
+                .totals
+                .impacts
                 .get(start.as_str())
-                .cloned()
+                .map(|records| records.keys().cloned().collect())
                 .unwrap_or_default());
         }
         // Every other kind reads the field's term dictionary from the literal prefix on and
         // keeps the words the term matches; the read is charged per dictionary entry.
         let mut found = imbl::OrdSet::new();
         let mut entries = 0u64;
-        for (entry, references) in self.working.access.range(Identity::from(start.as_str())..) {
+        for (entry, records) in self
+            .working
+            .totals
+            .impacts
+            .range(Identity::from(start.as_str())..)
+        {
             if !entry.starts_with(&start) {
                 break;
             }
             entries += 1;
             if term.matches(&entry[base.len()..]) {
-                found = found.union(references.clone());
+                found.extend(records.keys().cloned());
             }
         }
         self.charge(entries)?;
@@ -5039,6 +5199,243 @@ impl Transaction {
             }
             SearchQuery::Not(_) => None,
         })
+    }
+
+    /// Terms joined by AND and OR, answered by merging their postings in record order. A
+    /// posting carries the word's occurrences and the field's length, so a match is scored
+    /// without reading its record; only the hits returned are read. `None` leaves the query
+    /// to `search_postings`: a phrase or a negation needs each candidate's word positions.
+    ///
+    /// Scores are the reference scan's, term for term: the same statistics, the same
+    /// expression, and contributions added in the same field-then-term order.
+    #[allow(clippy::too_many_arguments)]
+    fn search_merged(
+        &mut self,
+        t: &Table,
+        i: &SearchIndex,
+        parsed: &SearchQuery,
+        limit: usize,
+        rows: bool,
+        narrow: &[SearchFilter],
+        ordered: usize,
+    ) -> Result<Option<SearchResults>> {
+        let terms = parsed.terms();
+        if !parsed.mergeable() || terms.len() > 64 {
+            return Ok(None);
+        }
+        // Postings say which words a record holds, not where: a phrase is confirmed against
+        // the record's word positions, which the posting already points to.
+        let confirm = !parsed.postings_are_exact();
+        self.charge(1)?;
+        self.read_tables.insert(t.name.clone());
+        // Filters an ordered index answers narrow the matches without touching their rows;
+        // the request checks every filter again on the matches it keeps.
+        let allowed: Option<FastSet<Identity>> = self
+            .search_filter_set(t, narrow)?
+            .map(|set| set.into_iter().collect());
+        let stats = format!("{}:{}:", t.id, hex(self.session.tenant.as_bytes()));
+        let n = self
+            .working
+            .text_stats
+            .get(format!("{stats}n").as_str())
+            .copied()
+            .unwrap_or(0) as f64;
+        // One stream per field and term: the records holding a matching word of that field,
+        // in identity order, each with its share of the score.
+        let mut streams: Vec<(usize, Vec<Share>)> = Vec::new();
+        for (field, weight) in &i.fields {
+            let scope = format!("{}:{field}", i.name);
+            let total_length = self
+                .working
+                .text_stats
+                .get(format!("{stats}l:{scope}").as_str())
+                .copied()
+                .unwrap_or(0) as f64;
+            let average = total_length / n.max(1.0);
+            let base = format!("{}{scope}:", access_prefix(t, &self.session.tenant, "text"));
+            for (position, term) in terms.iter().enumerate() {
+                if term.field.as_ref().is_some_and(|f| f != field) {
+                    continue;
+                }
+                // Occurrences summed over every word of the field the term matches.
+                let start = format!("{base}{}", term.literal_prefix());
+                self.charge(1)?;
+                let mut held: Vec<(Identity, Impact)> = Vec::new();
+                if term.one_word() {
+                    if let Some(records) = self.working.totals.impacts.get(start.as_str()) {
+                        held.extend(
+                            records
+                                .iter()
+                                .map(|(key, held)| (key.clone(), held.clone())),
+                        );
+                    }
+                } else {
+                    let mut entries = 0u64;
+                    let mut words = 0usize;
+                    for (entry, records) in self
+                        .working
+                        .totals
+                        .impacts
+                        .range(Identity::from(start.as_str())..)
+                    {
+                        if !entry.starts_with(&start) {
+                            break;
+                        }
+                        entries += 1;
+                        if term.matches(&entry[base.len()..]) {
+                            words += 1;
+                            held.extend(
+                                records
+                                    .iter()
+                                    .map(|(key, held)| (key.clone(), held.clone())),
+                            );
+                        }
+                    }
+                    self.charge(entries)?;
+                    if words > 1 {
+                        held.sort_by(|a, b| a.0.cmp(&b.0));
+                        held.dedup_by(|next, kept| {
+                            let same = next.0 == kept.0;
+                            if same {
+                                kept.1.packed = impact(
+                                    (kept.1.packed >> 32) as usize + (next.1.packed >> 32) as usize,
+                                    kept.1.packed as u32 as usize,
+                                );
+                            }
+                            same
+                        });
+                    }
+                }
+                let df = held.len() as f64;
+                let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+                let scored = held
+                    .into_iter()
+                    .map(|(key, held)| {
+                        let frequency = (held.packed >> 32) as f64;
+                        let length = held.packed as u32 as f64;
+                        let share = term.boost
+                            * (weight * idf * (frequency * (i.k1 + 1.0))
+                                / (frequency
+                                    + i.k1 * (1.0 - i.b + i.b * length / average.max(1.0))));
+                        (key, share, held.record)
+                    })
+                    .collect();
+                streams.push((position, scored));
+            }
+        }
+        // Record by record across the streams: which terms it holds decides the match, and
+        // the shares it holds add up to its score.
+        let mut cursors = vec![0usize; streams.len()];
+        // Matches arrive in identity order, the tie order of equal scores, so a match is
+        // numbered as it arrives and the best `limit` are kept without comparing identities:
+        // a later match displaces the worst kept one only with a strictly higher score.
+        let mut best: std::collections::BinaryHeap<Kept> = std::collections::BinaryHeap::new();
+        // When every match is wanted, they are kept in arrival order and sorted once.
+        let every = limit == usize::MAX;
+        let mut all: Vec<Kept> = Vec::new();
+        let mut matched = 0usize;
+        loop {
+            let mut least: Option<&Identity> = None;
+            for ((_, stream), cursor) in streams.iter().zip(&cursors) {
+                if let Some((key, _, _)) = stream.get(*cursor)
+                    && least.is_none_or(|least| key < least)
+                {
+                    least = Some(key);
+                }
+            }
+            let Some(record) = least.cloned() else {
+                break;
+            };
+            self.charge(1)?;
+            let (mut held, mut score) = (0u64, 0.0);
+            let mut stored = None;
+            for ((position, stream), cursor) in streams.iter().zip(&mut cursors) {
+                if let Some((key, share, row)) = stream.get(*cursor)
+                    && (Arc::ptr_eq(key, &record) || *key == record)
+                {
+                    held |= 1 << position;
+                    score += share;
+                    stored = Some(row);
+                    *cursor += 1;
+                }
+            }
+            let Some(stored) = stored else { continue };
+            if !parsed.holds(i, held, &mut 0) || (confirm && !parsed.matches(i, &stored.derived)) {
+                continue;
+            }
+            if allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&record))
+            {
+                matched += 1;
+                if every {
+                    all.push(Kept {
+                        score,
+                        arrival: matched,
+                        stored: stored.clone(),
+                    });
+                } else if best.len() < limit {
+                    best.push(Kept {
+                        score,
+                        arrival: matched,
+                        stored: stored.clone(),
+                    });
+                } else if best.peek().is_some_and(|worst| score > worst.score) {
+                    best.pop();
+                    best.push(Kept {
+                        score,
+                        arrival: matched,
+                        stored: stored.clone(),
+                    });
+                }
+            }
+        }
+        // Ascending by `Kept`'s order is best first. A stable sort by score alone keeps
+        // equal scores in arrival order, which is the same order.
+        let scored = if every {
+            let by = |a: &Kept, b: &Kept| a.cmp(b);
+            if ordered < all.len() {
+                // Only the leading hits are ordered; the rest stay in any order.
+                if ordered > 0 {
+                    all.select_nth_unstable_by(ordered - 1, by);
+                    all[..ordered].sort_unstable_by(by);
+                }
+            } else {
+                all.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+            all
+        } else {
+            best.into_sorted_vec()
+        };
+        let mut provenance = t.storage.provenance();
+        let mut hits = Vec::with_capacity(scored.len());
+        for Kept { score, stored, .. } in scored {
+            self.charge(1)?;
+            if !rows {
+                hits.push(SearchHit {
+                    key: stored.key.clone(),
+                    row: LabeledRow::default(),
+                    score,
+                    stored: Some(stored),
+                });
+                continue;
+            }
+            let row = self
+                .authorized(t, &stored, false)?
+                .ok_or(Error::Corruption)?;
+            provenance = provenance.union(row.provenance);
+            hits.push(SearchHit {
+                key: stored.key.clone(),
+                row,
+                score,
+                stored: None,
+            });
+        }
+        Ok(Some(SearchResults {
+            hits,
+            provenance: provenance.union(self.control),
+            matched,
+        }))
     }
 
     /// Search over postings for a caller who sees the whole tenant corpus. Candidates are
@@ -5511,6 +5908,47 @@ fn field_postings<'a>(
 }
 
 impl SearchQuery {
+    /// Whether a record holding the terms set in `held` matches. Bit `n` is the query's
+    /// `n`th term in the order `terms` lists them; `next` walks that order.
+    /// For a phrase, that every one of its indexed words is held somewhere in the record:
+    /// necessary, and confirmed against positions by `matches`.
+    fn holds(&self, index: &SearchIndex, held: u64, next: &mut usize) -> bool {
+        match self {
+            Self::Term(_) => {
+                *next += 1;
+                held >> (*next - 1) & 1 == 1
+            }
+            Self::Phrase { words, .. } => {
+                let (mut all, mut any) = (true, false);
+                for word in words {
+                    *next += 1;
+                    if !index.stop_words.contains(word) {
+                        any = true;
+                        all &= held >> (*next - 1) & 1 == 1;
+                    }
+                }
+                all && any
+            }
+            // Both sides are always walked so the term numbering stays in step.
+            Self::And(a, b) => {
+                let (a, b) = (a.holds(index, held, next), b.holds(index, held, next));
+                a && b
+            }
+            Self::Or(a, b) => {
+                let (a, b) = (a.holds(index, held, next), b.holds(index, held, next));
+                a || b
+            }
+            Self::Not(_) => false,
+        }
+    }
+    /// Whether `search_merged` can answer this query: anything but a negation.
+    fn mergeable(&self) -> bool {
+        match self {
+            Self::Term(_) | Self::Phrase { .. } => true,
+            Self::And(a, b) | Self::Or(a, b) => a.mergeable() && b.mergeable(),
+            Self::Not(_) => false,
+        }
+    }
     /// Whether `search_candidates` returns exactly the matching records for this query.
     fn postings_are_exact(&self) -> bool {
         match self {

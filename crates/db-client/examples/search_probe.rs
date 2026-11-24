@@ -239,7 +239,17 @@ fn unified(path: &str) -> Outcome<()> {
         client.atomic_batch(request_id(), operations)?;
     }
     report.load_seconds = started.elapsed().as_secs_f64();
-    for query in queries() {
+    // `SEARCH_PROBE_ONLY=8` repeats one query shape, by label number, for a profiler.
+    let only = std::env::var("SEARCH_PROBE_ONLY").ok();
+    let rounds = if only.is_some() { 20 } else { 1 };
+    let chosen: Vec<Query> = queries()
+        .into_iter()
+        .filter(|query| {
+            only.as_ref()
+                .is_none_or(|only| query.label.starts_with(only.as_str()))
+        })
+        .collect();
+    for query in (0..rounds).flat_map(|_| chosen.iter()) {
         let request = SearchRequest {
             table: "docs".into(),
             index: "text".into(),
@@ -281,7 +291,7 @@ fn unified(path: &str) -> Outcome<()> {
             })
             .collect();
         report.record(
-            &query,
+            query,
             micros,
             Answer {
                 ids,

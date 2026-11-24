@@ -572,3 +572,46 @@ skip documents that cannot reach the page. Matching them on broad queries needs 
 that carry what scoring reads and an upper bound per block, which is a change to the index
 structure rather than to this path. A typo-tolerant word still reads the field's whole
 term dictionary.
+
+### Search scored from the postings (2026-11-24)
+
+Text postings now carry, for each record, how often the word occurs in the field, the
+field's length in words, and the record itself. They replace the earlier record-identity
+sets rather than sitting beside them. Queries of terms, prefixes, typo-tolerant words and
+phrases joined by AND and OR are answered by merging these postings in record order:
+each match is scored from the posting, the best page is kept in a bounded heap without
+comparing identities (matches arrive in identity order, the tie order), and only the
+returned hits are read. A phrase is confirmed against word positions on the record the
+posting points to. Filters an ordered index answers narrow the merge through a hash set
+instead of reading each match's row; term facets count values in a short list or an FNV
+hash table. Negations still use the earlier path.
+
+Same VM, 2 CPUs and 6 GiB, same 100,000 documents and 2,700 queries, median µs. Every query
+returned the same total and the same first ten as the original implementation. Load is the
+time to insert the 100,000 documents, durably, 1,000 per transaction.
+Output: [compare-postings.txt](evidence/search-probe-2026-11-24/compare-postings.txt).
+
+| Query shape | Original | Now | Elasticsearch | Meilisearch |
+|---|---|---|---|---|
+| Load (s) | 13.5 | 11.9 to 14.4 | 3.3 | 13.8 |
+| Common term | 44,463 | 1,398 | 981 | 438 |
+| Rare term | 668 | 185 | 785 | 376 |
+| Two terms, both required | 1,965 | 1,463 | 912 | 616 |
+| Two terms, either | 26,114 | 1,284 | 1,047 | not supported |
+| Prefix | 2,369 | 227 | 857 | 341 |
+| One typo | 9,831 | 1,381 | 1,002 | 325 |
+| Phrase | 6,399 | 4,997 | 1,026 | 313 |
+| Term with a category filter | 6,080 | 2,667 | 976 | 389 |
+| Term with category counts | 45,821 | 5,741 | 1,390 | 841 |
+
+Unified DB is now faster than both on rare terms and prefixes, within 1.2 to 1.6 times
+Elasticsearch on broad terms, AND, OR and typos, and still behind on phrases, filters and
+facets. Meilisearch is faster on everything but rare terms and prefixes.
+
+What remains is structural. Records are identified by long text keys in persistent maps,
+so merging compares strings and every touch of a record's row or a facet column is a
+cache miss into the heap. The engines ahead of it use dense integer document numbers,
+postings stored as compressed blocks with per-block score bounds that let a query skip
+documents that cannot reach the page, positions inside the postings, and per-column
+arrays for filtering and counting. Getting there means a new index layout, not further
+work on this one.

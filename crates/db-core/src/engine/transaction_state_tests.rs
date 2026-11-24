@@ -130,7 +130,10 @@ fn row_writes_share_metadata_receipts_and_unaffected_posting_roots() {
     assert!(writer.working.audit.ptr_eq(&original.audit));
     let table = writer.table("b").unwrap();
     let bucket = format!("{}text:title:shared", access_prefix(&table, "t", "text"));
-    assert!(writer.working.access[bucket.as_str()].ptr_eq(&original.access[bucket.as_str()]));
+    assert!(
+        writer.working.totals.impacts[bucket.as_str()]
+            .ptr_eq(&original.totals.impacts[bucket.as_str()])
+    );
     assert_access(&writer.working);
 }
 
