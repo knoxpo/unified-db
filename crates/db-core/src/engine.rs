@@ -4939,7 +4939,7 @@ fn build_access(s: &State) -> Access {
             continue;
         };
         visit_access_keys(t, &r, |key| {
-            access.entry(key.into()).or_default().insert(k.clone());
+            access.add(key.into(), k.clone());
         });
     }
     access
@@ -5031,16 +5031,7 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
             }
         });
         visit_access_keys(table, &old, |entry| {
-            let empty = state
-                .access
-                .get_mut(entry.as_str())
-                .is_some_and(|references| {
-                    references.remove(&key);
-                    references.is_empty()
-                });
-            if empty {
-                state.access.remove(entry.as_str());
-            }
+            state.access.remove_reference(entry.as_str(), &key);
         });
         visit_impacts(table, &old, |entry, _| {
             let empty = state
@@ -5063,11 +5054,7 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
             *state.text_stats.entry(entry.into()).or_default() += amount;
         });
         visit_access_keys(table, &row, |entry| {
-            state
-                .access
-                .entry(entry.into())
-                .or_default()
-                .insert(key.clone());
+            state.access.add(entry.into(), key.clone());
         });
         visit_impacts(table, &row, |entry, packed| {
             let record = row.clone();
@@ -5124,12 +5111,7 @@ impl Transaction {
             access_prefix(&t, &self.session.tenant, "ordered"),
             hex(&encode_key(key)?)
         );
-        let refs = self
-            .working
-            .access
-            .get(lookup.as_str())
-            .cloned()
-            .unwrap_or_default();
+        let refs = self.working.access.get(lookup.as_str()).unwrap_or_default();
         for k in &refs {
             self.charge(1)?;
             let Some(r) = self.working.records.get(k) else {
@@ -6368,12 +6350,7 @@ impl Transaction {
             match filter {
                 SearchFilter::Equals { value, .. } if exact(value, false) => {
                     let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
-                    found = self
-                        .working
-                        .access
-                        .get(entry.as_str())
-                        .cloned()
-                        .unwrap_or_default();
+                    found = self.working.access.get(entry.as_str()).unwrap_or_default();
                 }
                 SearchFilter::In { values, .. } if values.iter().all(|v| exact(v, false)) => {
                     for value in values {

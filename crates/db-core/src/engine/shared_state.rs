@@ -69,7 +69,59 @@ impl FromIterator<(Identity, Arc<StoredRow>)> for Records {
         Self(iter.into_iter().collect())
     }
 }
-pub(super) type Access = imbl::OrdMap<Identity, imbl::OrdSet<Identity>>;
+/// Derived index entries: unique claims, ordered and JSON-path index keys, graph adjacency and
+/// text terms, each naming the records that hold it. Like `Records`, every access returns
+/// owned handles (sets share structure, so a clone is cheap), so a disk-backed store can take
+/// its place.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Access(imbl::OrdMap<Identity, imbl::OrdSet<Identity>>);
+
+impl Access {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+    /// The records holding `entry`.
+    pub(super) fn get(&self, entry: &str) -> Option<imbl::OrdSet<Identity>> {
+        self.0.get(entry).cloned()
+    }
+    /// Entries in `range`, in order, with the records holding each.
+    pub(super) fn range<R: std::ops::RangeBounds<Identity>>(
+        &self,
+        range: R,
+    ) -> impl DoubleEndedIterator<Item = (Identity, imbl::OrdSet<Identity>)> + '_ {
+        self.0.range(range).map(|(k, v)| (k.clone(), v.clone()))
+    }
+    /// Records that `record` holds `entry`.
+    pub(super) fn add(&mut self, entry: Identity, record: Identity) {
+        self.0.entry(entry).or_default().insert(record);
+    }
+    /// Records that `record` no longer holds `entry`; an entry nobody holds is dropped.
+    pub(super) fn remove_reference(&mut self, entry: &str, record: &Identity) {
+        let empty = self.0.get_mut(entry).is_some_and(|holders| {
+            holders.remove(record);
+            holders.is_empty()
+        });
+        if empty {
+            self.0.remove(entry);
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[cfg(test)]
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+    pub(super) fn contains_key(&self, entry: &str) -> bool {
+        self.0.contains_key(entry)
+    }
+    /// Every entry's holders, in entry order. A full pass, for checks.
+    #[cfg(test)]
+    pub(super) fn values(&self) -> impl Iterator<Item = imbl::OrdSet<Identity>> + '_ {
+        self.0.values().cloned()
+    }
+}
 pub(super) type TextStats = imbl::OrdMap<Identity, u64>;
 type Schemas = BTreeMap<String, BTreeMap<u64, serde_json::Value>>;
 
