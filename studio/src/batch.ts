@@ -83,13 +83,12 @@ const csvField = (text: string) =>
 
 const numericKinds = new Set(["Int", "Decimal", "Float"]);
 // Spreadsheets run cells starting with these as formulas; numbers stay exact.
+const inert = (text: string) => (/^[=+\-@\t\r]/.test(text) ? `'${text}` : text);
 const inertText = (cell: Cell) =>
-  !numericKinds.has(cell.kind) && /^[=+\-@\t\r]/.test(cell.text)
-    ? `'${cell.text}`
-    : cell.text;
+  numericKinds.has(cell.kind) ? cell.text : inert(cell.text);
 
 export function rowsToCsv(columns: string[], rows: Cell[][]): string {
-  return [columns, ...rows.map((row) => row.map(inertText))]
+  return [columns.map(inert), ...rows.map((row) => row.map(inertText))]
     .map((line) => line.map(csvField).join(","))
     .join("\r\n");
 }

@@ -71,7 +71,7 @@ describe("batch operations", () => {
     const cell = (kind: string, text: string) => ({ kind, text, raw: "" });
     expect(
       rowsToCsv(
-        ["a", "b", "c"],
+        ["=a", "b", "c"],
         [
           [
             cell("Text", "=HYPERLINK(1)"),
@@ -80,7 +80,7 @@ describe("batch operations", () => {
           ],
         ],
       ),
-    ).toBe("a,b,c\r\n'=HYPERLINK(1),-5,\"'@x,y\"");
+    ).toBe("'=a,b,c\r\n'=HYPERLINK(1),-5,\"'@x,y\"");
   });
   test("exports keep exact values and quote CSV fields", () => {
     expect(rowsToJson(["id"], [rows[0]])).toBe(
