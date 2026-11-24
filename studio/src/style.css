@@ -1955,6 +1955,12 @@ kbd {
 .ui-field-error:empty {
   display: none;
 }
+[data-slot="checkbox"] {
+  box-sizing: border-box;
+  flex-shrink: 0;
+  padding: 0;
+  line-height: 0;
+}
 .ui-checkbox {
   display: inline-grid;
   place-items: center;
