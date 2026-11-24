@@ -9,6 +9,9 @@ use chacha20poly1305::{
 };
 use sha2::{Digest, Sha256};
 mod fs;
+// Not yet read by the engine; Records gains a cold tier over these runs next.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod runs;
 pub use fs::{FileBox, FileSystem, RealFs, StorageFile, real};
 #[cfg(any(test, feature = "simulation"))]
 pub use fs::{SimFs, SimOp};
