@@ -82,6 +82,14 @@ impl Records {
         }
     }
 
+    /// The records changed since the last run checkpoint (every record before the first),
+    /// removals left out.
+    pub(super) fn changed(&self) -> impl Iterator<Item = (Identity, Arc<StoredRow>)> + '_ {
+        self.hot
+            .iter()
+            .filter_map(|(k, slot)| slot.as_ref().map(|row| (k.clone(), row.clone())))
+    }
+
     /// Changes held in memory since the last run checkpoint.
     #[cfg(test)]
     pub(super) fn hot_len(&self) -> usize {

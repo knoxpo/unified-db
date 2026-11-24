@@ -1065,7 +1065,7 @@ impl Database {
             #[cfg(test)]
             sync_gate: Arc::default(),
         };
-        db.check_integrity()?;
+        db.check_changes()?;
         Ok(db)
     }
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -1371,48 +1371,38 @@ impl Database {
             experimental_format: object_storage::format_version(&i.state),
         })
     }
+    /// The open-time check: every record changed since the last run checkpoint (all of them
+    /// before the first) is checked row by row, and the catalog is checked. Records in the run
+    /// were checked when they were written, and every block is authenticated as it is read;
+    /// the cross-row unique, foreign key and edge checks are left to `check_integrity`.
+    pub fn check_changes(&self) -> Result<()> {
+        let i = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
+        for (identity, r) in i.state.records.changed() {
+            check_record(&i.state, &identity, &r)?;
+        }
+        check_catalog(&i.state)
+    }
+    /// The full check: every record row by row, the catalog, and every unique, foreign key
+    /// and edge constraint across rows. Reads every record, streaming; for administration
+    /// and after a restore.
     pub fn check_integrity(&self) -> Result<()> {
         let i = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
         for entry in i.state.records.iter() {
             let (identity, r) = entry?;
-            let t = i.state.tables.get(&r.table).ok_or(Error::Corruption)?;
-            t.validate(&r.row).map_err(|_| Error::Corruption)?;
-            if t.key(&r.row)? != r.key || record_key(t, &r.tenant, &r.key)? != identity {
-                return Err(Error::Corruption);
-            }
-            if (t.storage == StoragePolicy::Durable && r.expires_unix_ms.is_some())
-                || related::derive_row(&i.state, t, &r.tenant, &r.row)?.0 != r.derived
-            {
-                return Err(Error::Corruption);
-            }
+            check_record(&i.state, &identity, &r)?;
         }
-        if !i.state.namespaces.contains("public")
-            || i.state.namespaces.iter().any(|n| !valid_name(n))
-        {
-            return Err(Error::Corruption);
-        }
+        check_catalog(&i.state)?;
         for t in i.state.tables.values() {
-            if !i.state.namespaces.contains(&t.namespace)
-                || namespaces::canonical(
-                    &t.namespace,
-                    t.name.rsplit('.').next().unwrap_or_default(),
-                )
-                .map_err(|_| Error::Corruption)?
-                    != t.name
-            {
-                return Err(Error::Corruption);
-            }
-            let rows = i
-                .state
-                .records
-                .values()
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|r| r.table == t.name)
-                .collect::<Vec<_>>();
+            let rows = || {
+                i.state
+                    .records
+                    .values()
+                    .filter(|r| r.as_ref().is_err() || r.as_ref().is_ok_and(|r| r.table == t.name))
+            };
             for columns in &t.unique {
                 let mut seen = BTreeSet::new();
-                for r in &rows {
+                for r in rows() {
+                    let r = r?;
                     let key = columns
                         .iter()
                         .map(|c| r.row.get(c).cloned().ok_or(Error::Corruption))
@@ -1440,7 +1430,8 @@ impl Database {
                         parents.insert((r.tenant.clone(), encode_key(&key)?));
                     }
                 }
-                for r in &rows {
+                for r in rows() {
+                    let r = r?;
                     let key = fk
                         .columns
                         .iter()
@@ -1459,7 +1450,8 @@ impl Database {
                     (&edge.to_table, &edge.to_columns),
                 ] {
                     let parent = i.state.tables.get(parent).ok_or(Error::Corruption)?;
-                    for r in &rows {
+                    for r in rows() {
+                        let r = r?;
                         let key = columns
                             .iter()
                             .map(|c| r.row.get(c).cloned().ok_or(Error::Corruption))
@@ -1556,6 +1548,39 @@ fn open_audit(
     }
     Ok(audit)
 }
+/// One record: it fits its table, its identity follows from its key, only memory-only rows
+/// expire, and its stored derived entries are what its row derives.
+fn check_record(state: &State, identity: &Identity, r: &StoredRow) -> Result<()> {
+    let t = state.tables.get(&r.table).ok_or(Error::Corruption)?;
+    t.validate(&r.row).map_err(|_| Error::Corruption)?;
+    if t.key(&r.row)? != r.key || record_key(t, &r.tenant, &r.key)? != *identity {
+        return Err(Error::Corruption);
+    }
+    if (t.storage == StoragePolicy::Durable && r.expires_unix_ms.is_some())
+        || related::derive_row(state, t, &r.tenant, &r.row)?.0 != r.derived
+    {
+        return Err(Error::Corruption);
+    }
+    Ok(())
+}
+
+/// Namespaces and table names are well formed and agree.
+fn check_catalog(state: &State) -> Result<()> {
+    if !state.namespaces.contains("public") || state.namespaces.iter().any(|n| !valid_name(n)) {
+        return Err(Error::Corruption);
+    }
+    for t in state.tables.values() {
+        if !state.namespaces.contains(&t.namespace)
+            || namespaces::canonical(&t.namespace, t.name.rsplit('.').next().unwrap_or_default())
+                .map_err(|_| Error::Corruption)?
+                != t.name
+        {
+            return Err(Error::Corruption);
+        }
+    }
+    Ok(())
+}
+
 fn storage_error(error: Error) -> storage::StorageError {
     match error {
         Error::Corruption => storage::StorageError::Corruption("record read".into()),

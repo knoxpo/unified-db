@@ -155,3 +155,38 @@ fn a_backup_carries_the_run() {
     let restored = Database::open(&copy, KEY).unwrap();
     assert_eq!(stored(&restored, "items").len(), 300);
 }
+
+#[test]
+fn the_open_check_covers_changed_records_and_the_full_check_covers_the_run_too() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path().join("db"), KEY).unwrap();
+    let session = db.admin_session("tenant");
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(table("items", StoragePolicy::Durable))
+        .unwrap();
+    for id in 0..50 {
+        tx.put("items", row(id, id)).unwrap();
+    }
+    tx.commit("load").unwrap();
+    db.checkpoint(&session).unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    tx.put("items", row(100, 1)).unwrap();
+    tx.commit("change").unwrap();
+    db.check_changes().unwrap();
+    db.check_integrity().unwrap();
+    // Damage the changed record's stored derived entries: the open check must see it.
+    {
+        let mut inner = db.inner.lock().unwrap();
+        let mut next = (*inner.state).clone();
+        let (identity, record) = next.records.changed().next().unwrap();
+        let mut damaged = (*record).clone();
+        damaged
+            .derived
+            .ordered
+            .push("not derived from the row".into());
+        next.records.insert(identity, Arc::new(damaged)).unwrap();
+        inner.state = Arc::new(next);
+    }
+    assert!(matches!(db.check_changes(), Err(Error::Corruption)));
+    assert!(matches!(db.check_integrity(), Err(Error::Corruption)));
+}
