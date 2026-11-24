@@ -130,3 +130,28 @@ test("deferred inline file cells retain exact edit values without substituting e
   );
   expect(() => recordValues({ ...result, rows: [] }, cells)).toThrow("Reload");
 });
+test("storage settings tabs, labelled fields and checkboxes keep their contracts", () => {
+  const html = renderToStaticMarkup(
+    createElement(StoragePanel, {
+      tables: [table],
+      busy: false,
+      run: async () => [],
+    }),
+  );
+  expect(html).toContain('aria-label="Storage settings"');
+  for (const name of ["Connections", "File fields", "Cleanup"])
+    expect(html).toMatch(new RegExp(`role="tab"[^>]*>${name}<span>`));
+  expect(html.match(/aria-selected="true"/g)?.length).toBe(1);
+  expect(html.match(/role="tabpanel"/g)?.length).toBe(1);
+  const [, control] = html.match(
+    /<label[^>]*for="([^"]+)"[^>]*>Bucket name<\/label>/,
+  )!;
+  expect(html).toContain(`id="${control}"`);
+  const [, hint] = html.match(
+    /id="([^"]+)"[^>]*>Use an alias configured on the database server/,
+  )!;
+  expect(html).toContain(`aria-describedby="${hint}"`);
+  expect(html.match(/role="checkbox"/g)?.length).toBe(2);
+  expect(html).toMatch(/<button[^>]*type="submit"[^>]*>Create connection/);
+  expect(html).toContain('aria-label="New connection"');
+});

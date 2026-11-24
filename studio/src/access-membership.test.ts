@@ -146,3 +146,45 @@ describe("membership operation invariants", () => {
     expect(html).toContain("Certificates and root administrator authority");
   });
 });
+
+describe("access panel widget invariants", () => {
+  const html = renderToStaticMarkup(
+    createElement(AccessPanel, {
+      catalog: { roles, memberships },
+      busy: false,
+      run: async () => ({ ok: true }),
+    }),
+  );
+
+  test("sections are named tabs with exactly one selected panel", () => {
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('aria-label="Access sections"');
+    for (const name of [
+      "Roles &amp; inheritance",
+      "Memberships",
+      "Direct grants",
+      "Policy checker",
+    ])
+      expect(html).toMatch(new RegExp(`role="tab"[^>]*>${name}</button>`));
+    expect(html.match(/aria-selected="true"/g)?.length).toBe(1);
+    expect(html.match(/role="tabpanel"/g)?.length).toBe(1);
+    expect(html).toContain('aria-label="Roles and inheritance"');
+  });
+
+  test("role editor fields keep their labels and saving still submits the form", () => {
+    expect(html).toMatch(/<label[^>]*for="([^"]+)"[^>]*>Tenant<\/label>/);
+    const [, control] = html.match(
+      /<label[^>]*for="([^"]+)"[^>]*>Role name<\/label>/,
+    )!;
+    expect(html).toContain(`id="${control}"`);
+    expect(html).toMatch(/<button[^>]*type="submit"[^>]*>.*?Save role/);
+    expect(html).toContain('aria-label="New role"');
+  });
+
+  test("filters are labelled ui-sdk inputs and no native visible checkbox remains", () => {
+    expect(html).toMatch(
+      /<input[^>]*aria-label="Filter roles"[^>]*data-slot="input"/,
+    );
+    expect(html).not.toMatch(/<input[^>]*type="checkbox"(?![^>]*hidden)/);
+  });
+});

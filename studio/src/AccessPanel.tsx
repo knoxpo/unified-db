@@ -1,5 +1,6 @@
 import { useId, useState, type FormEvent } from "react";
 import {
+  Check,
   KeyRound,
   Plus,
   Save,
@@ -8,6 +9,12 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
+import { Textarea } from "@ui-sdk/react/textarea";
 import { isLosslessNumber, parse, stringify } from "lossless-json";
 import { Select } from "./Select";
 import "./access-panel.css";
@@ -196,6 +203,32 @@ export function membershipChange(
   return { RoleChange: { Membership: { tenant, principal, roles: selected } } };
 }
 
+function Tick({
+  checked,
+  disabled,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  label?: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <Checkbox
+      className="ui-checkbox"
+      checked={checked}
+      disabled={disabled}
+      aria-label={label}
+      onCheckedChange={(next) => onChange(next === true)}
+    >
+      <CheckboxIndicator>
+        <Check size={12} aria-hidden="true" />
+      </CheckboxIndicator>
+    </Checkbox>
+  );
+}
+
 function sameRoles(a: string[], b: string[]): boolean {
   const left = [...new Set(a)].sort(),
     right = [...new Set(b)].sort();
@@ -260,11 +293,10 @@ function PolicyEditor({
           ] as const
         ).map(([key, label]) => (
           <label key={key}>
-            <input
-              type="checkbox"
+            <Tick
               checked={value[key]}
               disabled={routine && key !== "read"}
-              onChange={(event) => change(key, event.target.checked)}
+              onChange={(checked) => change(key, checked)}
             />
             {label}
           </label>
@@ -277,14 +309,14 @@ function PolicyEditor({
       </p>
       {!routine && (
         <>
-          <label className="access-field">
-            Denied fields
-            <input
+          <Field className="access-field">
+            <FieldLabel>Denied fields</FieldLabel>
+            <Input
               value={value.fields}
-              onChange={(event) => change("fields", event.target.value)}
+              onChange={(event) => change("fields", event.currentTarget.value)}
               placeholder="secret, internal_note"
             />
-          </label>
+          </Field>
           <details className="access-condition">
             <summary>Build a row condition</summary>
             <div className="access-condition-grid">
@@ -337,9 +369,9 @@ function PolicyEditor({
                       }}
                     />
                   </div>
-                  <label className="access-field">
-                    Value
-                    <input
+                  <Field className="access-field">
+                    <FieldLabel>Value</FieldLabel>
+                    <Input
                       value={literal}
                       disabled={type === "Null"}
                       placeholder={
@@ -349,9 +381,11 @@ function PolicyEditor({
                             ? "Exact integer"
                             : "Literal value"
                       }
-                      onChange={(event) => setLiteral(event.target.value)}
+                      onChange={(event) =>
+                        setLiteral(event.currentTarget.value)
+                      }
                     />
-                  </label>
+                  </Field>
                 </>
               )}
               <div className="access-field">
@@ -380,7 +414,7 @@ function PolicyEditor({
                 />
               </div>
             </div>
-            <button
+            <Button
               type="button"
               className="button compact"
               disabled={!fields.length}
@@ -388,7 +422,7 @@ function PolicyEditor({
             >
               <Plus size={14} />
               Apply condition to draft
-            </button>
+            </Button>
             {error && (
               <p role="alert" className="access-inline-error">
                 {error}
@@ -404,33 +438,33 @@ function PolicyEditor({
           remove a filter. Numbers retain their exact text.
         </p>
         <div className="access-grid">
-          <label className="access-field">
-            USING: allowed existing rows
-            <textarea
+          <Field className="access-field">
+            <FieldLabel>USING: allowed existing rows</FieldLabel>
+            <Textarea
               className="access-json"
               spellCheck={false}
               value={value.using}
-              onChange={(event) => change("using", event.target.value)}
+              onChange={(event) => change("using", event.currentTarget.value)}
             />
-          </label>
-          <label className="access-field">
-            CHECK: allowed new rows
-            <textarea
+          </Field>
+          <Field className="access-field">
+            <FieldLabel>CHECK: allowed new rows</FieldLabel>
+            <Textarea
               className="access-json"
               spellCheck={false}
               value={value.check}
-              onChange={(event) => change("check", event.target.value)}
+              onChange={(event) => change("check", event.currentTarget.value)}
             />
-          </label>
-          <label className="access-field access-span">
-            Denied JSON paths
-            <textarea
+          </Field>
+          <Field className="access-field access-span">
+            <FieldLabel>Denied JSON paths</FieldLabel>
+            <Textarea
               className="access-json"
               spellCheck={false}
               value={value.paths}
-              onChange={(event) => change("paths", event.target.value)}
+              onChange={(event) => change("paths", event.currentTarget.value)}
             />
-          </label>
+          </Field>
         </div>
       </details>
     </div>
@@ -633,54 +667,30 @@ export function AccessPanel({
       role.name.toLowerCase().includes(filter.toLowerCase()),
   );
   return (
-    <section className="access-panel" aria-label="Access control">
+    <Tabs
+      render={<section className="access-panel" aria-label="Access control" />}
+      value={tab}
+      onValueChange={(next) => {
+        if (next) changeTab(next);
+      }}
+    >
       <div className="access-heading">
         <ShieldCheck size={18} />
         <h1>Access control</h1>
         <span>Tenant-scoped permissions</span>
       </div>
-      <div
-        className="access-tabs"
-        role="tablist"
-        aria-label="Access sections"
-        onKeyDown={(event) => {
-          const tabs = Array.from(
-            event.currentTarget.querySelectorAll<HTMLButtonElement>(
-              '[role="tab"]',
-            ),
-          );
-          const current = tabs.indexOf(event.target as HTMLButtonElement);
-          let next = current;
-          if (event.key === "ArrowRight") next = (current + 1) % tabs.length;
-          else if (event.key === "ArrowLeft")
-            next = (current + tabs.length - 1) % tabs.length;
-          else if (event.key === "Home") next = 0;
-          else if (event.key === "End") next = tabs.length - 1;
-          else return;
-          event.preventDefault();
-          tabs[next]?.click();
-          tabs[next]?.focus();
-        }}
-      >
+      <TabsList className="access-tabs" aria-label="Access sections">
         {[
           ["roles", "Roles & inheritance"],
           ["memberships", "Memberships"],
           ["grants", "Direct grants"],
           ["check", "Policy checker"],
         ].map(([value, label]) => (
-          <button
-            key={value}
-            type="button"
-            role="tab"
-            aria-selected={tab === value}
-            tabIndex={tab === value ? 0 : -1}
-            className={tab === value ? "active" : ""}
-            onClick={() => changeTab(value)}
-          >
+          <TabsTab key={value} value={value}>
             {label}
-          </button>
+          </TabsTab>
         ))}
-      </div>
+      </TabsList>
       <details className="access-rules">
         <summary>How effective access is resolved</summary>
         <p>
@@ -706,889 +716,878 @@ export function AccessPanel({
           {notice}
         </div>
       )}
-      <div
+      <TabsPanel
+        value="roles"
         className="access-layout"
-        role="tabpanel"
-        aria-label={
-          tab === "roles"
-            ? "Roles and inheritance"
-            : tab === "memberships"
-              ? "Memberships"
-              : tab === "grants"
-                ? "Direct grants"
-                : "Policy checker"
-        }
+        aria-label="Roles and inheritance"
       >
-        {tab === "roles" && (
-          <>
-            <aside className="access-list">
-              <div className="access-list-tools">
-                <input
-                  aria-label="Filter roles"
-                  placeholder="Find role or tenant…"
-                  value={filter}
-                  onChange={(event) => setFilter(event.target.value)}
-                />
-                <button
-                  type="button"
-                  className="icon bordered"
-                  title="New role"
-                  aria-label="New role"
-                  disabled={working}
-                  onClick={() => loadRole()}
-                >
-                  <Plus size={16} />
-                </button>
-              </div>
-              {filteredRoles.map((role) => (
-                <button
-                  type="button"
-                  key={identity(role.tenant, role.name)}
-                  disabled={working}
-                  className={
-                    editingRole &&
-                    roleTenant === role.tenant &&
-                    roleName === role.name
-                      ? "access-list-item selected"
-                      : "access-list-item"
-                  }
-                  onClick={() => loadRole(role)}
-                >
-                  <span>
-                    <KeyRound size={14} />
-                    <strong>{role.name}</strong>
-                  </span>
-                  <small>{role.tenant}</small>
-                  <small>
-                    {role.parents.length
-                      ? `Inherits ${role.parents.join(", ")}`
-                      : "No parent roles"}
-                  </small>
-                </button>
-              ))}
-              {!filteredRoles.length && (
-                <p className="access-empty">
-                  No matching roles. Create a tenant-scoped role to begin.
-                </p>
-              )}
-            </aside>
-            <div className="access-editor">
-              <form onSubmit={saveRole}>
-                <fieldset disabled={working}>
-                  <div className="access-form-title">
-                    <h2>{editingRole ? `Edit ${roleName}` : "Create role"}</h2>
-                    {editingRole && (
-                      <button
-                        type="button"
-                        className="button danger compact"
-                        onClick={() => setDeleteRole(true)}
-                      >
-                        <Trash2 size={14} />
-                        Delete role
-                      </button>
-                    )}
-                  </div>
-                  <div className="access-grid">
-                    <label className="access-field">
-                      Tenant
-                      <input
-                        required
-                        value={roleTenant}
-                        readOnly={editingRole}
-                        onChange={(event) => {
-                          setRoleTenant(event.target.value);
-                          setParents([]);
-                        }}
-                        placeholder="tenant name"
-                      />
-                    </label>
-                    <label className="access-field">
-                      Role name
-                      <input
-                        required
-                        value={roleName}
-                        readOnly={editingRole}
-                        onChange={(event) => setRoleName(event.target.value)}
-                        placeholder="analyst"
-                      />
-                    </label>
-                  </div>
-                  <h3>Inherited roles</h3>
-                  <div className="access-choice-list">
-                    {roles
-                      .filter(
-                        (role) =>
-                          role.tenant === roleTenant && role.name !== roleName,
-                      )
-                      .map((role) => (
-                        <label key={role.name}>
-                          <input
-                            type="checkbox"
-                            checked={parents.includes(role.name)}
-                            onChange={(event) =>
-                              setParents(
-                                event.target.checked
-                                  ? [...parents, role.name]
-                                  : parents.filter(
-                                      (name) => name !== role.name,
-                                    ),
-                              )
-                            }
-                          />
-                          {role.name}
-                        </label>
-                      ))}
-                    {parents
-                      .filter(
-                        (name) =>
-                          !roles.some(
-                            (role) =>
-                              role.tenant === roleTenant && role.name === name,
-                          ),
-                      )
-                      .map((name) => (
-                        <label key={name}>
-                          <input
-                            type="checkbox"
-                            checked
-                            onChange={() =>
-                              setParents(
-                                parents.filter((parent) => parent !== name),
-                              )
-                            }
-                          />
-                          {name}
-                          <small>not in catalog</small>
-                        </label>
-                      ))}
-                    {!roles.some(
+        <>
+          <aside className="access-list">
+            <div className="access-list-tools">
+              <Input
+                aria-label="Filter roles"
+                placeholder="Find role or tenant…"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
+              <Button
+                type="button"
+                className="icon bordered"
+                title="New role"
+                aria-label="New role"
+                disabled={working}
+                onClick={() => loadRole()}
+              >
+                <Plus size={16} />
+              </Button>
+            </div>
+            {filteredRoles.map((role) => (
+              <Button
+                type="button"
+                key={identity(role.tenant, role.name)}
+                disabled={working}
+                className={
+                  editingRole &&
+                  roleTenant === role.tenant &&
+                  roleName === role.name
+                    ? "access-list-item selected"
+                    : "access-list-item"
+                }
+                onClick={() => loadRole(role)}
+              >
+                <span>
+                  <KeyRound size={14} />
+                  <strong>{role.name}</strong>
+                </span>
+                <small>{role.tenant}</small>
+                <small>
+                  {role.parents.length
+                    ? `Inherits ${role.parents.join(", ")}`
+                    : "No parent roles"}
+                </small>
+              </Button>
+            ))}
+            {!filteredRoles.length && (
+              <p className="access-empty">
+                No matching roles. Create a tenant-scoped role to begin.
+              </p>
+            )}
+          </aside>
+          <div className="access-editor">
+            <form onSubmit={saveRole}>
+              <fieldset disabled={working}>
+                <div className="access-form-title">
+                  <h2>{editingRole ? `Edit ${roleName}` : "Create role"}</h2>
+                  {editingRole && (
+                    <Button
+                      type="button"
+                      className="button danger compact"
+                      onClick={() => setDeleteRole(true)}
+                    >
+                      <Trash2 size={14} />
+                      Delete role
+                    </Button>
+                  )}
+                </div>
+                <div className="access-grid">
+                  <Field className="access-field">
+                    <FieldLabel>Tenant</FieldLabel>
+                    <Input
+                      required
+                      value={roleTenant}
+                      readOnly={editingRole}
+                      onChange={(event) => {
+                        setRoleTenant(event.target.value);
+                        setParents([]);
+                      }}
+                      placeholder="tenant name"
+                    />
+                  </Field>
+                  <Field className="access-field">
+                    <FieldLabel>Role name</FieldLabel>
+                    <Input
+                      required
+                      value={roleName}
+                      readOnly={editingRole}
+                      onChange={(event) => setRoleName(event.target.value)}
+                      placeholder="analyst"
+                    />
+                  </Field>
+                </div>
+                <h3>Inherited roles</h3>
+                <div className="access-choice-list">
+                  {roles
+                    .filter(
                       (role) =>
                         role.tenant === roleTenant && role.name !== roleName,
-                    ) &&
-                      !parents.length && (
-                        <p className="access-note">
-                          No other roles in this tenant. Parent roles grant
-                          their permissions to this role.
-                        </p>
-                      )}
-                  </div>
-                  <div className="access-form-title">
-                    <h3>Resource grants</h3>
-                    <button
-                      type="button"
-                      className="button compact"
-                      disabled={
-                        !resources.some(
-                          (resource) =>
-                            !roleGrants.some(
-                              (grant) => grant.resource === resource.value,
-                            ),
-                        )
-                      }
-                      onClick={() => {
-                        const resource = resources.find(
-                          (resource) =>
-                            !roleGrants.some(
-                              (grant) => grant.resource === resource.value,
-                            ),
-                        );
-                        if (resource)
-                          setRoleGrants([
-                            ...roleGrants,
-                            { resource: resource.value, policy: blankPolicy() },
-                          ]);
-                      }}
-                    >
-                      <Plus size={14} />
-                      Add grant
-                    </button>
-                  </div>
-                  {roleGrants.map((grant, index) => (
-                    <div className="access-grant" key={index}>
-                      <div className="access-grant-heading">
-                        <div className="access-field">
-                          <span>Resource</span>
-                          <Select
-                            label={`Role grant ${index + 1} resource`}
-                            value={grant.resource}
-                            options={withResource(grant.resource)}
-                            onChange={(resource) =>
-                              setRoleGrants(
-                                roleGrants.map((item, i) =>
-                                  i === index ? { ...item, resource } : item,
-                                ),
-                              )
-                            }
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          className="icon"
-                          title="Remove grant from draft"
-                          aria-label={`Remove role grant ${index + 1}`}
-                          onClick={() =>
-                            setRoleGrants(
-                              roleGrants.filter((_, i) => i !== index),
+                    )
+                    .map((role) => (
+                      <label key={role.name}>
+                        <Tick
+                          checked={parents.includes(role.name)}
+                          onChange={(checked) =>
+                            setParents(
+                              checked
+                                ? [...parents, role.name]
+                                : parents.filter((name) => name !== role.name),
                             )
                           }
-                        >
-                          <X size={16} />
-                        </button>
+                        />
+                        {role.name}
+                      </label>
+                    ))}
+                  {parents
+                    .filter(
+                      (name) =>
+                        !roles.some(
+                          (role) =>
+                            role.tenant === roleTenant && role.name === name,
+                        ),
+                    )
+                    .map((name) => (
+                      <label key={name}>
+                        <Tick
+                          checked
+                          onChange={() =>
+                            setParents(
+                              parents.filter((parent) => parent !== name),
+                            )
+                          }
+                        />
+                        {name}
+                        <small>not in catalog</small>
+                      </label>
+                    ))}
+                  {!roles.some(
+                    (role) =>
+                      role.tenant === roleTenant && role.name !== roleName,
+                  ) &&
+                    !parents.length && (
+                      <p className="access-note">
+                        No other roles in this tenant. Parent roles grant their
+                        permissions to this role.
+                      </p>
+                    )}
+                </div>
+                <div className="access-form-title">
+                  <h3>Resource grants</h3>
+                  <Button
+                    type="button"
+                    className="button compact"
+                    disabled={
+                      !resources.some(
+                        (resource) =>
+                          !roleGrants.some(
+                            (grant) => grant.resource === resource.value,
+                          ),
+                      )
+                    }
+                    onClick={() => {
+                      const resource = resources.find(
+                        (resource) =>
+                          !roleGrants.some(
+                            (grant) => grant.resource === resource.value,
+                          ),
+                      );
+                      if (resource)
+                        setRoleGrants([
+                          ...roleGrants,
+                          { resource: resource.value, policy: blankPolicy() },
+                        ]);
+                    }}
+                  >
+                    <Plus size={14} />
+                    Add grant
+                  </Button>
+                </div>
+                {roleGrants.map((grant, index) => (
+                  <div className="access-grant" key={index}>
+                    <div className="access-grant-heading">
+                      <div className="access-field">
+                        <span>Resource</span>
+                        <Select
+                          label={`Role grant ${index + 1} resource`}
+                          value={grant.resource}
+                          options={withResource(grant.resource)}
+                          onChange={(resource) =>
+                            setRoleGrants(
+                              roleGrants.map((item, i) =>
+                                i === index ? { ...item, resource } : item,
+                              ),
+                            )
+                          }
+                        />
                       </div>
-                      <PolicyEditor
-                        value={grant.policy}
-                        fields={fields(grant.resource)}
-                        routine={grant.resource.startsWith("@routine:")}
-                        onChange={(policy) =>
+                      <Button
+                        type="button"
+                        className="icon"
+                        title="Remove grant from draft"
+                        aria-label={`Remove role grant ${index + 1}`}
+                        onClick={() =>
                           setRoleGrants(
-                            roleGrants.map((item, i) =>
-                              i === index ? { ...item, policy } : item,
-                            ),
+                            roleGrants.filter((_, i) => i !== index),
                           )
                         }
-                      />
-                    </div>
-                  ))}
-                  {!roleGrants.length && (
-                    <p className="access-note">
-                      This role has no direct resource grants. It can still
-                      inherit permissions from its parent roles.
-                    </p>
-                  )}
-                  <div className="access-actions">
-                    <button className="button primary" type="submit">
-                      <Save size={15} />
-                      {working ? "Saving…" : "Save role"}
-                    </button>
-                  </div>
-                  {deleteRole && (
-                    <div className="access-delete-confirm" role="alert">
-                      <p>
-                        Delete role <strong>{roleName}</strong> in tenant{" "}
-                        <strong>{roleTenant}</strong>? The core rejects
-                        deletion when dependencies remain.
-                      </p>
-                      <div>
-                        <button
-                          type="button"
-                          className="button secondary compact"
-                          onClick={() => setDeleteRole(false)}
-                        >
-                          Keep role
-                        </button>
-                        <button
-                          type="button"
-                          className="button danger compact"
-                          onClick={() =>
-                            void submit(
-                              () => ({
-                                RoleChange: {
-                                  Remove: {
-                                    tenant: roleTenant,
-                                    name: roleName,
-                                  },
-                                },
-                              }),
-                              "Role deleted.",
-                            ).then((saved) => {
-                              if (saved) {
-                                loadRole();
-                                setNotice("Role deleted.");
-                              }
-                            })
-                          }
-                        >
-                          Confirm role deletion
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </fieldset>
-              </form>
-            </div>
-          </>
-        )}
-        {tab === "memberships" && (
-          <>
-            <aside className="access-list access-membership-list">
-              <div className="access-list-title">
-                <Users size={15} />
-                Users and role memberships
-                <span>{memberships.length}</span>
-              </div>
-              <div className="access-list-tools">
-                <input
-                  aria-label="Search memberships"
-                  placeholder="Find user, tenant or role…"
-                  value={memberSearch}
-                  onChange={(event) => setMemberSearch(event.target.value)}
-                />
-                <button
-                  type="button"
-                  className="icon bordered"
-                  aria-label="New membership"
-                  title="New membership"
-                  disabled={working}
-                  onClick={() => loadMembership()}
-                >
-                  <Plus size={16} />
-                </button>
-              </div>
-              {listedMembers.map((member) => (
-                <button
-                  type="button"
-                  className={
-                    loadedMembership?.tenant === member.tenant &&
-                    loadedMembership.principal === member.principal
-                      ? "access-list-item selected"
-                      : "access-list-item"
-                  }
-                  disabled={working}
-                  key={identity(member.tenant, member.principal)}
-                  onClick={() => loadMembership(member)}
-                >
-                  <span>
-                    <Users size={14} />
-                    <strong>{member.principal}</strong>
-                  </span>
-                  <small>Tenant: {member.tenant}</small>
-                  <small>
-                    {member.roles.length
-                      ? `Assigned: ${member.roles.join(", ")}`
-                      : "No assigned roles"}
-                  </small>
-                </button>
-              ))}
-              {!listedMembers.length && (
-                <p className="access-empty">
-                  {memberships.length
-                    ? "No memberships match this search."
-                    : "No saved role memberships. Assign a tenant's roles to an authenticated principal."}
-                </p>
-              )}
-            </aside>
-            <div className="access-editor">
-              <form
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void submit(() => {
-                    if (memberConflict)
-                      throw Error(
-                        "Load the existing membership before replacing its assigned roles.",
-                      );
-                    if (memberStale)
-                      throw Error(
-                        "This membership changed on the server. Reload it before saving.",
-                      );
-                    return membershipChange(
-                      memberTenant,
-                      memberPrincipal,
-                      memberRoles,
-                      roles,
-                    );
-                  }, `Membership saved for ${memberPrincipal} in ${memberTenant}.`).then(
-                    (saved) => {
-                      if (saved)
-                        setLoadedMembership({
-                          tenant: memberTenant,
-                          principal: memberPrincipal,
-                          roles: [...memberRoles],
-                        });
-                    },
-                  );
-                }}
-              >
-                <fieldset disabled={working}>
-                  <div className="access-form-title">
-                    <h2>
-                      {loadedMembership
-                        ? "Edit role membership"
-                        : "Assign roles to a user"}
-                    </h2>
-                    {loadedMembership && (
-                      <button
-                        type="button"
-                        className="button compact"
-                        onClick={() => loadMembership()}
                       >
-                        New membership
-                      </button>
-                    )}
-                  </div>
-                  <p className="access-note">
-                    Use the tenant and principal authenticated by the host's
-                    client certificate. Certificate identities and administrator
-                    authority remain host-controlled.
-                  </p>
-                  <div className="access-grid">
-                    <div className="access-field">
-                      <span>Tenant scope</span>
-                      {loadedMembership ? (
-                        <input
-                          aria-label="Membership tenant"
-                          readOnly
-                          value={memberTenant}
-                        />
-                      ) : (
-                        <Select
-                          searchable
-                          label="Membership tenant"
-                          value={memberTenant}
-                          placeholder="Choose tenant"
-                          options={tenants.map((tenant) => ({
-                            value: tenant,
-                            label: tenant,
-                          }))}
-                          onChange={(tenant) => {
-                            setMemberTenant(tenant);
-                            setMemberRoles([]);
-                            setMemberRoleSearch("");
-                            setNotice("");
-                          }}
-                        />
-                      )}
+                        <X size={16} />
+                      </Button>
                     </div>
-                    <label className="access-field">
-                      User / principal
-                      <input
-                        required
-                        aria-label="Membership principal"
-                        readOnly={Boolean(loadedMembership)}
-                        value={memberPrincipal}
-                        placeholder="Authenticated principal name"
-                        onChange={(event) => {
-                          setMemberPrincipal(event.target.value);
+                    <PolicyEditor
+                      value={grant.policy}
+                      fields={fields(grant.resource)}
+                      routine={grant.resource.startsWith("@routine:")}
+                      onChange={(policy) =>
+                        setRoleGrants(
+                          roleGrants.map((item, i) =>
+                            i === index ? { ...item, policy } : item,
+                          ),
+                        )
+                      }
+                    />
+                  </div>
+                ))}
+                {!roleGrants.length && (
+                  <p className="access-note">
+                    This role has no direct resource grants. It can still
+                    inherit permissions from its parent roles.
+                  </p>
+                )}
+                <div className="access-actions">
+                  <Button className="button primary" type="submit">
+                    <Save size={15} />
+                    {working ? "Saving…" : "Save role"}
+                  </Button>
+                </div>
+                {deleteRole && (
+                  <div className="access-delete-confirm" role="alert">
+                    <p>
+                      Delete role <strong>{roleName}</strong> in tenant{" "}
+                      <strong>{roleTenant}</strong>? The core rejects deletion
+                      when dependencies remain.
+                    </p>
+                    <div>
+                      <Button
+                        type="button"
+                        className="button secondary compact"
+                        onClick={() => setDeleteRole(false)}
+                      >
+                        Keep role
+                      </Button>
+                      <Button
+                        type="button"
+                        className="button danger compact"
+                        onClick={() =>
+                          void submit(
+                            () => ({
+                              RoleChange: {
+                                Remove: {
+                                  tenant: roleTenant,
+                                  name: roleName,
+                                },
+                              },
+                            }),
+                            "Role deleted.",
+                          ).then((saved) => {
+                            if (saved) {
+                              loadRole();
+                              setNotice("Role deleted.");
+                            }
+                          })
+                        }
+                      >
+                        Confirm role deletion
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </fieldset>
+            </form>
+          </div>
+        </>
+      </TabsPanel>
+      <TabsPanel
+        value="memberships"
+        className="access-layout"
+        aria-label="Memberships"
+      >
+        <>
+          <aside className="access-list access-membership-list">
+            <div className="access-list-title">
+              <Users size={15} />
+              Users and role memberships
+              <span>{memberships.length}</span>
+            </div>
+            <div className="access-list-tools">
+              <Input
+                aria-label="Search memberships"
+                placeholder="Find user, tenant or role…"
+                value={memberSearch}
+                onChange={(event) => setMemberSearch(event.target.value)}
+              />
+              <Button
+                type="button"
+                className="icon bordered"
+                aria-label="New membership"
+                title="New membership"
+                disabled={working}
+                onClick={() => loadMembership()}
+              >
+                <Plus size={16} />
+              </Button>
+            </div>
+            {listedMembers.map((member) => (
+              <Button
+                type="button"
+                className={
+                  loadedMembership?.tenant === member.tenant &&
+                  loadedMembership.principal === member.principal
+                    ? "access-list-item selected"
+                    : "access-list-item"
+                }
+                disabled={working}
+                key={identity(member.tenant, member.principal)}
+                onClick={() => loadMembership(member)}
+              >
+                <span>
+                  <Users size={14} />
+                  <strong>{member.principal}</strong>
+                </span>
+                <small>Tenant: {member.tenant}</small>
+                <small>
+                  {member.roles.length
+                    ? `Assigned: ${member.roles.join(", ")}`
+                    : "No assigned roles"}
+                </small>
+              </Button>
+            ))}
+            {!listedMembers.length && (
+              <p className="access-empty">
+                {memberships.length
+                  ? "No memberships match this search."
+                  : "No saved role memberships. Assign a tenant's roles to an authenticated principal."}
+              </p>
+            )}
+          </aside>
+          <div className="access-editor">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submit(() => {
+                  if (memberConflict)
+                    throw Error(
+                      "Load the existing membership before replacing its assigned roles.",
+                    );
+                  if (memberStale)
+                    throw Error(
+                      "This membership changed on the server. Reload it before saving.",
+                    );
+                  return membershipChange(
+                    memberTenant,
+                    memberPrincipal,
+                    memberRoles,
+                    roles,
+                  );
+                }, `Membership saved for ${memberPrincipal} in ${memberTenant}.`).then(
+                  (saved) => {
+                    if (saved)
+                      setLoadedMembership({
+                        tenant: memberTenant,
+                        principal: memberPrincipal,
+                        roles: [...memberRoles],
+                      });
+                  },
+                );
+              }}
+            >
+              <fieldset disabled={working}>
+                <div className="access-form-title">
+                  <h2>
+                    {loadedMembership
+                      ? "Edit role membership"
+                      : "Assign roles to a user"}
+                  </h2>
+                  {loadedMembership && (
+                    <Button
+                      type="button"
+                      className="button compact"
+                      onClick={() => loadMembership()}
+                    >
+                      New membership
+                    </Button>
+                  )}
+                </div>
+                <p className="access-note">
+                  Use the tenant and principal authenticated by the host's
+                  client certificate. Certificate identities and administrator
+                  authority remain host-controlled.
+                </p>
+                <div className="access-grid">
+                  <div className="access-field">
+                    <span>Tenant scope</span>
+                    {loadedMembership ? (
+                      <Input
+                        aria-label="Membership tenant"
+                        readOnly
+                        value={memberTenant}
+                      />
+                    ) : (
+                      <Select
+                        searchable
+                        label="Membership tenant"
+                        value={memberTenant}
+                        placeholder="Choose tenant"
+                        options={tenants.map((tenant) => ({
+                          value: tenant,
+                          label: tenant,
+                        }))}
+                        onChange={(tenant) => {
+                          setMemberTenant(tenant);
                           setMemberRoles([]);
+                          setMemberRoleSearch("");
                           setNotice("");
                         }}
                       />
-                    </label>
+                    )}
                   </div>
-                  {memberConflict && (
-                    <div className="access-membership-alert" role="status">
-                      <p>
-                        This user already has a membership in this tenant. Load
-                        its current roles before editing.
-                      </p>
-                      <button
+                  <Field className="access-field">
+                    <FieldLabel>User / principal</FieldLabel>
+                    <Input
+                      required
+                      aria-label="Membership principal"
+                      readOnly={Boolean(loadedMembership)}
+                      value={memberPrincipal}
+                      placeholder="Authenticated principal name"
+                      onChange={(event) => {
+                        setMemberPrincipal(event.target.value);
+                        setMemberRoles([]);
+                        setNotice("");
+                      }}
+                    />
+                  </Field>
+                </div>
+                {memberConflict && (
+                  <div className="access-membership-alert" role="status">
+                    <p>
+                      This user already has a membership in this tenant. Load
+                      its current roles before editing.
+                    </p>
+                    <Button
+                      type="button"
+                      className="button compact"
+                      onClick={() => loadMembership(memberSaved)}
+                    >
+                      Load existing membership
+                    </Button>
+                  </div>
+                )}
+                {memberStale && (
+                  <div className="access-membership-alert" role="alert">
+                    <p>
+                      The saved membership changed. Reload its current
+                      assignments before saving.
+                    </p>
+                    {memberSaved && (
+                      <Button
                         type="button"
                         className="button compact"
                         onClick={() => loadMembership(memberSaved)}
                       >
-                        Load existing membership
-                      </button>
-                    </div>
-                  )}
-                  {memberStale && (
-                    <div className="access-membership-alert" role="alert">
-                      <p>
-                        The saved membership changed. Reload its current
-                        assignments before saving.
-                      </p>
-                      {memberSaved && (
-                        <button
-                          type="button"
-                          className="button compact"
-                          onClick={() => loadMembership(memberSaved)}
-                        >
-                          Reload membership
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  <div className="access-membership-summary">
-                    <strong>
-                      Assigned roles <span>{memberRoles.length}</span>
-                    </strong>
-                    <small>
-                      {memberTenant
-                        ? `Scope: ${memberTenant}`
-                        : "Choose a tenant to see its roles"}
-                    </small>
-                  </div>
-                  <div
-                    className="access-assigned-roles"
-                    aria-label="Assigned membership roles"
-                  >
-                    {memberRoles.length ? (
-                      memberRoles.map((name) => (
-                        <button
-                          key={name}
-                          type="button"
-                          aria-label={`Remove assigned role ${name}`}
-                          onClick={() => selectMemberRole(name, false)}
-                        >
-                          <KeyRound size={12} />
-                          <span>
-                            {name}
-                            {!tenantRoles.some((role) => role.name === name)
-                              ? " · unavailable"
-                              : ""}
-                          </span>
-                          <X size={12} />
-                        </button>
-                      ))
-                    ) : (
-                      <span>No roles selected</span>
+                        Reload membership
+                      </Button>
                     )}
                   </div>
-                  <div className="access-membership-toolbar">
-                    <label className="access-field">
-                      <span>
-                        Available roles{" "}
-                        {memberTenant ? `in ${memberTenant}` : "by tenant"}
-                      </span>
-                      <input
-                        aria-label="Search tenant roles"
-                        placeholder="Find role or inherited role…"
-                        value={memberRoleSearch}
-                        onChange={(event) =>
-                          setMemberRoleSearch(event.target.value)
-                        }
-                      />
-                    </label>
-                    <small>{memberAvailable.length} shown</small>
-                  </div>
-                  <div
-                    className="access-membership-roles"
-                    role="group"
-                    aria-label="Roles available in selected tenant"
-                  >
-                    {memberTenant && !memberPrincipal.trim() && (
-                      <p className="access-note">
-                        Enter an authenticated principal above to assign roles.
-                      </p>
-                    )}
-                    {memberAvailable.map((role) => (
-                      <label
-                        key={role.name}
-                        data-selected={memberRoles.includes(role.name)}
-                        data-disabled={
+                )}
+                <div className="access-membership-summary">
+                  <strong>
+                    Assigned roles <span>{memberRoles.length}</span>
+                  </strong>
+                  <small>
+                    {memberTenant
+                      ? `Scope: ${memberTenant}`
+                      : "Choose a tenant to see its roles"}
+                  </small>
+                </div>
+                <div
+                  className="access-assigned-roles"
+                  aria-label="Assigned membership roles"
+                >
+                  {memberRoles.length ? (
+                    memberRoles.map((name) => (
+                      <Button
+                        key={name}
+                        type="button"
+                        aria-label={`Remove assigned role ${name}`}
+                        onClick={() => selectMemberRole(name, false)}
+                      >
+                        <KeyRound size={12} />
+                        <span>
+                          {name}
+                          {!tenantRoles.some((role) => role.name === name)
+                            ? " · unavailable"
+                            : ""}
+                        </span>
+                        <X size={12} />
+                      </Button>
+                    ))
+                  ) : (
+                    <span>No roles selected</span>
+                  )}
+                </div>
+                <div className="access-membership-toolbar">
+                  <Field className="access-field">
+                    <FieldLabel>
+                      Available roles{" "}
+                      {memberTenant ? `in ${memberTenant}` : "by tenant"}
+                    </FieldLabel>
+                    <Input
+                      aria-label="Search tenant roles"
+                      placeholder="Find role or inherited role…"
+                      value={memberRoleSearch}
+                      onChange={(event) =>
+                        setMemberRoleSearch(event.target.value)
+                      }
+                    />
+                  </Field>
+                  <small>{memberAvailable.length} shown</small>
+                </div>
+                <div
+                  className="access-membership-roles"
+                  role="group"
+                  aria-label="Roles available in selected tenant"
+                >
+                  {memberTenant && !memberPrincipal.trim() && (
+                    <p className="access-note">
+                      Enter an authenticated principal above to assign roles.
+                    </p>
+                  )}
+                  {memberAvailable.map((role) => (
+                    <label
+                      key={role.name}
+                      data-selected={memberRoles.includes(role.name)}
+                      data-disabled={
+                        !memberPrincipal.trim() || memberConflict || memberStale
+                      }
+                    >
+                      <Tick
+                        label={`Assign role ${role.name}`}
+                        checked={memberRoles.includes(role.name)}
+                        disabled={
                           !memberPrincipal.trim() ||
                           memberConflict ||
                           memberStale
                         }
-                      >
-                        <input
-                          type="checkbox"
-                          aria-label={`Assign role ${role.name}`}
-                          checked={memberRoles.includes(role.name)}
-                          disabled={
-                            !memberPrincipal.trim() ||
-                            memberConflict ||
-                            memberStale
-                          }
-                          onChange={(event) =>
-                            selectMemberRole(role.name, event.target.checked)
-                          }
-                        />
-                        <span>
-                          <strong>{role.name}</strong>
-                          <small>
-                            {role.parents.length
-                              ? `Inherits ${role.parents.join(", ")}`
-                              : "No parent roles"}
-                          </small>
-                          <small>
-                            {Object.keys(role.grants).length} direct resource
-                            grant
-                            {Object.keys(role.grants).length === 1 ? "" : "s"}
-                          </small>
-                        </span>
-                      </label>
-                    ))}
-                    {!memberAvailable.length && (
-                      <p className="access-note">
-                        {!memberTenant
-                          ? "Choose a tenant scope to see available roles."
-                          : tenantRoles.length
-                            ? "No roles match this search."
-                            : "This tenant has no roles. Create a tenant-scoped role in Roles & inheritance first."}
-                      </p>
-                    )}
-                  </div>
-                  <p className="access-note">
-                    {loadedMembership && !memberRoles.length
-                      ? "Saving with no roles clears this user's role assignments in this tenant. Direct resource grants remain effective."
-                      : "Selected roles include their inherited permissions. Direct resource policies continue to override inherited grants."}
-                  </p>
-                  <div className="access-actions">
-                    <button
-                      className="button primary"
-                      type="submit"
-                      disabled={
-                        !memberTenant ||
-                        !memberPrincipal.trim() ||
-                        !memberDirty ||
-                        memberConflict ||
-                        memberStale
-                      }
-                    >
-                      <Save size={15} />
-                      {loadedMembership && !memberRoles.length
-                        ? "Save with no roles"
-                        : "Save membership"}
-                    </button>
-                  </div>
-                </fieldset>
-              </form>
-            </div>
-          </>
-        )}
-        {tab === "grants" && (
-          <>
-            <aside className="access-list">
-              <div className="access-list-tools">
-                <span>Direct resource grants</span>
-                <button
-                  type="button"
-                  className="icon bordered"
-                  title="New direct grant"
-                  aria-label="New direct grant"
-                  disabled={working}
-                  onClick={() => {
-                    setEditingGrant(false);
-                    setGrantTenant("");
-                    setGrantPrincipal("");
-                    setGrantResource("");
-                    setGrantPolicy(blankPolicy());
-                  }}
-                >
-                  <Plus size={16} />
-                </button>
-              </div>
-              {(catalog.grants ?? []).map((grant) => (
-                <button
-                  type="button"
-                  className="access-list-item"
-                  disabled={working}
-                  key={`${identity(grant.tenant, grant.principal)}:${grant.resource}`}
-                  onClick={() => {
-                    setEditingGrant(true);
-                    setGrantTenant(grant.tenant);
-                    setGrantPrincipal(grant.principal);
-                    setGrantResource(grant.resource);
-                    setGrantPolicy(policyDraft(grant.policy));
-                  }}
-                >
-                  <strong>{grant.principal}</strong>
-                  <small>
-                    {grant.tenant} · {grant.resource}
-                  </small>
-                  <small>
-                    {grant.policy.read || grant.policy.write
-                      ? "Direct policy overrides roles"
-                      : "Direct denial overrides roles"}
-                  </small>
-                </button>
-              ))}
-              {!catalog.grants?.length && (
-                <p className="access-empty">
-                  No direct grants. Effective access may come from roles.
-                </p>
-              )}
-            </aside>
-            <div className="access-editor">
-              <form
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void submit(
-                    () => ({
-                      Grant: {
-                        principal: grantPrincipal,
-                        tenant: grantTenant,
-                        table: activeResource(grantResource),
-                        policy: policyValue(grantPolicy),
-                      },
-                    }),
-                    "Direct policy saved.",
-                  );
-                }}
-              >
-                <fieldset disabled={working}>
-                  <h2>
-                    {editingGrant
-                      ? "Edit direct policy"
-                      : "Create direct grant"}
-                  </h2>
-                  <div className="access-grid">
-                    <label className="access-field">
-                      Tenant
-                      <input
-                        required
-                        readOnly={editingGrant}
-                        value={grantTenant}
-                        onChange={(event) => setGrantTenant(event.target.value)}
-                      />
-                    </label>
-                    <label className="access-field">
-                      Principal
-                      <input
-                        required
-                        readOnly={editingGrant}
-                        value={grantPrincipal}
-                        onChange={(event) =>
-                          setGrantPrincipal(event.target.value)
+                        onChange={(checked) =>
+                          selectMemberRole(role.name, checked)
                         }
                       />
+                      <span>
+                        <strong>{role.name}</strong>
+                        <small>
+                          {role.parents.length
+                            ? `Inherits ${role.parents.join(", ")}`
+                            : "No parent roles"}
+                        </small>
+                        <small>
+                          {Object.keys(role.grants).length} direct resource
+                          grant
+                          {Object.keys(role.grants).length === 1 ? "" : "s"}
+                        </small>
+                      </span>
                     </label>
-                    <div className="access-field access-span">
-                      <span>Resource</span>
-                      <Select
-                        label="Direct grant resource"
-                        value={activeResource(grantResource)}
-                        options={withResource(grantResource)}
-                        disabled={editingGrant}
-                        onChange={setGrantResource}
-                      />
-                    </div>
-                  </div>
-                  <p className="access-note">
-                    A direct policy replaces inherited permissions for this
-                    resource. With Read and Write unchecked, it explicitly
-                    denies table access.
-                  </p>
-                  <PolicyEditor
-                    value={grantPolicy}
-                    fields={fields(activeResource(grantResource))}
-                    routine={activeResource(grantResource).startsWith(
-                      "@routine:",
-                    )}
-                    onChange={setGrantPolicy}
-                  />
-                  <div className="access-actions">
-                    <button
-                      type="submit"
-                      className="button primary"
-                      disabled={!activeResource(grantResource)}
-                    >
-                      <Save size={15} />
-                      Save direct policy
-                    </button>
-                  </div>
-                </fieldset>
-              </form>
+                  ))}
+                  {!memberAvailable.length && (
+                    <p className="access-note">
+                      {!memberTenant
+                        ? "Choose a tenant scope to see available roles."
+                        : tenantRoles.length
+                          ? "No roles match this search."
+                          : "This tenant has no roles. Create a tenant-scoped role in Roles & inheritance first."}
+                    </p>
+                  )}
+                </div>
+                <p className="access-note">
+                  {loadedMembership && !memberRoles.length
+                    ? "Saving with no roles clears this user's role assignments in this tenant. Direct resource grants remain effective."
+                    : "Selected roles include their inherited permissions. Direct resource policies continue to override inherited grants."}
+                </p>
+                <div className="access-actions">
+                  <Button
+                    className="button primary"
+                    type="submit"
+                    disabled={
+                      !memberTenant ||
+                      !memberPrincipal.trim() ||
+                      !memberDirty ||
+                      memberConflict ||
+                      memberStale
+                    }
+                  >
+                    <Save size={15} />
+                    {loadedMembership && !memberRoles.length
+                      ? "Save with no roles"
+                      : "Save membership"}
+                  </Button>
+                </div>
+              </fieldset>
+            </form>
+          </div>
+        </>
+      </TabsPanel>
+      <TabsPanel
+        value="grants"
+        className="access-layout"
+        aria-label="Direct grants"
+      >
+        <>
+          <aside className="access-list">
+            <div className="access-list-tools">
+              <span>Direct resource grants</span>
+              <Button
+                type="button"
+                className="icon bordered"
+                title="New direct grant"
+                aria-label="New direct grant"
+                disabled={working}
+                onClick={() => {
+                  setEditingGrant(false);
+                  setGrantTenant("");
+                  setGrantPrincipal("");
+                  setGrantResource("");
+                  setGrantPolicy(blankPolicy());
+                }}
+              >
+                <Plus size={16} />
+              </Button>
             </div>
-          </>
-        )}
-        {tab === "check" && (
-          <div className="access-editor access-check-editor">
+            {(catalog.grants ?? []).map((grant) => (
+              <Button
+                type="button"
+                className="access-list-item"
+                disabled={working}
+                key={`${identity(grant.tenant, grant.principal)}:${grant.resource}`}
+                onClick={() => {
+                  setEditingGrant(true);
+                  setGrantTenant(grant.tenant);
+                  setGrantPrincipal(grant.principal);
+                  setGrantResource(grant.resource);
+                  setGrantPolicy(policyDraft(grant.policy));
+                }}
+              >
+                <strong>{grant.principal}</strong>
+                <small>
+                  {grant.tenant} · {grant.resource}
+                </small>
+                <small>
+                  {grant.policy.read || grant.policy.write
+                    ? "Direct policy overrides roles"
+                    : "Direct denial overrides roles"}
+                </small>
+              </Button>
+            ))}
+            {!catalog.grants?.length && (
+              <p className="access-empty">
+                No direct grants. Effective access may come from roles.
+              </p>
+            )}
+          </aside>
+          <div className="access-editor">
             <form
               onSubmit={(event) => {
                 event.preventDefault();
                 void submit(
                   () => ({
-                    CheckPolicy: {
-                      check: {
-                        principal: checkPrincipal,
-                        tenant: checkTenant,
-                        resource: activeResource(checkResource),
-                        write: activeResource(checkResource).startsWith(
-                          "@routine:",
-                        )
-                          ? false
-                          : checkWrite,
-                        old: sampleRow(oldRow),
-                        new: sampleRow(newRow),
-                      },
+                    Grant: {
+                      principal: grantPrincipal,
+                      tenant: grantTenant,
+                      table: activeResource(grantResource),
+                      policy: policyValue(grantPolicy),
                     },
                   }),
-                  "Policy evaluated without saving changes.",
+                  "Direct policy saved.",
                 );
               }}
             >
               <fieldset disabled={working}>
-                <h2>Check effective access</h2>
-                <p className="access-note">
-                  Inspect which direct policy or inherited grants apply.
-                  Optional sample rows use the core's tagged values and do not
-                  mutate records.
-                </p>
+                <h2>
+                  {editingGrant ? "Edit direct policy" : "Create direct grant"}
+                </h2>
                 <div className="access-grid">
-                  <label className="access-field">
-                    Tenant
-                    <input
+                  <Field className="access-field">
+                    <FieldLabel>Tenant</FieldLabel>
+                    <Input
                       required
-                      value={checkTenant}
-                      onChange={(event) => setCheckTenant(event.target.value)}
+                      readOnly={editingGrant}
+                      value={grantTenant}
+                      onChange={(event) => setGrantTenant(event.target.value)}
                     />
-                  </label>
-                  <label className="access-field">
-                    Principal
-                    <input
+                  </Field>
+                  <Field className="access-field">
+                    <FieldLabel>Principal</FieldLabel>
+                    <Input
                       required
-                      value={checkPrincipal}
+                      readOnly={editingGrant}
+                      value={grantPrincipal}
                       onChange={(event) =>
-                        setCheckPrincipal(event.target.value)
+                        setGrantPrincipal(event.target.value)
                       }
                     />
-                  </label>
-                  <div className="access-field">
+                  </Field>
+                  <div className="access-field access-span">
                     <span>Resource</span>
                     <Select
-                      label="Policy check resource"
-                      value={activeResource(checkResource)}
-                      options={resources}
-                      onChange={setCheckResource}
+                      label="Direct grant resource"
+                      value={activeResource(grantResource)}
+                      options={withResource(grantResource)}
+                      disabled={editingGrant}
+                      onChange={setGrantResource}
                     />
                   </div>
-                  <label className="access-check">
-                    <input
-                      type="checkbox"
-                      checked={
-                        !activeResource(checkResource).startsWith(
-                          "@routine:",
-                        ) && checkWrite
-                      }
-                      disabled={activeResource(checkResource).startsWith(
-                        "@routine:",
-                      )}
-                      onChange={(event) => setCheckWrite(event.target.checked)}
-                    />
-                    {activeResource(checkResource).startsWith("@routine:")
-                      ? "Check routine execution"
-                      : "Check a write operation"}
-                  </label>
-                  <label className="access-field">
-                    Sample existing row
-                    <textarea
-                      className="access-json"
-                      spellCheck={false}
-                      value={oldRow}
-                      onChange={(event) => setOldRow(event.target.value)}
-                    />
-                  </label>
-                  <label className="access-field">
-                    Sample new row
-                    <textarea
-                      className="access-json"
-                      spellCheck={false}
-                      value={newRow}
-                      onChange={(event) => setNewRow(event.target.value)}
-                    />
-                  </label>
                 </div>
+                <p className="access-note">
+                  A direct policy replaces inherited permissions for this
+                  resource. With Read and Write unchecked, it explicitly denies
+                  table access.
+                </p>
+                <PolicyEditor
+                  value={grantPolicy}
+                  fields={fields(activeResource(grantResource))}
+                  routine={activeResource(grantResource).startsWith(
+                    "@routine:",
+                  )}
+                  onChange={setGrantPolicy}
+                />
                 <div className="access-actions">
-                  <button
-                    className="button primary"
+                  <Button
                     type="submit"
-                    disabled={!activeResource(checkResource)}
+                    className="button primary"
+                    disabled={!activeResource(grantResource)}
                   >
-                    <ShieldCheck size={15} />
-                    Evaluate policy
-                  </button>
+                    <Save size={15} />
+                    Save direct policy
+                  </Button>
                 </div>
               </fieldset>
             </form>
           </div>
-        )}
-      </div>
+        </>
+      </TabsPanel>
+      <TabsPanel
+        value="check"
+        className="access-layout"
+        aria-label="Policy checker"
+      >
+        <div className="access-editor access-check-editor">
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit(
+                () => ({
+                  CheckPolicy: {
+                    check: {
+                      principal: checkPrincipal,
+                      tenant: checkTenant,
+                      resource: activeResource(checkResource),
+                      write: activeResource(checkResource).startsWith(
+                        "@routine:",
+                      )
+                        ? false
+                        : checkWrite,
+                      old: sampleRow(oldRow),
+                      new: sampleRow(newRow),
+                    },
+                  },
+                }),
+                "Policy evaluated without saving changes.",
+              );
+            }}
+          >
+            <fieldset disabled={working}>
+              <h2>Check effective access</h2>
+              <p className="access-note">
+                Inspect which direct policy or inherited grants apply. Optional
+                sample rows use the core's tagged values and do not mutate
+                records.
+              </p>
+              <div className="access-grid">
+                <Field className="access-field">
+                  <FieldLabel>Tenant</FieldLabel>
+                  <Input
+                    required
+                    value={checkTenant}
+                    onChange={(event) => setCheckTenant(event.target.value)}
+                  />
+                </Field>
+                <Field className="access-field">
+                  <FieldLabel>Principal</FieldLabel>
+                  <Input
+                    required
+                    value={checkPrincipal}
+                    onChange={(event) => setCheckPrincipal(event.target.value)}
+                  />
+                </Field>
+                <div className="access-field">
+                  <span>Resource</span>
+                  <Select
+                    label="Policy check resource"
+                    value={activeResource(checkResource)}
+                    options={resources}
+                    onChange={setCheckResource}
+                  />
+                </div>
+                <label className="access-check">
+                  <Tick
+                    checked={
+                      !activeResource(checkResource).startsWith("@routine:") &&
+                      checkWrite
+                    }
+                    disabled={activeResource(checkResource).startsWith(
+                      "@routine:",
+                    )}
+                    onChange={setCheckWrite}
+                  />
+                  {activeResource(checkResource).startsWith("@routine:")
+                    ? "Check routine execution"
+                    : "Check a write operation"}
+                </label>
+                <Field className="access-field">
+                  <FieldLabel>Sample existing row</FieldLabel>
+                  <Textarea
+                    className="access-json"
+                    spellCheck={false}
+                    value={oldRow}
+                    onChange={(event) => setOldRow(event.target.value)}
+                  />
+                </Field>
+                <Field className="access-field">
+                  <FieldLabel>Sample new row</FieldLabel>
+                  <Textarea
+                    className="access-json"
+                    spellCheck={false}
+                    value={newRow}
+                    onChange={(event) => setNewRow(event.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="access-actions">
+                <Button
+                  className="button primary"
+                  type="submit"
+                  disabled={!activeResource(checkResource)}
+                >
+                  <ShieldCheck size={15} />
+                  Evaluate policy
+                </Button>
+              </div>
+            </fieldset>
+          </form>
+        </div>
+      </TabsPanel>
       {result && (
         <details className="access-result">
           <summary>Last operation response</summary>
           <pre>{result}</pre>
         </details>
       )}
-    </section>
+    </Tabs>
   );
 }
