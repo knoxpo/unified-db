@@ -364,6 +364,7 @@ impl Database {
             }
         }
         for row in state.records.values() {
+            let row = row?;
             let table = &state.tables[&row.table];
             let usage = result.get_mut(&row.table).ok_or(Error::Corruption)?;
             usage.records += 1;

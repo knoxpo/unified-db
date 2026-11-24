@@ -123,8 +123,11 @@ fn assert_paths_agree(tx: &mut Transaction, expect_postings: bool) -> usize {
             used += usize::from(postings);
         }
     }
-    assert_eq!(tx.working.text_stats, build_text_stats(&tx.working));
-    assert_eq!(tx.working.access, build_access(&tx.working));
+    assert_eq!(
+        tx.working.text_stats,
+        build_text_stats(&tx.working).unwrap()
+    );
+    assert_eq!(tx.working.access, build_access(&tx.working).unwrap());
     used
 }
 
@@ -190,11 +193,17 @@ fn postings_search_equals_the_reference_scan() {
 
     // Dropping the index removes its statistics; recreating it rebuilds them.
     tx.drop_index("docs", "text").unwrap();
-    assert_eq!(tx.working.text_stats, build_text_stats(&tx.working));
+    assert_eq!(
+        tx.working.text_stats,
+        build_text_stats(&tx.working).unwrap()
+    );
     assert!(tx.working.text_stats.keys().all(|key| !key.contains(":l:")));
     tx.create_search_index("docs", SearchIndex::new("text", [("title".into(), 1.0)]))
         .unwrap();
-    assert_eq!(tx.working.text_stats, build_text_stats(&tx.working));
+    assert_eq!(
+        tx.working.text_stats,
+        build_text_stats(&tx.working).unwrap()
+    );
     db.check_integrity().unwrap();
 }
 

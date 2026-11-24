@@ -82,12 +82,13 @@ impl Transaction {
             .filter(|t| t.namespace == name)
             .map(|t| t.name.clone())
             .collect::<BTreeSet<_>>();
-        result.records = self
-            .working
-            .records
-            .values()
-            .filter(|r| owned.contains(&r.table))
-            .count() as u64;
+        let mut records = 0usize;
+        for r in self.working.records.values() {
+            if owned.contains(&r?.table) {
+                records += 1;
+            }
+        }
+        result.records = records as u64;
         let (objects, _) = self.hierarchy_objects()?;
         for object in objects {
             if owned.iter().any(|table| {

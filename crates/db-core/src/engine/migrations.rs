@@ -54,12 +54,7 @@ impl Transaction {
         let mut catalog = self.admin_catalog()?;
         let original = catalog.clone();
         // Schema rewrites already inspect every row and keep an isolated bulk staging map.
-        let mut rows: BTreeMap<_, _> = self
-            .working
-            .records
-            .iter()
-            .map(|(key, row)| (key.clone(), row.clone()))
-            .collect();
+        let mut rows: BTreeMap<_, _> = self.working.records.iter().collect::<Result<_>>()?;
         let mut affected = BTreeSet::new();
         let mut warnings = Vec::new();
         let mut aliases: BTreeMap<String, String> = BTreeMap::new();
@@ -615,7 +610,7 @@ impl Transaction {
                 || self
                     .working
                     .records
-                    .get(old_key)
+                    .get(old_key)?
                     .is_none_or(|r| r.row != row.row)
             {
                 bytes = bytes.saturating_add(encode(&row)?.len());
@@ -641,7 +636,8 @@ impl Transaction {
             self.write_tables.insert(table.name.clone());
         }
         let original_records = self.working.records.clone();
-        for (key, row) in original_records.iter() {
+        for entry in original_records.iter() {
+            let (key, row) = entry?;
             if rebuilt.get(&key).is_none_or(|new| {
                 new.table != row.table
                     || new.row != row.row
@@ -652,7 +648,7 @@ impl Transaction {
             }
         }
         for (key, row) in &rebuilt {
-            if original_records.get(key).is_none_or(|old| {
+            if original_records.get(key)?.is_none_or(|old| {
                 old.table != row.table
                     || old.row != row.row
                     || old.key != row.key
@@ -697,9 +693,9 @@ impl Transaction {
         self.working.routine_sources = catalog.routine_sources.into();
         self.working.routine_source_stale = catalog.routine_source_stale.into();
         self.working.triggers = catalog.triggers.into();
-        self.working.access = build_access(&self.working);
-        self.working.text_stats = build_text_stats(&self.working);
-        self.working.totals = build_totals(&self.working);
+        self.working.access = build_access(&self.working)?;
+        self.working.text_stats = build_text_stats(&self.working)?;
+        self.working.totals = build_totals(&self.working)?;
         self.rederive_related()?;
         self.validate_all_constraints()?;
         self.metadata = true;

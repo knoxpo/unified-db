@@ -18,8 +18,10 @@ impl Records {
     pub(super) fn new() -> Self {
         Self::default()
     }
-    pub(super) fn get(&self, key: &Identity) -> Option<Arc<StoredRow>> {
-        self.0.get(key).cloned()
+    /// Fallible: a record kept on disk is read, and a failed read is an error, never a
+    /// missing record (a constraint check that saw "absent" would admit a duplicate).
+    pub(super) fn get(&self, key: &Identity) -> Result<Option<Arc<StoredRow>>> {
+        Ok(self.0.get(key).cloned())
     }
     pub(super) fn contains_key(&self, key: &Identity) -> bool {
         self.0.contains_key(key)
@@ -37,15 +39,15 @@ impl Records {
     pub(super) fn range<R: std::ops::RangeBounds<Identity>>(
         &self,
         range: R,
-    ) -> impl DoubleEndedIterator<Item = (Identity, Arc<StoredRow>)> + '_ {
-        self.0.range(range).map(|(k, v)| (k.clone(), v.clone()))
+    ) -> impl DoubleEndedIterator<Item = Result<(Identity, Arc<StoredRow>)>> + '_ {
+        self.0.range(range).map(|(k, v)| Ok((k.clone(), v.clone())))
     }
     /// Every record, in identity order. A full pass; callers are rebuilds and checks.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (Identity, Arc<StoredRow>)> + '_ {
-        self.0.iter().map(|(k, v)| (k.clone(), v.clone()))
+    pub(super) fn iter(&self) -> impl Iterator<Item = Result<(Identity, Arc<StoredRow>)>> + '_ {
+        self.0.iter().map(|(k, v)| Ok((k.clone(), v.clone())))
     }
-    pub(super) fn values(&self) -> impl Iterator<Item = Arc<StoredRow>> + '_ {
-        self.0.values().cloned()
+    pub(super) fn values(&self) -> impl Iterator<Item = Result<Arc<StoredRow>>> + '_ {
+        self.0.values().map(|v| Ok(v.clone()))
     }
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {

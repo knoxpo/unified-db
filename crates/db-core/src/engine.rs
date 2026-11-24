@@ -326,9 +326,10 @@ impl Totals {
 fn resident_estimate(row: &StoredRow) -> usize {
     crate::model::estimate_row(&row.row).saturating_add(1024)
 }
-fn build_totals(s: &State) -> Totals {
+fn build_totals(s: &State) -> Result<Totals> {
     let mut totals = Totals::default();
-    for (key, row) in s.records.iter() {
+    for entry in s.records.iter() {
+        let (key, row) = entry?;
         totals.resident_bytes = totals
             .resident_bytes
             .saturating_add(resident_estimate(&row));
@@ -347,7 +348,7 @@ fn build_totals(s: &State) -> Totals {
             });
         }
     }
-    totals
+    Ok(totals)
 }
 
 /// Read statements and savepoints pin one immutable root; mutation owns a detached state.
@@ -861,11 +862,11 @@ fn record_key(table: &Table, tenant: &str, key: &Key) -> Result<Identity> {
 fn table_rows<'a>(
     records: &'a Records,
     table: &Table,
-) -> impl Iterator<Item = Arc<StoredRow>> + 'a {
+) -> impl Iterator<Item = Result<Arc<StoredRow>>> + 'a {
     let prefix = format!("{:016x}:", table.id);
     records
         .range(Identity::from(prefix.as_str())..Identity::from(format!("{prefix}g")))
-        .map(|(_, row)| row)
+        .map(|entry| entry.map(|(_, row)| row))
 }
 
 fn materialized_row_bytes(row: &Row) -> usize {
@@ -1018,17 +1019,19 @@ impl Database {
                 apply_batch(&mut state, batch)?;
             }
         }
-        if state.records.values().any(|r| {
-            state
+        for r in state.records.values() {
+            let r = r?;
+            if state
                 .tables
                 .get(&r.table)
                 .is_none_or(|t| t.storage != StoragePolicy::Durable)
-        }) {
-            return Err(Error::Corruption);
+            {
+                return Err(Error::Corruption);
+            }
         }
-        state.access = build_access(&state);
-        state.text_stats = build_text_stats(&state);
-        state.totals = build_totals(&state);
+        state.access = build_access(&state)?;
+        state.text_stats = build_text_stats(&state)?;
+        state.totals = build_totals(&state)?;
         let audit = open_audit(&filesystem, path, &mut store, &mut state)?;
         let db = Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -1362,7 +1365,8 @@ impl Database {
     }
     pub fn check_integrity(&self) -> Result<()> {
         let i = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
-        for (identity, r) in i.state.records.iter() {
+        for entry in i.state.records.iter() {
+            let (identity, r) = entry?;
             let t = i.state.tables.get(&r.table).ok_or(Error::Corruption)?;
             t.validate(&r.row).map_err(|_| Error::Corruption)?;
             if t.key(&r.row)? != r.key || record_key(t, &r.tenant, &r.key)? != identity {
@@ -1394,6 +1398,8 @@ impl Database {
                 .state
                 .records
                 .values()
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
                 .filter(|r| r.table == t.name)
                 .collect::<Vec<_>>();
             for columns in &t.unique {
@@ -1412,12 +1418,11 @@ impl Database {
             }
             for fk in &t.foreign_keys {
                 let mut parents = BTreeSet::new();
-                for r in i
-                    .state
-                    .records
-                    .values()
-                    .filter(|r| r.table == fk.parent_table)
-                {
+                for r in i.state.records.values() {
+                    let r = r?;
+                    if r.table != fk.parent_table {
+                        continue;
+                    }
                     let key = fk
                         .parent_columns
                         .iter()
@@ -2280,8 +2285,11 @@ impl Transaction {
                 return Err(Error::Validation("not a JSON column".into()));
             }
             c.data_type = DataType::Json { schema: Some(s) };
-            for r in tx.working.records.values().filter(|r| r.table == table) {
-                t.validate(&r.row)?;
+            for r in tx.working.records.values() {
+                let r = r?;
+                if r.table == table {
+                    t.validate(&r.row)?;
+                }
             }
             t.version += 1;
             tx.rebuild_table(t)
@@ -2290,23 +2298,23 @@ impl Transaction {
     fn rebuild_table(&mut self, t: Table) -> Result<()> {
         self.read_tables.insert(t.name.clone());
         self.working.tables.insert(t.name.clone(), t.clone());
-        let keys = self
-            .working
-            .records
-            .iter()
-            .filter(|(_, r)| r.table == t.name)
-            .map(|(k, _)| k.clone())
-            .collect::<Vec<_>>();
+        let mut keys = Vec::new();
+        for entry in self.working.records.iter() {
+            let (k, r) = entry?;
+            if r.table == t.name {
+                keys.push(k);
+            }
+        }
         for k in keys {
-            let mut r = (*self.working.records.get(&k).ok_or(Error::Corruption)?).clone();
+            let mut r = (*self.working.records.get(&k)?.ok_or(Error::Corruption)?).clone();
             r.derived = self.derive_written(&t, &r.tenant, &r.row)?;
             r.version = self.snapshot.sequence.saturating_add(1);
             self.working.records.insert(k.clone(), Arc::new(r));
             self.writes.insert(k);
         }
-        self.working.access = build_access(&self.working);
-        self.working.text_stats = build_text_stats(&self.working);
-        self.working.totals = build_totals(&self.working);
+        self.working.access = build_access(&self.working)?;
+        self.working.text_stats = build_text_stats(&self.working)?;
+        self.working.totals = build_totals(&self.working)?;
         self.metadata = true;
         self.validate_all_constraints()?;
         Ok(())
@@ -2580,7 +2588,8 @@ impl Transaction {
                 return Ok(provenance.union(self.control));
             }
             let records = self.working.records.clone();
-            for (n, (_, record)) in records.range((lo, hi)).enumerate() {
+            for (n, entry) in records.range((lo, hi)).enumerate() {
+                let (_, record) = entry?;
                 self.charge(1)?;
                 if n.is_multiple_of(1024) {
                     self.check_epoch()?;
@@ -2623,13 +2632,21 @@ impl Transaction {
             self.read_record_bytes = bytes;
         }
     }
-    fn reads_conflict(&self, state: &State) -> bool {
-        self.read_tables.iter().any(|table| {
+    fn reads_conflict(&self, state: &State) -> Result<bool> {
+        if self.read_tables.iter().any(|table| {
             state.table_versions.get(table).copied().unwrap_or(0) > self.snapshot.sequence
-        }) || self.read_records.iter().any(|key| {
-            let version = |state: &State| state.records.get(key).map(|r| (r.version, r.revision));
-            version(state) != version(&self.snapshot)
-        })
+        }) {
+            return Ok(true);
+        }
+        let version = |state: &State, key: &Identity| -> Result<_> {
+            Ok(state.records.get(key)?.map(|r| (r.version, r.revision)))
+        };
+        for key in &self.read_records {
+            if version(state, key)? != version(&self.snapshot, key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Rows of `table` held for this session's tenant, visible or not. A planning estimate:
     /// it is not an authorized read and creates no conflict fence.
@@ -2660,8 +2677,8 @@ impl Transaction {
             .working
             .records
             .range(prefix.clone()..Identity::from(format!("{prefix}g")))
-            .map(|(_, r)| r.clone())
-            .collect::<Vec<_>>();
+            .map(|entry| entry.map(|(_, r)| r))
+            .collect::<Result<Vec<_>>>()?;
         if records.len() > self.database.limits.rows {
             return Err(Error::ResourceLimit("scan rows".into()));
         }
@@ -2748,7 +2765,7 @@ impl Transaction {
                 }
                 let k = record_key(&t, &self.session.tenant, key)?;
                 self.read_record(table, &k);
-                let Some(stored) = self.working.records.get(&k) else {
+                let Some(stored) = self.working.records.get(&k)? else {
                     continue;
                 };
                 let policy = self.row_policy(&t.name, false)?;
@@ -2780,7 +2797,7 @@ impl Transaction {
         self.policy(table, false)?;
         let k = record_key(&t, &self.session.tenant, key)?;
         self.read_record(table, &k);
-        if let Some(r) = self.working.records.get(&k) {
+        if let Some(r) = self.working.records.get(&k)? {
             Ok(self.authorized(&t, &r, false)?.map(|row| VersionedRow {
                 row,
                 version: VersionToken {
@@ -2833,7 +2850,8 @@ impl Transaction {
             if lower < upper && limit > 0 {
                 let records = self.working.records.clone();
                 let mut bytes = 0usize;
-                for (visited, (_, record)) in records.range(lower..upper).enumerate() {
+                for (visited, entry) in records.range(lower..upper).enumerate() {
+                    let (_, record) = entry?;
                     self.charge(1)?;
                     if visited >= self.database.limits.rows {
                         return Err(Error::ResourceLimit("range rows".into()));
@@ -2884,7 +2902,7 @@ impl Transaction {
             tx.check_write_targets(table, changes.fields.keys())?;
             let k = record_key(&t, &tx.session.tenant, key)?;
             tx.read_record(table, &k);
-            let old = tx.working.records.get(&k).ok_or(Error::NotFound)?;
+            let old = tx.working.records.get(&k)?.ok_or(Error::NotFound)?;
             if !tx.writable(&t, &old)? {
                 return Err(Error::NotFound);
             }
@@ -2953,7 +2971,7 @@ impl Transaction {
             }
             let k = record_key(&t, &tx.session.tenant, key)?;
             tx.read_record(table, &k);
-            let old = tx.working.records.get(&k).ok_or(Error::NotFound)?;
+            let old = tx.working.records.get(&k)?.ok_or(Error::NotFound)?;
             if !tx.writable(&t, &old)? {
                 return Err(Error::NotFound);
             }
@@ -2998,7 +3016,7 @@ impl Transaction {
         let key = t.key(&values)?;
         let k = record_key(&t, &self.session.tenant, &key)?;
         self.read_record(table, &k);
-        let old = self.working.records.get(&k);
+        let old = self.working.records.get(&k)?;
         if insert_only && old.is_some() {
             return Err(Error::Constraint);
         }
@@ -3174,7 +3192,7 @@ impl Transaction {
         self.durable_effect(p, t.storage)?;
         let k = record_key(&t, &self.session.tenant, key)?;
         self.read_record(table, &k);
-        let Some(r) = self.working.records.get(&k) else {
+        let Some(r) = self.working.records.get(&k)? else {
             return Ok(false);
         };
         if !self.writable(&t, &r)? {
@@ -3261,8 +3279,8 @@ impl Transaction {
                 .working
                 .records
                 .range(prefix.clone()..Identity::from(format!("{prefix}g")))
-                .map(|(_, r)| r.clone())
-                .collect::<Vec<_>>();
+                .map(|entry| entry.map(|(_, r)| r))
+                .collect::<Result<Vec<_>>>()?;
             for candidate in rows {
                 self.charge(1)?;
                 if !columns
@@ -3274,7 +3292,7 @@ impl Transaction {
                 }
                 // An earlier action in this delete may already have removed or changed it.
                 let k = record_key(&t, &candidate.tenant, &candidate.key)?;
-                let Some(current) = self.working.records.get(&k) else {
+                let Some(current) = self.working.records.get(&k)? else {
                     continue;
                 };
                 if action == ReferentialAction::Cascade {
@@ -3457,8 +3475,8 @@ impl Transaction {
                     .working
                     .records
                     .range(prefix.clone()..Identity::from(format!("{prefix}g")))
-                    .map(|(_, row)| row.clone())
-                    .collect::<Vec<_>>();
+                    .map(|entry| entry.map(|(_, row)| row))
+                    .collect::<Result<Vec<_>>>()?;
                 for row in rows {
                     self.charge(1)?;
                     let key = value(&row, &foreign.columns);
@@ -3475,7 +3493,7 @@ impl Transaction {
             return Ok(());
         }
         let t = self.table(table)?;
-        let rows = table_rows(&self.working.records, &t).collect::<Vec<_>>();
+        let rows = table_rows(&self.working.records, &t).collect::<Result<Vec<_>>>()?;
         self.read_tables.insert(table.into());
         for cols in &t.unique {
             let mut seen = BTreeSet::new();
@@ -3499,6 +3517,7 @@ impl Transaction {
             let mut parents = BTreeSet::new();
             let parent = self.table(&fk.parent_table)?;
             for r in table_rows(&self.working.records, &parent) {
+                let r = r?;
                 let key = fk
                     .parent_columns
                     .iter()
@@ -3594,27 +3613,28 @@ impl Transaction {
         if id.is_empty() || id.len() > 256 {
             return Err(Error::Validation("request ID length".into()));
         }
-        let digest = self.request_digest.unwrap_or_else(|| {
+        let digest = if let Some(digest) = self.request_digest {
+            digest
+        } else {
             let mut h = Sha256::new();
             for k in &self.writes {
                 if self.mode == Some(StoragePolicy::Durable)
-                    && self
-                        .working
-                        .records
-                        .get(k)
-                        .or_else(|| self.snapshot.records.get(k))
-                        .is_some_and(|r| {
-                            self.working
-                                .tables
-                                .get(&r.table)
-                                .or_else(|| self.snapshot.tables.get(&r.table))
-                                .is_some_and(|t| t.storage == StoragePolicy::MemoryOnly)
-                        })
+                    && match self.working.records.get(k)? {
+                        Some(r) => Some(r),
+                        None => self.snapshot.records.get(k)?,
+                    }
+                    .is_some_and(|r| {
+                        self.working
+                            .tables
+                            .get(&r.table)
+                            .or_else(|| self.snapshot.tables.get(&r.table))
+                            .is_some_and(|t| t.storage == StoragePolicy::MemoryOnly)
+                    })
                 {
                     continue;
                 }
                 h.update(k.as_bytes());
-                if let Some(r) = self.working.records.get(k) {
+                if let Some(r) = self.working.records.get(k)? {
                     h.update(encode(&self.file_digest_row(&r.row)).unwrap_or_default());
                     if self.mode == Some(StoragePolicy::MemoryOnly) {
                         h.update(encode(&r.expires_unix_ms).unwrap_or_default());
@@ -3640,7 +3660,7 @@ impl Transaction {
                 h.update(encode(&self.working.triggers).unwrap_or_default());
             }
             h.finalize().into()
-        });
+        };
         let scope_id = receipt_key(&self.session, &id);
         self.validate_final_files()?;
         self.upload_files(&scope_id, digest)?;
@@ -3710,7 +3730,7 @@ impl Transaction {
         {
             return Err(Error::Conflict);
         }
-        if self.reads_conflict(&inner.state) {
+        if self.reads_conflict(&inner.state)? {
             return Err(Error::Conflict);
         }
         if self.security && inner.state.security_epoch != self.snapshot.security_epoch {
@@ -3764,7 +3784,7 @@ impl Transaction {
         }
         let mut writes = Vec::new();
         for k in &self.writes {
-            let r = self.working.records.get(k).map(|r| {
+            let r = self.working.records.get(k)?.map(|r| {
                 if r.version == seq {
                     r.clone()
                 } else {
@@ -3842,7 +3862,7 @@ impl Transaction {
         };
         if self.metadata {
             // Metadata commits bypass `replace_record` above; totals follow the final records.
-            next.totals = build_totals(&next);
+            next.totals = build_totals(&next)?;
         }
         if next.totals.resident_bytes > self.database.limits.instance_bytes {
             return Err(Error::ResourceLimit("instance memory".into()));
@@ -3855,8 +3875,8 @@ impl Transaction {
             self.writes.clear();
             self.working.access = Access::new();
             self.working.text_stats = TextStats::new();
-            next.access = build_access(&next);
-            next.text_stats = build_text_stats(&next);
+            next.access = build_access(&next)?;
+            next.text_stats = build_text_stats(&next)?;
         }
         let next = Arc::new(next);
         if self.metadata || self.routine_metadata {
@@ -3864,6 +3884,27 @@ impl Transaction {
         } else {
             // Without a schema or trigger edit, only this commit's rows can break the rule.
             cache::expiry_compatible_rows(&next, self.writes.iter())?;
+        }
+        // Every record read this commit needs happens before the audit record and the log
+        // write, so a failed read is a plain failure, never an unknown outcome.
+        let next_expiry = cache::next_expiry(&next)?;
+        if durable {
+            let mut kept = Vec::with_capacity(writes.len());
+            for (k, r) in writes {
+                let stored = match &r {
+                    Some(r) => Some(r.clone()),
+                    None => self.snapshot.records.get(&k)?,
+                };
+                if stored.is_some_and(|r| {
+                    next.tables
+                        .get(&r.table)
+                        .or_else(|| self.snapshot.tables.get(&r.table))
+                        .is_some_and(|t| t.storage == StoragePolicy::Durable)
+                }) {
+                    kept.push((k, r));
+                }
+            }
+            writes = kept;
         }
         // Written ahead of the log record and synced with it (`lead`). A write that may have
         // reached the file stops writes; one refused before any byte is a plain failure.
@@ -3876,16 +3917,6 @@ impl Transaction {
         let mut checkpointed = false;
         let mut appended = 0;
         if durable {
-            writes.retain(|(k, r)| {
-                r.clone()
-                    .or_else(|| self.snapshot.records.get(k))
-                    .is_some_and(|r| {
-                        next.tables
-                            .get(&r.table)
-                            .or_else(|| self.snapshot.tables.get(&r.table))
-                            .is_some_and(|t| t.storage == StoragePolicy::Durable)
-                    })
-            });
             let batch = PersistentBatch {
                 version: object_storage::format_version(&next),
                 sequence: seq,
@@ -3954,7 +3985,7 @@ impl Transaction {
                 return Err(e.into());
             }
         }
-        inner.next_expiry = cache::next_expiry(&next);
+        inner.next_expiry = next_expiry;
         inner.receipt_prune_at = receipt_prune_at;
         inner.state = next;
         if durable {
@@ -4043,7 +4074,15 @@ mod snapshot_allocation_tests {
             tx.commit(format!("large-load-{batch}")).unwrap();
         }
         let mut tx = db.begin(&session).unwrap();
-        let values = tx.snapshot.records.values().next().unwrap().row.clone();
+        let values = tx
+            .snapshot
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .unwrap()
+            .row
+            .clone();
         let index = |name: &str| OrderedIndex {
             name: name.into(),
             columns: vec!["id".into()],
@@ -4051,7 +4090,7 @@ mod snapshot_allocation_tests {
             state: IndexState::Ready,
         };
         tx.create_index("large", index("first")).unwrap();
-        assert!(values.ptr_eq(&tx.working.records.values().next().unwrap().row));
+        assert!(values.ptr_eq(&tx.working.records.values().next().unwrap().unwrap().row));
         assert!(tx.commit("large-index").unwrap().durable);
         db.inner
             .lock()
@@ -4932,9 +4971,10 @@ fn unique_entry(columns: &[String], row: &Row) -> Result<Option<String>> {
         hex(&encode_key(&key)?)
     )))
 }
-fn build_access(s: &State) -> Access {
+fn build_access(s: &State) -> Result<Access> {
     let mut access = Access::new();
-    for (k, r) in s.records.iter() {
+    for entry in s.records.iter() {
+        let (k, r) = entry?;
         let Some(t) = s.tables.get(&r.table) else {
             continue;
         };
@@ -4942,7 +4982,7 @@ fn build_access(s: &State) -> Access {
             access.add(key.into(), k.clone());
         });
     }
-    access
+    Ok(access)
 }
 
 fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
@@ -4976,16 +5016,17 @@ fn visit_text_stats(t: &Table, r: &StoredRow, mut visit: impl FnMut(String, u64)
         }
     }
 }
-fn build_text_stats(s: &State) -> TextStats {
+fn build_text_stats(s: &State) -> Result<TextStats> {
     let mut stats = TextStats::new();
     for r in s.records.values() {
+        let r = r?;
         if let Some(t) = s.tables.get(&r.table) {
             visit_text_stats(t, &r, |entry, amount| {
                 *stats.entry(entry.into()).or_default() += amount
             });
         }
     }
-    stats
+    Ok(stats)
 }
 
 /// Canonical row and its mandatory derived references always change together.
@@ -5114,7 +5155,7 @@ impl Transaction {
         let refs = self.working.access.get(lookup.as_str()).unwrap_or_default();
         for k in &refs {
             self.charge(1)?;
-            let Some(r) = self.working.records.get(k) else {
+            let Some(r) = self.working.records.get(k)? else {
                 continue;
             };
             let policy = self.row_policy(&t.name, false)?;
@@ -5641,7 +5682,7 @@ impl Transaction {
         let mut matching = Vec::new();
         for key in &candidates {
             self.charge(1)?;
-            if let Some(stored) = self.working.records.get(key)
+            if let Some(stored) = self.working.records.get(key)?
                 && (!confirm || parsed.matches(i, &stored.derived))
             {
                 matching.push((key.clone(), stored.clone()));
@@ -5759,7 +5800,7 @@ impl Transaction {
         for row in relation.rows {
             let key = t.key(&row.values())?;
             let k = record_key(t, &self.session.tenant, &key)?;
-            let stored = self.working.records.get(&k).ok_or(Error::Corruption)?;
+            let stored = self.working.records.get(&k)?.ok_or(Error::Corruption)?;
             docs.push((key, row, stored.clone()));
         }
         let terms = parsed.terms();
@@ -6449,7 +6490,7 @@ impl Transaction {
             let mut bytes = 0usize;
             for k in &refs {
                 self.charge(1)?;
-                let Some(r) = self.working.records.get(k) else {
+                let Some(r) = self.working.records.get(k)? else {
                     continue;
                 };
                 bytes = bytes.saturating_add(crate::model::estimate_row(&r.row));

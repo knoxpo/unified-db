@@ -84,8 +84,8 @@ fn schema(db: &Database) {
 fn assert_derived_state_is_canonical(db: &Database) {
     db.check_integrity().unwrap();
     let inner = db.inner.lock().unwrap();
-    assert_eq!(inner.state.access, build_access(&inner.state));
-    assert_eq!(inner.state.totals, build_totals(&inner.state));
+    assert_eq!(inner.state.access, build_access(&inner.state).unwrap());
+    assert_eq!(inner.state.totals, build_totals(&inner.state).unwrap());
 }
 
 #[test]
@@ -295,15 +295,15 @@ fn scans_see_exactly_one_table_and_tenant_and_totals_follow_every_write_path() {
     tx.put("left", user(0, Some("a much longer payload than before")))
         .unwrap();
     tx.insert("left", user(41, None)).unwrap();
-    assert_eq!(tx.working.totals, build_totals(&tx.working));
+    assert_eq!(tx.working.totals, build_totals(&tx.working).unwrap());
     tx.rollback_to(point).unwrap();
-    assert_eq!(tx.working.totals, build_totals(&tx.working));
+    assert_eq!(tx.working.totals, build_totals(&tx.working).unwrap());
     assert!(tx.delete("left", &vec![Value::Int(1)]).unwrap());
     tx.put("left", user(2, None)).unwrap();
     tx.expire("left", &vec![Value::Int(3)], Some(60_000))
         .unwrap();
     tx.expire("left", &vec![Value::Int(4)], Some(1)).unwrap();
-    assert_eq!(tx.working.totals, build_totals(&tx.working));
+    assert_eq!(tx.working.totals, build_totals(&tx.working).unwrap());
     tx.commit("mixed").unwrap();
     assert_derived_state_is_canonical(&db);
     assert_eq!(db.inner.lock().unwrap().state.totals.expiring.len(), 2);

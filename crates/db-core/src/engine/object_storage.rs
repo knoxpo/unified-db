@@ -36,7 +36,7 @@ impl Database {
 impl Transaction {
     pub(super) fn validate_final_files(&self) -> Result<()> {
         for key in &self.writes {
-            let Some(row) = self.working.records.get(key) else {
+            let Some(row) = self.working.records.get(key)? else {
                 continue;
             };
             for value in row.row.values() {
@@ -44,7 +44,7 @@ impl Transaction {
                     let retained = self
                         .snapshot
                         .records
-                        .get(key)
+                        .get(key)?
                         .is_some_and(|old| old.row.values().any(|old| old == value));
                     let pending = self
                         .pending_files
@@ -116,11 +116,16 @@ impl Transaction {
             tx.require_management()?;
             tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
             let snapshots = tx.database.inner.lock().map_err(|_| Error::StorageUnavailable)?.snapshots.clone();
-            if snapshots.iter().filter_map(std::sync::Weak::upgrade).any(|state| {
-                state.records.values().any(|row| row.tenant == tx.session.tenant && row.row.values().any(|value| matches!(value, Value::File(FileValue::Remote(object)) if object.connection == name)))
-            }) { return Err(Error::Constraint); }
-            if tx.working.records.values().any(|r| r.tenant == tx.session.tenant && r.row.values().any(|v| matches!(v, Value::File(FileValue::Remote(o)) if o.connection == name)))
-                || tx.working.tables.values().any(|t| t.columns.iter().any(|c| matches!(&c.data_type, DataType::ObjectStorage { connection: Some(n) } if n == name)))
+            let refers = |row: &StoredRow| row.tenant == tx.session.tenant && row.row.values().any(|value| matches!(value, Value::File(FileValue::Remote(object)) if object.connection == name));
+            for state in snapshots.iter().filter_map(std::sync::Weak::upgrade) {
+                for row in state.records.values() {
+                    if refers(&*row?) { return Err(Error::Constraint); }
+                }
+            }
+            for r in tx.working.records.values() {
+                if refers(&*r?) { return Err(Error::Constraint); }
+            }
+            if tx.working.tables.values().any(|t| t.columns.iter().any(|c| matches!(&c.data_type, DataType::ObjectStorage { connection: Some(n) } if n == name)))
             {
                 return Err(Error::Constraint);
             }
@@ -323,13 +328,13 @@ impl Transaction {
             if inner.state.catalog_epoch != self.snapshot.catalog_epoch {
                 return Err(Error::Conflict);
             }
-            if self.reads_conflict(&inner.state) {
+            if self.reads_conflict(&inner.state)? {
                 return Err(Error::Conflict);
             }
         }
         let mut objects = BTreeMap::new();
         for key in &self.writes {
-            if let Some(row) = self.working.records.get(key) {
+            if let Some(row) = self.working.records.get(key)? {
                 for value in row.row.values() {
                     if let Value::File(FileValue::Remote(object)) = value
                         && self.pending_files.contains_key(&object.key)
@@ -448,6 +453,7 @@ impl Transaction {
             .chain(inner.snapshots.iter().filter_map(std::sync::Weak::upgrade))
         {
             for row in state.records.values() {
+                let row = row?;
                 for value in row.row.values() {
                     if let Value::File(FileValue::Remote(object)) = value {
                         protected.insert(object.key.clone());

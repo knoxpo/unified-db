@@ -10,21 +10,21 @@ pub(super) fn now_ms() -> Result<u64> {
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
         .ok_or(Error::StorageUnavailable)
 }
-pub(super) fn next_expiry(state: &State) -> Option<u64> {
+pub(super) fn next_expiry(state: &State) -> Result<Option<u64>> {
     // Deadlines are ordered; a durable row never carries one, so the first entry answers.
-    state
-        .totals
-        .expiring
-        .iter()
-        .find(|(_, key)| memory_only(state, key))
-        .map(|(deadline, _)| *deadline)
+    for (deadline, key) in state.totals.expiring.iter() {
+        if memory_only(state, key)? {
+            return Ok(Some(*deadline));
+        }
+    }
+    Ok(None)
 }
-fn memory_only(state: &State, key: &str) -> bool {
-    state
+fn memory_only(state: &State, key: &str) -> Result<bool> {
+    Ok(state
         .records
-        .get(&Identity::from(key))
+        .get(&Identity::from(key))?
         .and_then(|row| state.tables.get(&row.table).cloned())
-        .is_some_and(|table| table.storage == StoragePolicy::MemoryOnly)
+        .is_some_and(|table| table.storage == StoragePolicy::MemoryOnly))
 }
 fn table_compatible(state: &State, name: &str) -> Result<()> {
     let table = state.tables.get(name).ok_or(Error::Corruption)?;
@@ -76,10 +76,13 @@ pub(super) fn expiry_compatible_rows<'a>(
         }
     }
     blocked.extend(state.triggers.iter().map(|trigger| trigger.table.as_str()));
-    for row in keys
-        .filter_map(|key| state.records.get(key))
-        .filter(|row| row.expires_unix_ms.is_some())
-    {
+    for key in keys {
+        let Some(row) = state.records.get(key)? else {
+            continue;
+        };
+        if row.expires_unix_ms.is_none() {
+            continue;
+        }
         if !state.tables.contains_key(&row.table) {
             return Err(Error::Corruption);
         }
@@ -99,23 +102,24 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
     expiry_compatible(&inner.state)?;
     let mut next = (*inner.state).clone();
     let mut tables = BTreeSet::new();
-    let due: Vec<Identity> = next
-        .totals
-        .expiring
-        .iter()
-        .take_while(|(deadline, _)| *deadline <= timestamp)
-        .filter(|(_, key)| memory_only(&next, key))
-        .map(|(_, key)| key.clone())
-        .collect();
+    let mut due: Vec<Identity> = Vec::new();
+    for (deadline, key) in next.totals.expiring.iter() {
+        if *deadline > timestamp {
+            break;
+        }
+        if memory_only(&next, key)? {
+            due.push(key.clone());
+        }
+    }
     for key in due {
-        if let Some(row) = next.records.get(&key) {
+        if let Some(row) = next.records.get(&key)? {
             tables.insert(row.table.clone());
         }
         // Derived references and totals leave with the row; nothing else is rebuilt.
         replace_record(&mut next, key, None);
     }
     if tables.is_empty() {
-        inner.next_expiry = next_expiry(&next);
+        inner.next_expiry = next_expiry(&next)?;
         return Ok(());
     }
     next.sequence = next
@@ -125,7 +129,7 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
     for table in tables {
         next.table_versions.insert(table, next.sequence);
     }
-    let deadline = next_expiry(&next);
+    let deadline = next_expiry(&next)?;
     // Publication is one in-memory snapshot swap. No WAL, receipt, audit, or checkpoint operation.
     inner.state = Arc::new(next);
     inner.next_expiry = deadline;
@@ -168,7 +172,7 @@ impl Transaction {
                 .transpose()?;
             let identity = record_key(&descriptor, &tx.session.tenant, key)?;
             let added_bytes = {
-                let row = tx.working.records.get(&identity).ok_or(Error::NotFound)?;
+                let row = tx.working.records.get(&identity)?.ok_or(Error::NotFound)?;
                 let before = encode(&row)?.len();
                 let mut updated = (*row).clone();
                 updated.expires_unix_ms = deadline;
@@ -204,7 +208,7 @@ impl Transaction {
                 match tx
                     .working
                     .records
-                    .get(&identity)
+                    .get(&identity)?
                     .ok_or(Error::Corruption)?
                     .expires_unix_ms
                 {
@@ -284,6 +288,7 @@ mod tests {
             .state
             .records
             .get(&record_key(table, &session.tenant, &vec![Value::Int(1)]).unwrap())
+            .unwrap()
             .and_then(|row| row.expires_unix_ms)
     }
     fn purge_at(db: &Database, timestamp: u64) {
@@ -442,12 +447,12 @@ mod tests {
             let mut next = (*inner.state).clone();
             let keys: Vec<_> = next.records.keys().collect();
             for key in keys {
-                let mut record = (*next.records.get(&key).unwrap()).clone();
+                let mut record = (*next.records.get(&key).unwrap().unwrap()).clone();
                 record.expires_unix_ms = Some(0);
                 next.records.insert(key, Arc::new(record));
             }
             // The injection edits records directly, so their derived totals follow by hand.
-            next.totals = build_totals(&next);
+            next.totals = build_totals(&next).unwrap();
             inner.state = Arc::new(next);
             inner.next_expiry = Some(0);
         }
@@ -674,7 +679,7 @@ mod tests {
                 durable_state(&inner.state)
                     .records
                     .values()
-                    .all(|record| record.expires_unix_ms.is_none())
+                    .all(|record| record.unwrap().expires_unix_ms.is_none())
             );
             assert!(durable_state(&inner.state).records.is_empty());
         }

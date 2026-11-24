@@ -116,7 +116,7 @@ fn related_rows(
         }
         return Ok(s
             .records
-            .get(&record_key(other, tenant, &key)?)
+            .get(&record_key(other, tenant, &key)?)?
             .into_iter()
             .collect());
     }
@@ -135,10 +135,13 @@ fn related_rows(
     if children.len() > MAX_RELATED_CHILDREN {
         return Err(Error::ResourceLimit("search relation children".into()));
     }
-    Ok(children
-        .iter()
-        .filter_map(|key| s.records.get(key))
-        .collect())
+    let mut rows = Vec::new();
+    for key in children.iter() {
+        if let Some(row) = s.records.get(key)? {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
 }
 
 /// The text of a related field for one indexed row: each related row's value on its own
@@ -311,13 +314,18 @@ impl Transaction {
                     // ponytail: scans the indexed table for referencing rows; use an
                     // ordered index on its foreign-key columns when one exists.
                     let prefix = format!("{:016x}:", a.id);
-                    let rows = self
+                    let mut rows = Vec::new();
+                    for entry in self
                         .working
                         .records
                         .range(Identity::from(prefix.as_str())..)
-                        .take_while(|(key, _)| key.starts_with(&prefix))
-                        .map(|(key, row)| (key.clone(), row.clone()))
-                        .collect::<Vec<_>>();
+                    {
+                        let (key, row) = entry?;
+                        if !key.starts_with(&prefix) {
+                            break;
+                        }
+                        rows.push((key, row));
+                    }
                     for (key, row) in rows {
                         self.charge(1)?;
                         if row.tenant == tenant
@@ -333,7 +341,7 @@ impl Transaction {
                 }
             }
             for key in targets {
-                let Some(stored) = self.working.records.get(&key) else {
+                let Some(stored) = self.working.records.get(&key)? else {
                     continue;
                 };
                 let derived = self.derive_written(&a, &stored.tenant, &stored.row)?;
@@ -376,13 +384,18 @@ impl Transaction {
         }
         for t in tables {
             let prefix = format!("{:016x}:", t.id);
-            let rows = self
+            let mut rows = Vec::new();
+            for entry in self
                 .working
                 .records
                 .range(Identity::from(prefix.as_str())..)
-                .take_while(|(key, _)| key.starts_with(&prefix))
-                .map(|(key, row)| (key.clone(), row.clone()))
-                .collect::<Vec<_>>();
+            {
+                let (key, row) = entry?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                rows.push((key, row));
+            }
             for (key, stored) in rows {
                 self.charge(1)?;
                 let derived = self.derive_written(&t, &stored.tenant, &stored.row)?;
@@ -394,9 +407,9 @@ impl Transaction {
                 }
             }
         }
-        self.working.access = build_access(&self.working);
-        self.working.text_stats = build_text_stats(&self.working);
-        self.working.totals = build_totals(&self.working);
+        self.working.access = build_access(&self.working)?;
+        self.working.text_stats = build_text_stats(&self.working)?;
+        self.working.totals = build_totals(&self.working)?;
         Ok(())
     }
 }

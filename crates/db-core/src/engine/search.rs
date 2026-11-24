@@ -798,7 +798,7 @@ impl Transaction {
                 let stored = self
                     .working
                     .records
-                    .get(&record_key(&table, &self.session.tenant, &hit.key)?)
+                    .get(&record_key(&table, &self.session.tenant, &hit.key)?)?
                     .ok_or(Error::Corruption)?
                     .clone();
                 let (signals, work) = rank_signals(&index, &priority, &terms, &stored.derived);
@@ -1022,7 +1022,7 @@ impl Transaction {
                 let stored = self
                     .working
                     .records
-                    .get(&key)
+                    .get(&key)?
                     .ok_or(Error::Corruption)?
                     .clone();
                 let mut held = BTreeSet::new();
@@ -1073,7 +1073,7 @@ impl Transaction {
             let stored = self
                 .working
                 .records
-                .get(&record_key(table, &self.session.tenant, &hit.key)?)
+                .get(&record_key(table, &self.session.tenant, &hit.key)?)?
                 .ok_or(Error::Corruption)?;
             related::related_text(&self.working, table, index, &stored, field)?
         } else {
