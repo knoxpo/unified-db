@@ -67,6 +67,7 @@ test("HTTP host rejects unauthorized, cross-origin, oversized, and unsupported r
       /name="studio-style-nonce" content="([^"]+)"/,
     )?.[1];
     expect(nonce).toBeTruthy();
+    expect(document).toContain(`<meta property="csp-nonce" nonce="${nonce}">`);
     expect(html.headers.get("content-security-policy")).toContain(
       `'nonce-${nonce}'`,
     );

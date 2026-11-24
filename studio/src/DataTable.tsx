@@ -281,10 +281,10 @@ function DataTableBody<Row>({
           onSelectionChange?.([]);
       }}
     >
-      {(toolbar || controls) && (
+      {(toolbar || (controls && rows.length > 0)) && (
         <div className="dt-toolbar">
           <div className="dt-toolbar-start">{toolbar}</div>
-          {controls && (
+          {controls && rows.length > 0 && (
             <div className="dt-toolbar-end">
               <SegmentedControl
                 aria-label="Row density"

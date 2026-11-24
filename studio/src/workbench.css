@@ -97,68 +97,9 @@
   padding: 20px;
   max-width: 1000px;
 }
-.index-manager .section-title {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
 .index-manager p {
   font-size: 12px;
   line-height: 1.7;
-}
-.index-list details {
-  padding: 12px 0;
-  border-bottom: 1px solid var(--line);
-}
-.index-list summary {
-  cursor: pointer;
-  font-family: var(--mono);
-  font-size: 12px;
-}
-.index-list small {
-  margin-left: 12px;
-  color: var(--muted);
-}
-.index-list pre {
-  overflow: auto;
-  font-size: 11px;
-}
-.index-create {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 14px;
-  padding-top: 20px;
-}
-.index-create > strong {
-  flex-basis: 100%;
-  font-size: 13px;
-}
-.index-create > label {
-  display: grid;
-  gap: 6px;
-  font-size: 12px;
-}
-.index-create > label input:not([type="checkbox"]) {
-  padding: 7px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-}
-.index-create fieldset {
-  font-size: 12px;
-  border: 1px solid var(--line);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 9px;
-  max-width: 100%;
-}
-.index-create fieldset label {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.index-create input[type="checkbox"] {
-  accent-color: var(--green);
 }
 .delete-overlay {
   position: fixed;
@@ -327,6 +268,13 @@
   overflow-x: auto;
   flex-shrink: 0;
 }
+.console-tab-list {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow-x: auto;
+}
 .console-tab {
   display: flex;
   align-items: center;
@@ -336,7 +284,7 @@
   background: transparent;
   max-width: 210px;
 }
-.console-tab.active {
+.console-tab:has([data-selected]) {
   background: var(--surface);
   border-color: var(--line);
 }
@@ -352,7 +300,7 @@
   font-size: 11px;
   cursor: pointer;
 }
-.console-tab.active > button:first-child {
+.console-tab > [data-selected] {
   color: var(--text-2);
 }
 .console-tab > .icon {

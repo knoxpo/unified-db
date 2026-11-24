@@ -62,6 +62,16 @@ import { Relationships } from "./RelationshipForm";
 import { HierarchyManager } from "./HierarchyManager";
 import { ModelPanels, type ModelWorkspace } from "./ModelPanels";
 import { DataTable, type DataColumn } from "./DataTable";
+import { Tabs, TabsList, TabsTab } from "@ui-sdk/react/tabs";
+import { Button } from "@ui-sdk/react/button";
+import { Input } from "@ui-sdk/react/input";
+import { Textarea } from "@ui-sdk/react/textarea";
+import {
+  createResizableController,
+  Resizable,
+  ResizableHandle,
+  ResizablePanel,
+} from "@ui-sdk/react/resizable";
 import { BatchActions, ConfirmDelete, type ExportKind } from "./BatchActions";
 import {
   deleteBatch,
@@ -123,7 +133,8 @@ if (typeof document !== "undefined") applyTheme(storedTheme());
 // Sidebar width in px; dragging below COLLAPSE_AT folds it to the icon rail.
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 420;
-const COLLAPSE_AT = 120;
+const SIDEBAR_RAIL = 56;
+const SIDEBAR_ID = "studio-sidebar";
 type SidebarLayout = { width?: number; collapsed: boolean };
 function storedSidebar(): SidebarLayout {
   try {
@@ -291,17 +302,7 @@ function App() {
       // Storage blocked: the layout lasts for this page only.
     }
   }, [sidebar]);
-  // `restore` is the width to reopen at when this resize collapses the rail.
-  function resizeSidebar(width: number, restore?: number) {
-    setSidebar((current) =>
-      width < COLLAPSE_AT
-        ? { collapsed: true, width: restore ?? current.width }
-        : {
-            collapsed: false,
-            width: Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, width)),
-          },
-    );
-  }
+  const [sidebarPanels] = useState(createResizableController);
   const [graphDefinitions, setGraphDefinitions] = useState<any[]>([]);
   const [managementError, setManagementError] = useState("");
   const [nativeBusy, setNativeBusy] = useState(false);
@@ -987,64 +988,64 @@ function App() {
           </div>
           <div className="table-heading-actions">
             {canManage && (
-              <button
+              <Button
                 className="button compact"
                 onClick={() => setCollection({ table: nativeTable })}
               >
                 <Columns3 size={14} />
                 Edit collection
-              </button>
+              </Button>
             )}
             <span className="column-count">{table.columns.length} columns</span>
-            <button
+            <Button
               className="icon bordered"
               aria-label={`Open SQL console for ${table.name}`}
               title="Open table in SQL console"
               onClick={() => openConsole(true)}
             >
               <SquareTerminal size={17} />
-            </button>
+            </Button>
           </div>
         </div>
-        <div className="tabs" role="tablist" aria-label="Collection views">
-          {[
-            { id: "data", label: "Data", icon: Table2 },
-            { id: "schema", label: "Schema", icon: Columns3 },
-            ...(!systemCatalog &&
-            capabilities?.admin &&
-            capabilities?.features.includes("indexes")
-              ? [{ id: "indexes", label: "Indexes", icon: ListTree }]
-              : []),
-            ...(!systemCatalog && capabilities?.features.includes("graph")
-              ? [{ id: "graph", label: "Relationships", icon: GitFork }]
-              : []),
-            ...(!systemCatalog &&
-            capabilities?.features.includes("json") &&
-            table.columns.some((column) =>
-              column.data_type.toLowerCase().includes("json"),
-            )
-              ? [{ id: "json", label: "JSON", icon: Braces }]
-              : []),
-            ...(!systemCatalog && capabilities?.features.includes("search")
-              ? [{ id: "full-text", label: "Search", icon: Search }]
-              : []),
-            ...(!systemCatalog && capabilities?.features.includes("routines")
-              ? [{ id: "logic", label: "Logic", icon: Workflow }]
-              : []),
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={view === tab.id}
-              className={view === tab.id ? "tab active" : "tab"}
-              onClick={() => setView(tab.id as typeof view)}
-            >
-              <tab.icon size={15} />
-              {tab.label}
-            </button>
-          ))}
-        </div>
+        <Tabs
+          value={view}
+          onValueChange={(value) => {
+            if (value) setView(value as typeof view);
+          }}
+        >
+          <TabsList className="tabs" aria-label="Collection views">
+            {[
+              { id: "data", label: "Data", icon: Table2 },
+              { id: "schema", label: "Schema", icon: Columns3 },
+              ...(!systemCatalog &&
+              capabilities?.admin &&
+              capabilities?.features.includes("indexes")
+                ? [{ id: "indexes", label: "Indexes", icon: ListTree }]
+                : []),
+              ...(!systemCatalog && capabilities?.features.includes("graph")
+                ? [{ id: "graph", label: "Relationships", icon: GitFork }]
+                : []),
+              ...(!systemCatalog &&
+              capabilities?.features.includes("json") &&
+              table.columns.some((column) =>
+                column.data_type.toLowerCase().includes("json"),
+              )
+                ? [{ id: "json", label: "JSON", icon: Braces }]
+                : []),
+              ...(!systemCatalog && capabilities?.features.includes("search")
+                ? [{ id: "full-text", label: "Search", icon: Search }]
+                : []),
+              ...(!systemCatalog && capabilities?.features.includes("routines")
+                ? [{ id: "logic", label: "Logic", icon: Workflow }]
+                : []),
+            ].map((tab) => (
+              <TabsTab key={tab.id} value={tab.id} className="tab">
+                <tab.icon size={15} aria-hidden="true" />
+                {tab.label}
+              </TabsTab>
+            ))}
+          </TabsList>
+        </Tabs>
       </>
     );
   }
@@ -1099,74 +1100,31 @@ function App() {
     );
   }
   return (
-    <div
+    <Resizable
       className={`app${sidebar.collapsed ? " sidebar-collapsed" : ""}`}
-      style={
-        sidebar.width
-          ? ({ "--sidebar-width": `${sidebar.width}px` } as React.CSSProperties)
-          : undefined
-      }
+      controller={sidebarPanels}
+      onLayoutChange={() => {
+        const collapsed = sidebarPanels.isCollapsed(SIDEBAR_ID);
+        if (collapsed !== sidebar.collapsed)
+          setSidebar((current) => ({ ...current, collapsed }));
+      }}
+      onLayoutCommit={() => {
+        const width = document.getElementById(SIDEBAR_ID)?.offsetWidth;
+        setSidebar((current) =>
+          current.collapsed || !width ? current : { ...current, width },
+        );
+      }}
     >
-      <aside className="sidebar">
-        <div
-          className="sidebar-resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize sidebar"
-          aria-valuemin={0}
-          aria-valuemax={SIDEBAR_MAX}
-          aria-valuenow={sidebar.collapsed ? 0 : (sidebar.width ?? 224)}
-          tabIndex={0}
-          title="Drag to resize, double-click to collapse"
-          onPointerDown={(event) => {
-            if (event.button !== 0) return;
-            // Stops the drag from selecting text across the page.
-            event.preventDefault();
-            const left =
-              event.currentTarget.parentElement!.getBoundingClientRect().left;
-            const handle = event.currentTarget;
-            const restore = sidebar.collapsed
-              ? sidebar.width
-              : (sidebar.width ?? 224);
-            handle.setPointerCapture(event.pointerId);
-            document.body.classList.add("sidebar-resizing");
-            const move = (moved: PointerEvent) =>
-              resizeSidebar(moved.clientX - left, restore);
-            const end = () => {
-              document.body.classList.remove("sidebar-resizing");
-              handle.removeEventListener("pointermove", move);
-              handle.removeEventListener("pointerup", end);
-              handle.removeEventListener("pointercancel", end);
-            };
-            handle.addEventListener("pointermove", move);
-            handle.addEventListener("pointerup", end);
-            handle.addEventListener("pointercancel", end);
-          }}
-          onDoubleClick={() =>
-            setSidebar((current) => ({
-              ...current,
-              collapsed: !current.collapsed,
-            }))
-          }
-          onKeyDown={(event) => {
-            const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
-            if (step) {
-              event.preventDefault();
-              resizeSidebar(
-                sidebar.collapsed
-                  ? step > 0
-                    ? SIDEBAR_MIN
-                    : 0
-                  : (sidebar.width ?? 224) + step,
-              );
-            } else if (event.key === "Enter") {
-              setSidebar((current) => ({
-                ...current,
-                collapsed: !current.collapsed,
-              }));
-            }
-          }}
-        />
+      <ResizablePanel
+        id={SIDEBAR_ID}
+        render={<aside />}
+        className="sidebar"
+        defaultSize={`${sidebar.collapsed ? SIDEBAR_RAIL : (sidebar.width ?? 224)}px`}
+        minSize={`${SIDEBAR_MIN}px`}
+        maxSize={`${SIDEBAR_MAX}px`}
+        collapsible
+        collapsedSize={`${SIDEBAR_RAIL}px`}
+      >
         <a
           className="brand"
           aria-label="Unified Studio home"
@@ -1207,7 +1165,7 @@ function App() {
                   )),
             )
             .map((item) => (
-              <button
+              <Button
                 key={item.id}
                 className={workspace === item.id ? "nav active" : "nav"}
                 aria-label={item.label}
@@ -1216,14 +1174,14 @@ function App() {
               >
                 <item.icon size={16} />
                 {item.label}
-              </button>
+              </Button>
             ))}
         </nav>
         <div className="collections-heading">
           <span>COLLECTIONS</span>
           <span className="count">{filteredTables.length}</span>
           {canManage && (
-            <button
+            <Button
               className="icon"
               title="Create collection"
               aria-label="Create collection"
@@ -1236,9 +1194,9 @@ function App() {
               }
             >
               <Plus size={14} />
-            </button>
+            </Button>
           )}
-          <button
+          <Button
             className="icon"
             title="Refresh catalog"
             aria-label="Refresh catalog"
@@ -1246,7 +1204,7 @@ function App() {
             onClick={changed}
           >
             <RefreshCw size={14} className={catalogLoading ? "spin" : ""} />
-          </button>
+          </Button>
         </div>
         {workspace !== "memory" && (
           <Select
@@ -1262,7 +1220,7 @@ function App() {
         )}
         <label className="sidebar-search input-group">
           <Search size={15} />
-          <input
+          <Input
             aria-label="Find a table"
             placeholder="Find a table…"
             value={tableSearch}
@@ -1275,7 +1233,7 @@ function App() {
               table.name.toLowerCase().includes(tableSearch.toLowerCase()),
             )
             .map((item) => (
-              <button
+              <Button
                 key={item.name}
                 className={`table-link ${(workspace === "relational" || workspace === "memory") && item.name === selected ? "selected" : ""}`}
                 onClick={() => choose(item.name)}
@@ -1285,7 +1243,7 @@ function App() {
                 {item.storage === "MemoryOnly" && (
                   <span title="Memory only" className="memory-dot" />
                 )}
-              </button>
+              </Button>
             ))}
           {!catalogLoading && !filteredTables.length && (
             <p className="sidebar-empty">
@@ -1314,10 +1272,15 @@ function App() {
           </div>
           <span>Experimental · v0.1.0</span>
         </div>
-      </aside>
-      <div className="workspace-main">
+      </ResizablePanel>
+      <ResizableHandle
+        className="sidebar-resizer"
+        aria-label="Resize sidebar"
+        title="Drag to resize, double-click to collapse"
+      />
+      <ResizablePanel className="workspace-main">
         <header className="topbar">
-          <button
+          <Button
             type="button"
             className="icon sidebar-toggle"
             aria-label={
@@ -1326,10 +1289,9 @@ function App() {
             title={sidebar.collapsed ? "Expand sidebar" : "Collapse sidebar"}
             aria-expanded={!sidebar.collapsed}
             onClick={() =>
-              setSidebar((current) => ({
-                ...current,
-                collapsed: !current.collapsed,
-              }))
+              sidebar.collapsed
+                ? sidebarPanels.expand(SIDEBAR_ID)
+                : sidebarPanels.collapse(SIDEBAR_ID)
             }
           >
             {sidebar.collapsed ? (
@@ -1337,7 +1299,7 @@ function App() {
             ) : (
               <PanelLeftClose size={16} />
             )}
-          </button>
+          </Button>
           <div className="breadcrumb">
             <Database size={15} />
             <span title={connectionContext.connection}>
@@ -1376,7 +1338,7 @@ function App() {
                 />
               </div>
             )}
-            <button
+            <Button
               type="button"
               className="theme-switch"
               aria-label={`Theme: ${theme}. Switch theme`}
@@ -1384,7 +1346,7 @@ function App() {
               onClick={cycleTheme}
             >
               <ThemeIcon size={15} />
-            </button>
+            </Button>
             <span className="local-badge">
               <span />
               {isHosted ? "Hosted session" : "Local session"}
@@ -1414,7 +1376,7 @@ function App() {
                 <SquareTerminal size={17} />
                 <h1>SQL console</h1>
                 {activeTransaction && (
-                  <button
+                  <Button
                     className="button danger compact"
                     onClick={() =>
                       void nativeRequest("Cancel", activeTransaction).catch(
@@ -1423,7 +1385,7 @@ function App() {
                     }
                   >
                     Cancel active transaction
-                  </button>
+                  </Button>
                 )}
                 {table && (
                   <span className="context-table" title={table.name}>
@@ -1431,13 +1393,13 @@ function App() {
                   </span>
                 )}
               </div>
-              <button
+              <Button
                 className="button compact"
                 onClick={() => navigate("relational")}
               >
                 <Table2 size={15} />
                 Browse data
-              </button>
+              </Button>
             </div>
           )}
           {(managementError ||
@@ -1448,13 +1410,13 @@ function App() {
                 <strong>Request could not complete</strong>
                 <p>{managementError || error}</p>
               </div>
-              <button
+              <Button
                 className="button compact"
                 disabled={working}
                 onClick={() => void reconnect()}
               >
                 Reconnect
-              </button>
+              </Button>
             </div>
           )}
           {reconnectNotice && (
@@ -1470,7 +1432,7 @@ function App() {
             <div className="query-storage-error" role="alert">
               <span>{storageError} Drafts remain available in memory.</span>
               {storageBlocked.current && (
-                <button
+                <Button
                   className="button compact"
                   onClick={() => {
                     try {
@@ -1484,7 +1446,7 @@ function App() {
                   }}
                 >
                   Replace unreadable saved data
-                </button>
+                </Button>
               )}
             </div>
           )}
@@ -1637,41 +1599,35 @@ function App() {
           </div>
           {workspace === "sql" ? (
             <>
-              <div
-                className="console-tabs"
-                role="tablist"
-                aria-label="SQL consoles"
-              >
-                {consoles.map((console) => (
-                  <div
-                    className={
-                      console.id === activeConsole?.id
-                        ? "console-tab active"
-                        : "console-tab"
-                    }
-                    key={console.id}
+              <div className="console-tabs">
+                <Tabs
+                  value={activeConsole?.id ?? null}
+                  onValueChange={(value) => {
+                    if (value) selectConsole(String(value));
+                  }}
+                >
+                  <TabsList
+                    className="console-tab-list"
+                    aria-label="SQL consoles"
                   >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={console.id === activeConsole?.id}
-                      disabled={executing}
-                      onClick={() => selectConsole(console.id)}
-                    >
-                      {console.title || "Untitled query"}
-                    </button>
-                    <button
-                      type="button"
-                      className="icon"
-                      aria-label={`Close ${console.title || "Untitled query"}`}
-                      disabled={executing}
-                      onClick={() => closeConsole(console.id)}
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                ))}
-                <button
+                    {consoles.map((console) => (
+                      <div className="console-tab" key={console.id}>
+                        <TabsTab value={console.id} disabled={executing}>
+                          {console.title || "Untitled query"}
+                        </TabsTab>
+                        <Button
+                          className="icon"
+                          aria-label={`Close ${console.title || "Untitled query"}`}
+                          disabled={executing}
+                          onClick={() => closeConsole(console.id)}
+                        >
+                          <X size={12} aria-hidden="true" />
+                        </Button>
+                      </div>
+                    ))}
+                  </TabsList>
+                </Tabs>
+                <Button
                   type="button"
                   className="icon"
                   aria-label="New SQL console"
@@ -1680,20 +1636,20 @@ function App() {
                   onClick={() => addConsole()}
                 >
                   <Plus size={15} />
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   className="button compact history-toggle"
                   aria-expanded={showQueryHistory}
                   onClick={() => setShowQueryHistory(!showQueryHistory)}
                 >
                   History
-                </button>
+                </Button>
               </div>
               <div className="console-context">
                 <label>
                   Console name
-                  <input
+                  <Input
                     aria-label="Console name"
                     value={activeConsole?.title ?? ""}
                     onChange={(event) =>
@@ -1713,7 +1669,7 @@ function App() {
                 <aside className="console-history" aria-label="Query history">
                   <div>
                     <strong>This context's query history</strong>
-                    <button
+                    <Button
                       type="button"
                       className="button compact"
                       onClick={() =>
@@ -1727,7 +1683,7 @@ function App() {
                       }
                     >
                       Clear history
-                    </button>
+                    </Button>
                   </div>
                   {queryState.history
                     .filter(
@@ -1746,7 +1702,7 @@ function App() {
                           </small>
                           {entry.error && <small>{entry.error}</small>}
                         </div>
-                        <button
+                        <Button
                           type="button"
                           className="button compact"
                           disabled={executing || consoles.length >= 12}
@@ -1756,7 +1712,7 @@ function App() {
                           }}
                         >
                           Load in new console
-                        </button>
+                        </Button>
                       </article>
                     ))}
                   {!queryState.history.some(
@@ -1832,7 +1788,7 @@ function App() {
                   <summary>
                     Parameters <span>Tagged JSON · $1, $2, …</span>
                   </summary>
-                  <textarea
+                  <Textarea
                     aria-label="Query parameters"
                     spellCheck={false}
                     value={parameters}
@@ -1855,7 +1811,7 @@ function App() {
                         : "autocommit"}{" "}
                     · no automatic retries · Ctrl+Space suggestions
                   </span>
-                  <button
+                  <Button
                     className="button primary"
                     disabled={executing || !query.trim()}
                     onClick={() => void execute()}
@@ -1867,7 +1823,7 @@ function App() {
                     )}{" "}
                     {executing ? "Running…" : "Run query"}
                     <kbd>⌘ ↵</kbd>
-                  </button>
+                  </Button>
                 </div>
               </section>
               <section className="query-results">
@@ -1881,14 +1837,14 @@ function App() {
                       </span>
                     )}
                   </h2>
-                  <button
+                  <Button
                     className={`button compact ${raw ? "selected-button" : ""}`}
                     disabled={!queryResult?.raw}
                     onClick={() => setRaw(!raw)}
                   >
                     <FileJson2 size={15} />
                     {raw ? "Table view" : "Raw response"}
-                  </button>
+                  </Button>
                 </div>
                 {executing ? (
                   <Empty
@@ -1953,19 +1909,19 @@ function App() {
                   </p>
                 </div>
                 <div className="reconcile-controls">
-                  <input
+                  <Input
                     aria-label="Request ID to reconcile"
                     placeholder="Paste request ID"
                     value={outcomeId}
                     onChange={(event) => setOutcomeId(event.target.value)}
                   />
-                  <button
+                  <Button
                     className="button secondary compact"
                     disabled={executing || !outcomeId.trim()}
                     onClick={() => void execute(true)}
                   >
                     Look up receipt
-                  </button>
+                  </Button>
                 </div>
               </div>
               {requestId && (
@@ -1999,7 +1955,7 @@ function App() {
                       : "Create a collection with typed columns, or select an existing collection in the sidebar."
                 }
               />
-              <button
+              <Button
                 className="button primary"
                 disabled={working}
                 onClick={() =>
@@ -2014,7 +1970,7 @@ function App() {
                 {catalogError
                   ? "Reconnect to database"
                   : "Create your first table"}
-              </button>
+              </Button>
               <div className="empty-note">
                 <ShieldCheck size={16} />
                 Query text and binds are{" "}
@@ -2041,46 +1997,61 @@ function App() {
                   </div>
                 ) : view === "schema" ? (
                   <div className="schema-wrap">
-                    <table className="schema-table">
-                      <thead>
-                        <tr>
-                          <th>Column</th>
-                          <th>Type</th>
-                          <th>Nullable</th>
-                          <th>Key</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {table.columns.map((column) => (
-                          <tr key={column.name}>
-                            <td>
-                              <Columns3 size={14} />
+                    <DataTable
+                      label={`${table.name} schema`}
+                      storageKey="schema"
+                      className="schema-table"
+                      columns={[
+                        {
+                          id: "column",
+                          label: "Column",
+                          cell: (column) => (
+                            <span className="schema-name">
+                              <Columns3 size={14} aria-hidden="true" />
                               {column.name}
-                            </td>
-                            <td>
-                              <code>{column.data_type}</code>
-                            </td>
-                            <td>{column.nullable ? "Yes" : "No"}</td>
-                            <td>
-                              {table.primary_key.includes(column.name) ? (
-                                <span className="key-label">
-                                  <KeyRound size={13} />
-                                  Primary key
-                                </span>
-                              ) : null}
-                              {nativeTable?.unique?.some((group) =>
-                                group.includes(column.name),
-                              ) && <span className="key-label">Unique</span>}
-                              {!table.primary_key.includes(column.name) &&
-                                !nativeTable?.unique?.some((group) =>
-                                  group.includes(column.name),
-                                ) &&
-                                "—"}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                            </span>
+                          ),
+                        },
+                        {
+                          id: "type",
+                          label: "Type",
+                          cell: (column) => <code>{column.data_type}</code>,
+                        },
+                        {
+                          id: "nullable",
+                          label: "Nullable",
+                          cell: (column) => (column.nullable ? "Yes" : "No"),
+                        },
+                        {
+                          id: "key",
+                          label: "Key",
+                          cell: (column) => {
+                            const primary = table.primary_key.includes(
+                              column.name,
+                            );
+                            const unique = nativeTable?.unique?.some((group) =>
+                              group.includes(column.name),
+                            );
+                            return (
+                              <>
+                                {primary && (
+                                  <span className="key-label">
+                                    <KeyRound size={13} aria-hidden="true" />
+                                    Primary key
+                                  </span>
+                                )}
+                                {unique && (
+                                  <span className="key-label">Unique</span>
+                                )}
+                                {!primary && !unique && "—"}
+                              </>
+                            );
+                          },
+                        },
+                      ]}
+                      rows={table.columns}
+                      rowKey={(column) => column.name}
+                    />
                     <p className="schema-note">
                       Only fully readable columns appear here. Restricted fields
                       and policy expressions are omitted.
@@ -2091,24 +2062,24 @@ function App() {
                     <div className="table-toolbar">
                       <label className="data-search input-group">
                         <Search size={16} />
-                        <input
+                        <Input
                           aria-label="Search current page"
                           placeholder="Search this page…"
                           value={filter}
                           onChange={(event) => setFilter(event.target.value)}
                         />
                         {filter && (
-                          <button
+                          <Button
                             className="icon"
                             aria-label="Clear search"
                             onClick={() => setFilter("")}
                           >
                             <X size={14} />
-                          </button>
+                          </Button>
                         )}
                       </label>
                       <div>
-                        <button
+                        <Button
                           className="button compact"
                           title="Refresh rows"
                           disabled={working}
@@ -2121,15 +2092,15 @@ function App() {
                             className={loading ? "spin" : ""}
                           />
                           <span>Refresh</span>
-                        </button>
-                        <button
+                        </Button>
+                        <Button
                           className="button primary compact"
                           disabled={executing || systemCatalog}
                           onClick={prepareInsert}
                         >
                           <Plus size={16} />
                           Insert record
-                        </button>
+                        </Button>
                       </div>
                     </div>
                     <div className="data-layout">
@@ -2234,13 +2205,13 @@ function App() {
                               <FileJson2 size={16} />
                               <strong>Record details</strong>
                             </div>
-                            <button
+                            <Button
                               className="icon"
                               aria-label="Close record inspector"
                               onClick={() => setInspected(null)}
                             >
                               <PanelRightClose size={17} />
-                            </button>
+                            </Button>
                           </div>
                           <div className="inspector-body">
                             {result?.columns?.map((column, index) => (
@@ -2257,22 +2228,22 @@ function App() {
                             ))}
                           </div>
                           <div className="inspector-actions">
-                            <button
+                            <Button
                               className="button secondary compact"
                               disabled={systemCatalog}
                               onClick={() => prepareChange(false)}
                             >
                               <SquareTerminal size={15} />
                               Edit record
-                            </button>
-                            <button
+                            </Button>
+                            <Button
                               className="button danger compact"
                               disabled={systemCatalog}
                               onClick={() => prepareChange(true)}
                             >
                               <Trash2 size={15} />
                               Delete record
-                            </button>
+                            </Button>
                           </div>
                         </aside>
                       )}
@@ -2307,22 +2278,22 @@ function App() {
                           />
                         </div>
                         <span>Page {page + 1}</span>
-                        <button
+                        <Button
                           className="icon bordered"
                           aria-label="Previous page"
                           disabled={page === 0 || working}
                           onClick={() => setPage(page - 1)}
                         >
                           <ChevronLeft size={16} />
-                        </button>
-                        <button
+                        </Button>
+                        <Button
                           className="icon bordered"
                           aria-label="Next page"
                           disabled={!hasNext || working || page >= 10000}
                           onClick={() => setPage(page + 1)}
                         >
                           <ChevronRight size={16} />
-                        </button>
+                        </Button>
                       </div>
                     </div>
                   </>
@@ -2363,7 +2334,7 @@ function App() {
                 </p>
               )}
               <div>
-                <button
+                <Button
                   className="button"
                   onClick={() => {
                     setConfirmReconnect(false);
@@ -2371,8 +2342,8 @@ function App() {
                   }}
                 >
                   Cancel
-                </button>
-                <button
+                </Button>
+                <Button
                   className="button danger"
                   disabled={reconnecting}
                   onClick={() => void reconnect(true)}
@@ -2380,7 +2351,7 @@ function App() {
                   {pendingContext
                     ? "End transaction and switch"
                     : "End transaction and reconnect"}
-                </button>
+                </Button>
               </div>
             </dialog>
           </div>
@@ -2522,8 +2493,8 @@ function App() {
             </Toast>
           )}
         </ToastRegion>
-      </div>
-    </div>
+      </ResizablePanel>
+    </Resizable>
   );
 }
 function Empty({

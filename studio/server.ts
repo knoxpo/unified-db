@@ -299,7 +299,7 @@ export async function start(options: {
       const body = asset.type.startsWith("text/html")
         ? (await asset.text()).replace(
             "</head>",
-            `<meta name="studio-style-nonce" content="${styleNonce}">${options.hosted ? '<meta name="studio-hosted" content="true">' : ""}</head>`,
+            `<meta name="studio-style-nonce" content="${styleNonce}"><meta property="csp-nonce" nonce="${styleNonce}">${options.hosted ? '<meta name="studio-hosted" content="true">' : ""}</head>`,
           )
         : asset;
       return new Response(body, {
