@@ -194,9 +194,10 @@ impl Records {
             cold: cold.peekable(),
         }
     }
-    /// Every record, in identity order. A full pass; callers are rebuilds and checks.
+    /// Every record, in identity order. A full pass; callers are rebuilds and checks. Record
+    /// identities start with a hex digit; runs also hold receipts, under other prefixes.
     pub(super) fn iter(&self) -> impl Iterator<Item = Result<(Identity, Arc<StoredRow>)>> + '_ {
-        self.range::<std::ops::RangeFull>(..)
+        self.range::<std::ops::Range<Identity>>(Identity::from("0")..Identity::from("g"))
     }
     pub(super) fn values(&self) -> impl Iterator<Item = Result<Arc<StoredRow>>> + '_ {
         self.iter().map(|entry| entry.map(|(_, row)| row))
@@ -617,5 +618,194 @@ impl RecentWrites {
             budget: Some(budget),
             ..Self::default()
         }
+    }
+}
+
+/// A request receipt as a run stores it: whole until it expires, then only its expiry time,
+/// kept for the expired-id horizon so a late retry still learns its outcome is uncertain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) enum StoredReceipt {
+    Live(CommitReceipt),
+    Expired(u64),
+}
+
+/// What a request id names.
+#[derive(Debug, Clone)]
+pub(super) enum ReceiptLookup {
+    /// Never seen, or forgotten past the horizon.
+    New,
+    Live(Arc<CommitReceipt>),
+    /// Past its retention: the outcome of a retry is uncertain.
+    Expired,
+}
+
+/// Run keys of receipts start with this; it sorts before the hex digits every record
+/// identity starts with, so receipts and records share runs without mixing.
+pub(super) const RECEIPT_PREFIX: &str = "!r:";
+
+/// The run key of a receipt: a 128-bit digest of its scope, so expired markers stay small.
+pub(super) fn receipt_run_key(scope: &str) -> String {
+    format!(
+        "{RECEIPT_PREFIX}{}",
+        hex(&Sha256::digest(scope.as_bytes())[..16])
+    )
+}
+
+/// Request receipts: those since the last run checkpoint in memory, the rest in the runs
+/// the records use. Memory-only (volatile) receipts never leave memory.
+#[derive(Clone, Default)]
+pub(super) struct Receipts {
+    hot: imbl::OrdMap<Identity, Arc<CommitReceipt>>,
+    cold: Arc<[Arc<crate::storage::runs::Run>]>,
+}
+
+/// A snapshot holds the in-memory layer, in the format the whole map had before runs.
+impl Serialize for Receipts {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.hot.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Receipts {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        Ok(Self {
+            hot: imbl::OrdMap::deserialize(decoder)?,
+            cold: Arc::new([]),
+        })
+    }
+}
+
+impl std::fmt::Debug for Receipts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Receipts")
+            .field("hot", &self.hot.len())
+            .field("runs", &self.cold.len())
+            .finish()
+    }
+}
+
+impl Receipts {
+    pub(super) fn set_cold(&mut self, runs: &[Arc<crate::storage::runs::Run>]) {
+        self.cold = runs.into();
+    }
+
+    /// The same receipts after a run checkpoint wrote the durable ones out.
+    pub(super) fn rebased(&self, runs: &[Arc<crate::storage::runs::Run>]) -> Self {
+        Self {
+            hot: self
+                .hot
+                .iter()
+                .filter(|(_, r)| !r.durable)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            cold: runs.into(),
+        }
+    }
+
+    pub(super) fn insert(&mut self, scope: Identity, receipt: Arc<CommitReceipt>) {
+        self.hot.insert(scope, receipt);
+    }
+
+    /// What `scope` names at `now`. Fallible: a failed run read is an error, never "new".
+    pub(super) fn lookup(&self, scope: &str, now: u64) -> Result<ReceiptLookup> {
+        let live = |r: Arc<CommitReceipt>| {
+            if r.expires_unix > now {
+                ReceiptLookup::Live(r)
+            } else {
+                ReceiptLookup::Expired
+            }
+        };
+        if let Some(r) = self.hot.get(scope) {
+            return Ok(live(r.clone()));
+        }
+        let key = receipt_run_key(scope);
+        for run in self.cold.iter() {
+            match run.get(&key)? {
+                Some(Some(bytes)) => {
+                    return match serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)? {
+                        StoredReceipt::Live(r) => Ok(live(Arc::new(r))),
+                        StoredReceipt::Expired(_) => Ok(ReceiptLookup::Expired),
+                    };
+                }
+                Some(None) => return Ok(ReceiptLookup::New),
+                None => {}
+            }
+        }
+        Ok(ReceiptLookup::New)
+    }
+
+    /// Durable receipts held in memory, as run entries in key order.
+    pub(super) fn durable_entries(&self) -> Result<Vec<crate::storage::runs::Entry>> {
+        let mut entries = self
+            .hot
+            .iter()
+            .filter(|(_, r)| r.durable)
+            .map(|(scope, r)| {
+                let bytes = serde_json::to_vec(&StoredReceipt::Live(r.as_ref().clone()))
+                    .map_err(|_| Error::Corruption)?;
+                Ok((receipt_run_key(scope), Some(bytes)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries)
+    }
+
+    /// Drops expired memory-only receipts; durable ones leave memory at the next checkpoint.
+    /// Returns when the next memory-only receipt falls due.
+    pub(super) fn prune_volatile(&mut self, now: u64) -> u64 {
+        retain_map(&mut self.hot, |_, r| r.durable || r.expires_unix > now);
+        self.hot
+            .values()
+            .filter(|r| !r.durable)
+            .map(|r| r.expires_unix)
+            .min()
+            .unwrap_or(u64::MAX)
+            .max(now.saturating_add(1))
+    }
+
+    #[cfg(test)]
+    pub(super) fn hot_len(&self) -> usize {
+        self.hot.len()
+    }
+}
+
+/// A run entry rewritten by a merge at `now`: a live receipt past its retention becomes an
+/// expired marker, and a marker past `horizon` seconds after expiry is dropped. Record
+/// entries pass unchanged.
+pub(super) fn age_receipt(
+    entry: crate::storage::runs::Entry,
+    now: u64,
+    horizon: u64,
+) -> Result<Option<crate::storage::runs::Entry>> {
+    let (key, Some(bytes)) = &entry else {
+        return Ok(Some(entry));
+    };
+    if !key.starts_with(RECEIPT_PREFIX) {
+        return Ok(Some(entry));
+    }
+    let expires = match serde_json::from_slice(bytes).map_err(|_| Error::Corruption)? {
+        StoredReceipt::Live(r) if r.expires_unix > now => return Ok(Some(entry)),
+        StoredReceipt::Live(r) => r.expires_unix,
+        StoredReceipt::Expired(expires) => expires,
+    };
+    if expires.saturating_add(horizon) <= now {
+        return Ok(None);
+    }
+    let marker =
+        serde_json::to_vec(&StoredReceipt::Expired(expires)).map_err(|_| Error::Corruption)?;
+    Ok(Some((key.clone(), Some(marker))))
+}
+
+impl Receipts {
+    /// Keeps only durable receipts in memory (what survives a restart).
+    pub(super) fn retain_durable(&mut self) {
+        retain_map(&mut self.hot, |_, r| r.durable);
+    }
+    /// Whether two handles share both layers.
+    #[cfg(test)]
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        self.hot.ptr_eq(&other.hot) && Arc::ptr_eq(&self.cold, &other.cold)
     }
 }

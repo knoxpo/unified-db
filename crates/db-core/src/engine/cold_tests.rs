@@ -334,7 +334,9 @@ fn tiered_checkpoints_write_only_changes_and_keep_deletes_hidden() {
     }
     tx.commit("load").unwrap();
     db.checkpoint(&session).unwrap();
-    assert_eq!(run_sizes(&db), vec![2_000]);
+    // Runs also hold each durable commit's receipt: 2,000 rows and the load's receipt (a
+    // schema-only commit writes no durable row, so its receipt stays in memory).
+    assert_eq!(run_sizes(&db), vec![2_001]);
     // A small change becomes a small newer run; the large run is not rewritten.
     let mut tx = db.begin(&session).unwrap();
     tx.put("items", row(5, -5)).unwrap();
@@ -343,7 +345,11 @@ fn tiered_checkpoints_write_only_changes_and_keep_deletes_hidden() {
     model.insert(5, -5);
     model.remove(&6);
     db.checkpoint(&session).unwrap();
-    assert_eq!(run_sizes(&db), vec![2, 2_000], "an update and a tombstone");
+    assert_eq!(
+        run_sizes(&db),
+        vec![3, 2_001],
+        "an update, a tombstone and a receipt"
+    );
     assert_eq!(stored(&db, "items"), model);
     let mut tx = db.begin(&session).unwrap();
     assert!(tx.get("items", &vec![Value::Int(6)]).unwrap().is_none());
@@ -365,10 +371,14 @@ fn tiered_checkpoints_write_only_changes_and_keep_deletes_hidden() {
         seed
     };
     let mut db = db;
+    // Durable commits so far, each leaving a receipt in a run: the load and the small change.
+    let mut receipts = 2u64;
     for round in 0..40 {
         let session = db.admin_session("tenant");
         let mut tx = db.begin(&session).unwrap();
-        for _ in 0..(next() % 60) {
+        let operations = next() % 60;
+        receipts += u64::from(operations > 0);
+        for _ in 0..operations {
             let id = (next() % 2_500) as i64;
             if next() % 3 == 0 {
                 tx.delete("items", &vec![Value::Int(id)]).unwrap();
@@ -405,7 +415,8 @@ fn tiered_checkpoints_write_only_changes_and_keep_deletes_hidden() {
     // A key rotation merges every run into one, with no tombstones left.
     let session = db.admin_session("tenant");
     db.rotate_key(&session, [23; 32]).unwrap();
-    assert_eq!(run_sizes(&db), vec![model.len() as u64]);
+    // The rows and the durable receipts (all still live).
+    assert_eq!(run_sizes(&db), vec![model.len() as u64 + receipts]);
     drop(db);
     let db = Database::open(&path, [23; 32]).unwrap();
     assert_eq!(stored(&db, "items"), model);
@@ -417,10 +428,7 @@ fn a_key_rotation_with_no_runs_still_moves_the_snapshot_to_the_new_key() {
     let path = directory.path().join("db");
     let db = Database::open(&path, KEY).unwrap();
     let session = db.admin_session("tenant");
-    let mut tx = db.begin(&session).unwrap();
-    tx.create_table(table("items", StoragePolicy::Durable))
-        .unwrap();
-    tx.commit("schema only").unwrap();
+    // No commit at all: any durable commit leaves a receipt, which a run would hold.
     db.rotate_key(&session, [24; 32]).unwrap();
     assert!(run_sizes(&db).is_empty());
     drop(db);

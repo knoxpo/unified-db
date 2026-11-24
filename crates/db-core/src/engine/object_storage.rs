@@ -312,18 +312,16 @@ impl Transaction {
             if inner.stopped || inner.store.is_none() {
                 return Err(Error::StorageUnavailable);
             }
-            if let Some(previous) = inner.state.receipts.get(receipt) {
-                if previous.expires_unix <= now() {
-                    return Err(Error::ReceiptExpired);
+            match inner.state.receipts.lookup(receipt, now())? {
+                ReceiptLookup::New => {}
+                ReceiptLookup::Expired => return Err(Error::ReceiptExpired),
+                ReceiptLookup::Live(previous) => {
+                    return if previous.digest == digest {
+                        Ok(())
+                    } else {
+                        Err(Error::RequestMismatch)
+                    };
                 }
-                return if previous.digest == digest {
-                    Ok(())
-                } else {
-                    Err(Error::RequestMismatch)
-                };
-            }
-            if expired_maybe(&inner.state.expired_receipts, receipt) {
-                return Err(Error::ReceiptExpired);
             }
             if inner.state.catalog_epoch != self.snapshot.catalog_epoch {
                 return Err(Error::Conflict);

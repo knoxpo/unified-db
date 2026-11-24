@@ -375,7 +375,7 @@ mod tests {
         let audits = db.audit(&admin).unwrap().len();
         let (original, receipts) = {
             let inner = db.inner.lock().unwrap();
-            (inner.state.clone(), inner.state.receipts.len())
+            (inner.state.clone(), inner.state.receipts.hot_len())
         };
         purge_at(&db, expiry - 1);
         assert!(Arc::ptr_eq(&db.inner.lock().unwrap().state, &original));
@@ -400,7 +400,7 @@ mod tests {
         let inner = db.inner.lock().unwrap();
         assert_eq!(inner.state.sequence, original.sequence + 1);
         assert_eq!(inner.state.table_versions["cache"], inner.state.sequence);
-        assert_eq!(inner.state.receipts.len(), receipts);
+        assert_eq!(inner.state.receipts.hot_len(), receipts);
         assert!(inner.state.access.is_empty());
         assert!(inner.next_expiry.is_none());
         drop(inner);

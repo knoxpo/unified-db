@@ -176,7 +176,8 @@ the request, whether it is durable, and an expiry time.
 - `{"Outcome": {"id": "…"}}` returns `{"Outcome": receipt}` or `{"Outcome": null}`.
 - After a lost response to a commit, or the error `"CommitUnknown"`, look the request
   ID up. An expired or uncertain lookup is the error `"ReceiptExpired"`; it does not
-  authorize a replay.
+  authorize a replay. An ID stays expired for the expired-ID horizon (7 days by default)
+  after its receipt expires; after that it is forgotten and a request under it is new.
 - `db-client` and `clients/typescript` do this themselves. A request outside a transaction
   that loses its connection is resent under the same ID on a new connection, with the selected
   database and namespace restored. A lost `Commit` gets one `Outcome` lookup; no receipt leaves

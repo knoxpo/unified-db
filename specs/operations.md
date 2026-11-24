@@ -39,6 +39,7 @@ not establish those OS properties.
 | Resident data admission | 256 MiB estimated | Enforced, configurable; an estimate, not a process-RSS ceiling | `Limits::instance_bytes` |
 | Checkpoint snapshot | 16 GiB | Enforced, fixed | `storage::MAX_SNAPSHOT_BYTES` |
 | Durable receipt retention | 24 hours | Enforced, configurable | `Limits::receipt_retention_seconds` |
+| Expired request-id horizon | 7 days after expiry | Enforced, configurable; forgotten at the next merge past it | `Limits::receipt_expired_horizon_seconds` |
 | Graph hops default | 3, with elevated permission above 8 | Planned: callers pass an explicit hop count and no permission raises the maximum | none |
 | Cancellation target | 1 second | Planned: cancellation is cooperative and its latency is unmeasured | none |
 | Stream ingress | 8 MiB per stream | Planned: ingestion is bounded by the request and chunk limits instead | none |

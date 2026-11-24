@@ -70,12 +70,19 @@ struct Outcome {
 
 /// Runs the workload until it ends or the disk dies. Every commit is classified by its
 /// reply only: success, unknown, or refused.
-fn workload(db: &Database, random: &mut Seeded, model: &mut Model) -> Option<Change> {
+fn workload(
+    db: &Database,
+    random: &mut Seeded,
+    model: &mut Model,
+    acknowledged: &mut Vec<String>,
+) -> Option<Change> {
     let session = db.admin_session("crash");
+    // Half the seeds checkpoint about every third step, so runs pile up and merge often.
+    let choices = if random.choose(2) == 0 { 10 } else { 3 };
     for step in 0..80 {
-        let choice = random.choose(10);
+        let choice = random.choose(choices);
         if choice == 0 {
-            // A checkpoint rewrites the snapshot and starts a new log.
+            // A checkpoint writes the changes as a run (merging runs) and starts a new log.
             let _ = db.checkpoint(&session);
             continue;
         }
@@ -107,7 +114,10 @@ fn workload(db: &Database, random: &mut Seeded, model: &mut Model) -> Option<Cha
             }
         }
         match tx.commit(format!("step-{step}")) {
-            Ok(_) => apply(model, &change),
+            Ok(_) => {
+                apply(model, &change);
+                acknowledged.push(format!("step-{step}"));
+            }
             Err(Error::CommitUnknown) => return Some(change),
             // Refused before any byte of it could reach the disk.
             Err(_) => {}
@@ -141,7 +151,8 @@ fn cycle(seed: u64) -> (bool, bool) {
     let crash_at = disk.operations() + 1 + random.choose(600) as u64;
     disk.fail_from(Some(crash_at));
     let mut acknowledged = Model::new();
-    let unknown = workload(&db, &mut random, &mut acknowledged);
+    let mut requests = Vec::new();
+    let unknown = workload(&db, &mut random, &mut acknowledged, &mut requests);
     let outcome = Outcome {
         acknowledged,
         unknown,
@@ -172,6 +183,14 @@ fn cycle(seed: u64) -> (bool, bool) {
         tx.scan("cache").unwrap().rows.is_empty(),
         "seed {seed}: memory-only rows survived a crash"
     );
+    // An acknowledged commit's receipt survives too, wherever merges left it.
+    for request in &requests {
+        let receipt = reopened.lookup_receipt(&reopened.admin_session("crash"), request);
+        assert!(
+            matches!(receipt, Ok(Some(_))),
+            "seed {seed}: receipt of {request} lost: {receipt:?}"
+        );
+    }
     (crash_at <= disk.operations(), outcome.unknown.is_some())
 }
 

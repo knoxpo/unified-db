@@ -927,6 +927,9 @@ pub struct Limits {
     pub audit_bytes: u64,
     pub audit_retention_seconds: u64,
     pub receipt_retention_seconds: u64,
+    /// How long after a durable receipt expires its request id still reads as expired
+    /// (uncertain) rather than new. Past it the id is forgotten at the next merge of its run.
+    pub receipt_expired_horizon_seconds: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -943,6 +946,7 @@ impl Default for Limits {
             audit_bytes: 32 * 1024 * 1024,
             audit_retention_seconds: 86400,
             receipt_retention_seconds: 86400,
+            receipt_expired_horizon_seconds: 7 * 86400,
         }
     }
 }

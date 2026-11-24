@@ -31,6 +31,8 @@ mod object_storage_tests;
 mod range_conflict_tests;
 #[cfg(test)]
 mod range_tests;
+#[cfg(test)]
+mod receipt_tests;
 mod related;
 #[cfg(test)]
 mod related_tests;
@@ -51,7 +53,9 @@ pub use search::{
     SearchRequest, SearchResponse, SearchResponseHit, SearchSnippet, SearchSort, SearchSuggestion,
     search_analyzers,
 };
-use shared_state::{Access, Identity, RecentWrites, Records, Shared, TextStats, retain_map};
+use shared_state::{
+    Access, Identity, ReceiptLookup, Receipts, RecentWrites, Records, Shared, TextStats,
+};
 
 #[derive(Clone)]
 pub struct Session {
@@ -166,7 +170,7 @@ struct State {
     storage_connections: Shared<BTreeMap<String, StorageConnection>>,
     #[serde(default)]
     object_namespace: Option<[u8; 16]>,
-    receipts: imbl::OrdMap<Identity, Arc<CommitReceipt>>,
+    receipts: Receipts,
     /// Events read from a format that kept audit inside the state; moved into the audit log
     /// at open and never written back.
     #[serde(default, rename = "audit", skip_serializing)]
@@ -177,7 +181,6 @@ struct State {
     /// re-encrypts the state, never leaves the audit log unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit_key: Option<[u8; 32]>,
-    expired_receipts: Shared<Vec<u8>>,
     #[serde(skip)]
     access: Access,
     /// Document counts and summed field lengths for search, maintained with `access`.
@@ -402,7 +405,6 @@ impl Default for State {
             legacy_audit: Vec::new(),
             audit_policy: AuditPolicy::default(),
             audit_key: None,
-            expired_receipts: Default::default(),
             access: Default::default(),
             text_stats: Default::default(),
             totals: Default::default(),
@@ -449,7 +451,6 @@ struct PersistentBatch {
     audit: Vec<AuditEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit_policy: Option<AuditPolicy>,
-    expired_receipts: Vec<u8>,
 }
 struct Inner {
     snapshots: Vec<std::sync::Weak<State>>,
@@ -936,31 +937,9 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
-const EXPIRY_FILTER_BYTES: usize = 128 * 1024;
 /// Log bytes since the last checkpoint that trigger the next one, bounding the changes held
 /// in memory (the memtable share of the 1 GB device budget).
 const HOT_LOG_BYTES: usize = 32 << 20;
-fn expiry_positions(key: &str) -> [usize; 4] {
-    let h = Sha256::digest(key.as_bytes());
-    std::array::from_fn(|i| {
-        u32::from_be_bytes(h[i * 4..i * 4 + 4].try_into().expect("digest slice")) as usize
-            % (EXPIRY_FILTER_BYTES * 8)
-    })
-}
-fn expired_maybe(filter: &[u8], key: &str) -> bool {
-    filter.len() == EXPIRY_FILTER_BYTES
-        && expiry_positions(key)
-            .iter()
-            .all(|p| filter[p / 8] & (1 << (p % 8)) != 0)
-}
-fn mark_expired(filter: &mut Vec<u8>, key: &str) {
-    if filter.is_empty() {
-        filter.resize(EXPIRY_FILTER_BYTES, 0);
-    }
-    for p in expiry_positions(key) {
-        filter[p / 8] |= 1 << (p % 8);
-    }
-}
 
 impl Database {
     pub fn inherit_object_storage(mut self, source: &Database) -> Self {
@@ -1056,7 +1035,9 @@ impl Database {
         };
         // The run holds the records written out at the last run checkpoint; the snapshot's
         // records and the log replayed next are the changes since, layered over it.
-        state.records.set_cold(store.open_runs()?);
+        let runs = store.open_runs()?;
+        state.receipts.set_cold(&runs);
+        state.records.set_cold(runs);
         // A run checkpoint saved the derived entries of its records. Replaying the log through
         // the mutation funnel keeps them current, so no record is read to rebuild them; a
         // schema change in the log (rare) falls back to rebuilding from every record.
@@ -1245,16 +1226,11 @@ impl Database {
         }
         let inner = self.inner.lock().map_err(|_| Error::StorageUnavailable)?;
         let key = receipt_key(session, id);
-        if expired_maybe(&inner.state.expired_receipts, &key)
-            || inner
-                .state
-                .receipts
-                .get(&key)
-                .is_some_and(|r| r.expires_unix <= now())
-        {
-            return Err(Error::ReceiptExpired);
+        match inner.state.receipts.lookup(&key, now())? {
+            ReceiptLookup::New => Ok(None),
+            ReceiptLookup::Live(r) => Ok(Some(r.as_ref().clone())),
+            ReceiptLookup::Expired => Err(Error::ReceiptExpired),
         }
-        Ok(inner.state.receipts.get(&key).map(|r| r.as_ref().clone()))
     }
     pub fn checkpoint(&self, session: &Session) -> Result<()> {
         self.require_writable()?;
@@ -1264,7 +1240,12 @@ impl Database {
             let Inner { store, state, .. } = &mut *inner;
             if let Some(store) = store.as_mut() {
                 let key = store.key();
-                *state = Arc::new(checkpoint_run(store, state, key)?);
+                *state = Arc::new(checkpoint_run(
+                    store,
+                    state,
+                    key,
+                    self.limits.receipt_expired_horizon_seconds,
+                )?);
             }
             Ok(())
         })();
@@ -1287,7 +1268,12 @@ impl Database {
             } = &mut *inner;
             let checkpointed = store.as_mut().ok_or(Error::StorageUnavailable)?;
             let key = checkpointed.key();
-            *state = Arc::new(checkpoint_run(checkpointed, state, key)?);
+            *state = Arc::new(checkpoint_run(
+                checkpointed,
+                state,
+                key,
+                self.limits.receipt_expired_horizon_seconds,
+            )?);
             let store = store.as_mut().ok_or(Error::StorageUnavailable)?;
             store.backup_with(destination, |destination| {
                 audit
@@ -1309,8 +1295,12 @@ impl Database {
             let mut inner = self.settled()?;
             // The run is rewritten under the new key with the snapshot, as one generation.
             let Inner { store, state, .. } = &mut *inner;
-            let result =
-                checkpoint_run(store.as_mut().ok_or(Error::StorageUnavailable)?, state, key);
+            let result = checkpoint_run(
+                store.as_mut().ok_or(Error::StorageUnavailable)?,
+                state,
+                key,
+                self.limits.receipt_expired_horizon_seconds,
+            );
             match result {
                 Ok(next) => {
                     *state = Arc::new(next);
@@ -1575,7 +1565,7 @@ fn durable_state(s: &State) -> State {
             .get(&r.table)
             .is_some_and(|t| t.storage == StoragePolicy::Durable)
     });
-    retain_map(&mut s.receipts, |_, r| r.durable);
+    s.receipts.retain_durable();
     s
 }
 /// Opens the audit log under `<database>/audit`, creating its key on first use and moving any
@@ -1671,7 +1661,12 @@ fn check_catalog(state: &State) -> Result<()> {
 /// the newest existing runs only while they are no more than twice its size, so run sizes
 /// grow geometrically and a record is rewritten about log2(data / changes) times, not at
 /// every checkpoint. A new key rewrites every run under it.
-fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> Result<State> {
+fn checkpoint_run(
+    store: &mut storage::Store,
+    state: &State,
+    key: [u8; 32],
+    horizon: u64,
+) -> Result<State> {
     // The durable records, and derived entries that describe only them: memory-only rows,
     // always in memory and never in a run, are taken out through the mutation funnel.
     let mut durable = state.clone();
@@ -1684,7 +1679,7 @@ fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> R
             replace_record(&mut durable, identity, None)?;
         }
     }
-    retain_map(&mut durable.receipts, |_, r| r.durable);
+    durable.receipts.retain_durable();
     let derived = Derivations {
         access: durable.access.clone(),
         text_stats: durable.text_stats.clone(),
@@ -1692,6 +1687,10 @@ fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> R
     };
     let mut snapshot = durable.clone();
     snapshot.records = Records::new();
+    // Durable receipts go to the run with the records.
+    snapshot.receipts = Receipts::default();
+    let receipts = durable.receipts.durable_entries()?;
+    let changes = durable.records.hot_len() + receipts.len();
     let write = |writer: &mut dyn std::io::Write| {
         serde_json::to_writer(writer, &run_snapshot(&snapshot, &derived))
             .map_err(std::io::Error::other)
@@ -1701,24 +1700,28 @@ fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> R
         return Err(Error::Corruption);
     }
     let replaced = runs_to_merge(
-        durable.records.hot_len() as u64,
+        changes as u64,
         &runs.iter().map(|run| run.entries()).collect::<Vec<_>>(),
         key != store.key(),
     );
-    if durable.records.hot_len() == 0 && replaced == 0 {
+    if changes == 0 && replaced == 0 {
         // Nothing changed since the runs were written (and, under a new key, there are no
         // runs to rewrite): only the snapshot is new, encrypted under `key`.
         store.rotate_key_with(key, write)?;
     } else {
         // The memory layer becomes the newest run, merged with the runs it replaces.
-        let delta = durable.records.hot_entries().map(|(identity, slot)| {
-            let bytes = slot
-                .as_ref()
-                .map(|row| serde_json::to_vec(&**row))
-                .transpose()
-                .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
-            Ok((identity.to_string(), bytes))
-        });
+        // Receipt keys sort before every record identity, so they lead.
+        let delta = receipts
+            .into_iter()
+            .map(Ok)
+            .chain(durable.records.hot_entries().map(|(identity, slot)| {
+                let bytes = slot
+                    .as_ref()
+                    .map(|row| serde_json::to_vec(&**row))
+                    .transpose()
+                    .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
+                Ok((identity.to_string(), bytes))
+            }));
         let mut sources: storage::runs::Sources<'_> = vec![Box::new(delta)];
         for run in &runs[..replaced] {
             sources.push(Box::new(run.range_bounds(
@@ -1727,11 +1730,22 @@ fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> R
             )));
         }
         // A merge down to the oldest run has nothing older for a tombstone to hide.
-        let entries = storage::runs::merge(sources, replaced == runs.len());
+        // Receipts age as they pass through: expired ones shrink to markers, and markers past
+        // the horizon go.
+        let now = now();
+        let entries = storage::runs::merge(sources, replaced == runs.len()).filter_map(|entry| {
+            entry
+                .and_then(|entry| {
+                    shared_state::age_receipt(entry, now, horizon)
+                        .map_err(|error| storage::StorageError::Corruption(error.to_string()))
+                })
+                .transpose()
+        });
         store.checkpoint_with_run(entries, replaced, write, key)?;
     }
     let runs = store.open_runs()?;
     let mut next = state.clone();
+    next.receipts = state.receipts.rebased(&runs);
     next.records = state.records.rebased(runs, |row| {
         state
             .tables
@@ -1827,7 +1841,6 @@ fn apply_batch(s: &mut State, b: PersistentBatch, maintain: bool) -> Result<()> 
     }
     s.receipts
         .insert(b.receipt_scope.into(), Arc::new(b.receipt));
-    s.expired_receipts = b.expired_receipts.into();
     s.legacy_audit.extend(b.audit);
     if let Some(policy) = b.audit_policy {
         s.audit_policy = policy;
@@ -3997,26 +4010,16 @@ impl Transaction {
         if inner.state.security_epoch != self.snapshot.security_epoch {
             return Err(Error::Denied);
         }
-        if expired_maybe(&inner.state.expired_receipts, &scope_id)
-            || inner
-                .state
-                .receipts
-                .get(&scope_id)
-                .is_some_and(|r| r.expires_unix <= now())
-        {
-            return Err(Error::ReceiptExpired);
-        }
-        if let Some(r) = inner
-            .state
-            .receipts
-            .get(&scope_id)
-            .filter(|r| r.expires_unix > now())
-        {
-            return if r.digest == digest {
-                Ok(r.as_ref().clone())
-            } else {
-                Err(Error::RequestMismatch)
-            };
+        match inner.state.receipts.lookup(&scope_id, now())? {
+            ReceiptLookup::New => {}
+            ReceiptLookup::Expired => return Err(Error::ReceiptExpired),
+            ReceiptLookup::Live(r) => {
+                return if r.digest == digest {
+                    Ok(r.as_ref().clone())
+                } else {
+                    Err(Error::RequestMismatch)
+                };
+            }
         }
         if (self.metadata || !self.writes.is_empty() || self.security || self.routine_metadata)
             && inner.state.catalog_epoch != self.snapshot.catalog_epoch
@@ -4138,25 +4141,13 @@ impl Transaction {
             .collect();
         next.receipts
             .insert(scope_id.clone(), Arc::new(receipt.clone()));
-        // Retention walks every receipt, so it runs when the earliest one falls due rather
-        // than on each commit. Readers already treat a receipt past its expiry as expired.
+        // Expired memory-only receipts leave memory when the earliest falls due; durable ones
+        // go to a run at the next checkpoint and expire there. Readers already treat a
+        // receipt past its expiry as expired.
         let receipt_prune_at = if now() >= inner.receipt_prune_at {
-            let expired = next
-                .receipts
-                .iter()
-                .filter(|(_, r)| r.durable && r.expires_unix <= now())
-                .map(|(k, _)| k.clone())
-                .collect::<Vec<_>>();
-            for key in expired {
-                mark_expired(&mut next.expired_receipts, &key);
-            }
-            retain_map(&mut next.receipts, |_, r| r.expires_unix > now());
-            next.receipts
-                .values()
-                .map(|r| r.expires_unix)
-                .min()
-                .unwrap_or(u64::MAX)
-                .max(now().saturating_add(1))
+            next.receipts.prune_volatile(now())
+        } else if receipt.durable {
+            inner.receipt_prune_at
         } else {
             inner.receipt_prune_at.min(receipt.expires_unix)
         };
@@ -4251,7 +4242,6 @@ impl Transaction {
                 receipt: receipt.clone(),
                 audit: Vec::new(),
                 audit_policy: self.security.then_some(next.audit_policy),
-                expired_receipts: next.expired_receipts.as_ref().clone(),
             };
             // Index metadata may rederive more rows than one WAL record permits.
             // Publish that canonical state through the same atomic snapshot boundary.
@@ -4314,10 +4304,11 @@ impl Transaction {
                 // This commit and the batch before it are made durable first: a checkpoint
                 // fault then stops service without losing them.
                 let key = store.key();
+                let horizon = self.database.limits.receipt_expired_horizon_seconds;
                 let result = store
                     .sync()
                     .map_err(Error::from)
-                    .and_then(|()| checkpoint_run(store, state, key));
+                    .and_then(|()| checkpoint_run(store, state, key, horizon));
                 match result {
                     // The same records, the durable ones now read from the run.
                     Ok(next) => {
