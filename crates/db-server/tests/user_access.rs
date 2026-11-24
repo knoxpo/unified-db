@@ -228,11 +228,12 @@ fn application_connections_never_accept_a_login() {
 
 #[test]
 fn a_login_that_cannot_be_audited_is_not_admitted() {
-    let limits = Limits {
-        audit_events: 0,
-        ..Limits::default()
-    };
-    let running = started(UserProof::Password, limits);
+    let running = started(UserProof::Password, Limits::default());
+    running
+        .handle
+        .database()
+        .inject_audit_fault(Some(db_core::storage::FaultPoint::MidFrame))
+        .unwrap();
     assert!(Client::connect_user(&running.user_config(None), "ann", PASSWORD).is_err());
     assert!(logins(&running).is_empty());
 }

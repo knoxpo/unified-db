@@ -922,7 +922,9 @@ pub struct Limits {
     pub routine_steps: u64,
     pub routine_frames: usize,
     pub instance_bytes: usize,
-    pub audit_events: usize,
+    /// Bytes of audit trail kept on disk (or in memory for a memory database); the oldest
+    /// events are dropped past it. Never a reason to refuse a commit.
+    pub audit_bytes: u64,
     pub audit_retention_seconds: u64,
     pub receipt_retention_seconds: u64,
 }
@@ -938,7 +940,7 @@ impl Default for Limits {
             routine_steps: 1_000_000,
             routine_frames: 32,
             instance_bytes: 256 * 1024 * 1024,
-            audit_events: 100_000,
+            audit_bytes: 32 * 1024 * 1024,
             audit_retention_seconds: 86400,
             receipt_retention_seconds: 86400,
         }

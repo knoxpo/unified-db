@@ -402,6 +402,51 @@ impl Store {
     }
 
     pub fn backup(&mut self, destination: &Path) -> Result<(), StorageError> {
+        self.backup_with(destination, |_| Ok(()))
+    }
+
+    /// Reads back the checkpoint and every record written to the log so far, synced or not.
+    /// It holds all of them in memory, so it suits small side logs such as the audit trail.
+    pub fn read_back(&self) -> Result<Recovery, StorageError> {
+        let checkpoint = match self.manifest.snapshot {
+            Some(id) => {
+                let mut reader =
+                    SnapshotReader::open(&run_path(&self.directory, id), id, self.key)?;
+                let mut bytes = Vec::new();
+                let read = reader.read_to_end(&mut bytes);
+                if let Some(error) = reader.failure.take() {
+                    return Err(error);
+                }
+                read.map_err(unavailable)?;
+                Some(bytes)
+            }
+            None => None,
+        };
+        let batches = read_records(
+            &wal_path(&self.directory, self.manifest.wal),
+            WAL_MAGIC,
+            self.manifest.wal,
+            &self.key,
+            MAX_BATCH_BYTES as u64,
+            true,
+        )?;
+        Ok(Recovery {
+            checkpoint,
+            batches,
+        })
+    }
+
+    /// Bytes of log records written since the last checkpoint.
+    pub fn logged_bytes(&self) -> u64 {
+        self.wal_end.saturating_sub(FILE_HEADER as u64)
+    }
+
+    /// Backs up into `destination`; `extra` adds files there before the backup is marked complete.
+    pub fn backup_with(
+        &mut self,
+        destination: &Path,
+        extra: impl FnOnce(&Path) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         self.require_healthy()?;
         if destination.exists() {
             return Err(unavailable_message("backup destination already exists"));
@@ -425,6 +470,7 @@ impl Store {
         )?;
         sync_directory(&destination.join("wal"))?;
         sync_directory(&destination.join("runs"))?;
+        extra(&destination)?;
         sync_directory(&destination)?;
         fs::remove_file(destination.join("INCOMPLETE")).map_err(unavailable)?;
         sync_directory_chain(&destination)?;

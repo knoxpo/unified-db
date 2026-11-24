@@ -240,21 +240,13 @@ fn restore(
     fs::create_dir(destination)?;
     let marker = private_file(&destination.join("INCOMPLETE"))?;
     marker.sync_all()?;
-    for subdir in ["wal", "runs"] {
-        fs::create_dir(destination.join(subdir))?;
-        for entry in fs::read_dir(source.join(subdir))? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                return Err("backup contains an unsupported entry".into());
-            }
-            copy_file(
-                &entry.path(),
-                &destination.join(subdir).join(entry.file_name()),
-            )?;
-        }
-        File::open(destination.join(subdir))?.sync_all()?;
+    copy_store_files(source, destination)?;
+    // The audit log is a store of the same layout beside the data; older backups have none.
+    if source.join("audit").exists() {
+        fs::create_dir(destination.join("audit"))?;
+        copy_store_files(&source.join("audit"), &destination.join("audit"))?;
+        File::open(destination.join("audit"))?.sync_all()?;
     }
-    copy_file(&source.join("CURRENT"), &destination.join("CURRENT"))?;
     File::open(destination)?.sync_all()?;
     fs::remove_file(destination.join("INCOMPLETE"))?;
     File::open(destination)?.sync_all()?;
@@ -271,6 +263,26 @@ fn restore(
             Err(error.into())
         }
     }
+}
+
+/// Copies one store's log, snapshot runs and manifest; anything else in them is refused.
+fn copy_store_files(source: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    for subdir in ["wal", "runs"] {
+        fs::create_dir(destination.join(subdir))?;
+        for entry in fs::read_dir(source.join(subdir))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Err("backup contains an unsupported entry".into());
+            }
+            copy_file(
+                &entry.path(),
+                &destination.join(subdir).join(entry.file_name()),
+            )?;
+        }
+        File::open(destination.join(subdir))?.sync_all()?;
+    }
+    copy_file(&source.join("CURRENT"), &destination.join("CURRENT"))?;
+    Ok(())
 }
 
 fn copy_file(source: &Path, destination: &Path) -> io::Result<()> {

@@ -1,5 +1,6 @@
 //! Experimental single-node database. All adapters use the same transaction pipeline.
 mod admin;
+mod audit;
 mod cast;
 mod engine;
 mod error;
@@ -13,6 +14,7 @@ pub mod storage;
 pub mod wire;
 
 pub use admin::*;
+pub use audit::{AuditPolicy, AuditQuery, MAX_AUDIT_READ};
 pub use cast::cast_text;
 pub use engine::*;
 pub use error::*;

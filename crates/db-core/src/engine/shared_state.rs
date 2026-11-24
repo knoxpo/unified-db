@@ -100,20 +100,6 @@ pub(super) fn retain_map<K: Ord + Clone, V: Clone>(
     }
 }
 
-pub(super) fn retain_audit(
-    audit: &mut imbl::Vector<Arc<AuditEvent>>,
-    mut keep: impl FnMut(&AuditEvent) -> bool,
-) {
-    let removed: Vec<_> = audit
-        .iter()
-        .enumerate()
-        .filter_map(|(index, value)| (!keep(value)).then_some(index))
-        .collect();
-    for index in removed.into_iter().rev() {
-        audit.remove(index);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn retention_preserves_sharing_when_nothing_expires_and_keeps_nonmonotonic_order() {
+    fn retention_preserves_sharing_when_nothing_expires() {
         let map: imbl::OrdMap<i32, i32> = (0..128).map(|n| (n, n)).collect();
         let mut retained = map.clone();
         retain_map(&mut retained, |_, _| true);
@@ -220,28 +206,5 @@ mod tests {
         retain_map(&mut retained, |key, _| key % 2 == 0);
         assert_eq!(map.len(), 128);
         assert_eq!(retained.len(), 64);
-        let audit: imbl::Vector<_> = (0..128)
-            .map(|n| AuditEvent {
-                principal: "p".into(),
-                tenant: "t".into(),
-                operation: "commit".into(),
-                sequence: n,
-                success: true,
-                timestamp_unix: if n % 2 == 0 { 0 } else { 10 },
-            })
-            .map(Arc::new)
-            .collect();
-        let mut retained = audit.clone();
-        retain_audit(&mut retained, |_| true);
-        assert!(audit.ptr_eq(&retained));
-        retain_audit(&mut retained, |event| event.timestamp_unix > 0);
-        assert_eq!(audit.len(), 128);
-        assert_eq!(
-            retained
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>(),
-            (0..128).filter(|n| n % 2 == 1).collect::<Vec<_>>()
-        );
     }
 }

@@ -21,6 +21,8 @@ argon2 = "=0.5.3"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 [dev-dependencies]
 db-client = { path = "../db-client" }
+# Fault hooks for tests that prove audit and storage failures fail closed.
+db-core = { path = "../db-core", features = ["simulation"] }
 db-sim = { path = "../db-sim" }
 tempfile.workspace = true
 [lints]

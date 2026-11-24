@@ -44,7 +44,7 @@ release; do not replace pending results with estimates.
 | R23 Streams and idempotency | Protocol, receipts and bounded queues | Digest mismatch, replay, disconnect, cancellation, expiry, A08/A16 | Partial: SDK chunk replay/reconnect/cancel/offset and byte bounds; concurrent duplicate pairs and deterministic replay ordering and 25 lost-response reconciliations pass |
 | R24 Session trust | mTLS server authentication | Certificate mapping, immutable tenant, expiry and revocation, A09/A10 | Pending |
 | R25 Authorization | Core policy evaluation | Two-tenant parity, hidden predicates/paths and revocation, A09 | Pending |
-| R26 Audit | Administrative metadata events | Redaction, bounded failure handling, independent read access, A09/A10 | Pending |
+| R26 Audit | Administrative metadata events | Redaction, bounded failure handling, independent read access, A09/A10 | Partial: separate encrypted audit log bounded by age and bytes, per-database policy, events synced with their commits, pre-admission failures coalesced per network; tests cover budget, policy, fault outcomes, backup and the coalesced tally. Redaction review and independent read access remain open |
 | R27 Replication | Future durable consensus groups | Fenced leadership, minority rejection, A14 | Deferred: G3 |
 | R28 Sharding | Future ownership and coordinator | Recoverable global outcome and serializability, A15 | Deferred: G4 |
 | R29 Distributed queries | Future distributed executor | Snapshot/watermark semantics and policy parity, A14/A15 | Deferred: G3/G4 |

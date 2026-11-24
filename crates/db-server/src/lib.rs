@@ -3,6 +3,7 @@
 //! Connections are tasks on an I/O runtime and hold no thread while idle. Requests run on a
 //! bounded pool of worker threads, several at once per connection.
 mod databases;
+mod failures;
 mod object_storage;
 pub mod password;
 mod telemetry;
@@ -27,7 +28,7 @@ use std::{
     fs,
     future::Future,
     io::{self, Write},
-    net::{SocketAddr, TcpListener},
+    net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     pin::pin,
     sync::{
@@ -36,7 +37,7 @@ use std::{
     },
     task::Poll,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -132,6 +133,8 @@ struct Core {
     connection_errors: AtomicU64,
     rejected_connections: AtomicU64,
     request_micros: AtomicU64,
+    /// Authentication failures before admission, audited per network and window.
+    failures: Mutex<failures::Failures>,
     samplers: Mutex<BTreeMap<String, telemetry::Sampler>>,
     admission_limit: usize,
     telemetry: Mutex<BTreeMap<String, db_core::Result<ResourceSample>>>,
@@ -323,6 +326,7 @@ impl Server {
                 connection_errors: AtomicU64::new(0),
                 rejected_connections: AtomicU64::new(0),
                 request_micros: AtomicU64::new(0),
+                failures: Mutex::default(),
                 samplers: Mutex::new(BTreeMap::new()),
                 admission_limit,
                 telemetry: Mutex::new(BTreeMap::new()),
@@ -530,8 +534,25 @@ async fn accept(
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let (stop, stopped) = watch::channel(false);
     let mut connections = JoinSet::new();
+    let mut audited_failures = Instant::now();
     while !shutdown.load(Ordering::Relaxed) {
         while connections.try_join_next().is_some() {}
+        if matches!(entrance, Entrance::Apps)
+            && audited_failures.elapsed() >= Duration::from_secs(1)
+        {
+            audited_failures = Instant::now();
+            let due = core
+                .failures
+                .lock()
+                .map(|mut failures| failures.due(Instant::now()))
+                .unwrap_or_default();
+            if !due.is_empty() {
+                let core = core.clone();
+                connections.spawn(async move {
+                    let _ = blocking(move || audit_failures(&core, due)).await;
+                });
+            }
+        }
         // The wait only bounds how late shutdown is noticed; a connection is accepted at once.
         let accepted = tokio::time::timeout(Duration::from_millis(5), listener.accept()).await;
         let (socket, peer) = match accepted {
@@ -545,6 +566,16 @@ async fn accept(
             }
         };
         let apps = matches!(entrance, Entrance::Apps);
+        // A network that keeps failing to authenticate costs no TLS work until its window ends.
+        if apps
+            && core
+                .failures
+                .lock()
+                .is_ok_and(|failures| failures.refuses(peer.ip(), Instant::now()))
+        {
+            core.rejected_connections.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         // Too many admissions in progress is treated like a full server: each costs a
         // durable audit record.
         let storm = apps && core.admitting.load(Ordering::Relaxed) >= request_workers();
@@ -580,7 +611,7 @@ async fn accept(
                 entrance,
             };
             let served = match entrance {
-                Entrance::Apps => connection(core.clone(), socket, stopped).await,
+                Entrance::Apps => connection(core.clone(), socket, peer.ip(), stopped).await,
                 Entrance::Users => {
                     users::connection(core.clone(), socket, peer.ip(), stopped).await
                 }
@@ -599,6 +630,15 @@ async fn accept(
     }
     let _ = stop.send(true);
     while connections.join_next().await.is_some() {}
+    if matches!(entrance, Entrance::Apps) {
+        let remaining = core
+            .failures
+            .lock()
+            .map(|mut failures| failures.drain())
+            .unwrap_or_default();
+        let core = core.clone();
+        let _ = blocking(move || audit_failures(&core, remaining)).await;
+    }
     Ok(())
 }
 
@@ -724,15 +764,17 @@ fn admit_request(core: &Arc<Core>, priority: bool) -> Option<Admitted> {
 async fn connection(
     core: Arc<Core>,
     socket: tokio::net::TcpStream,
+    peer: IpAddr,
     stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let (stream, state, gate) = admission(&core, socket).await?;
+    let (stream, state, gate) = admission(&core, socket, peer).await?;
     serve_connection(core, state, Arc::new(gate), stream, stopped).await
 }
 
 async fn admission(
     core: &Arc<Core>,
     socket: tokio::net::TcpStream,
+    peer: IpAddr,
 ) -> io::Result<(
     tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     ConnectionState,
@@ -743,10 +785,7 @@ async fn admission(
     let stream = match tokio::time::timeout(core.timeout, handshake).await {
         Ok(Ok(stream)) => stream,
         failed => {
-            let audit = core.clone();
-            blocking(move || record_failed_authentication(&audit, None))
-                .await?
-                .map_err(io::Error::other)?;
+            failed_before_admission(core, peer).await;
             return Err(failed
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
                 .err()
@@ -758,7 +797,7 @@ async fn admission(
     // Counted only from here: the certificate is verified, and what follows is the costly
     // part. A peer that merely stalls its handshake holds no place in the count.
     core.admitting.fetch_add(1, Ordering::AcqRel);
-    let admitted = blocking(move || admit(admission, chain)).await;
+    let admitted = blocking(move || admit(admission, chain, peer)).await;
     core.admitting.fetch_sub(1, Ordering::AcqRel);
     let (state, gate) = admitted??;
     Ok((stream, state, gate))
@@ -791,11 +830,12 @@ fn chain_valid(
 fn admit(
     core: Arc<Core>,
     chain: Option<Vec<CertificateDer<'static>>>,
+    peer: IpAddr,
 ) -> io::Result<(ConnectionState, Gate)> {
     let (chain, fingerprint, identity) = match identify(&core, chain) {
         Ok(identified) => identified,
         Err(error) => {
-            record_failed_authentication(&core, None).map_err(io::Error::other)?;
+            count_failure(&core, peer);
             return Err(error);
         }
     };
@@ -851,6 +891,44 @@ fn identify(
         .cloned()
         .ok_or_else(|| configuration("unmapped client certificate"))?;
     Ok((chain, fingerprint, identity))
+}
+
+/// Counts a failure before admission against the peer's network. Nothing durable is written
+/// per failure; a tally whose window has ended is audited as one event.
+fn count_failure(core: &Core, peer: IpAddr) {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ended = core
+        .failures
+        .lock()
+        .ok()
+        .and_then(|mut failures| failures.record(peer, Instant::now(), unix));
+    if let Some(tally) = ended {
+        audit_failures(core, vec![tally]);
+    }
+}
+
+async fn failed_before_admission(core: &Arc<Core>, peer: IpAddr) {
+    let core = core.clone();
+    let _ = blocking(move || count_failure(&core, peer)).await;
+}
+
+/// One `authentication_failures` event per network and window. One that cannot be written
+/// changes nothing for those peers, which were refused already; an audit write of unknown
+/// outcome stops the database's writes on its own.
+fn audit_failures(core: &Core, tallies: Vec<failures::Tally>) {
+    let session = core
+        .database
+        .administrative_session("@transport", "@system");
+    for tally in tallies {
+        let _ = core.database.record_event_detail(
+            &session,
+            "authentication_failures",
+            false,
+            Some(tally.detail()),
+        );
+    }
 }
 
 fn record_failed_authentication(core: &Core, identity: Option<&Identity>) -> db_core::Result<()> {

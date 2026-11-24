@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
+mod audit_tests;
 mod cache;
 mod dependencies;
 #[cfg(test)]
@@ -38,13 +40,14 @@ mod shared_state;
 mod system_catalog;
 #[cfg(test)]
 mod transaction_state_tests;
+use crate::audit::AuditLog;
 use management::decode_scope;
 pub use search::{
     FacetBucket, FacetResult, FieldStats, SearchFacet, SearchFilter, SearchHighlight,
     SearchRequest, SearchResponse, SearchResponseHit, SearchSnippet, SearchSort, SearchSuggestion,
     search_analyzers,
 };
-use shared_state::{Access, Identity, Records, Shared, TextStats, retain_audit, retain_map};
+use shared_state::{Access, Identity, Records, Shared, TextStats, retain_map};
 
 #[derive(Clone)]
 pub struct Session {
@@ -107,6 +110,9 @@ pub struct AuditEvent {
     pub sequence: u64,
     pub success: bool,
     pub timestamp_unix: u64,
+    /// Fixed adapter metadata such as a coalesced failure count; never client payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Derived {
@@ -157,7 +163,16 @@ struct State {
     #[serde(default)]
     object_namespace: Option<[u8; 16]>,
     receipts: imbl::OrdMap<Identity, Arc<CommitReceipt>>,
-    audit: Shared<imbl::Vector<Arc<AuditEvent>>>,
+    /// Events read from a format that kept audit inside the state; moved into the audit log
+    /// at open and never written back.
+    #[serde(default, rename = "audit", skip_serializing)]
+    legacy_audit: Vec<AuditEvent>,
+    #[serde(default)]
+    audit_policy: AuditPolicy,
+    /// Encrypts the audit log. Kept in the state so that rotating the database key, which
+    /// re-encrypts the state, never leaves the audit log unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_key: Option<[u8; 32]>,
     expired_receipts: Shared<Vec<u8>>,
     #[serde(skip)]
     access: Access,
@@ -371,7 +386,9 @@ impl Default for State {
             storage_connections: Default::default(),
             object_namespace: None,
             receipts: Default::default(),
-            audit: Default::default(),
+            legacy_audit: Vec::new(),
+            audit_policy: AuditPolicy::default(),
+            audit_key: None,
             expired_receipts: Default::default(),
             access: Default::default(),
             text_stats: Default::default(),
@@ -413,13 +430,18 @@ struct PersistentBatch {
     writes: Vec<(Identity, Option<Arc<StoredRow>>)>,
     receipt_scope: String,
     receipt: CommitReceipt,
+    /// Only in batches written before audit had its own log.
+    #[serde(default, skip_serializing)]
     audit: Vec<AuditEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_policy: Option<AuditPolicy>,
     expired_receipts: Vec<u8>,
 }
 struct Inner {
     snapshots: Vec<std::sync::Weak<State>>,
     state: Arc<State>,
     store: Option<storage::Store>,
+    audit: AuditLog,
     stopped: bool,
     /// A batch is being synced without the lock. `state` is the last durable one meanwhile,
     /// and the log must not be touched: take the lock through `Database::settled`.
@@ -506,40 +528,54 @@ fn lead<'a>(
         .collect();
     // With nothing left unsynced the batch is already durable, even if the store has since
     // failed at a checkpoint. Otherwise only a sync that returns settles it.
-    let unsynced = inner
+    let log_unsynced = inner
         .store
         .as_ref()
         .is_some_and(|store| store.has_unsynced());
-    let durable = if unsynced {
+    let audit_unsynced = inner.audit.has_unsynced();
+    let durable = if log_unsynced || audit_unsynced {
         let batch = published(&inner);
         publish(&mut inner, before);
-        let log = inner
-            .store
-            .as_mut()
-            .ok_or(Error::StorageUnavailable)
-            .and_then(|store| Ok(store.begin_sync()?));
-        let durable = match log {
-            Ok(log) => {
+        // The batch's audit events are synced with its log records: an acknowledged commit
+        // always has them, and a failure of either leaves the whole batch unknown.
+        let files = (|| -> Result<Vec<std::fs::File>> {
+            let mut files = Vec::new();
+            if log_unsynced {
+                let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+                files.push(store.begin_sync()?);
+            }
+            files.extend(inner.audit.begin_sync()?);
+            Ok(files)
+        })();
+        let durable = match files {
+            Ok(files) => {
                 inner.syncing = true;
                 drop(inner);
                 #[cfg(test)]
                 drop(database.sync_gate.read());
-                let synced = log.sync_data().is_ok();
+                let synced = files.iter().all(|file| file.sync_data().is_ok());
                 inner = database
                     .inner
                     .lock()
                     .map_err(|_| Error::StorageUnavailable)?;
                 inner.syncing = false;
                 database.synced.notify_all();
-                inner
-                    .store
-                    .as_mut()
-                    .is_some_and(|store| store.finish_sync(synced).is_ok())
+                let log = !log_unsynced
+                    || inner
+                        .store
+                        .as_mut()
+                        .is_some_and(|store| store.finish_sync(synced).is_ok());
+                let audit = !audit_unsynced || inner.audit.finish_sync(synced).is_ok();
+                log && audit
             }
             Err(_) => false,
         };
         if durable {
             publish(&mut inner, batch);
+            if inner.audit.compact_if_due(&database.limits, now()).is_err() {
+                // The batch is durable; only writes after it stop.
+                inner.stopped = true;
+            }
         } else {
             inner.stopped = true;
         }
@@ -860,6 +896,7 @@ impl Database {
                 snapshots: Vec::new(),
                 state: Arc::new(State::default()),
                 store: None,
+                audit: AuditLog::memory(),
                 stopped: false,
                 syncing: false,
                 durable_since_checkpoint: 0,
@@ -946,11 +983,13 @@ impl Database {
         state.access = build_access(&state);
         state.text_stats = build_text_stats(&state);
         state.totals = build_totals(&state);
+        let audit = open_audit(path, &mut store, &mut state)?;
         let db = Self {
             inner: Arc::new(Mutex::new(Inner {
                 snapshots: Vec::new(),
                 state: Arc::new(state),
                 store: Some(store),
+                audit,
                 stopped: false,
                 syncing: false,
                 durable_since_checkpoint: 0,
@@ -1133,7 +1172,13 @@ impl Database {
                 serde_json::to_writer(writer, &state_snapshot(&state))
                     .map_err(std::io::Error::other)
             })?;
-            store.backup(destination)?;
+            let Inner { store, audit, .. } = &mut *inner;
+            let store = store.as_mut().ok_or(Error::StorageUnavailable)?;
+            store.backup_with(destination, |destination| {
+                audit
+                    .backup(&destination.join("audit"))
+                    .map_err(|_| storage::StorageError::Unavailable("audit backup".into()))
+            })?;
             Ok(())
         })();
         let audit = self.record_event(session, "backup", result.is_ok());
@@ -1167,6 +1212,12 @@ impl Database {
         }
         result
     }
+    /// Arms a one-shot fault in the audit log, as `inject_storage_fault` does for the data log.
+    #[cfg(any(test, feature = "simulation"))]
+    pub fn inject_audit_fault(&self, point: Option<storage::FaultPoint>) -> Result<()> {
+        self.settled()?.audit.set_fault(point);
+        Ok(())
+    }
     #[cfg(any(test, feature = "simulation"))]
     pub fn inject_storage_fault(&self, point: Option<storage::FaultPoint>) -> Result<()> {
         let mut inner = self.settled()?;
@@ -1184,24 +1235,37 @@ impl Database {
             Err(Error::Denied)
         }
     }
+    /// The newest retained audit events, oldest first, up to `MAX_AUDIT_READ`.
     pub fn audit(&self, s: &Session) -> Result<Vec<AuditEvent>> {
+        self.audit_query(s, &AuditQuery::default())
+    }
+    pub fn audit_query(&self, s: &Session, query: &AuditQuery) -> Result<Vec<AuditEvent>> {
         self.admin(s)?;
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| Error::StorageUnavailable)?
-            .state
-            .audit
-            .iter()
-            .map(|event| event.as_ref().clone())
-            .collect())
+        let inner = self.settled()?;
+        inner.audit.read(query, &self.limits, now())
     }
     /// Trusted adapter audit entry; operation names are fixed metadata, never client payloads.
     pub fn record_event(&self, s: &Session, operation: &str, success: bool) -> Result<()> {
+        self.record_event_detail(s, operation, success, None)
+    }
+    /// As `record_event`, with fixed adapter metadata such as a coalesced failure count.
+    ///
+    /// The event goes straight to the audit log and is synced before this returns; it is not
+    /// a commit. A write or sync of unknown outcome stops writes, as a commit's would.
+    /// ponytail: the sync runs under the commit lock; these events are rare (coalesced
+    /// failures, logins, administration), so batching them with group commit can wait.
+    pub fn record_event_detail(
+        &self,
+        s: &Session,
+        operation: &str,
+        success: bool,
+        detail: Option<String>,
+    ) -> Result<()> {
         self.require_writable()?;
         if !matches!(
             operation,
             "authentication"
+                | "authentication_failures"
                 | "authorization"
                 | "backup"
                 | "restore"
@@ -1212,12 +1276,32 @@ impl Database {
         ) {
             return Err(Error::Validation("audit operation".into()));
         }
-        let mut tx = self.begin(s)?;
-        tx.mode = Some(StoragePolicy::Durable);
-        tx.audit_operation = Some(operation.into());
-        tx.audit_success = success;
-        tx.commit(format!("audit-{}", hex(&random_id()?)))?;
-        Ok(())
+        if s.database != self.incarnation || !s.valid() {
+            return Err(Error::Denied);
+        }
+        let mut inner = self.settled()?;
+        if inner.stopped {
+            return Err(Error::StorageUnavailable);
+        }
+        let event = AuditEvent {
+            principal: s.principal.clone(),
+            tenant: s.tenant.clone(),
+            operation: operation.into(),
+            sequence: inner.state.sequence,
+            success,
+            timestamp_unix: now(),
+            detail,
+        };
+        let now = now();
+        let result = inner
+            .audit
+            .append(&[event], &self.limits, now)
+            .and_then(|()| inner.audit.sync())
+            .and_then(|()| inner.audit.compact_if_due(&self.limits, now));
+        if result.is_err() && inner.audit.is_poisoned() {
+            inner.stopped = true;
+        }
+        result
     }
     pub fn status(&self, s: &Session) -> Result<DatabaseStatus> {
         self.admin(s)?;
@@ -1362,6 +1446,49 @@ fn durable_state(s: &State) -> State {
     retain_map(&mut s.receipts, |_, r| r.durable);
     s
 }
+/// Opens the audit log under `<database>/audit`, creating its key on first use and moving any
+/// events an older format kept inside the state into it.
+///
+/// The key lives in the state, so it is made durable by a checkpoint before anything the log
+/// holds can be relied on. A log left by a first open that stopped before that checkpoint
+/// holds nothing acknowledged (only copies of events still in the state) and is replaced.
+fn open_audit(path: &Path, store: &mut storage::Store, state: &mut State) -> Result<AuditLog> {
+    let directory = path.join("audit");
+    let created = state.audit_key.is_none();
+    let key = match state.audit_key {
+        Some(key) => key,
+        None => {
+            if directory.exists() {
+                std::fs::remove_dir_all(&directory).map_err(|_| Error::StorageUnavailable)?;
+            }
+            let mut key = [0; 32];
+            getrandom::getrandom(&mut key).map_err(|_| Error::StorageUnavailable)?;
+            state.audit_key = Some(key);
+            key
+        }
+    };
+    let mut audit = AuditLog::open(&directory, key)?;
+    let migrating = !state.legacy_audit.is_empty();
+    if migrating {
+        // A migration interrupted before its checkpoint left a prefix of these behind.
+        let last = audit.last_sequence()?;
+        let moved: Vec<_> = std::mem::take(&mut state.legacy_audit)
+            .into_iter()
+            .filter(|e| last.is_none_or(|last| e.sequence > last))
+            .collect();
+        for chunk in moved.chunks(1024) {
+            audit.append(chunk, &Limits::default(), 0)?;
+        }
+        audit.sync()?;
+    }
+    if created || migrating {
+        let durable = durable_state(state);
+        store.checkpoint_with(|writer| {
+            serde_json::to_writer(writer, &state_snapshot(&durable)).map_err(std::io::Error::other)
+        })?;
+    }
+    Ok(audit)
+}
 fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
     if let Some(namespaces) = b.namespaces {
         s.namespaces = namespaces.into();
@@ -1420,7 +1547,10 @@ fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
     s.receipts
         .insert(b.receipt_scope.into(), Arc::new(b.receipt));
     s.expired_receipts = b.expired_receipts.into();
-    s.audit.extend(b.audit.into_iter().map(Arc::new));
+    s.legacy_audit.extend(b.audit);
+    if let Some(policy) = b.audit_policy {
+        s.audit_policy = policy;
+    }
     Ok(())
 }
 
@@ -1861,6 +1991,22 @@ impl Transaction {
             tx.metadata = true;
             Ok(())
         })
+    }
+    /// Sets which commits leave an audit event. Administrators only; it is a security change,
+    /// published and audited with the commit that makes it.
+    pub fn set_audit_policy(&mut self, policy: AuditPolicy) -> Result<()> {
+        self.statement(|tx| {
+            if !tx.session.admin {
+                return Err(Error::Denied);
+            }
+            tx.durable_effect(Provenance::Durable, StoragePolicy::Durable)?;
+            tx.working.audit_policy = policy;
+            tx.security = true;
+            Ok(())
+        })
+    }
+    pub fn audit_policy(&self) -> AuditPolicy {
+        self.working.audit_policy
     }
     pub fn grant(
         &mut self,
@@ -3552,6 +3698,7 @@ impl Transaction {
         }
         if self.security {
             next.grants = self.working.grants.clone();
+            next.audit_policy = self.working.audit_policy;
             next.roles = self.working.roles.clone();
             next.memberships = self.working.memberships.clone();
             next.security_epoch += 1;
@@ -3589,28 +3736,36 @@ impl Transaction {
         for t in &self.write_tables {
             next.table_versions.insert(t.clone(), seq);
         }
-        let audit = vec![AuditEvent {
-            principal: self.session.principal.clone(),
-            tenant: self.session.tenant.clone(),
-            operation: if let Some(operation) = &self.audit_operation {
-                operation.as_str()
-            } else if self.security {
-                "policy"
-            } else if self.metadata {
-                "catalog"
-            } else if self.routine_metadata {
-                "routine"
-            } else {
-                "commit"
-            }
-            .into(),
-            sequence: seq,
-            success: self.audit_success,
-            timestamp_unix: now(),
-        }];
+        let audited = self.audit_operation.is_some()
+            || self.security
+            || self.metadata
+            || self.routine_metadata
+            || next.audit_policy == AuditPolicy::AllCommits;
+        let audit: Vec<_> = audited
+            .then(|| AuditEvent {
+                principal: self.session.principal.clone(),
+                tenant: self.session.tenant.clone(),
+                operation: if let Some(operation) = &self.audit_operation {
+                    operation.as_str()
+                } else if self.security {
+                    "policy"
+                } else if self.metadata {
+                    "catalog"
+                } else if self.routine_metadata {
+                    "routine"
+                } else {
+                    "commit"
+                }
+                .into(),
+                sequence: seq,
+                success: self.audit_success,
+                timestamp_unix: now(),
+                detail: None,
+            })
+            .into_iter()
+            .collect();
         next.receipts
             .insert(scope_id.clone(), Arc::new(receipt.clone()));
-        next.audit.extend(audit.iter().cloned().map(Arc::new));
         // Retention walks every receipt, so it runs when the earliest one falls due rather
         // than on each commit. Readers already treat a receipt past its expiry as expired.
         let receipt_prune_at = if now() >= inner.receipt_prune_at {
@@ -3624,12 +3779,6 @@ impl Transaction {
                 mark_expired(&mut next.expired_receipts, &key);
             }
             retain_map(&mut next.receipts, |_, r| r.expires_unix > now());
-            // A clock that stepped back can leave an expired event behind a live one.
-            retain_audit(&mut next.audit, |e| {
-                e.timestamp_unix
-                    .saturating_add(self.database.limits.audit_retention_seconds)
-                    > now()
-            });
             next.receipts
                 .values()
                 .map(|r| r.expires_unix)
@@ -3639,18 +3788,6 @@ impl Transaction {
         } else {
             inner.receipt_prune_at.min(receipt.expires_unix)
         };
-        // Events are appended in commit order, so the expired ones are at the front.
-        let retention = self.database.limits.audit_retention_seconds;
-        while next
-            .audit
-            .front()
-            .is_some_and(|e| e.timestamp_unix.saturating_add(retention) <= now())
-        {
-            next.audit.pop_front();
-        }
-        if next.audit.len() > self.database.limits.audit_events {
-            return Err(Error::ResourceLimit("audit retention capacity".into()));
-        }
         if self.metadata {
             // Metadata commits bypass `replace_record` above; totals follow the final records.
             next.totals = build_totals(&next);
@@ -3675,6 +3812,14 @@ impl Transaction {
         } else {
             // Without a schema or trigger edit, only this commit's rows can break the rule.
             cache::expiry_compatible_rows(&next, self.writes.iter())?;
+        }
+        // Written ahead of the log record and synced with it (`lead`). A write that may have
+        // reached the file stops writes; one refused before any byte is a plain failure.
+        if let Err(error) = inner.audit.append(&audit, &self.database.limits, now()) {
+            if inner.audit.is_poisoned() {
+                inner.stopped = true;
+            }
+            return Err(error);
         }
         let mut checkpointed = false;
         let mut appended = 0;
@@ -3721,7 +3866,8 @@ impl Transaction {
                 writes,
                 receipt_scope: scope_id.as_ref().to_owned(),
                 receipt: receipt.clone(),
-                audit,
+                audit: Vec::new(),
+                audit_policy: self.security.then_some(next.audit_policy),
                 expired_receipts: next.expired_receipts.as_ref().clone(),
             };
             // Index metadata may rederive more rows than one WAL record permits.
@@ -3772,8 +3918,10 @@ impl Transaction {
             // already logged, and replay stays within about one snapshot's worth of log.
             // ponytail: still synchronous under the commit lock; a background writer over
             // the immutable state root is the upgrade if the stall matters.
+            // Half the resident estimate: that estimate adds 1 KiB per row, more than a small
+            // row's log record, so the full estimate could stay ahead of the log forever.
             if inner.durable_since_checkpoint >= 64
-                && inner.wal_since_checkpoint >= inner.state.totals.resident_bytes
+                && inner.wal_since_checkpoint.saturating_mul(2) >= inner.state.totals.resident_bytes
             {
                 let state = durable_state(&inner.state);
                 let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;

@@ -228,7 +228,7 @@ impl Running {
             request_capacity,
         )
     }
-    fn stop_and_join(&mut self) {
+    pub(crate) fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
             worker.join().unwrap().unwrap();

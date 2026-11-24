@@ -160,8 +160,6 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     // The default 256 MiB admission estimate (payload plus 1 KiB per row) is below 100k-row runs.
     let db = Database::open(directory.path().join("db"), [83; 32])?.with_limits(db_core::Limits {
         instance_bytes: 4 << 30,
-        // Every commit is audited; the default 100,000 retained events end a put loop early.
-        audit_events: 50_000_000,
         ..Default::default()
     });
     let mut tx = db.begin(&db.admin_session("probe"))?;

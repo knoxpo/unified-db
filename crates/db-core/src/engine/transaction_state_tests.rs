@@ -127,7 +127,6 @@ fn row_writes_share_metadata_receipts_and_unaffected_posting_roots() {
     assert!(writer.working.schemas.ptr_eq(&original.schemas));
     assert!(writer.working.grants.ptr_eq(&original.grants));
     assert!(writer.working.receipts.ptr_eq(&original.receipts));
-    assert!(writer.working.audit.ptr_eq(&original.audit));
     let table = writer.table("b").unwrap();
     let bucket = format!("{}text:title:shared", access_prefix(&table, "t", "text"));
     assert!(

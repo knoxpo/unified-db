@@ -274,7 +274,7 @@ fn plaintext_missing_certificates_and_unmapped_certificates_are_rejected() {
         ClientConfig as TlsConfig, ClientConnection, RootCertStore, StreamOwned,
         pki_types::ServerName,
     };
-    let running = Running::new();
+    let mut running = Running::new();
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(certificate("ca")).unwrap() {
         roots.add(cert.unwrap()).unwrap();
@@ -325,6 +325,18 @@ fn plaintext_missing_certificates_and_unmapped_certificates_are_rejected() {
         matches!(client.execute(None, "still-ready", Operation::Status).unwrap(), Output::Status(status) if status.ready)
     );
     let database = running.handle.database();
+    // Failures before admission are tallied per network, never written one by one; what
+    // is left of the tally is audited when the server stops.
+    let before_stop = database
+        .audit(&database.admin_session("administration"))
+        .unwrap();
+    assert!(
+        !before_stop
+            .iter()
+            .any(|event| event.operation == "authentication" && !event.success),
+        "an unauthenticated peer drove a durable audit write"
+    );
+    running.stop_and_join();
     let audit = database
         .audit(&database.admin_session("administration"))
         .unwrap();
@@ -332,10 +344,20 @@ fn plaintext_missing_certificates_and_unmapped_certificates_are_rejected() {
         && event.success
         && event.principal == "admin"
         && event.tenant == "tenant-a"));
-    assert!(audit.iter().any(|event| event.operation == "authentication"
-        && !event.success
-        && event.principal == "@transport"
-        && event.tenant == "@system"));
+    let tallied: Vec<_> = audit
+        .iter()
+        .filter(|event| event.operation == "authentication_failures")
+        .collect();
+    assert_eq!(tallied.len(), 1, "one event for the one failing network");
+    assert_eq!(
+        (tallied[0].principal.as_str(), tallied[0].tenant.as_str()),
+        ("@transport", "@system")
+    );
+    let detail = tallied[0].detail.as_deref().unwrap();
+    assert!(
+        detail.starts_with("network=127.0.0.0/16 count="),
+        "{detail}"
+    );
 }
 
 #[test]
@@ -728,14 +750,12 @@ fn native_json_patch_obeys_denied_paths_and_preserves_hidden_siblings() {
 }
 
 #[test]
-fn authentication_fails_closed_when_required_audit_cannot_be_retained() {
-    let running = Running::configured(
-        64 * 1024 * 1024,
-        db_core::Limits {
-            audit_events: 0,
-            ..db_core::Limits::default()
-        },
-    );
+fn authentication_fails_closed_when_required_audit_cannot_be_written() {
+    let running = Running::configured(64 * 1024 * 1024, db_core::Limits::default());
+    let database = running.handle.database();
+    database
+        .inject_audit_fault(Some(db_core::storage::FaultPoint::MidFrame))
+        .unwrap();
     match Client::connect(&running.config("admin")) {
         Err(_) => {}
         Ok(mut client) => assert!(
@@ -744,11 +764,12 @@ fn authentication_fails_closed_when_required_audit_cannot_be_retained() {
                 .is_err()
         ),
     }
-    let database = running.handle.database();
     assert!(
-        database
+        !database
             .audit(&database.admin_session("administration"))
             .unwrap()
-            .is_empty()
+            .iter()
+            .any(|event| event.operation == "authentication" && event.success),
+        "no admission may be reported without its audit event"
     );
 }

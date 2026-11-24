@@ -483,6 +483,8 @@ of by column name, and bound statements kept across executions.
 Every commit adds an audit event and the default retains 100,000 for 24 hours, after which
 commits are refused. That limit was left unchanged and is now stated in the README; the
 embedded probe raises it for its own loops.
+Superseded later on 2026-11-24: audit events moved to their own bounded log and no longer
+refuse commits (README, "audit trail"). The probe no longer raises any audit limit.
 
 ### Search against Elasticsearch and Meilisearch (2026-11-24)
 

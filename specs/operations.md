@@ -118,8 +118,10 @@ repair the only destroyed disk.
 - **Credential leak:** revoke the certificate mapping, invalidate authorization
   state, terminate affected sessions, rotate credentials, and inspect redacted
   audit metadata.
-- **Audit unavailable:** security-changing operations fail closed if required
-  audit evidence cannot be retained within its bound.
+- **Audit unavailable:** security-changing operations fail closed if their audit
+  event cannot be written: an audit write or sync of unknown outcome stops writes,
+  as a data log failure does. Audit capacity never refuses a commit; the oldest
+  events past `audit_bytes` or `audit_retention_seconds` are dropped instead.
 - **Key rotation:** verify backup/key recovery first, rotate through the
   supported atomic storage operation, reopen using the new key, and test the
   interrupted rotation states. Preserve old backup keys for retained backups.
