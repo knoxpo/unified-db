@@ -83,8 +83,8 @@ pub(crate) struct Failures {
     networks: BTreeMap<IpAddr, Tally>,
     rest: Option<Tally>,
     /// Failures by source address in the current window, only to decide refusals. A full
-    /// table makes room only from ended windows; an address that does not fit is never
-    /// refused.
+    /// table drops ended windows first, then the address with the fewest failures, so the
+    /// heaviest sources stay tracked however many addresses an attacker spreads over.
     addresses: BTreeMap<IpAddr, (Instant, u64)>,
 }
 
@@ -122,7 +122,15 @@ impl Failures {
             self.addresses
                 .retain(|_, (started, _)| now.duration_since(*started) < WINDOW);
             if self.addresses.len() >= NETWORKS {
-                return;
+                // ponytail: a linear scan, only while the table is full and every window live.
+                let lightest = self
+                    .addresses
+                    .iter()
+                    .min_by_key(|(_, (_, count))| *count)
+                    .map(|(key, _)| *key);
+                if let Some(lightest) = lightest {
+                    self.addresses.remove(&lightest);
+                }
             }
         }
         let seen = self.addresses.entry(key).or_insert((now, 0));
@@ -229,15 +237,15 @@ mod tests {
         }
         assert_eq!(failures.networks.len(), NETWORKS);
         assert_eq!(failures.rest.as_ref().unwrap().count, 10);
-        // The shared tally and a full address table never refuse anyone.
+        // The shared tally never refuses anyone; a full address table still tracks heavy sources.
         for _ in 0..REFUSE_AFTER * 2 {
             failures.record(peer("203.0.113.9"), now, 0);
         }
         assert!(failures.rest.as_ref().unwrap().count > REFUSE_AFTER);
         assert!(!failures.refuses(peer("198.51.100.1"), now));
         assert!(
-            !failures.refuses(peer("203.0.113.9"), now),
-            "an address that did not fit the full table is never refused"
+            failures.refuses(peer("203.0.113.9"), now),
+            "a heavy source arriving at a full table displaces a light one and is tracked"
         );
         let v6 = peer("2001:db8:1:2::1");
         assert_eq!(network(v6), peer("2001:db8::"));
