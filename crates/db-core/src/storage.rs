@@ -116,6 +116,8 @@ pub struct Store {
     pending_bytes: usize,
     /// Completed log syncs.
     syncs: u64,
+    /// Snapshots installed. With `syncs`, how much has become durable since a point.
+    installs: u64,
     fault: Option<FaultPoint>,
 }
 
@@ -269,6 +271,7 @@ impl Store {
             pending: Vec::new(),
             pending_bytes: 0,
             syncs: 0,
+            installs: 0,
             fault: None,
         };
         store.clean_obsolete_files();
@@ -292,6 +295,12 @@ impl Store {
 
     pub fn syncs(&self) -> u64 {
         self.syncs
+    }
+
+    /// Grows whenever anything written becomes durable: a log sync or an installed snapshot.
+    /// Unchanged across a span means nothing of that span reached stable storage.
+    pub fn durable_progress(&self) -> u64 {
+        self.syncs + self.installs
     }
 
     /// Whether a written record is not yet known to be on stable storage.
@@ -648,6 +657,7 @@ impl Store {
         self.unsynced = false;
         self.discard_pending();
         self.manifest = manifest;
+        self.installs += 1;
         self.key = key;
         self.clean_obsolete_files();
         Ok(())

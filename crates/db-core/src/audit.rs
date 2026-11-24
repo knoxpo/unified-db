@@ -132,6 +132,13 @@ impl AuditLog {
     }
 
     /// Whether a write of unknown outcome left the log unusable.
+    pub(crate) fn durable_progress(&self) -> u64 {
+        match self {
+            Self::Durable(store) => store.durable_progress(),
+            Self::Memory { .. } => 0,
+        }
+    }
+
     pub(crate) fn is_poisoned(&self) -> bool {
         matches!(self, Self::Durable(store) if store.is_poisoned())
     }

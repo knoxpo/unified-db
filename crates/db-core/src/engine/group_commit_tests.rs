@@ -240,3 +240,75 @@ fn while_a_batch_syncs_readers_see_the_last_durable_state_and_the_log_is_left_al
     );
     db.check_integrity().unwrap();
 }
+
+#[test]
+fn a_batch_part_of_which_became_durable_is_unknown_not_refused() {
+    // The first commit of the batch is the 64th since the last checkpoint, so it checkpoints
+    // inside the batch and is durable. The second needs the log extended, which the device
+    // refuses. Reporting both as refused would revert a durable commit in memory only.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let (db, session) = opened(&path);
+    let mut schema = db.begin(&session).unwrap();
+    schema
+        .create_table(Table::new(
+            "blobs",
+            vec![
+                Column {
+                    name: "id".into(),
+                    data_type: DataType::Int,
+                    nullable: false,
+                },
+                Column {
+                    name: "body".into(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            vec!["id".into()],
+            StoragePolicy::Durable,
+        ))
+        .unwrap();
+    schema.commit("schema").unwrap();
+    // With the setup and schema commits, the batch's first commit is the 64th.
+    for id in 0..61 {
+        insert(&db, &session, id)
+            .commit(format!("before-{id}"))
+            .unwrap();
+    }
+    let durable = insert(&db, &session, 1000);
+    let mut large = db.begin(&session).unwrap();
+    large
+        .insert(
+            "blobs",
+            Row::from([
+                ("id".into(), Value::Int(1)),
+                ("body".into(), Value::Text("x".repeat(3 << 20))),
+            ]),
+        )
+        .unwrap();
+    let outcomes = batch(
+        &db,
+        vec![("durable".into(), durable), ("large".into(), large)],
+        |inner| {
+            inner
+                .store
+                .as_mut()
+                .unwrap()
+                .set_fault(Some(FaultPoint::ExtensionFull));
+        },
+    );
+    for outcome in &outcomes {
+        assert!(
+            matches!(outcome, Err(Error::CommitUnknown)),
+            "a batch with a durable commit was reported {outcome:?}"
+        );
+    }
+    drop(db);
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    assert!(
+        stored(&db, &session, 1000),
+        "the checkpointed commit was lost"
+    );
+}

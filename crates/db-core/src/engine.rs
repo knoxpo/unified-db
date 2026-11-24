@@ -522,6 +522,13 @@ fn lead<'a>(
             .map_err(|_| Error::StorageUnavailable)?,
     );
     let before = published(&inner);
+    // A batch is refused, rather than of unknown outcome, only if nothing of it became
+    // durable on the way: a checkpoint inside the batch, or a payload that pushed the batch
+    // past one record, syncs the commits before it.
+    let progress_before = (
+        inner.store.as_ref().map(storage::Store::durable_progress),
+        inner.audit.durable_progress(),
+    );
     let outcomes: Vec<_> = waiting
         .into_iter()
         .map(|pending| ((pending.run)(&mut inner), pending.reply))
@@ -549,7 +556,8 @@ fn lead<'a>(
                 match store.begin_sync() {
                     Ok(file) => files.push(file),
                     Err(error) => {
-                        refused = !store.is_poisoned();
+                        refused = !store.is_poisoned()
+                            && Some(store.durable_progress()) == progress_before.0;
                         return Err(error.into());
                     }
                 }
@@ -557,7 +565,11 @@ fn lead<'a>(
             match inner.audit.begin_sync() {
                 Ok(file) => files.extend(file),
                 Err(error) => {
-                    refused = !log_unsynced && !inner.audit.is_poisoned();
+                    refused = !log_unsynced
+                        && !inner.audit.is_poisoned()
+                        && inner.audit.durable_progress() == progress_before.1
+                        && inner.store.as_ref().map(storage::Store::durable_progress)
+                            == progress_before.0;
                     return Err(error);
                 }
             }
