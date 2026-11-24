@@ -5261,8 +5261,11 @@ impl Transaction {
                 let start = format!("{base}{}", term.literal_prefix());
                 self.charge(1)?;
                 let mut held: Vec<(Identity, Impact)> = Vec::new();
+                // A shared handle (O(1)), so postings are read while work is charged.
+                let impacts = self.working.totals.impacts.clone();
                 if term.one_word() {
-                    if let Some(records) = self.working.totals.impacts.get(start.as_str()) {
+                    if let Some(records) = impacts.get(start.as_str()) {
+                        self.charge(records.len() as u64)?;
                         held.extend(
                             records
                                 .iter()
@@ -5272,18 +5275,16 @@ impl Transaction {
                 } else {
                     let mut entries = 0u64;
                     let mut words = 0usize;
-                    for (entry, records) in self
-                        .working
-                        .totals
-                        .impacts
-                        .range(Identity::from(start.as_str())..)
-                    {
+                    for (entry, records) in impacts.range(Identity::from(start.as_str())..) {
                         if !entry.starts_with(&start) {
                             break;
                         }
                         entries += 1;
                         if term.matches(&entry[base.len()..]) {
                             words += 1;
+                            // Charged before copying, so a pattern matching many words stops at
+                            // the work limit instead of buffering their postings.
+                            self.charge(records.len() as u64)?;
                             held.extend(
                                 records
                                     .iter()

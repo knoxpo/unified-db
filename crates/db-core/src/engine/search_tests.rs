@@ -3027,3 +3027,39 @@ fn a_request_answered_from_postings_equals_the_same_request_answered_by_the_scan
     cursor.after = Some(page.0[1].0.clone());
     assert_eq!(answer(&postings, &cursor), answer(&scan, &cursor));
 }
+
+#[test]
+fn every_posting_a_search_copies_is_charged_as_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    for (query, words) in [
+        ("cotton", &["cotton"][..]),
+        ("body:wo*", &["wool", "woven"]),
+    ] {
+        let copied: u64 = tx
+            .working
+            .totals
+            .impacts
+            .iter()
+            .filter(|(entry, _)| {
+                words.iter().any(|word| {
+                    entry.ends_with(&format!(":body:{word}"))
+                        || (query == "cotton" && entry.ends_with(&format!(":title:{word}")))
+                })
+            })
+            .map(|(_, records)| records.len() as u64)
+            .sum();
+        assert!(copied > 0, "{query} must match postings");
+        let before = tx.work;
+        let (_, postings) = tx
+            .search_inner("docs", "text", query, 5, false, &[], false, true)
+            .unwrap();
+        assert!(postings, "{query} must use postings");
+        assert!(
+            tx.work - before >= copied,
+            "{query}: charged {} for {copied} copied postings",
+            tx.work - before
+        );
+    }
+}
