@@ -268,7 +268,8 @@ impl FromIterator<(Identity, Arc<StoredRow>)> for Records {
 /// text terms, each naming the records that hold it. Like `Records`, every access returns
 /// owned handles (sets share structure, so a clone is cheap), so a disk-backed store can take
 /// its place.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub(super) struct Access(imbl::OrdMap<Identity, imbl::OrdSet<Identity>>);
 
 impl Access {

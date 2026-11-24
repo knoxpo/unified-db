@@ -190,3 +190,91 @@ fn the_open_check_covers_changed_records_and_the_full_check_covers_the_run_too()
     assert!(matches!(db.check_changes(), Err(Error::Corruption)));
     assert!(matches!(db.check_integrity(), Err(Error::Corruption)));
 }
+
+#[test]
+fn derived_entries_saved_with_a_run_and_replayed_equal_a_fresh_derivation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("docs");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    let docs = || {
+        let mut t = Table::new(
+            "docs",
+            vec![
+                Column {
+                    name: "id".into(),
+                    data_type: DataType::Int,
+                    nullable: false,
+                },
+                Column {
+                    name: "title".into(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            vec!["id".into()],
+            StoragePolicy::Durable,
+        );
+        t.indexes.push(OrderedIndex {
+            name: "by_title".into(),
+            columns: vec!["title".into()],
+            unique: false,
+            state: IndexState::Ready,
+        });
+        t
+    };
+    let doc = |id: i64, title: &str| {
+        Row::from([
+            ("id".into(), Value::Int(id)),
+            ("title".into(), Value::Text(title.into())),
+        ])
+    };
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(docs()).unwrap();
+    tx.create_search_index("docs", SearchIndex::new("text", [("title".into(), 1.0)]))
+        .unwrap();
+    tx.create_table(table("cache", StoragePolicy::MemoryOnly))
+        .unwrap();
+    tx.commit("schema").unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..400 {
+        tx.put("docs", doc(id, &format!("cotton shirt {id}")))
+            .unwrap();
+    }
+    tx.commit("load").unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..5 {
+        tx.put("cache", row(id, id)).unwrap();
+    }
+    tx.commit("cache").unwrap();
+    db.checkpoint(&session).unwrap();
+    // Changes in the log over the run: an update that changes index and search terms, a
+    // delete, an insert.
+    let mut tx = db.begin(&session).unwrap();
+    tx.put("docs", doc(7, "linen trousers")).unwrap();
+    tx.delete("docs", &vec![Value::Int(8)]).unwrap();
+    tx.put("docs", doc(1000, "linen scarf")).unwrap();
+    tx.commit("changes").unwrap();
+    let search = |db: &Database| {
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        let hits: Vec<_> = tx
+            .search("docs", "text", "linen", 10)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        let titled = tx
+            .lookup_index("docs", "by_title", &vec![Value::Text("linen scarf".into())])
+            .unwrap()
+            .rows
+            .len();
+        (hits, titled)
+    };
+    let before = search(&db);
+    assert_eq!(before.0.len(), 2);
+    drop(db);
+    let db = Database::open(&path, KEY).unwrap();
+    db.check_integrity().unwrap();
+    assert_eq!(search(&db), before);
+}

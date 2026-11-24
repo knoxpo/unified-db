@@ -187,7 +187,7 @@ struct State {
 }
 
 /// Totals a commit would otherwise recompute by walking every record.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Totals {
     /// Admission estimate: `resident_estimate` summed over all records.
     resident_bytes: usize,
@@ -198,6 +198,9 @@ struct Totals {
     /// Beside every text posting: how often the word occurs in each record's field and how
     /// long that field is, with the record itself. A match is scored, and its columns read,
     /// from here without looking its record up.
+    /// Not saved: each holds its record, so it is rebuilt at open from the tables that have
+    /// search indexes.
+    #[serde(skip)]
     impacts: imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>,
 }
 
@@ -731,6 +734,30 @@ fn encode_snapshot_bounded<T: Serialize>(value: &T, limit: u64) -> Result<Vec<u8
     }
     Ok(buffer.bytes)
 }
+/// Derived entries saved with a run checkpoint, so open need not read every record to rebuild
+/// them. They describe the durable records only.
+#[derive(Serialize, Deserialize)]
+struct Derivations {
+    access: Access,
+    text_stats: TextStats,
+    totals: Totals,
+}
+
+/// A run checkpoint's snapshot: the state without its records, and the derived entries.
+fn run_snapshot<'a>(state: &'a State, derived: &'a Derivations) -> impl Serialize + 'a {
+    #[derive(Serialize)]
+    struct Snapshot<'a> {
+        version: u16,
+        state: &'a State,
+        derived: &'a Derivations,
+    }
+    Snapshot {
+        version: object_storage::format_version(state),
+        state,
+        derived,
+    }
+}
+
 fn state_snapshot(state: &State) -> impl Serialize + '_ {
     #[derive(Serialize)]
     struct Snapshot<'a> {
@@ -746,6 +773,7 @@ fn state_snapshot(state: &State) -> impl Serialize + '_ {
 struct RestoredSnapshot {
     version: u16,
     state: State,
+    derived: Option<Derivations>,
 }
 impl<'de> Deserialize<'de> for RestoredSnapshot {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
@@ -793,6 +821,7 @@ impl<'de> Deserialize<'de> for RestoredSnapshot {
                 if !matches!(first.as_str(), "version" | "state") {
                     return Ok(RestoredSnapshot {
                         version: 1,
+                        derived: None,
                         state: State::deserialize(MapAccessDeserializer::new(Replay {
                             first: Some(first),
                             inner: map,
@@ -801,12 +830,16 @@ impl<'de> Deserialize<'de> for RestoredSnapshot {
                 }
                 let mut version = None;
                 let mut state = None;
+                let mut derived = None;
                 let mut key = Some(first);
                 while let Some(field) = key {
                     match field.as_str() {
                         "version" if version.is_none() => version = Some(map.next_value::<u16>()?),
                         "state" if state.is_none() => state = Some(map.next_value::<State>()?),
-                        "version" | "state" => {
+                        "derived" if derived.is_none() => {
+                            derived = Some(map.next_value::<Derivations>()?)
+                        }
+                        "version" | "state" | "derived" => {
                             return Err(A::Error::custom("duplicate snapshot field"));
                         }
                         _ => {
@@ -821,6 +854,7 @@ impl<'de> Deserialize<'de> for RestoredSnapshot {
                 Ok(RestoredSnapshot {
                     version,
                     state: state.ok_or_else(|| A::Error::missing_field("state"))?,
+                    derived,
                 })
             }
         }
@@ -1007,14 +1041,23 @@ impl Database {
             }
             drop(verification);
         }
-        let mut state = recovery
-            .checkpoint
-            .map(|snapshot| snapshot.state)
-            .unwrap_or_default();
+        let (mut state, derived) = match recovery.checkpoint {
+            Some(snapshot) => (snapshot.state, snapshot.derived),
+            None => (State::default(), None),
+        };
         // The run holds the records written out at the last run checkpoint; the snapshot's
         // records and the log replayed next are the changes since, layered over it.
         if let Some(run) = store.open_run()? {
             state.records.set_cold(run);
+        }
+        // A run checkpoint saved the derived entries of its records. Replaying the log through
+        // the mutation funnel keeps them current, so no record is read to rebuild them; a
+        // schema change in the log (rare) falls back to rebuilding from every record.
+        let mut maintained = derived.is_some();
+        if let Some(derived) = derived {
+            state.access = derived.access;
+            state.text_stats = derived.text_stats;
+            state.totals = derived.totals;
         }
         for bytes in recovery.batches {
             let batch: PersistentBatch =
@@ -1022,12 +1065,16 @@ impl Database {
             if ![1, 2, 3, 4].contains(&batch.version) {
                 return Err(Error::Corruption);
             }
+            if batch.tables.is_some() || batch.schemas.is_some() || batch.named_types.is_some() {
+                maintained = false;
+            }
             if batch.sequence > state.sequence {
-                apply_batch(&mut state, batch)?;
+                apply_batch(&mut state, batch, maintained)?;
             }
         }
-        for r in state.records.values() {
-            let r = r?;
+        // No memory-only row may have been persisted. Run records are durable by construction
+        // (a run checkpoint writes only durable tables), so the changes since are what to check.
+        for (_, r) in state.records.changed() {
             if state
                 .tables
                 .get(&r.table)
@@ -1036,9 +1083,13 @@ impl Database {
                 return Err(Error::Corruption);
             }
         }
-        state.access = build_access(&state)?;
-        state.text_stats = build_text_stats(&state)?;
-        state.totals = build_totals(&state)?;
+        if maintained {
+            state.totals.impacts = build_impacts(&state)?;
+        } else {
+            state.access = build_access(&state)?;
+            state.text_stats = build_text_stats(&state)?;
+            state.totals = build_totals(&state)?;
+        }
         let audit = open_audit(&filesystem, path, &mut store, &mut state)?;
         let db = Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -1467,6 +1518,27 @@ impl Database {
                 }
             }
         }
+        // Derived entries, saved with runs and kept current through the funnel, must equal a
+        // fresh derivation from the records. Postings compare by what they score.
+        let totals = build_totals(&i.state)?;
+        let scores = |t: &Totals| {
+            t.impacts
+                .iter()
+                .map(|(entry, held)| {
+                    let held: Vec<_> = held.iter().map(|(k, v)| (k.clone(), v.packed)).collect();
+                    (entry.clone(), held)
+                })
+                .collect::<Vec<_>>()
+        };
+        if i.state.access != build_access(&i.state)?
+            || i.state.text_stats != build_text_stats(&i.state)?
+            || i.state.totals.resident_bytes != totals.resident_bytes
+            || i.state.totals.expiring != totals.expiring
+            || i.state.totals.rows != totals.rows
+            || scores(&i.state.totals) != scores(&totals)
+        {
+            return Err(Error::Corruption);
+        }
         Ok(())
     }
 }
@@ -1596,7 +1668,24 @@ fn storage_error(error: Error) -> storage::StorageError {
 /// ponytail: every run checkpoint rewrites all durable rows into one run, as checkpoints
 /// rewrote the whole snapshot before; tiered runs and merging bound the write cost next.
 fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> Result<State> {
-    let durable = durable_state(state);
+    // The durable records, and derived entries that describe only them: memory-only rows,
+    // always in memory and never in a run, are taken out through the mutation funnel.
+    let mut durable = state.clone();
+    for (identity, row) in state.records.changed() {
+        if state
+            .tables
+            .get(&row.table)
+            .is_some_and(|table| table.storage != StoragePolicy::Durable)
+        {
+            replace_record(&mut durable, identity, None)?;
+        }
+    }
+    retain_map(&mut durable.receipts, |_, r| r.durable);
+    let derived = Derivations {
+        access: durable.access.clone(),
+        text_stats: durable.text_stats.clone(),
+        totals: durable.totals.clone(),
+    };
     let mut snapshot = durable.clone();
     snapshot.records = Records::new();
     let entries = durable.records.iter().map(|entry| {
@@ -1608,7 +1697,8 @@ fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> R
     store.checkpoint_with_run(
         entries,
         |writer| {
-            serde_json::to_writer(writer, &state_snapshot(&snapshot)).map_err(std::io::Error::other)
+            serde_json::to_writer(writer, &run_snapshot(&snapshot, &derived))
+                .map_err(std::io::Error::other)
         },
         key,
     )?;
@@ -1623,7 +1713,9 @@ fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> R
     Ok(next)
 }
 
-fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
+/// Applies one logged batch. With `maintain`, writes go through the mutation funnel so the
+/// derived entries stay current; without, records change alone and are re-derived after.
+fn apply_batch(s: &mut State, b: PersistentBatch, maintain: bool) -> Result<()> {
     if let Some(namespaces) = b.namespaces {
         s.namespaces = namespaces.into();
     }
@@ -1671,7 +1763,16 @@ fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
         s.triggers = t.into();
     }
     for (k, r) in b.writes {
-        if let Some(r) = r {
+        if maintain {
+            let table = match &r {
+                Some(row) => Some(row.table.clone()),
+                None => s.records.get(&k)?.map(|old| old.table.clone()),
+            };
+            replace_record(s, k, r)?;
+            if let Some(table) = table {
+                s.table_versions.insert(table, b.sequence);
+            }
+        } else if let Some(r) = r {
             s.table_versions.insert(r.table.clone(), b.sequence);
             s.records.insert(k, r)?;
         } else if let Some(r) = s.records.remove(&k)? {
@@ -5048,6 +5149,30 @@ fn unique_entry(columns: &[String], row: &Row) -> Result<Option<String>> {
         hex(&encode_key(&key)?)
     )))
 }
+/// Search postings, from the tables that have search indexes only: the one derived structure
+/// not saved with a run, since each posting holds its record.
+/// ponytail: this reads every row of search-indexed tables at open; postings that name their
+/// record instead of holding it (the search-segment rework) remove that.
+fn build_impacts(s: &State) -> Result<imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>> {
+    let mut impacts: imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>> = imbl::OrdMap::new();
+    for table in s.tables.values().filter(|t| !t.search.is_empty()) {
+        for row in table_rows(&s.records, table) {
+            let row = row?;
+            let key = record_key(table, &row.tenant, &row.key)?;
+            visit_impacts(table, &row, |entry, packed| {
+                impacts.entry(entry.into()).or_default().insert(
+                    key.clone(),
+                    Impact {
+                        packed,
+                        record: row.clone(),
+                    },
+                );
+            });
+        }
+    }
+    Ok(impacts)
+}
+
 fn build_access(s: &State) -> Result<Access> {
     let mut access = Access::new();
     for entry in s.records.iter() {
