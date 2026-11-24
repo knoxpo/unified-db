@@ -1,6 +1,27 @@
-import { Fragment, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { parse, stringify as losslessStringify } from "lossless-json";
-import { ChevronDown, ChevronRight, Plus, Trash2, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { Textarea } from "@ui-sdk/react/textarea";
+import { DataTable, type DataColumn } from "./DataTable";
 import { Select } from "./Select";
 import "./collection-form.css";
 import { JsonSchemaEditor } from "./JsonSchemaEditor";
@@ -363,6 +384,46 @@ function unwrap(result: any, kind: string) {
   const value = result?.result?.Ok ?? result;
   return value?.[kind] ?? value;
 }
+function Tick({
+  checked,
+  onChange,
+  label,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <Checkbox
+      className="ui-checkbox"
+      aria-label={label}
+      disabled={disabled}
+      checked={checked}
+      onCheckedChange={(next) => onChange(next === true)}
+    >
+      <CheckboxIndicator>
+        <Check size={10} aria-hidden="true" />
+      </CheckboxIndicator>
+    </Checkbox>
+  );
+}
+/** Editor tables stay fixed: no resizing, hiding or sorting. */
+const editorColumn = <Row,>(
+  id: string,
+  label: string,
+  cell: (row: Row) => ReactNode,
+  cellClass?: (row: Row) => string,
+): DataColumn<Row> => ({
+  id,
+  label,
+  cell,
+  cellClass,
+  sortable: false,
+  hideable: false,
+  resizable: false,
+});
 function Choices({
   label,
   names,
@@ -379,12 +440,11 @@ function Choices({
       <legend>{label}</legend>
       {names.map((name) => (
         <label key={name}>
-          <input
-            type="checkbox"
+          <Tick
             checked={value.includes(name)}
-            onChange={(event) =>
+            onChange={(checked) =>
               onChange(
-                event.target.checked
+                checked
                   ? [...value, name]
                   : value.filter((item) => item !== name),
               )
@@ -422,8 +482,11 @@ export function CollectionForm({
     affected: string[];
     warnings: string[];
   } | null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const opener = useRef(document.activeElement);
+  const dialog = useRef<HTMLDivElement>(null);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const opener = useRef(
+    typeof document === "undefined" ? null : document.activeElement,
+  );
   const titleId = useId();
   const locked = busy || pending;
   const fingerprint = text([draft, catalogEpoch, securityEpoch, table]);
@@ -479,10 +542,11 @@ export function CollectionForm({
   }
   useEffect(() => {
     if (!focusRow.current) return;
-    const row = dialog.current?.querySelector<HTMLElement>(
+    const marker = dialog.current?.querySelector<HTMLElement>(
       `[data-cf-row="${focusRow.current}"]`,
     );
-    if (!row) return;
+    if (!marker) return;
+    const row = marker.closest<HTMLElement>("tr") ?? marker;
     const details = row.querySelector("details");
     if (details) details.open = true;
     row.scrollIntoView({ block: "nearest" });
@@ -615,77 +679,354 @@ export function CollectionForm({
       setPending(false);
     }
   }
+  const toggleExpanded = (key: string) =>
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  const columnRows: ColumnRow[] = draft.columns.map((column, index) => {
+    const old = table?.columns.find(
+      (candidate) => candidate.name === column.original,
+    );
+    let changedType = false;
+    if (old) {
+      try {
+        changedType = text(old.data_type) !== text(dataType(column));
+      } catch {
+        changedType = true;
+      }
+    }
+    return {
+      column,
+      index,
+      changedType,
+      extra:
+        column.type === "Json" ||
+        column.type === "Advanced" ||
+        (!!table && !column.original) ||
+        changedType,
+      open: expanded.has(column.key),
+      label: column.name || `column ${index + 1}`,
+    };
+  });
+  const removed = ({ column }: ColumnRow) =>
+    column.removed ? "cf-removed" : "";
+  const flag = (row: ColumnRow) => `cf-flag-cell ${removed(row)}`.trim();
+  const schemaColumns: DataColumn<ColumnRow>[] = [
+    editorColumn(
+      "name",
+      "Name",
+      ({ column, index, changedType }) => (
+        <>
+          <Input
+            data-cf-row={`column-${column.key}`}
+            aria-label={`Column name ${index + 1}`}
+            disabled={column.removed}
+            value={column.name}
+            onChange={(event) =>
+              updateColumn(column.key, { name: event.currentTarget.value })
+            }
+          />
+          {!column.removed && changedType && (
+            <small className="cf-row-note">Conversion required</small>
+          )}
+          {!column.removed && table && !column.original && !column.nullable && (
+            <small className="cf-row-note">Typed default required</small>
+          )}
+        </>
+      ),
+      removed,
+    ),
+    editorColumn(
+      "type",
+      "Type",
+      ({ column, label }) => {
+        const old = table?.columns.find(
+          (candidate) => candidate.name === column.original,
+        );
+        return (
+          <Select
+            label={`Type for ${label}`}
+            disabled={column.removed || locked}
+            value={column.type}
+            options={[...types, "Json", "Advanced"].map((value) => ({
+              value,
+              label: value === "Advanced" ? "Structured type…" : value,
+            }))}
+            onChange={(value) => {
+              updateColumn(column.key, {
+                type: value,
+                ...(value === "Json" && column.type !== "Json"
+                  ? { advanced: text({ Json: { schema: null } }, 2) }
+                  : {}),
+              });
+              if (value === "Json" || value === "Advanced" || old)
+                setExpanded((current) => new Set(current).add(column.key));
+            }}
+          />
+        );
+      },
+      removed,
+    ),
+    editorColumn(
+      "primary",
+      "Primary",
+      ({ column, label }) => (
+        <Tick
+          label={`Primary key for ${label}`}
+          disabled={column.removed || !column.name}
+          checked={column.primary}
+          onChange={(checked) =>
+            updateColumn(column.key, {
+              primary: checked,
+              ...(checked ? { nullable: false } : {}),
+            })
+          }
+        />
+      ),
+      flag,
+    ),
+    editorColumn(
+      "unique",
+      "Unique",
+      ({ column, label }) => (
+        <Tick
+          label={`Unique constraint for ${label}`}
+          disabled={column.removed || !column.name}
+          checked={draft.unique.some(
+            (group) => group.length === 1 && group[0] === column.name,
+          )}
+          onChange={(checked) => singleUnique(column.name, checked)}
+        />
+      ),
+      flag,
+    ),
+    editorColumn(
+      "nullable",
+      "Nullable",
+      ({ column, label }) => (
+        <Tick
+          label={`Nullable ${label}`}
+          disabled={column.removed || column.primary}
+          checked={column.nullable}
+          onChange={(checked) =>
+            updateColumn(column.key, { nullable: checked })
+          }
+        />
+      ),
+      flag,
+    ),
+    editorColumn(
+      "actions",
+      "Actions",
+      ({ column, extra, open, label }) => (
+        <div className="cf-row-actions">
+          {extra && !column.removed && (
+            <Button
+              className="cf-icon"
+              aria-label={`Details for ${label}`}
+              aria-expanded={open}
+              aria-controls={`${titleId}-${column.key}`}
+              onClick={() => toggleExpanded(column.key)}
+            >
+              {open ? (
+                <ChevronDown size={14} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={14} aria-hidden="true" />
+              )}
+            </Button>
+          )}
+          <Button
+            className="cf-icon"
+            aria-label={column.removed ? `Restore ${label}` : `Remove ${label}`}
+            onClick={() =>
+              column.original
+                ? updateColumn(column.key, { removed: !column.removed })
+                : update({
+                    columns: draft.columns.filter(
+                      (item) => item.key !== column.key,
+                    ),
+                  })
+            }
+          >
+            {column.removed ? (
+              "Restore"
+            ) : (
+              <Trash2 size={14} aria-hidden="true" />
+            )}
+          </Button>
+        </div>
+      ),
+      (row) => `cf-action-cell ${removed(row)}`.trim(),
+    ),
+  ];
+  const uniqueColumns: DataColumn<{ group: string[]; index: number }>[] = [
+    editorColumn("constraint", "Constraint", ({ index }) => (
+      <span className="cf-row-heading" data-cf-row={`unique-${index}`}>
+        Unique {index + 1}
+      </span>
+    )),
+    editorColumn("columns", "Ordered columns", ({ group, index }) => (
+      <details>
+        <summary>{group.join(" → ") || "Choose columns in order"}</summary>
+        <Choices
+          label={`Unique group ${index + 1}`}
+          names={names}
+          value={group}
+          onChange={(value) =>
+            update({
+              unique: draft.unique.map((item, position) =>
+                position === index ? value : item,
+              ),
+            })
+          }
+        />
+      </details>
+    )),
+    editorColumn(
+      "actions",
+      "Actions",
+      ({ index }) => (
+        <Button
+          className="cf-icon"
+          aria-label={`Remove unique group ${index + 1}`}
+          onClick={() =>
+            update({
+              unique: draft.unique.filter((_, position) => position !== index),
+            })
+          }
+        >
+          <Trash2 size={14} aria-hidden="true" />
+        </Button>
+      ),
+      () => "cf-action-cell",
+    ),
+  ];
+  const changeForeign = (index: number, value: Partial<ForeignKey>) =>
+    update({
+      foreignKeys: draft.foreignKeys.map((item, position) =>
+        position === index ? { ...item, ...value } : item,
+      ),
+    });
+  const foreignColumns: DataColumn<{ foreign: ForeignKey; index: number }>[] = [
+    editorColumn("local", "Local columns", ({ foreign, index }) => (
+      <details data-cf-row={`foreign-${index}`}>
+        <summary>
+          {foreign.columns.join(" → ") || "Choose local columns"}
+        </summary>
+        <Choices
+          label={`Local columns for foreign key ${index + 1}`}
+          names={names}
+          value={foreign.columns}
+          onChange={(value) => changeForeign(index, { columns: value })}
+        />
+      </details>
+    )),
+    editorColumn("parent", "Parent collection", ({ foreign, index }) => (
+      <Select
+        disabled={locked}
+        label={`Parent for foreign key ${index + 1}`}
+        value={foreign.parent_table}
+        options={options}
+        onChange={(value) =>
+          changeForeign(index, { parent_table: value, parent_columns: [] })
+        }
+      />
+    )),
+    editorColumn("parent-columns", "Parent columns", ({ foreign, index }) => {
+      const parentColumns =
+        foreign.parent_table === (table?.name ?? draft.name)
+          ? names
+          : (tables
+              .find((item) => item.name === foreign.parent_table)
+              ?.columns.map((column) => column.name) ?? []);
+      return (
+        <details>
+          <summary>
+            {foreign.parent_columns.join(" → ") || "Choose parent columns"}
+          </summary>
+          <Choices
+            label={`Parent columns for foreign key ${index + 1}`}
+            names={parentColumns}
+            value={foreign.parent_columns}
+            onChange={(value) =>
+              changeForeign(index, { parent_columns: value })
+            }
+          />
+        </details>
+      );
+    }),
+    editorColumn(
+      "actions",
+      "Actions",
+      ({ index }) => (
+        <Button
+          className="cf-icon"
+          aria-label={`Remove foreign key ${index + 1}`}
+          onClick={() =>
+            update({
+              foreignKeys: draft.foreignKeys.filter(
+                (_, position) => position !== index,
+              ),
+            })
+          }
+        >
+          <Trash2 size={14} aria-hidden="true" />
+        </Button>
+      ),
+      () => "cf-action-cell",
+    ),
+  ];
   return (
-    <div className="cf-overlay">
-      <dialog
-        open
-        aria-modal="true"
-        tabIndex={-1}
+    <Dialog
+      open
+      closeOnOutsidePress={false}
+      onOpenChange={(next, details) => {
+        if (next) return;
+        if (locked) details.cancel();
+        else onClose();
+      }}
+    >
+      <DialogBackdrop className="ui-backdrop" />
+      <DialogContent
         ref={dialog}
-        className="collection-form"
-        aria-labelledby={titleId}
-        onCancel={(event) => {
-          event.preventDefault();
-          if (!locked) onClose();
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            if (!locked) onClose();
-          }
-          if (event.key !== "Tab") return;
-          const elements = [
-            ...(dialog.current?.querySelectorAll<HTMLElement>(
-              'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]',
-            ) ?? []),
-          ].filter((element) => element.getClientRects().length > 0);
-          const first = elements[0],
-            last = elements.at(-1);
-          if (!elements.length) {
-            event.preventDefault();
-            dialog.current?.focus();
-          }
-          if (event.shiftKey && document.activeElement === first) {
-            event.preventDefault();
-            last?.focus();
-          } else if (!event.shiftKey && document.activeElement === last) {
-            event.preventDefault();
-            first?.focus();
-          }
-        }}
+        className="ui-dialog collection-form"
+        initialFocus={() => nameInput.current}
       >
         <header>
           <div>
-            <strong id={titleId}>
+            <DialogTitle>
               {table ? `Manage ${table.name}` : "Create collection"}
-            </strong>
-            <span>
+            </DialogTitle>
+            <DialogDescription>
               {table
                 ? "Preview a version-checked schema migration"
                 : "One collection across data models"}
-            </span>
+            </DialogDescription>
           </div>
-          <button
-            type="button"
+          <DialogClose
             className="cf-icon"
             aria-label="Close collection editor"
             disabled={locked}
-            onClick={onClose}
           >
-            <X size={17} />
-          </button>
+            <X size={17} aria-hidden="true" />
+          </DialogClose>
         </header>
         <div className="cf-body">
           <fieldset disabled={locked} className="cf-fields">
             <div className="cf-basic">
-              <label>
-                Collection name
-                <input
+              <Field>
+                <FieldLabel>Collection name</FieldLabel>
+                <Input
+                  ref={nameInput}
                   value={draft.name}
-                  onChange={(event) => update({ name: event.target.value })}
-                  autoFocus
+                  onChange={(event) =>
+                    update({ name: event.currentTarget.value })
+                  }
                 />
-              </label>
+              </Field>
               <label>
                 Storage
                 <Select
@@ -710,10 +1051,10 @@ export function CollectionForm({
             <section className="cf-section">
               <div className="cf-section-heading">
                 <h3>Columns</h3>
-                <button type="button" className="cf-button" onClick={addColumn}>
-                  <Plus size={13} />
+                <Button className="cf-button" onClick={addColumn}>
+                  <Plus size={13} aria-hidden="true" />
                   Add column
-                </button>
+                </Button>
               </div>
               <div
                 className="cf-table-scroll"
@@ -721,305 +1062,104 @@ export function CollectionForm({
                 aria-label="Column editor"
                 tabIndex={0}
               >
-                <table
+                <DataTable
+                  label="Column definitions"
+                  storageKey="collection-columns"
                   className="cf-schema-table"
-                  aria-label="Column definitions"
-                >
-                  <thead>
-                    <tr>
-                      <th scope="col">Name</th>
-                      <th scope="col">Type</th>
-                      <th scope="col" className="cf-flag-cell">
-                        Primary
-                      </th>
-                      <th scope="col" className="cf-flag-cell">
-                        Unique
-                      </th>
-                      <th scope="col" className="cf-flag-cell">
-                        Nullable
-                      </th>
-                      <th scope="col" className="cf-action-cell">
-                        Actions
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {draft.columns.map((column, index) => {
-                      const old = table?.columns.find(
-                        (candidate) => candidate.name === column.original,
-                      );
-                      let changedType = false;
-                      if (old) {
-                        try {
-                          changedType =
-                            text(old.data_type) !== text(dataType(column));
-                        } catch {
-                          changedType = true;
-                        }
-                      }
-                      const extra =
-                        column.type === "Json" ||
-                        column.type === "Advanced" ||
-                        (!!table && !column.original) ||
-                        changedType;
-                      const open = expanded.has(column.key);
-                      const label = column.name || `column ${index + 1}`;
-                      return (
-                        <Fragment key={column.key}>
-                          <tr
-                            data-cf-row={`column-${column.key}`}
-                            className={column.removed ? "cf-removed" : ""}
-                          >
-                            <td>
-                              <input
-                                aria-label={`Column name ${index + 1}`}
-                                disabled={column.removed}
-                                value={column.name}
-                                onChange={(event) =>
-                                  updateColumn(column.key, {
-                                    name: event.target.value,
-                                  })
-                                }
-                              />
-                              {!column.removed && changedType && (
-                                <small className="cf-row-note">
-                                  Conversion required
-                                </small>
-                              )}
-                              {!column.removed &&
-                                table &&
-                                !column.original &&
-                                !column.nullable && (
-                                  <small className="cf-row-note">
-                                    Typed default required
-                                  </small>
-                                )}
-                            </td>
-                            <td>
-                              <Select
-                                label={`Type for ${label}`}
-                                disabled={column.removed || locked}
-                                value={column.type}
-                                options={[...types, "Json", "Advanced"].map(
-                                  (value) => ({
-                                    value,
-                                    label:
-                                      value === "Advanced"
-                                        ? "Structured type…"
-                                        : value,
-                                  }),
-                                )}
-                                onChange={(value) => {
-                                  updateColumn(column.key, {
-                                    type: value,
-                                    ...(value === "Json" &&
-                                    column.type !== "Json"
-                                      ? {
-                                          advanced: text(
-                                            { Json: { schema: null } },
-                                            2,
-                                          ),
-                                        }
-                                      : {}),
-                                  });
-                                  if (
-                                    value === "Json" ||
-                                    value === "Advanced" ||
-                                    old
-                                  )
-                                    setExpanded((current) =>
-                                      new Set(current).add(column.key),
-                                    );
-                                }}
-                              />
-                            </td>
-                            <td className="cf-flag-cell">
-                              <input
-                                type="checkbox"
-                                aria-label={`Primary key for ${label}`}
-                                disabled={column.removed || !column.name}
-                                checked={column.primary}
-                                onChange={(event) =>
-                                  updateColumn(column.key, {
-                                    primary: event.target.checked,
-                                    ...(event.target.checked
-                                      ? { nullable: false }
-                                      : {}),
-                                  })
-                                }
-                              />
-                            </td>
-                            <td className="cf-flag-cell">
-                              <input
-                                type="checkbox"
-                                aria-label={`Unique constraint for ${label}`}
-                                disabled={column.removed || !column.name}
-                                checked={draft.unique.some(
-                                  (group) =>
-                                    group.length === 1 &&
-                                    group[0] === column.name,
-                                )}
-                                onChange={(event) =>
-                                  singleUnique(
-                                    column.name,
-                                    event.target.checked,
-                                  )
-                                }
-                              />
-                            </td>
-                            <td className="cf-flag-cell">
-                              <input
-                                type="checkbox"
-                                aria-label={`Nullable ${label}`}
-                                disabled={column.removed || column.primary}
-                                checked={column.nullable}
-                                onChange={(event) =>
-                                  updateColumn(column.key, {
-                                    nullable: event.target.checked,
-                                  })
-                                }
-                              />
-                            </td>
-                            <td className="cf-action-cell">
-                              <div className="cf-row-actions">
-                                {extra && !column.removed && (
-                                  <button
-                                    type="button"
-                                    className="cf-icon"
-                                    aria-label={`Details for ${label}`}
-                                    aria-expanded={open}
-                                    aria-controls={`${titleId}-${column.key}`}
-                                    onClick={() =>
-                                      setExpanded((current) => {
-                                        const next = new Set(current);
-                                        if (next.has(column.key))
-                                          next.delete(column.key);
-                                        else next.add(column.key);
-                                        return next;
-                                      })
-                                    }
-                                  >
-                                    {open ? (
-                                      <ChevronDown size={14} />
-                                    ) : (
-                                      <ChevronRight size={14} />
-                                    )}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="cf-icon"
-                                  aria-label={
-                                    column.removed
-                                      ? `Restore ${label}`
-                                      : `Remove ${label}`
-                                  }
-                                  onClick={() =>
-                                    column.original
-                                      ? updateColumn(column.key, {
-                                          removed: !column.removed,
-                                        })
-                                      : update({
-                                          columns: draft.columns.filter(
-                                            (item) => item.key !== column.key,
-                                          ),
-                                        })
-                                  }
-                                >
-                                  {column.removed ? (
-                                    "Restore"
-                                  ) : (
-                                    <Trash2 size={14} />
-                                  )}
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                          {extra && open && !column.removed && (
-                            <tr
-                              className="cf-column-detail"
-                              id={`${titleId}-${column.key}`}
-                            >
-                              <td colSpan={6}>
-                                <div className="cf-detail-fields">
-                                  {column.type === "Json" && (
-                                    <JsonSchemaEditor
-                                      source={column.advanced}
-                                      onChange={(advanced) =>
-                                        updateColumn(column.key, { advanced })
-                                      }
-                                    />
-                                  )}
-                                  {column.type === "Advanced" && (
-                                    <label>
-                                      Native type definition
-                                      <textarea
-                                        aria-label={`Native type definition for ${label}`}
-                                        rows={3}
-                                        value={column.advanced}
-                                        onChange={(event) =>
-                                          updateColumn(column.key, {
-                                            advanced: event.target.value,
-                                          })
-                                        }
-                                        spellCheck={false}
-                                        placeholder={
-                                          '{"Decimal":{"precision":20,"scale":2}}'
-                                        }
-                                      />
-                                    </label>
-                                  )}
-                                  {table && !column.original && (
-                                    <label>
-                                      Typed default{" "}
-                                      {column.nullable
-                                        ? "(optional)"
-                                        : "(required)"}
-                                      <input
-                                        aria-label={`Typed default for ${label}`}
-                                        value={column.defaultValue}
-                                        onChange={(event) =>
-                                          updateColumn(column.key, {
-                                            defaultValue: event.target.value,
-                                          })
-                                        }
-                                        placeholder={
-                                          '{"Int":123} · {"Text":"example"} · "Null"'
-                                        }
-                                        spellCheck={false}
-                                      />
-                                    </label>
-                                  )}
-                                  {changedType && (
-                                    <label>
-                                      Conversion expression (required for this
-                                      type change)
-                                      <input
-                                        aria-label={`Conversion expression for ${label}`}
-                                        value={column.conversion}
-                                        onChange={(event) =>
-                                          updateColumn(column.key, {
-                                            conversion: event.target.value,
-                                          })
-                                        }
-                                        placeholder="Use value for the old field value"
-                                        spellCheck={false}
-                                      />
-                                      <small>
-                                        Compiled by the server; conversions are
-                                        never inferred.
-                                      </small>
-                                    </label>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          )}
-                        </Fragment>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                  controls={false}
+                  columns={schemaColumns}
+                  rows={columnRows}
+                  rowKey={(row) => row.column.key}
+                />
+                {columnRows
+                  .filter(
+                    ({ column, extra, open }) =>
+                      extra && open && !column.removed,
+                  )
+                  .map(({ column, label, changedType }) => (
+                    <div
+                      key={column.key}
+                      className="cf-column-detail"
+                      id={`${titleId}-${column.key}`}
+                      role="group"
+                      aria-label={`Details for ${label}`}
+                    >
+                      <strong>{label}</strong>
+                      <div className="cf-detail-fields">
+                        {column.type === "Json" && (
+                          <JsonSchemaEditor
+                            source={column.advanced}
+                            onChange={(advanced) =>
+                              updateColumn(column.key, { advanced })
+                            }
+                          />
+                        )}
+                        {column.type === "Advanced" && (
+                          <Field>
+                            <FieldLabel>Native type definition</FieldLabel>
+                            <Textarea
+                              aria-label={`Native type definition for ${label}`}
+                              rows={3}
+                              value={column.advanced}
+                              onChange={(event) =>
+                                updateColumn(column.key, {
+                                  advanced: event.currentTarget.value,
+                                })
+                              }
+                              spellCheck={false}
+                              placeholder={
+                                '{"Decimal":{"precision":20,"scale":2}}'
+                              }
+                            />
+                          </Field>
+                        )}
+                        {table && !column.original && (
+                          <Field>
+                            <FieldLabel>
+                              Typed default{" "}
+                              {column.nullable ? "(optional)" : "(required)"}
+                            </FieldLabel>
+                            <Input
+                              aria-label={`Typed default for ${label}`}
+                              value={column.defaultValue}
+                              onChange={(event) =>
+                                updateColumn(column.key, {
+                                  defaultValue: event.currentTarget.value,
+                                })
+                              }
+                              placeholder={
+                                '{"Int":123} · {"Text":"example"} · "Null"'
+                              }
+                              spellCheck={false}
+                            />
+                          </Field>
+                        )}
+                        {changedType && (
+                          <Field>
+                            <FieldLabel>
+                              Conversion expression (required for this type
+                              change)
+                            </FieldLabel>
+                            <Input
+                              aria-label={`Conversion expression for ${label}`}
+                              value={column.conversion}
+                              onChange={(event) =>
+                                updateColumn(column.key, {
+                                  conversion: event.currentTarget.value,
+                                })
+                              }
+                              placeholder="Use value for the old field value"
+                              spellCheck={false}
+                            />
+                            <small>
+                              Compiled by the server; conversions are never
+                              inferred.
+                            </small>
+                          </Field>
+                        )}
+                      </div>
+                    </div>
+                  ))}
               </div>
               <small className="cf-key-order">
                 Primary key order: {primaryKey(draft).join(" → ") || "none"}.
@@ -1030,10 +1170,10 @@ export function CollectionForm({
             <section className="cf-section">
               <div className="cf-section-heading">
                 <h3>Unique constraints</h3>
-                <button type="button" className="cf-button" onClick={addUnique}>
-                  <Plus size={13} />
+                <Button className="cf-button" onClick={addUnique}>
+                  <Plus size={13} aria-hidden="true" />
                   Add constraint
-                </button>
+                </Button>
               </div>
               <div
                 className="cf-table-scroll"
@@ -1041,83 +1181,31 @@ export function CollectionForm({
                 aria-label="Unique constraint editor"
                 tabIndex={0}
               >
-                <table
+                <DataTable
+                  label="Unique constraints"
+                  storageKey="collection-unique"
                   className="cf-constraint-table"
-                  aria-label="Unique constraints"
-                >
-                  <thead>
-                    <tr>
-                      <th scope="col">Constraint</th>
-                      <th scope="col">Ordered columns</th>
-                      <th scope="col" className="cf-action-cell">
-                        Actions
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {draft.unique.map((group, index) => (
-                      <tr key={index} data-cf-row={`unique-${index}`}>
-                        <th scope="row">Unique {index + 1}</th>
-                        <td>
-                          <details>
-                            <summary>
-                              {group.join(" → ") || "Choose columns in order"}
-                            </summary>
-                            <Choices
-                              label={`Unique group ${index + 1}`}
-                              names={names}
-                              value={group}
-                              onChange={(value) =>
-                                update({
-                                  unique: draft.unique.map((item, position) =>
-                                    position === index ? value : item,
-                                  ),
-                                })
-                              }
-                            />
-                          </details>
-                        </td>
-                        <td className="cf-action-cell">
-                          <button
-                            type="button"
-                            className="cf-icon"
-                            aria-label={`Remove unique group ${index + 1}`}
-                            onClick={() =>
-                              update({
-                                unique: draft.unique.filter(
-                                  (_, position) => position !== index,
-                                ),
-                              })
-                            }
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                    {!draft.unique.length && (
-                      <tr>
-                        <td className="cf-table-empty" colSpan={3}>
-                          No unique constraints. Use a column's Unique checkbox
-                          or add an ordered group.
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
+                  controls={false}
+                  columns={uniqueColumns}
+                  rows={draft.unique.map((group, index) => ({ group, index }))}
+                  // Unique groups have no identity apart from their position.
+                  rowKey={(row) => String(row.index)}
+                  empty={
+                    <div className="cf-table-empty">
+                      No unique constraints. Use a column's Unique checkbox or
+                      add an ordered group.
+                    </div>
+                  }
+                />
               </div>
             </section>
             <section className="cf-section">
               <div className="cf-section-heading">
                 <h3>Foreign keys</h3>
-                <button
-                  type="button"
-                  className="cf-button"
-                  onClick={addForeign}
-                >
-                  <Plus size={13} />
+                <Button className="cf-button" onClick={addForeign}>
+                  <Plus size={13} aria-hidden="true" />
                   Add foreign key
-                </button>
+                </Button>
               </div>
               <div
                 className="cf-table-scroll"
@@ -1125,109 +1213,25 @@ export function CollectionForm({
                 aria-label="Foreign key editor"
                 tabIndex={0}
               >
-                <table className="cf-foreign-table" aria-label="Foreign keys">
-                  <thead>
-                    <tr>
-                      <th scope="col">Local columns</th>
-                      <th scope="col">Parent collection</th>
-                      <th scope="col">Parent columns</th>
-                      <th scope="col" className="cf-action-cell">
-                        Actions
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {draft.foreignKeys.map((foreign, index) => {
-                      const change = (value: Partial<ForeignKey>) =>
-                        update({
-                          foreignKeys: draft.foreignKeys.map(
-                            (item, position) =>
-                              position === index ? { ...item, ...value } : item,
-                          ),
-                        });
-                      const parentColumns =
-                        foreign.parent_table === (table?.name ?? draft.name)
-                          ? names
-                          : (tables
-                              .find(
-                                (item) => item.name === foreign.parent_table,
-                              )
-                              ?.columns.map((column) => column.name) ?? []);
-                      return (
-                        <tr key={index} data-cf-row={`foreign-${index}`}>
-                          <td>
-                            <details>
-                              <summary>
-                                {foreign.columns.join(" → ") ||
-                                  "Choose local columns"}
-                              </summary>
-                              <Choices
-                                label={`Local columns for foreign key ${index + 1}`}
-                                names={names}
-                                value={foreign.columns}
-                                onChange={(value) => change({ columns: value })}
-                              />
-                            </details>
-                          </td>
-                          <td>
-                            <Select
-                              disabled={locked}
-                              label={`Parent for foreign key ${index + 1}`}
-                              value={foreign.parent_table}
-                              options={options}
-                              onChange={(value) =>
-                                change({
-                                  parent_table: value,
-                                  parent_columns: [],
-                                })
-                              }
-                            />
-                          </td>
-                          <td>
-                            <details>
-                              <summary>
-                                {foreign.parent_columns.join(" → ") ||
-                                  "Choose parent columns"}
-                              </summary>
-                              <Choices
-                                label={`Parent columns for foreign key ${index + 1}`}
-                                names={parentColumns}
-                                value={foreign.parent_columns}
-                                onChange={(value) =>
-                                  change({ parent_columns: value })
-                                }
-                              />
-                            </details>
-                          </td>
-                          <td className="cf-action-cell">
-                            <button
-                              type="button"
-                              className="cf-icon"
-                              aria-label={`Remove foreign key ${index + 1}`}
-                              onClick={() =>
-                                update({
-                                  foreignKeys: draft.foreignKeys.filter(
-                                    (_, position) => position !== index,
-                                  ),
-                                })
-                              }
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                    {!draft.foreignKeys.length && (
-                      <tr>
-                        <td className="cf-table-empty" colSpan={4}>
-                          No foreign keys. Add a row to map ordered local
-                          columns to a parent collection.
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
+                <DataTable
+                  label="Foreign keys"
+                  storageKey="collection-foreign-keys"
+                  className="cf-foreign-table"
+                  controls={false}
+                  columns={foreignColumns}
+                  rows={draft.foreignKeys.map((foreign, index) => ({
+                    foreign,
+                    index,
+                  }))}
+                  // Foreign keys are positional in the native definition.
+                  rowKey={(row) => String(row.index)}
+                  empty={
+                    <div className="cf-table-empty">
+                      No foreign keys. Add a row to map ordered local columns to
+                      a parent collection.
+                    </div>
+                  }
+                />
               </div>
             </section>
             <section className="cf-section">
@@ -1242,12 +1246,11 @@ export function CollectionForm({
               ) : (
                 <>
                   <label className="cf-check">
-                    <input
-                      type="checkbox"
+                    <Tick
                       checked={!!draft.edge}
-                      onChange={(event) =>
+                      onChange={(checked) =>
                         update({
-                          edge: event.target.checked
+                          edge: checked
                             ? {
                                 from_table: "",
                                 to_table: "",
@@ -1317,11 +1320,13 @@ export function CollectionForm({
                 Native expression definitions. Literals remain unchanged during
                 structural renames.
               </p>
-              <textarea
+              <Textarea
                 aria-label="Check expression definitions"
                 rows={5}
                 value={draft.checks}
-                onChange={(event) => update({ checks: event.target.value })}
+                onChange={(event) =>
+                  update({ checks: event.currentTarget.value })
+                }
                 spellCheck={false}
               />
             </details>
@@ -1329,12 +1334,9 @@ export function CollectionForm({
               <>
                 <section className="cf-section cf-danger">
                   <label className="cf-check">
-                    <input
-                      type="checkbox"
+                    <Tick
                       checked={draft.drop}
-                      onChange={(event) =>
-                        update({ drop: event.target.checked })
-                      }
+                      onChange={(checked) => update({ drop: checked })}
                     />
                     Drop this collection
                   </label>
@@ -1344,12 +1346,9 @@ export function CollectionForm({
                   </small>
                 </section>
                 <label className="cf-check cf-cascade">
-                  <input
-                    type="checkbox"
+                  <Tick
                     checked={draft.cascade}
-                    onChange={(event) =>
-                      update({ cascade: event.target.checked })
-                    }
+                    onChange={(checked) => update({ cascade: checked })}
                   />
                   Explicit CASCADE — include dependent objects in the preview
                 </label>
@@ -1400,34 +1399,35 @@ export function CollectionForm({
                 ? "Default: RESTRICT · no automatic mutation retries"
                 : "Validated by the database core"}
           </span>
-          <button
-            type="button"
-            className="cf-button"
-            disabled={locked}
-            onClick={onClose}
-          >
+          <DialogClose className="cf-button" disabled={locked}>
             Cancel
-          </button>
+          </DialogClose>
           {table && (
-            <button
-              type="button"
+            <Button
               className="cf-button"
               disabled={locked}
               onClick={() => void previewMigration()}
             >
               Preview migration
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
+          <Button
             className={`cf-button cf-primary${draft.drop ? " cf-destructive" : ""}`}
             disabled={locked || (!!table && !reviewed)}
             onClick={() => void save()}
           >
             {table ? "Apply reviewed migration" : "Create collection"}
-          </button>
+          </Button>
         </footer>
-      </dialog>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
+type ColumnRow = {
+  column: ColumnDraft;
+  index: number;
+  changedType: boolean;
+  extra: boolean;
+  open: boolean;
+  label: string;
+};

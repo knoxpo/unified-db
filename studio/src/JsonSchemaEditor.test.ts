@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { graphicalSchema, schemaProperty } from "./JsonSchemaEditor";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  graphicalSchema,
+  JsonSchemaEditor,
+  schemaProperty,
+} from "./JsonSchemaEditor";
 import { buildCollectionDraft, collectionDraft } from "./CollectionForm";
 test("graphical JSON schemas retain nested object/list structure and never simplify advanced constraints", () => {
   let schema: any = {
@@ -66,5 +72,32 @@ test("JSON column definitions remain exact through collection editing", () => {
   create.columns.push({ ...draft.columns[1], original: undefined });
   expect((buildCollectionDraft(create) as any).columns[1].data_type).toEqual(
     table.columns[1].data_type,
+  );
+});
+test("the graphical editor exposes named checkboxes and a labelled definition", () => {
+  const source = JSON.stringify({
+    Json: {
+      schema: {
+        type: "object",
+        properties: { n: { type: "integer" } },
+        required: ["n"],
+        additionalProperties: false,
+      },
+    },
+  });
+  const html = renderToStaticMarkup(
+    createElement(JsonSchemaEditor, { source, onChange: () => {} }),
+  );
+  const box = (name: string) =>
+    html.match(
+      new RegExp(
+        `<label class="cf-check"><button[^>]*>.*?</button>[^<]*<input[^>]*>${name}</label>`,
+      ),
+    )?.[0];
+  expect(box("Allow additional properties")).toContain('aria-checked="false"');
+  expect(box("Required")).toContain('aria-checked="true"');
+  expect(html).toContain('aria-label="Remove property n"');
+  expect(html).toMatch(
+    /<label[^>]*for="([^"]+)"[^>]*>JSON type definition<\/label><textarea[^>]*id="\1"/,
   );
 });

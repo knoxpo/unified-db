@@ -1,15 +1,4 @@
-.cf-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 900;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--overlay);
-}
-.collection-form {
-  position: relative;
-  margin: 0;
+.ui-dialog.collection-form {
   width: min(960px, calc(100vw - 32px));
   max-width: none;
   max-height: calc(100dvh - 32px);
@@ -22,12 +11,10 @@
   font: 12px var(--sans, system-ui);
   overflow: hidden;
 }
-.collection-form[open] {
+.ui-dialog.collection-form[data-open],
+.ui-dialog.collection-form[data-ending-style] {
   display: flex;
   flex-direction: column;
-}
-.collection-form::backdrop {
-  background: var(--overlay);
 }
 .collection-form > header,
 .collection-form > footer {
@@ -46,10 +33,15 @@
   flex-direction: column;
   gap: 4px;
 }
-.collection-form > header strong {
+.ui-dialog.collection-form [data-slot="dialog-title"] {
+  margin: 0;
   font-size: 15px;
+  font-weight: 700;
 }
-.collection-form > header span,
+.ui-dialog.collection-form [data-slot="dialog-description"] {
+  margin: 0;
+}
+.collection-form [data-slot="dialog-description"],
 .collection-form small,
 .collection-form p,
 .collection-form > footer > span {
@@ -79,7 +71,8 @@
 .cf-fields:disabled {
   opacity: 0.65;
 }
-.collection-form label:not(.cf-check):not(.cf-choices label) {
+.collection-form label:not(.cf-check):not(.cf-choices label),
+.collection-form [data-slot="field"] {
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -107,12 +100,12 @@
   outline: 2px solid #2d9b7b50;
   outline-offset: 1px;
 }
-.collection-form input[type="checkbox"] {
+.collection-form .ui-checkbox {
   width: 13px;
   height: 13px;
-  accent-color: var(--green);
-  margin: 0;
+  border-radius: 3px;
   flex-shrink: 0;
+  cursor: pointer;
 }
 .collection-form button:disabled {
   opacity: 0.5;
@@ -146,10 +139,6 @@
 }
 .cf-section-heading h3 {
   margin: 0;
-}
-.cf-removed {
-  background: var(--error-soft);
-  border-color: var(--error-line);
 }
 .cf-removed input {
   text-decoration: line-through;
@@ -273,7 +262,7 @@
   overflow-wrap: anywhere;
 }
 @media (max-width: 700px) {
-  .collection-form {
+  .ui-dialog.collection-form {
     width: calc(100vw - 16px);
     max-height: calc(100dvh - 16px);
   }
@@ -301,44 +290,69 @@
   border-radius: 4px;
   overscroll-behavior-x: contain;
 }
-.cf-table-scroll table {
+/* The region scrolls, so the DataTable's own scroller stays open. */
+.cf-table-scroll .dt-scroll {
+  overflow: visible;
+}
+.cf-table-scroll .data-table {
   width: 100%;
   border-collapse: collapse;
   table-layout: fixed;
   text-align: left;
   font-size: 12px;
+  white-space: normal;
   background: var(--surface);
 }
-.cf-table-scroll th,
-.cf-table-scroll td {
+.cf-table-scroll .data-table th,
+.cf-table-scroll .data-table td {
+  width: auto;
+  min-width: 0;
+  max-width: none;
   padding: 6px 8px;
   border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   vertical-align: middle;
   overflow-wrap: anywhere;
+  background: var(--surface);
 }
-.cf-table-scroll tr:last-child > td,
-.cf-table-scroll tr:last-child > th {
+.cf-table-scroll .data-table tr:last-child > td {
   border-bottom: 0;
 }
-.cf-table-scroll th:last-child,
-.cf-table-scroll td:last-child {
+.cf-table-scroll .data-table th:last-child,
+.cf-table-scroll .data-table td:last-child {
   border-right: 0;
 }
-.cf-table-scroll thead th {
+.cf-table-scroll .data-table thead th {
+  position: static;
+  height: auto;
   background: var(--surface-3);
   color: var(--muted);
-  font-size: 10px;
   font-weight: 500;
   white-space: nowrap;
   padding-block: 8px;
 }
-.cf-table-scroll tbody th {
+.cf-table-scroll .dt-heading {
+  display: block;
+  padding: 0;
+  font-size: 10px;
+}
+.cf-table-scroll .data-table .cell-content {
+  padding: 0;
+  font-size: 12px;
+  line-height: normal;
+  white-space: normal;
+  min-width: 0;
+  max-width: none;
+  overflow: visible;
+}
+.cf-table-scroll .data-table tbody tr:hover td {
+  background: var(--surface);
+}
+.cf-row-heading {
   color: var(--muted);
-  font-weight: 400;
   font-size: 11px;
 }
-.cf-schema-table {
+.cf-schema-table .data-table {
   min-width: 650px;
 }
 .cf-schema-table th:first-child {
@@ -347,11 +361,13 @@
 .cf-schema-table th:nth-child(2) {
   width: 24%;
 }
-.cf-table-scroll .cf-flag-cell {
+.cf-schema-table .data-table th:nth-child(n + 3):nth-child(-n + 5),
+.cf-table-scroll .data-table .cf-flag-cell {
   width: 68px;
   text-align: center;
 }
-.cf-table-scroll .cf-action-cell {
+.cf-table-scroll .data-table th:last-child,
+.cf-table-scroll .data-table .cf-action-cell {
   width: 80px;
   text-align: right;
 }
@@ -384,15 +400,18 @@
   font-size: 10px !important;
   color: #ac945e !important;
 }
-.cf-table-scroll .cf-removed > td {
+.cf-table-scroll .data-table tbody tr td.cf-removed {
   background: var(--error-soft);
 }
 .cf-table-scroll .cf-removed input:not([type="checkbox"]) {
   color: #b59d96;
   background: var(--surface-2);
 }
-.cf-column-detail > td {
-  padding: 12px 14px !important;
+.cf-column-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
   background: var(--surface-2);
   border-top: 1px dashed var(--line);
 }
@@ -408,16 +427,16 @@
   display: block;
   margin-top: 8px;
 }
-.cf-constraint-table {
+.cf-constraint-table .data-table {
   min-width: 450px;
 }
 .cf-constraint-table th:first-child {
   width: 110px;
 }
-.cf-foreign-table {
+.cf-foreign-table .data-table {
   min-width: 680px;
 }
-.cf-foreign-table th:not(.cf-action-cell) {
+.cf-foreign-table th:not(:last-child) {
   width: 30%;
 }
 .cf-table-scroll details > summary {
@@ -478,7 +497,7 @@
   .cf-table-scroll input:not([type="checkbox"]) {
     font-size: 16px;
   }
-  .cf-column-detail > td {
-    padding: 10px !important;
+  .cf-column-detail {
+    padding: 10px;
   }
 }

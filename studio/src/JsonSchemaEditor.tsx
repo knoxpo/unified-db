@@ -1,5 +1,11 @@
 import { useState } from "react";
 import { parse, stringify } from "lossless-json";
+import { Check } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { Textarea } from "@ui-sdk/react/textarea";
 import { Select } from "./Select";
 
 const kinds = [
@@ -82,6 +88,25 @@ export function schemaProperty(schema: any, name: string, remove = false): any {
       : {}),
   };
 }
+function Tick({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <Checkbox
+      className="ui-checkbox"
+      checked={checked}
+      onCheckedChange={(next) => onChange(next === true)}
+    >
+      <CheckboxIndicator>
+        <Check size={10} aria-hidden="true" />
+      </CheckboxIndicator>
+    </Checkbox>
+  );
+}
 function SchemaNode({
   value,
   change,
@@ -123,11 +148,10 @@ function SchemaNode({
       {value.type === "object" && (
         <>
           <label className="cf-check">
-            <input
-              type="checkbox"
+            <Tick
               checked={value.additionalProperties !== false}
-              onChange={(event) =>
-                change({ ...value, additionalProperties: event.target.checked })
+              onChange={(checked) =>
+                change({ ...value, additionalProperties: checked })
               }
             />
             Allow additional properties
@@ -136,13 +160,12 @@ function SchemaNode({
             <fieldset key={key}>
               <legend>{key}</legend>
               <label className="cf-check">
-                <input
-                  type="checkbox"
+                <Tick
                   checked={(value.required ?? []).includes(key)}
-                  onChange={(event) =>
+                  onChange={(checked) =>
                     change({
                       ...value,
-                      required: event.target.checked
+                      required: checked
                         ? [...(value.required ?? []), key]
                         : (value.required ?? []).filter(
                             (item: string) => item !== key,
@@ -152,13 +175,12 @@ function SchemaNode({
                 />
                 Required
               </label>
-              <button
-                type="button"
+              <Button
                 aria-label={`Remove property ${key}`}
                 onClick={() => change(schemaProperty(value, key, true))}
               >
                 Remove property
-              </button>
+              </Button>
               <SchemaNode
                 depth={depth + 1}
                 value={child}
@@ -171,15 +193,14 @@ function SchemaNode({
               />
             </fieldset>
           ))}
-          <label>
-            Property name
-            <input
+          <Field>
+            <FieldLabel>Property name</FieldLabel>
+            <Input
               value={name}
-              onChange={(event) => setName(event.target.value)}
+              onChange={(event) => setName(event.currentTarget.value)}
             />
-          </label>
-          <button
-            type="button"
+          </Field>
+          <Button
             onClick={() => {
               try {
                 change(schemaProperty(value, name));
@@ -191,7 +212,7 @@ function SchemaNode({
             }}
           >
             Add JSON property
-          </button>
+          </Button>
           {error && <p role="alert">{error}</p>}
         </>
       )}
@@ -221,9 +242,9 @@ export function JsonSchemaEditor({
         remains separate from JSON null.
       </p>
       {schema == null ? (
-        <button type="button" onClick={() => change(blank("object"))}>
+        <Button onClick={() => change(blank("object"))}>
           Define JSON schema
-        </button>
+        </Button>
       ) : graphicalSchema(schema) ? (
         <SchemaNode value={schema} change={change} />
       ) : (
@@ -233,19 +254,17 @@ export function JsonSchemaEditor({
         </p>
       )}
       {schema != null && (
-        <button type="button" onClick={() => change(null)}>
-          Use unrestricted JSON
-        </button>
+        <Button onClick={() => change(null)}>Use unrestricted JSON</Button>
       )}
-      <label>
-        JSON type definition
-        <textarea
+      <Field>
+        <FieldLabel>JSON type definition</FieldLabel>
+        <Textarea
           rows={5}
           spellCheck={false}
           value={source}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => onChange(event.currentTarget.value)}
         />
-      </label>
+      </Field>
     </div>
   );
 }

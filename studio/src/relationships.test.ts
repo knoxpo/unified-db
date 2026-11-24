@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { NativeTable } from "./CollectionForm";
 import {
   relationshipOperation,
   relationships,
+  Relationships,
   removeRelationship,
   type RelationshipDraft,
 } from "./RelationshipForm";
@@ -164,4 +167,35 @@ test("graph edges are set on an existing collection, created new, or removed", (
   expect(
     removeRelationship(tables, relationships(tables, "follows")[0]),
   ).toEqual({ Edge: { table: "follows", edge: null } });
+});
+test("the relationship table names its rows' actions for administrators only", () => {
+  const props = {
+    tables,
+    selected: "people",
+    catalogEpoch: 1,
+    securityEpoch: 1,
+    busy: false,
+    run: async () => ({}),
+    onSaved: () => {},
+  };
+  const admin = renderToStaticMarkup(
+    createElement(Relationships, { ...props, admin: true }),
+  );
+  expect(admin).toContain('aria-label="Collection relationships"');
+  expect(admin).toContain("<code>notes</code>");
+  expect(admin).toContain(
+    'aria-label="Edit relationship notes (editor) to people (id)"',
+  );
+  expect(admin).toContain(
+    'aria-label="Remove relationship people (src) to people (dst)"',
+  );
+  const reader = renderToStaticMarkup(
+    createElement(Relationships, { ...props, admin: false }),
+  );
+  expect(reader).not.toContain("Remove relationship");
+  expect(reader).not.toContain("New relationship");
+  const none = renderToStaticMarkup(
+    createElement(Relationships, { ...props, selected: "x", admin: true }),
+  );
+  expect(none).toContain("No relationships touch this collection.");
 });

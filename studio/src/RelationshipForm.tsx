@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import type { NativeTable } from "./CollectionForm";
+import { Button } from "@ui-sdk/react/button";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { DataTable, type DataColumn } from "./DataTable";
 import { Select } from "./Select";
 import { Dialog } from "./WorkspaceSwitcher";
 import "./index-manager.css";
@@ -408,6 +412,68 @@ export function Relationships({
       </label>
     ));
   }
+  const columns: DataColumn<Relationship>[] = [
+    { id: "kind", label: "Kind", cell: (row) => row.kind },
+    {
+      id: "owner",
+      label: "Declared by",
+      cell: (row) => <code>{row.owner}</code>,
+    },
+    { id: "from", label: "From", cell: (row) => row.from },
+    { id: "to", label: "To", cell: (row) => row.to },
+    {
+      id: "on-delete",
+      label: "On delete",
+      cell: (row) => actions[row.onDelete],
+    },
+    ...(admin
+      ? [
+          {
+            id: "actions",
+            label: "Actions",
+            hideable: false,
+            cell: (row: Relationship) =>
+              pending === row.id ? (
+                <span className="im-actions">
+                  <Button
+                    className="button danger compact"
+                    disabled={locked}
+                    onClick={() => void remove(row)}
+                  >
+                    Confirm removal
+                  </Button>
+                  <Button
+                    className="button compact"
+                    disabled={locked}
+                    onClick={() => setPending("")}
+                  >
+                    Cancel
+                  </Button>
+                </span>
+              ) : (
+                <span className="im-actions">
+                  <Button
+                    className="icon"
+                    aria-label={`Edit relationship ${row.from} to ${row.to}`}
+                    disabled={locked}
+                    onClick={() => open(row)}
+                  >
+                    <Pencil size={14} aria-hidden="true" />
+                  </Button>
+                  <Button
+                    className="icon"
+                    aria-label={`Remove relationship ${row.from} to ${row.to}`}
+                    disabled={locked}
+                    onClick={() => setPending(row.id)}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                  </Button>
+                </span>
+              ),
+          },
+        ]
+      : []),
+  ];
   return (
     <section className="rel-panel" aria-label="Relationships">
       <header className="im-toolbar">
@@ -420,14 +486,14 @@ export function Relationships({
           </p>
         </div>
         {admin && (
-          <button
+          <Button
             className="button primary compact"
             disabled={locked}
             onClick={() => open()}
           >
-            <Plus size={14} />
+            <Plus size={14} aria-hidden="true" />
             New relationship
-          </button>
+          </Button>
         )}
       </header>
       {error && !draft && (
@@ -435,82 +501,16 @@ export function Relationships({
           {error}
         </div>
       )}
-      <div className="im-table-wrap">
-        <table aria-label="Collection relationships">
-          <thead>
-            <tr>
-              <th>Kind</th>
-              <th>Declared by</th>
-              <th>From</th>
-              <th>To</th>
-              <th>On delete</th>
-              {admin && <th>Actions</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length ? (
-              rows.map((row) => (
-                <tr key={row.id}>
-                  <td>{row.kind}</td>
-                  <td>
-                    <code>{row.owner}</code>
-                  </td>
-                  <td>{row.from}</td>
-                  <td>{row.to}</td>
-                  <td>{actions[row.onDelete]}</td>
-                  {admin && (
-                    <td>
-                      {pending === row.id ? (
-                        <span className="im-actions">
-                          <button
-                            className="button danger compact"
-                            disabled={locked}
-                            onClick={() => void remove(row)}
-                          >
-                            Confirm removal
-                          </button>
-                          <button
-                            className="button compact"
-                            disabled={locked}
-                            onClick={() => setPending("")}
-                          >
-                            Cancel
-                          </button>
-                        </span>
-                      ) : (
-                        <span className="im-actions">
-                          <button
-                            className="icon"
-                            aria-label={`Edit relationship ${row.from} to ${row.to}`}
-                            disabled={locked}
-                            onClick={() => open(row)}
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          <button
-                            className="icon"
-                            aria-label={`Remove relationship ${row.from} to ${row.to}`}
-                            disabled={locked}
-                            onClick={() => setPending(row.id)}
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </span>
-                      )}
-                    </td>
-                  )}
-                </tr>
-              ))
-            ) : (
-              <tr>
-                <td colSpan={admin ? 6 : 5} className="im-empty">
-                  No relationships touch this collection.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+      <DataTable
+        label="Collection relationships"
+        storageKey="relationships"
+        columns={columns}
+        rows={rows}
+        rowKey={(row) => row.id}
+        empty={
+          <p className="im-empty">No relationships touch this collection.</p>
+        }
+      />
       {draft && (
         <Dialog
           title={editing ? "Edit relationship" : "New relationship"}
@@ -594,17 +594,17 @@ export function Relationships({
                   />
                 </label>
                 {draft.kind === "edge" && !draft.owner && (
-                  <label>
-                    New collection name
-                    <input
+                  <Field>
+                    <FieldLabel>New collection name</FieldLabel>
+                    <Input
                       aria-label="New edge collection name"
                       required
                       value={draft.newName}
                       onChange={(event) =>
-                        update({ newName: event.target.value })
+                        update({ newName: event.currentTarget.value })
                       }
                     />
-                  </label>
+                  </Field>
                 )}
               </div>
               <div className="im-fields rel-side">
@@ -725,15 +725,18 @@ export function Relationships({
                   : "Existing rows are checked before it applies"}
               </span>
               <span className="im-actions">
-                <button
-                  type="button"
+                <Button
                   className="button compact"
                   disabled={working}
                   onClick={() => setDraft(null)}
                 >
                   Cancel
-                </button>
-                <button className="button primary compact" disabled={locked}>
+                </Button>
+                <Button
+                  type="submit"
+                  className="button primary compact"
+                  disabled={locked}
+                >
                   {working
                     ? "Saving…"
                     : warnings
@@ -741,7 +744,7 @@ export function Relationships({
                       : editing
                         ? "Save relationship"
                         : "Create relationship"}
-                </button>
+                </Button>
               </span>
             </footer>
           </form>

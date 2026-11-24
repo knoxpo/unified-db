@@ -10,6 +10,7 @@ import {
 } from "./RecordForm";
 import {
   buildCollectionDraft,
+  CollectionForm,
   collectionDraft,
   type NativeTable,
 } from "./CollectionForm";
@@ -555,5 +556,57 @@ describe("date, time and interval fields", () => {
       '{"Date":1}',
     ])
       expect(() => encodeRecordField(span, draft(bad))).toThrow();
+  });
+});
+
+describe("collection editor markup", () => {
+  const render = (props: Partial<Parameters<typeof CollectionForm>[0]> = {}) =>
+    renderToStaticMarkup(
+      createElement(CollectionForm, {
+        table,
+        tables: [table],
+        catalogEpoch: 1,
+        securityEpoch: 1,
+        busy: false,
+        run: async () => ({}),
+        onSaved: () => {},
+        onClose: () => {},
+        ...props,
+      }),
+    );
+  test("the editor is a labelled modal dialog with a named close button", () => {
+    const html = render();
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toMatch(
+      /aria-labelledby="([^"]+)"[\s\S]*<h2[^>]*id="\1"[^>]*>Manage records<\/h2>/,
+    );
+    expect(html).toContain('aria-label="Close collection editor"');
+    expect(html).toContain("Apply reviewed migration");
+  });
+  test("column flags are named checkboxes that reflect the draft", () => {
+    const html = render();
+    expect(html).toContain('aria-label="Column definitions"');
+    const primary = html.match(
+      /<button[^>]*aria-label="Primary key for id"[^>]*>/,
+    )?.[0];
+    expect(primary).toContain('role="checkbox"');
+    expect(primary).toContain('aria-checked="true"');
+    expect(
+      html.match(/<button[^>]*aria-label="Nullable document"[^>]*>/)?.[0],
+    ).toContain('aria-checked="true"');
+    // A primary key column can never be made nullable.
+    expect(
+      html.match(/<button[^>]*aria-label="Nullable id"[^>]*>/)?.[0],
+    ).toContain("disabled");
+    expect(html).toContain("No unique constraints.");
+    expect(html).toContain("No foreign keys.");
+  });
+  test("a busy editor disables every control and its close button", () => {
+    const html = render({ busy: true });
+    expect(html).toMatch(/<fieldset disabled=""/);
+    expect(
+      html.match(/<button[^>]*aria-label="Close collection editor"[^>]*>/)?.[0],
+    ).toContain("disabled");
   });
 });
