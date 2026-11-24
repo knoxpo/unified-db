@@ -14,14 +14,31 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { Button as UiButton } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import {
+  Field as UiField,
+  FieldDescription,
+  FieldLabel,
+} from "@ui-sdk/react/field";
+import { Input as UiInput } from "@ui-sdk/react/input";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
+import { Textarea } from "@ui-sdk/react/textarea";
 import type { NativeTable } from "./CollectionForm";
+import { DataTable, type DataColumn } from "./DataTable";
 import { RecordForm, dateText, timeText } from "./RecordForm";
 import { Select } from "./Select";
 import "./model-panels.css";
 import { CopyPanel } from "./CopyPanel";
 import { SearchSettingsPanel } from "./SearchSettings";
 import { NativeRequestError } from "./native";
-import { Dialog } from "./WorkspaceSwitcher";
 
 export type ModelWorkspace =
   | "key-value"
@@ -103,20 +120,11 @@ function payload(value: any, name: string): any {
 function action(job: () => Promise<unknown>) {
   void job().catch(() => {});
 }
-function Field({
-  label,
-  children,
-  hint,
-}: {
-  label: string;
-  children: ReactNode;
-  hint?: string;
-}) {
+function Labeled({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="mp-field">
       <span>{label}</span>
       {children}
-      {hint && <small>{hint}</small>}
     </label>
   );
 }
@@ -136,14 +144,16 @@ function Input({
   disabled?: boolean;
 }) {
   return (
-    <Field label={label} hint={hint}>
-      <input
+    <UiField className="mp-field">
+      <FieldLabel>{label}</FieldLabel>
+      <UiInput
         type={type}
         disabled={disabled}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => onChange(e.currentTarget.value)}
       />
-    </Field>
+      {hint && <FieldDescription>{hint}</FieldDescription>}
+    </UiField>
   );
 }
 function Editor({
@@ -160,14 +170,43 @@ function Editor({
   rows?: number;
 }) {
   return (
-    <Field label={label} hint={hint}>
-      <textarea
+    <UiField className="mp-field">
+      <FieldLabel>{label}</FieldLabel>
+      <Textarea
         rows={rows}
         spellCheck={false}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => onChange(e.currentTarget.value)}
       />
-    </Field>
+      {hint && <FieldDescription>{hint}</FieldDescription>}
+    </UiField>
+  );
+}
+function CheckField({
+  checked,
+  onChange,
+  disabled = false,
+  children,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <label className="mp-check">
+      <Checkbox
+        className="ui-checkbox"
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={(next) => onChange(next === true)}
+      >
+        <CheckboxIndicator>
+          <Check size={12} aria-hidden="true" />
+        </CheckboxIndicator>
+      </Checkbox>
+      {children}
+    </label>
   );
 }
 function Choice({
@@ -182,14 +221,14 @@ function Choice({
   onChange: (value: string) => void;
 }) {
   return (
-    <Field label={label}>
+    <Labeled label={label}>
       <Select
         label={label}
         value={value}
         onChange={onChange}
         options={options.map((value) => ({ value, label: value }))}
       />
-    </Field>
+    </Labeled>
   );
 }
 function Card({ title, children }: { title: string; children: ReactNode }) {
@@ -205,21 +244,63 @@ function Button({
   onClick,
   disabled = false,
   danger = false,
+  label,
 }: {
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
   danger?: boolean;
+  label?: string;
 }) {
   return (
-    <button
+    <UiButton
       type="button"
       className={`button compact ${danger ? "mp-danger" : ""}`}
       disabled={disabled}
+      aria-label={label}
       onClick={onClick}
     >
       {children}
-    </button>
+    </UiButton>
+  );
+}
+function LogicDialog({
+  title,
+  busy,
+  onClose,
+  children,
+}: {
+  title: string;
+  busy: boolean;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Dialog
+      open
+      dismissible={!busy}
+      closeOnOutsidePress={false}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <DialogBackdrop className="ui-backdrop" />
+      <DialogContent className="ui-dialog mp-logic-dialog">
+        <div className="mp-dialog-frame">
+          <header>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogClose
+              className="icon"
+              aria-label="Close logic editor"
+              disabled={busy}
+            >
+              <X size={17} aria-hidden="true" />
+            </DialogClose>
+          </header>
+          {children}
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -322,28 +403,24 @@ export function ModelResult({ value }: { value: unknown }) {
             {count > rows.length ? ` · previewing ${rows.length}` : ""}
           </p>
           <div className="mp-result-table" tabIndex={0}>
-            <table>
-              <thead>
-                <tr>
-                  {columns.map((column, i) => (
-                    <th key={i} scope="col">
-                      {column}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((row, i) => (
-                  <tr key={i}>
-                    {row.map((cell, j) => (
-                      <td key={j} title={json(cell)}>
-                        {modelCell(cell)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <DataTable
+              label="Result preview"
+              storageKey="model-result"
+              controls={false}
+              columns={columns.map(
+                (column, i): DataColumn<unknown[]> => ({
+                  id: `${i}:${column}`,
+                  label: column,
+                  cell: (row) =>
+                    i < row.length && (
+                      <span title={json(row[i])}>{modelCell(row[i])}</span>
+                    ),
+                }),
+              )}
+              rows={rows}
+              // Preview rows are positional; they carry no stable identity.
+              rowKey={(_row, i) => String(i)}
+            />
           </div>
         </>
       ) : Array.isArray(value) ? (
@@ -871,14 +948,9 @@ function KeyValuePanel({
             Compare-and-set
           </Button>
         </div>
-        <label className="mp-check">
-          <input
-            type="checkbox"
-            checked={confirm}
-            onChange={(e) => setConfirm(e.target.checked)}
-          />
+        <CheckField checked={confirm} onChange={setConfirm}>
           Confirm deletion of this exact key
-        </label>
+        </CheckField>
         <Button
           danger
           disabled={busy || !confirm}
@@ -1113,14 +1185,9 @@ function JsonPanel({
           onChange={setPath}
           hint="Core JSON path syntax, starting with $."
         />
-        <label className="mp-check">
-          <input
-            type="checkbox"
-            checked={remove}
-            onChange={(e) => setRemove(e.target.checked)}
-          />
+        <CheckField checked={remove} onChange={setRemove}>
           Remove this path
-        </label>
+        </CheckField>
         {!remove && (
           <Editor
             label="Replacement JSON"
@@ -1208,7 +1275,7 @@ function JsonPanel({
           <div className="mp-object-list">
             {Object.entries(catalog?.schemas ?? {}).map(
               ([registered, versions]) => (
-                <button
+                <UiButton
                   type="button"
                   key={registered}
                   onClick={() => {
@@ -1222,7 +1289,7 @@ function JsonPanel({
                 >
                   {registered}
                   <span>{Object.keys(versions).join(", ")}</span>
-                </button>
+                </UiButton>
               ),
             )}
           </div>
@@ -1505,41 +1572,105 @@ function LogicPanel({
       types = Array.isArray(value.param_types) ? value.param_types : [];
     return `(${names.map((name, i) => `${String(name)}: ${typeof types[i] === "string" ? types[i] : json(types[i])}`).join(", ")})${value.return_type ? ` → ${typeof value.return_type === "string" ? value.return_type : json(value.return_type)}` : ""}`;
   }
-  function routineRow(
-    value: Record<string, unknown> & { name: string },
-    unclassified = false,
-  ) {
-    return (
-      <tr key={value.name}>
-        <th scope="row">
-          <code>{value.name}</code>
-          {unclassified && <small>Native definition · kind unspecified</small>}
-          {catalog?.routine_source_stale?.includes(value.name) && (
-            <small className="mp-stale-source">SQL source needs review</small>
-          )}
-        </th>
-        <td>{signature(value)}</td>
-        <td>
-          <div className="mp-actions">
-            <Button disabled={busy} onClick={() => editRoutine(value)}>
-              Edit
-            </Button>
-            <Button
-              disabled={busy}
-              onClick={() => {
-                setDropName(value.name);
-                setDropTrigger("");
-                setConfirm(false);
-                setToolsOpen(true);
-              }}
-            >
-              Call / remove
-            </Button>
-          </div>
-        </td>
-      </tr>
-    );
-  }
+  type Listed = {
+    value: Record<string, unknown> & { name: string };
+    unclassified: boolean;
+  };
+  const nameColumn: DataColumn<Listed> = {
+    id: "name",
+    label: "Name",
+    resizable: false,
+    hideable: false,
+    cell: ({ value, unclassified }) => (
+      <>
+        <code>{value.name}</code>
+        {unclassified && <small>Native definition · kind unspecified</small>}
+        {catalog?.routine_source_stale?.includes(value.name) && (
+          <small className="mp-stale-source">SQL source needs review</small>
+        )}
+      </>
+    ),
+  };
+  const routineColumns: DataColumn<Listed>[] = [
+    nameColumn,
+    {
+      id: "signature",
+      label: "Signature",
+      resizable: false,
+      cell: ({ value }) => signature(value),
+    },
+    {
+      id: "actions",
+      label: "Actions",
+      resizable: false,
+      hideable: false,
+      cell: ({ value }) => (
+        <div className="mp-actions">
+          <Button disabled={busy} onClick={() => editRoutine(value)}>
+            Edit
+          </Button>
+          <Button
+            disabled={busy}
+            onClick={() => {
+              setDropName(value.name);
+              setDropTrigger("");
+              setConfirm(false);
+              setToolsOpen(true);
+            }}
+          >
+            Call / remove
+          </Button>
+        </div>
+      ),
+    },
+  ];
+  const triggerColumns: DataColumn<Listed>[] = [
+    nameColumn,
+    {
+      id: "target",
+      label: "Collection / event",
+      resizable: false,
+      cell: ({ value }) => (
+        <>
+          {String(value.table)}
+          <small>
+            {String(value.timing)} {String(value.event)} · order{" "}
+            {String(value.order)}
+          </small>
+        </>
+      ),
+    },
+    {
+      id: "routine",
+      label: "Routine",
+      resizable: false,
+      cell: ({ value }) => <code>{String(value.routine)}</code>,
+    },
+    {
+      id: "actions",
+      label: "Actions",
+      resizable: false,
+      hideable: false,
+      cell: ({ value }) => (
+        <div className="mp-actions">
+          <Button disabled={busy} onClick={() => editTrigger(value)}>
+            Edit
+          </Button>
+          <Button
+            disabled={busy}
+            onClick={() => {
+              setDropTrigger(value.name);
+              setDropName("");
+              setConfirm(false);
+              setToolsOpen(true);
+            }}
+          >
+            Remove
+          </Button>
+        </div>
+      ),
+    },
+  ];
   if (!catalog)
     return (
       <Card title="Call an authorized routine">
@@ -1637,42 +1768,20 @@ function LogicPanel({
   const current = Math.min(page, pages - 1);
   const first = current * pageSize;
   const shown = listed.slice(first, first + pageSize);
-  return (
-    <div className="mp-logic">
-      {collectionScoped && table && (
-        <p className="mp-note">
-          Logic for {table.name}. Related routines may be shared by other
-          collections. Recompiling SQL changes the shared definition.
-        </p>
-      )}
-      <div className="tabs" role="tablist" aria-label="Logic kinds">
-        {kinds.map((kind) => (
-          <button
-            key={kind.id}
-            type="button"
-            role="tab"
-            aria-selected={tab === kind.id}
-            className={tab === kind.id ? "tab active" : "tab"}
-            onClick={() => {
-              setTab(kind.id);
-              setPage(0);
-            }}
-          >
-            <kind.icon size={15} />
-            {kind.label}
-            <span className="mp-logic-count">{kind.count}</span>
-          </button>
-        ))}
-      </div>
+  const columns = tab === "triggers" ? triggerColumns : routineColumns;
+  const classified = shown.filter((row) => !row.unclassified),
+    natives = shown.filter((row) => row.unclassified);
+  const logicList = (
+    <>
       <div className="table-toolbar mp-category-toolbar">
         <label className="input-group mp-logic-search">
           <Search size={15} aria-hidden="true" />
-          <input
+          <UiInput
             aria-label={active.find}
             placeholder={`${active.find}…`}
             value={search[tab]}
             onChange={(event) => {
-              setSearch({ ...search, [tab]: event.target.value });
+              setSearch({ ...search, [tab]: event.currentTarget.value });
               setPage(0);
             }}
           />
@@ -1701,83 +1810,38 @@ function LogicPanel({
         </p>
       )}
       <div className="mp-logic-table-scroll">
-        <table className="mp-logic-table" aria-label={active.label}>
-          <thead>
-            <tr>
-              <th scope="col">Name</th>
-              {tab === "triggers" ? (
-                <>
-                  <th scope="col">Collection / event</th>
-                  <th scope="col">Routine</th>
-                </>
-              ) : (
-                <th scope="col">Signature</th>
-              )}
-              <th scope="col">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {tab === "triggers"
-              ? shown.map(({ value }) => (
-                  <tr key={value.name}>
-                    <th scope="row">
-                      <code>{value.name}</code>
-                    </th>
-                    <td>
-                      {String(value.table)}
-                      <small>
-                        {String(value.timing)} {String(value.event)} · order{" "}
-                        {String(value.order)}
-                      </small>
-                    </td>
-                    <td>
-                      <code>{String(value.routine)}</code>
-                    </td>
-                    <td>
-                      <div className="mp-actions">
-                        <Button
-                          disabled={busy}
-                          onClick={() => editTrigger(value)}
-                        >
-                          Edit
-                        </Button>
-                        <Button
-                          disabled={busy}
-                          onClick={() => {
-                            setDropTrigger(value.name);
-                            setDropName("");
-                            setConfirm(false);
-                            setToolsOpen(true);
-                          }}
-                        >
-                          Remove
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              : shown.flatMap(({ value, unclassified }, position) => [
-                  unclassified && !shown[position - 1]?.unclassified && (
-                    <tr className="mp-list-group" key="unclassified">
-                      <th colSpan={3}>
-                        Unclassified native routines · no SQL kind is inferred
-                      </th>
-                    </tr>
-                  ),
-                  routineRow(value, unclassified),
-                ])}
-            {!shown.length && (
-              <tr>
-                <td
-                  colSpan={tab === "triggers" ? 4 : 3}
-                  className="mp-list-empty"
-                >
-                  {search[tab] ? active.none : active.empty}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+        {(classified.length > 0 || !natives.length) && (
+          <DataTable
+            label={active.label}
+            storageKey={`logic-${tab}`}
+            className="mp-logic-table"
+            controls={false}
+            columns={columns}
+            rows={classified}
+            rowKey={(row) => row.value.name}
+            empty={
+              <p className="mp-list-empty">
+                {search[tab] ? active.none : active.empty}
+              </p>
+            }
+          />
+        )}
+        {natives.length > 0 && (
+          <>
+            <p className="mp-list-group">
+              Unclassified native routines · no SQL kind is inferred
+            </p>
+            <DataTable
+              label="Unclassified native routines"
+              storageKey="logic-native"
+              className="mp-logic-table"
+              controls={false}
+              columns={routineColumns}
+              rows={natives}
+              rowKey={(row) => row.value.name}
+            />
+          </>
+        )}
       </div>
       <div className="pagination">
         <span>
@@ -1804,7 +1868,7 @@ function LogicPanel({
               align="end"
             />
           </div>
-          <button
+          <UiButton
             type="button"
             className="icon"
             aria-label="Previous page"
@@ -1812,11 +1876,11 @@ function LogicPanel({
             onClick={() => setPage(current - 1)}
           >
             <ChevronLeft size={15} />
-          </button>
+          </UiButton>
           <span>
             Page {current + 1} of {pages}
           </span>
-          <button
+          <UiButton
             type="button"
             className="icon"
             aria-label="Next page"
@@ -1824,15 +1888,46 @@ function LogicPanel({
             onClick={() => setPage(current + 1)}
           >
             <ChevronRight size={15} />
-          </button>
+          </UiButton>
         </div>
       </div>
+    </>
+  );
+  return (
+    <div className="mp-logic">
+      {collectionScoped && table && (
+        <p className="mp-note">
+          Logic for {table.name}. Related routines may be shared by other
+          collections. Recompiling SQL changes the shared definition.
+        </p>
+      )}
+      <Tabs
+        value={tab}
+        onValueChange={(value) => {
+          if (!value) return;
+          setTab(value as LogicTab);
+          setPage(0);
+        }}
+      >
+        <TabsList className="tabs" aria-label="Logic kinds">
+          {kinds.map((kind) => (
+            <TabsTab key={kind.id} value={kind.id} className="tab">
+              <kind.icon size={15} />
+              {kind.label}
+              <span className="mp-logic-count">{kind.count}</span>
+            </TabsTab>
+          ))}
+        </TabsList>
+        {kinds.map((kind) => (
+          <TabsPanel key={kind.id} value={kind.id} className="mp-logic-panel">
+            {kind.id === tab && logicList}
+          </TabsPanel>
+        ))}
+      </Tabs>
       {(form === "function" || form === "procedure") && (
-        <Dialog
+        <LogicDialog
           busy={busy}
           onClose={() => setForm(null)}
-          closeLabel="Close logic editor"
-          className="mp-logic-dialog"
           title={
             loadedName
               ? `Edit ${loadedName}`
@@ -1847,18 +1942,16 @@ function LogicPanel({
                 {error}
               </p>
             )}
-            <label className="mp-check">
-              <input
-                type="checkbox"
-                checked={native}
-                disabled={busy || (!!loadedName && !source)}
-                onChange={(event) => {
-                  setNative(event.target.checked);
-                  setSourceEditing(!event.target.checked && !!source);
-                }}
-              />
+            <CheckField
+              checked={native}
+              disabled={busy || (!!loadedName && !source)}
+              onChange={(checked) => {
+                setNative(checked);
+                setSourceEditing(!checked && !!source);
+              }}
+            >
               Edit lossless native compiled definition
-            </label>
+            </CheckField>
             {stale && (
               <p className="mp-warning">
                 A schema migration updated the compiled definition. The
@@ -1867,15 +1960,10 @@ function LogicPanel({
               </p>
             )}
             {stale && !native && (
-              <label className="mp-check">
-                <input
-                  type="checkbox"
-                  checked={reviewed}
-                  onChange={(event) => setReviewed(event.target.checked)}
-                />
+              <CheckField checked={reviewed} onChange={setReviewed}>
                 I reviewed and updated the stale source against the current
                 schema.
-              </label>
+              </CheckField>
             )}
             {native ? (
               <Editor
@@ -1931,6 +2019,7 @@ function LogicPanel({
                         }
                       />
                       <Button
+                        label={`Remove parameter ${index + 1}`}
                         disabled={busy}
                         onClick={() =>
                           setParams(params.filter((_, i) => i !== index))
@@ -2013,14 +2102,12 @@ function LogicPanel({
               Close editor
             </Button>
           </div>
-        </Dialog>
+        </LogicDialog>
       )}
       {form === "trigger" && (
-        <Dialog
+        <LogicDialog
           busy={busy}
           onClose={() => setForm(null)}
-          closeLabel="Close logic editor"
-          className="mp-logic-dialog"
           title={
             loadedTrigger ? `Edit trigger ${loadedTrigger}` : "Add trigger"
           }
@@ -2119,7 +2206,7 @@ function LogicPanel({
               Close editor
             </Button>
           </div>
-        </Dialog>
+        </LogicDialog>
       )}
       <details
         className="mp-logic-tools"
@@ -2167,14 +2254,9 @@ function LogicPanel({
               setConfirm(false);
             }}
           />
-          <label className="mp-check">
-            <input
-              type="checkbox"
-              checked={confirm}
-              onChange={(event) => setConfirm(event.target.checked)}
-            />
+          <CheckField checked={confirm} onChange={setConfirm}>
             Confirm selected logic removal
-          </label>
+          </CheckField>
           <div className="mp-actions">
             <Button
               danger
@@ -2460,6 +2542,7 @@ function TransactionPanel({
                 <pre>{json(operation, 2)}</pre>
               </details>
               <Button
+                label={`Remove operation ${i + 1}`}
                 disabled={busy}
                 onClick={() =>
                   setOperations(operations.filter((_, n) => n !== i))

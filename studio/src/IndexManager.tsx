@@ -9,8 +9,21 @@ import {
   ArrowUp,
   ArrowDown,
   Pencil,
+  Check,
+  X,
 } from "lucide-react";
-import { Dialog } from "./WorkspaceSwitcher";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { DataTable, type DataColumn } from "./DataTable";
 import "./index-manager.css";
 export function indexOperation(
   table: NativeTable,
@@ -176,6 +189,92 @@ export function IndexManager({
       return next;
     });
   }
+  const columns: DataColumn<Definition>[] = [
+    {
+      id: "name",
+      label: "Name",
+      hideable: false,
+      cell: ({ value }) => (
+        <details>
+          <summary>{value.name}</summary>
+          <pre>{stringify(value, undefined, 2)}</pre>
+        </details>
+      ),
+    },
+    { id: "kind", label: "Kind", cell: ({ kind }) => kind },
+    {
+      id: "fields",
+      label: "Fields / path",
+      cell: ({ value }) =>
+        value.columns?.join(" → ") ??
+        (value.field
+          ? value.field + " · " + value.path
+          : Object.keys(value.fields ?? {}).join(", ")),
+    },
+    {
+      id: "unique",
+      label: "Unique",
+      cell: ({ value }) => (value.unique ? "Yes" : "—"),
+    },
+    {
+      id: "status",
+      label: "Status",
+      cell: ({ value }) => value.state ?? "Ready",
+    },
+    {
+      id: "actions",
+      label: "Actions",
+      hideable: false,
+      cell: ({ kind, value }) =>
+        pending === value.name ? (
+          <span className="im-actions">
+            <Button
+              className="button danger compact"
+              disabled={locked}
+              onClick={() =>
+                void save({
+                  DropIndex: {
+                    table: table.name,
+                    name: value.name,
+                  },
+                })
+              }
+            >
+              Confirm removal
+            </Button>
+            <Button
+              className="button compact"
+              disabled={locked}
+              onClick={() => setPending("")}
+            >
+              Cancel
+            </Button>
+          </span>
+        ) : (
+          <span className="im-actions">
+            {/* Full-text definitions are edited in the Search tab. */}
+            {kind !== "Full-text" && (
+              <Button
+                className="icon"
+                aria-label={`Edit index ${value.name}`}
+                disabled={locked}
+                onClick={() => open({ kind, value })}
+              >
+                <Pencil size={14} />
+              </Button>
+            )}
+            <Button
+              className="icon"
+              aria-label={`Remove index ${value.name}`}
+              disabled={locked}
+              onClick={() => setPending(value.name)}
+            >
+              <Trash2 size={14} />
+            </Button>
+          </span>
+        ),
+    },
+  ];
   return (
     <section className="index-manager im-workspace">
       <header className="im-toolbar">
@@ -184,22 +283,22 @@ export function IndexManager({
           <p>Inspect access paths and maintain explicit index definitions.</p>
         </div>
         <span className="im-actions">
-          <button
+          <Button
             className="button compact"
             disabled={locked}
             onClick={() => void save({ RebuildIndexes: { table: table.name } })}
           >
             <RefreshCw size={14} />
             Rebuild all indexes
-          </button>
-          <button
+          </Button>
+          <Button
             className="button primary compact"
             disabled={locked}
             onClick={() => open()}
           >
             <Plus size={14} />
             Create index
-          </button>
+          </Button>
         </span>
       </header>
       {error && !form && (
@@ -207,300 +306,245 @@ export function IndexManager({
           {error}
         </div>
       )}
-      <div className="im-table-wrap">
-        <table aria-label="Collection indexes">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Kind</th>
-              <th>Fields / path</th>
-              <th>Unique</th>
-              <th>Status</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {definitions.length ? (
-              definitions.map(({ kind, value }) => (
-                <tr key={value.name}>
-                  <td>
-                    <details>
-                      <summary>{value.name}</summary>
-                      <pre>{stringify(value, undefined, 2)}</pre>
-                    </details>
-                  </td>
-                  <td>{kind}</td>
-                  <td>
-                    {value.columns?.join(" → ") ??
-                      (value.field
-                        ? value.field + " · " + value.path
-                        : Object.keys(value.fields ?? {}).join(", "))}
-                  </td>
-                  <td>{value.unique ? "Yes" : "—"}</td>
-                  <td>{value.state ?? "Ready"}</td>
-                  <td>
-                    {pending === value.name ? (
-                      <span className="im-actions">
-                        <button
-                          className="button danger compact"
-                          disabled={locked}
-                          onClick={() =>
-                            void save({
-                              DropIndex: {
-                                table: table.name,
-                                name: value.name,
-                              },
-                            })
-                          }
-                        >
-                          Confirm removal
-                        </button>
-                        <button
-                          className="button compact"
-                          disabled={locked}
-                          onClick={() => setPending("")}
-                        >
-                          Cancel
-                        </button>
-                      </span>
-                    ) : (
-                      <span className="im-actions">
-                        {/* Full-text definitions are edited in the Search tab. */}
-                        {kind !== "Full-text" && (
-                          <button
-                            className="icon"
-                            aria-label={`Edit index ${value.name}`}
-                            disabled={locked}
-                            onClick={() => open({ kind, value })}
-                          >
-                            <Pencil size={14} />
-                          </button>
-                        )}
-                        <button
-                          className="icon"
-                          aria-label={`Remove index ${value.name}`}
-                          disabled={locked}
-                          onClick={() => setPending(value.name)}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </span>
-                    )}
-                  </td>
-                </tr>
-              ))
-            ) : (
-              <tr>
-                <td colSpan={6} className="im-empty">
-                  No user-created indexes. Primary-key access and graph
-                  adjacency are maintained automatically.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-      {form && (
-        <Dialog
-          title={editing ? `Edit index ${form.value.name}` : "Create index"}
-          busy={working}
-          onClose={() => setForm(false)}
-          className="im-dialog"
-          closeLabel="Close index dialog"
-        >
-          <form
-            className="im-create"
-            onSubmit={(event) => {
-              event.preventDefault();
-              try {
-                void save(
-                  indexOperation(
-                    table,
-                    kind,
-                    name.trim(),
-                    fields,
-                    unique,
-                    path,
-                    type,
-                  ),
-                );
-              } catch (failure) {
-                setError(String(failure));
-              }
-            }}
-          >
-            <fieldset disabled={locked}>
-              <p>
-                Choose its key order explicitly. Full-text ranking and field
-                weights are configured in the Search tab.
-                {editing &&
-                  " Saving removes this index and builds the new definition; the two steps are not atomic."}
-              </p>
-              {error && (
-                <div className="error" role="alert">
-                  {error}
-                </div>
-              )}
-              <div className="im-fields">
-                <label>
-                  Kind
-                  <Select
-                    label="Index kind"
-                    value={kind}
-                    disabled={editing}
-                    options={[
-                      { value: "ordered", label: "Ordered / unique" },
-                      { value: "json", label: "JSON path" },
-                    ]}
-                    onChange={(value) => {
-                      setKind(value);
-                      setFields([]);
-                    }}
-                  />
-                </label>
-                <label>
-                  Index name
-                  <input
-                    aria-label="Index name"
-                    required
-                    value={name}
-                    onChange={(event) => setName(event.target.value)}
-                  />
-                </label>
-                {kind === "ordered" ? (
-                  <label className="im-check">
-                    <input
-                      type="checkbox"
-                      checked={unique}
-                      onChange={(event) => setUnique(event.target.checked)}
-                    />
-                    Unique index
-                  </label>
-                ) : (
-                  <>
-                    <label>
-                      JSON path
-                      <input
-                        aria-label="JSON index path"
-                        value={path}
-                        onChange={(event) => setPath(event.target.value)}
-                      />
-                    </label>
-                    <label>
-                      Scalar type
-                      <Select
-                        label="JSON index scalar type"
-                        value={type}
-                        onChange={setType}
-                        options={["Text", "Int", "Float", "Bool"].map(
-                          (value) => ({
-                            value,
-                            label: value,
-                          }),
-                        )}
-                      />
-                    </label>
-                  </>
+      <DataTable
+        label="Collection indexes"
+        storageKey="indexes"
+        className="im-table"
+        columns={columns}
+        rows={definitions}
+        rowKey={({ kind, value }) => `${kind}:${value.name}`}
+        empty={
+          <p className="im-empty">
+            No user-created indexes. Primary-key access and graph adjacency are
+            maintained automatically.
+          </p>
+        }
+      />
+      <Dialog
+        open={!!form}
+        dismissible={!working}
+        closeOnOutsidePress={false}
+        onOpenChange={(next) => {
+          if (!next) setForm(false);
+        }}
+      >
+        <DialogBackdrop className="ui-backdrop" />
+        <DialogContent className="ui-dialog im-index-dialog">
+          <div className="im-dialog-frame">
+            <header>
+              <DialogTitle>
+                {editing ? `Edit index ${form.value.name}` : "Create index"}
+              </DialogTitle>
+              <DialogClose
+                className="icon"
+                aria-label="Close index dialog"
+                disabled={working}
+              >
+                <X size={17} aria-hidden="true" />
+              </DialogClose>
+            </header>
+            <form
+              className="im-create"
+              onSubmit={(event) => {
+                event.preventDefault();
+                try {
+                  void save(
+                    indexOperation(
+                      table,
+                      kind,
+                      name.trim(),
+                      fields,
+                      unique,
+                      path,
+                      type,
+                    ),
+                  );
+                } catch (failure) {
+                  setError(String(failure));
+                }
+              }}
+            >
+              <fieldset disabled={locked}>
+                <p>
+                  Choose its key order explicitly. Full-text ranking and field
+                  weights are configured in the Search tab.
+                  {editing &&
+                    " Saving removes this index and builds the new definition; the two steps are not atomic."}
+                </p>
+                {error && (
+                  <div className="error" role="alert">
+                    {error}
+                  </div>
                 )}
-              </div>
-              <div className="im-key-builder">
-                <label>
-                  {kind === "json" ? "JSON column" : "Add key column"}
-                  <Select
-                    searchable
-                    label="Index column"
-                    value=""
-                    placeholder="Select a column…"
-                    options={table.columns
-                      .filter(
-                        (column) =>
-                          !fields.includes(column.name) &&
-                          (kind !== "json" ||
-                            column.data_type === "Json" ||
-                            (typeof column.data_type === "object" &&
-                              column.data_type !== null &&
-                              "Json" in column.data_type)),
-                      )
-                      .map((column) => ({
-                        value: column.name,
-                        label: column.name,
-                      }))}
-                    onChange={(field) =>
-                      setFields((old) =>
-                        kind === "json" ? [field] : [...old, field],
-                      )
-                    }
-                  />
-                </label>
-                <ol aria-label="Index key order">
-                  {fields.map((field, position) => (
-                    <li key={field}>
-                      <span>
-                        {position + 1}. <code>{field}</code>
-                      </span>
-                      <button
-                        className="icon"
-                        type="button"
-                        aria-label={`Move ${field} up`}
-                        disabled={position === 0}
-                        onClick={() => move(position, -1)}
-                      >
-                        <ArrowUp size={13} />
-                      </button>
-                      <button
-                        className="icon"
-                        type="button"
-                        aria-label={`Move ${field} down`}
-                        disabled={position === fields.length - 1}
-                        onClick={() => move(position, 1)}
-                      >
-                        <ArrowDown size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon"
-                        aria-label={`Remove key column ${field}`}
-                        onClick={() =>
-                          setFields((old) =>
-                            old.filter((value) => value !== field),
-                          )
+                <div className="im-fields">
+                  <label>
+                    Kind
+                    <Select
+                      label="Index kind"
+                      value={kind}
+                      disabled={editing}
+                      options={[
+                        { value: "ordered", label: "Ordered / unique" },
+                        { value: "json", label: "JSON path" },
+                      ]}
+                      onChange={(value) => {
+                        setKind(value);
+                        setFields([]);
+                      }}
+                    />
+                  </label>
+                  <Field className="im-field">
+                    <FieldLabel>Index name</FieldLabel>
+                    <Input
+                      required
+                      value={name}
+                      onChange={(event) => setName(event.currentTarget.value)}
+                    />
+                  </Field>
+                  {kind === "ordered" ? (
+                    <label className="im-check">
+                      <Checkbox
+                        className="ui-checkbox"
+                        checked={unique}
+                        onCheckedChange={(checked) =>
+                          setUnique(checked === true)
                         }
                       >
-                        <Trash2 size={13} />
-                      </button>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            </fieldset>
-            <footer>
-              <span>
-                {fields.length} key {fields.length === 1 ? "column" : "columns"}
-              </span>
-              <span className="im-actions">
-                <button
-                  type="button"
-                  className="button compact"
-                  disabled={working}
-                  onClick={() => setForm(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="button primary compact"
-                  disabled={locked || !name.trim() || !fields.length}
-                >
-                  {working
-                    ? "Saving…"
-                    : editing
-                      ? "Save index"
-                      : "Create index"}
-                </button>
-              </span>
-            </footer>
-          </form>
-        </Dialog>
-      )}
+                        <CheckboxIndicator>
+                          <Check size={12} aria-hidden="true" />
+                        </CheckboxIndicator>
+                      </Checkbox>
+                      Unique index
+                    </label>
+                  ) : (
+                    <>
+                      <Field className="im-field">
+                        <FieldLabel>JSON path</FieldLabel>
+                        <Input
+                          value={path}
+                          onChange={(event) =>
+                            setPath(event.currentTarget.value)
+                          }
+                        />
+                      </Field>
+                      <label>
+                        Scalar type
+                        <Select
+                          label="JSON index scalar type"
+                          value={type}
+                          onChange={setType}
+                          options={["Text", "Int", "Float", "Bool"].map(
+                            (value) => ({
+                              value,
+                              label: value,
+                            }),
+                          )}
+                        />
+                      </label>
+                    </>
+                  )}
+                </div>
+                <div className="im-key-builder">
+                  <label>
+                    {kind === "json" ? "JSON column" : "Add key column"}
+                    <Select
+                      searchable
+                      label="Index column"
+                      value=""
+                      placeholder="Select a column…"
+                      options={table.columns
+                        .filter(
+                          (column) =>
+                            !fields.includes(column.name) &&
+                            (kind !== "json" ||
+                              column.data_type === "Json" ||
+                              (typeof column.data_type === "object" &&
+                                column.data_type !== null &&
+                                "Json" in column.data_type)),
+                        )
+                        .map((column) => ({
+                          value: column.name,
+                          label: column.name,
+                        }))}
+                      onChange={(field) =>
+                        setFields((old) =>
+                          kind === "json" ? [field] : [...old, field],
+                        )
+                      }
+                    />
+                  </label>
+                  <ol aria-label="Index key order">
+                    {fields.map((field, position) => (
+                      <li key={field}>
+                        <span>
+                          {position + 1}. <code>{field}</code>
+                        </span>
+                        <Button
+                          className="icon"
+                          type="button"
+                          aria-label={`Move ${field} up`}
+                          disabled={position === 0}
+                          onClick={() => move(position, -1)}
+                        >
+                          <ArrowUp size={13} />
+                        </Button>
+                        <Button
+                          className="icon"
+                          type="button"
+                          aria-label={`Move ${field} down`}
+                          disabled={position === fields.length - 1}
+                          onClick={() => move(position, 1)}
+                        >
+                          <ArrowDown size={13} />
+                        </Button>
+                        <Button
+                          type="button"
+                          className="icon"
+                          aria-label={`Remove key column ${field}`}
+                          onClick={() =>
+                            setFields((old) =>
+                              old.filter((value) => value !== field),
+                            )
+                          }
+                        >
+                          <Trash2 size={13} />
+                        </Button>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              </fieldset>
+              <footer>
+                <span>
+                  {fields.length} key{" "}
+                  {fields.length === 1 ? "column" : "columns"}
+                </span>
+                <span className="im-actions">
+                  <Button
+                    type="button"
+                    className="button compact"
+                    disabled={working}
+                    onClick={() => setForm(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    className="button primary compact"
+                    disabled={locked || !name.trim() || !fields.length}
+                  >
+                    {working
+                      ? "Saving…"
+                      : editing
+                        ? "Save index"
+                        : "Create index"}
+                  </Button>
+                </span>
+              </footer>
+            </form>
+          </div>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

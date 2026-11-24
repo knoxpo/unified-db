@@ -178,10 +178,33 @@ test("index forms preserve explicit key order, validate JSON fields and show a b
       busy: false,
     }),
   );
-  expect(html).toContain('aria-label="Collection indexes"');
+  // With no definitions the inventory shows its empty state instead of a blank grid.
+  expect(html).toContain("No user-created indexes.");
   // The create and edit form opens in a dialog, not inline under the table.
   expect(html).toContain("Create index");
   expect(html).not.toContain('aria-label="Index key order"');
+  expect(html).not.toContain('role="dialog"');
+  const listed = renderToStaticMarkup(
+    createElement(IndexManager, {
+      table: {
+        ...table,
+        indexes: [{ name: "by_doc", columns: ["id", "doc"], unique: true }],
+        search: [{ name: "text_search", fields: { doc: 1 } }],
+      },
+      run: async () => ({}),
+      onRefresh: () => {},
+      busy: false,
+    }),
+  );
+  expect(listed).toContain(
+    '<table class="data-table" aria-label="Collection indexes">',
+  );
+  expect(listed).toContain("id → doc");
+  expect(listed).toContain('aria-label="Edit index by_doc"');
+  expect(listed).toContain('aria-label="Remove index by_doc"');
+  // Full-text definitions are edited in the Search tab, so they offer removal only.
+  expect(listed).not.toContain('aria-label="Edit index text_search"');
+  expect(listed).toContain('aria-label="Remove index text_search"');
 });
 test("editing an index drops it, creates the new definition and restores the original on failure", async () => {
   const original = {

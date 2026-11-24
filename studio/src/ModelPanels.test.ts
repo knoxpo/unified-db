@@ -158,7 +158,11 @@ describe("workspace permission boundaries and usable forms", () => {
       '[{"key":[{"Int":9007199254740993}],"score":1.2,"row":{"id":{"Int":9007199254740993},"title":{"Text":"<script>"},"document":{"Json":null}}}]',
     );
     const html = renderToStaticMarkup(createElement(ModelResult, { value }));
-    expect(html).toContain("<table>");
+    expect(html).toContain(
+      '<table class="data-table" aria-label="Result preview">',
+    );
+    // Each cell keeps the exact typed value as its hover title.
+    expect(html).toContain('title="{&quot;Int&quot;:9007199254740993}"');
     expect(html).toContain("Score");
     expect(html).toContain("9007199254740993");
     expect(html).not.toContain("<script>");
@@ -421,5 +425,57 @@ describe("Logic categories and trigger edits", () => {
     expect(withoutCollections).toMatch(
       /<button[^>]*disabled[^>]*>(?:(?!<\/button>)[\s\S])*Add trigger/,
     );
+  });
+  test("logic kinds are ui-sdk tabs whose selected panel holds labelled routine tables", () => {
+    const html = renderToStaticMarkup(
+      createElement(ModelPanels, {
+        workspace: "logic",
+        logicTab: "procedures",
+        tables: [table],
+        catalog: {
+          routines: [
+            { name: "procedure_one", params: [], param_types: [] },
+            { name: "native_one", params: [], param_types: [] },
+          ],
+          routine_kinds: { procedure_one: "Procedure", native_one: "Native" },
+          triggers: [],
+        },
+        run: async () => {},
+        busy: false,
+        onRefresh: () => {},
+      }),
+    );
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('aria-label="Logic kinds"');
+    const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    expect(tabs).toHaveLength(3);
+    expect(tabs.filter((tab) => tab.includes('aria-selected="true"'))).toEqual([
+      expect.stringContaining("data-selected"),
+    ]);
+    expect(html.match(/role="tabpanel"/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="Procedures"');
+    expect(html).toContain("<code>procedure_one</code>");
+    expect(html).not.toContain("native_one");
+
+    const functions = renderToStaticMarkup(
+      createElement(ModelPanels, {
+        workspace: "logic",
+        tables: [],
+        catalog: {
+          routines: [{ name: "native_one", params: [], param_types: [] }],
+          routine_kinds: { native_one: "Native" },
+          triggers: [],
+        },
+        run: async () => {},
+        busy: false,
+        onRefresh: () => {},
+      }),
+    );
+    // Only unclassified natives on the page: they list in their own labelled table.
+    expect(functions).toContain('aria-label="Unclassified native routines"');
+    expect(functions).not.toContain("No functions yet.");
+    expect(functions).toContain("Native definition · kind unspecified");
   });
 });
