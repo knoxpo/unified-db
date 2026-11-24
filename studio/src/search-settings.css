@@ -168,7 +168,7 @@
   font-size: 12px;
   line-height: 1.6;
 }
-.ss input:not([type="checkbox"], [type="radio"]),
+.ss input:not([type="checkbox"], [type="radio"], .input-group > *),
 .ss textarea {
   min-width: 0;
   border: 1px solid var(--line);
@@ -182,7 +182,7 @@
   font-family: var(--mono);
   resize: vertical;
 }
-.ss :is(input, textarea, button):focus-visible {
+.ss :is(input, textarea, button):not(.input-group > *):focus-visible {
   outline: 2px solid var(--green);
   outline-offset: 1px;
 }

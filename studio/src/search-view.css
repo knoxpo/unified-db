@@ -48,11 +48,28 @@
 .sv-facets fieldset {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 1px;
   margin: 0;
   padding: 8px;
   border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+/* float drops the legend out of the border so it sits inside as a heading */
+.sv-facets legend {
+  float: left;
+  width: 100%;
+  margin-bottom: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.sv-facets fieldset > label {
+  padding: 3px 4px;
   border-radius: 4px;
+  cursor: pointer;
+}
+.sv-facets fieldset > label:hover {
+  background: var(--surface-3);
 }
 .sv-facets legend,
 .sv-facet h4 {
