@@ -61,6 +61,23 @@ import { IndexManager } from "./IndexManager";
 import { Relationships } from "./RelationshipForm";
 import { HierarchyManager } from "./HierarchyManager";
 import { ModelPanels, type ModelWorkspace } from "./ModelPanels";
+import { DataTable, type DataColumn } from "./DataTable";
+import { BatchActions, ConfirmDelete, type ExportKind } from "./BatchActions";
+import {
+  deleteBatch,
+  duplicateBatch,
+  patchBatch,
+  rowsToCsv,
+  rowsToJson,
+  selectionKeyOf,
+} from "./batch";
+import {
+  Toast,
+  ToastDescription,
+  ToastRegion,
+  ToastTitle,
+  toast,
+} from "@ui-sdk/react/toast";
 import { ActionInspector } from "./ActionInspector";
 import {
   WorkspaceSwitcher,
@@ -301,39 +318,6 @@ function App() {
     initialStorage?: "MemoryOnly";
   } | null>(null);
   const [deleteRow, setDeleteRow] = useState<unknown[] | null>(null);
-  const deleteDialog = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!deleteRow) return;
-    const previous = document.activeElement as HTMLElement | null;
-    deleteDialog.current?.querySelector<HTMLButtonElement>("button")?.focus();
-    const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setDeleteRow(null);
-      }
-      if (event.key === "Tab") {
-        const buttons = Array.from(
-          deleteDialog.current?.querySelectorAll<HTMLButtonElement>(
-            "button:not([disabled])",
-          ) ?? [],
-        );
-        const first = buttons[0],
-          last = buttons.at(-1);
-        if (event.shiftKey && document.activeElement === first) {
-          event.preventDefault();
-          last?.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault();
-          first?.focus();
-        }
-      }
-    };
-    document.addEventListener("keydown", key);
-    return () => {
-      document.removeEventListener("keydown", key);
-      previous?.focus();
-    };
-  }, [deleteRow]);
   const [activeTransaction, setActiveTransaction] = useState<
     string | undefined
   >();
@@ -574,6 +558,7 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
   const [inspected, setInspected] = useState<Cell[] | null>(null);
+  const [selectedRows, setSelectedRows] = useState<string[]>([]);
   const [queryResult, setQueryResult] = useState<Result | null>(null);
   const [executing, setExecuting] = useState(false);
   const [requestId, setRequestId] = useState("");
@@ -681,6 +666,7 @@ function App() {
   }, []);
   useEffect(() => {
     setInspected(null);
+    setSelectedRows([]);
     setResult(null);
     if (!selected || workspace !== "relational" || view !== "data") {
       setLoading(false);
@@ -901,6 +887,77 @@ function App() {
         : catalogError;
   const working =
     loading || executing || catalogLoading || nativeBusy || reconnecting;
+  const recordOf = (row: Cell[]): Record<string, unknown> | null => {
+    if (!result?.columns) return null;
+    try {
+      return recordValues(result, row);
+    } catch {
+      return null;
+    }
+  };
+  const selectKeyOf = (row: Cell[]) => {
+    if (systemCatalog || !table) return null;
+    const values = recordOf(row);
+    return values ? selectionKeyOf(table.primary_key, values) : null;
+  };
+  const selectedCells = shownRows.filter((row) => {
+    const key = selectKeyOf(row);
+    return key !== null && selectedRows.includes(key);
+  });
+  const selectedRecords = () =>
+    selectedCells.map((row) => {
+      const values = recordOf(row);
+      if (!values) throw Error("Reload these records before changing them.");
+      return values;
+    });
+  async function runBatch(build: () => unknown, done: string) {
+    let operation: unknown;
+    try {
+      operation = build();
+    } catch (reason) {
+      setManagementError(String(reason));
+      throw reason;
+    }
+    await runNative(operation, activeTransaction);
+    const count = selectedCells.length;
+    setSelectedRows([]);
+    changed();
+    toast(`${count} ${count === 1 ? "record" : "records"} ${done}`, {
+      description: activeTransaction
+        ? "Inside the open transaction; commit to keep it."
+        : "Committed as one atomic batch.",
+    });
+  }
+  function exportSelected(kind: ExportKind) {
+    if (!table || !result?.columns) return;
+    const columns = result.columns;
+    let text: string;
+    try {
+      text =
+        kind === "csv"
+          ? rowsToCsv(columns, selectedCells)
+          : rowsToJson(columns, selectedRecords());
+    } catch (reason) {
+      setManagementError(String(reason));
+      return;
+    }
+    if (kind === "copy-json") {
+      void navigator.clipboard.writeText(text).then(
+        () => toast(`Copied ${selectedCells.length} records as JSON`),
+        (reason) => setManagementError(`Copy failed: ${reason}`),
+      );
+      return;
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(
+      new Blob([text], {
+        type: kind === "csv" ? "text/csv" : "application/json",
+      }),
+    );
+    link.download = `${table.name}.${kind}`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }
   const graphTables = scopedTables.filter(
     (t) =>
       t.edge &&
@@ -2090,6 +2147,65 @@ function App() {
                             table={table}
                             inspected={inspected}
                             onInspect={setInspected}
+                            storageKey={`${contextKey(connectionContext)}:${selected}`}
+                            selectKey={systemCatalog ? undefined : selectKeyOf}
+                            selection={selectedRows}
+                            onSelectionChange={setSelectedRows}
+                            toolbar={
+                              selectedCells.length > 0 &&
+                              table && (
+                                <BatchActions
+                                  key={selected}
+                                  count={selectedCells.length}
+                                  columns={(nativeTable?.columns ?? []).filter(
+                                    (column) =>
+                                      !table.primary_key.includes(
+                                        column.name,
+                                      ) &&
+                                      result.columns!.includes(column.name),
+                                  )}
+                                  busy={working}
+                                  readOnly={systemCatalog}
+                                  onClear={() => setSelectedRows([])}
+                                  onDelete={() =>
+                                    runBatch(
+                                      () =>
+                                        deleteBatch(
+                                          selected,
+                                          table.primary_key,
+                                          selectedRecords(),
+                                        ),
+                                      "deleted",
+                                    )
+                                  }
+                                  onPatch={(column, value) =>
+                                    runBatch(
+                                      () =>
+                                        patchBatch(
+                                          selected,
+                                          table.primary_key,
+                                          selectedRecords(),
+                                          column,
+                                          value,
+                                        ),
+                                      "updated",
+                                    )
+                                  }
+                                  onDuplicate={() =>
+                                    runBatch(
+                                      () =>
+                                        duplicateBatch(
+                                          selected,
+                                          table.primary_key,
+                                          selectedRecords(),
+                                        ),
+                                      "duplicated",
+                                    )
+                                  }
+                                  onExport={exportSelected}
+                                />
+                              )
+                            }
                             sort={sort}
                             descending={descending}
                             onSort={(column) => {
@@ -2381,44 +2497,31 @@ function App() {
             onClose={() => setCollection(null)}
           />
         )}
-        {deleteRow && (
-          <div className="delete-overlay">
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-label="Delete record"
-              className="delete-dialog"
-              ref={deleteDialog}
-            >
-              <h2>Delete this record?</h2>
-              <p>The core will enforce constraints and triggers.</p>
-              <pre>{encodeNative(deleteRow)}</pre>
-              <div>
-                <button className="button" onClick={() => setDeleteRow(null)}>
-                  Cancel
-                </button>
-                <button
-                  className="button danger"
-                  disabled={nativeBusy}
-                  onClick={async () => {
-                    try {
-                      await runNative(
-                        {
-                          Delete: { table: selected, key: deleteRow },
-                        },
-                        activeTransaction,
-                      );
-                      setDeleteRow(null);
-                      changed();
-                    } catch {}
-                  }}
-                >
-                  Delete record
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        <ConfirmDelete
+          open={!!deleteRow}
+          onOpenChange={(open) => {
+            if (!open) setDeleteRow(null);
+          }}
+          title="Delete this record?"
+          description="The core will enforce constraints and triggers."
+          detail={deleteRow ? encodeNative(deleteRow) : undefined}
+          busy={nativeBusy}
+          onConfirm={async () => {
+            await runNative(
+              { Delete: { table: selected, key: deleteRow } },
+              activeTransaction,
+            );
+            changed();
+          }}
+        />
+        <ToastRegion className="toast-region">
+          {() => (
+            <Toast className="toast">
+              <ToastTitle />
+              <ToastDescription />
+            </Toast>
+          )}
+        </ToastRegion>
       </div>
     </div>
   );
@@ -2449,6 +2552,11 @@ function Grid({
   sort,
   descending,
   onSort,
+  selectKey,
+  selection,
+  onSelectionChange,
+  toolbar,
+  storageKey,
 }: {
   columns: string[];
   rows: Cell[][];
@@ -2458,104 +2566,67 @@ function Grid({
   sort?: string | null;
   descending?: boolean;
   onSort?: (column: string) => void;
+  selectKey?: (row: Cell[]) => string | null;
+  selection?: string[];
+  onSelectionChange?: (value: string[]) => void;
+  toolbar?: React.ReactNode;
+  storageKey?: string;
 }) {
-  if (!rows.length)
-    return (
-      <Empty
-        icon={<Table2 />}
-        title="No records to show"
-        text="The table or query has no matching rows. Try a different query or insert a record."
-      />
-    );
+  const definitions: DataColumn<Cell[]>[] = columns.map((column, index) => ({
+    id: column,
+    label: column,
+    header: (
+      <>
+        {table?.primary_key.includes(column) ? (
+          <KeyRound size={12} className="key-icon" aria-hidden="true" />
+        ) : (
+          <Columns3 size={12} aria-hidden="true" />
+        )}
+        <span>{column}</span>
+        <span className="column-type">
+          {table?.columns.find((item) => item.name === column)?.data_type}
+        </span>
+      </>
+    ),
+    cellClass: (row) => `cell-${row[index].kind.toLowerCase()}`,
+    cell: (row) => {
+      const cell = row[index];
+      return cell.kind === "Bool" ? (
+        <span className={`bool ${cell.text === "true" ? "true" : "false"}`}>
+          {cell.text}
+        </span>
+      ) : (
+        <span title={cell.text}>{cell.text}</span>
+      );
+    },
+  }));
+  const keys = new Map(rows.map((row, index) => [row, `r${index}`]));
   return (
-    <div className="grid-scroll">
-      <table className="records-table">
-        <thead>
-          <tr>
-            <th className="row-number">#</th>
-            {columns.map((column, index) => (
-              <th key={index}>
-                {onSort ? (
-                  <button onClick={() => onSort(column)}>
-                    {table?.primary_key.includes(column) ? (
-                      <KeyRound size={12} className="key-icon" />
-                    ) : (
-                      <Columns3 size={12} />
-                    )}
-                    <span>{column}</span>
-                    <span className="column-type">
-                      {
-                        table?.columns.find((item) => item.name === column)
-                          ?.data_type
-                      }
-                    </span>
-                    {sort === column ? (
-                      descending ? (
-                        <ArrowDown size={13} />
-                      ) : (
-                        <ArrowUp size={13} />
-                      )
-                    ) : (
-                      <ChevronDown size={12} className="sort-hint" />
-                    )}
-                  </button>
-                ) : (
-                  <span>{column}</span>
-                )}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row, index) => (
-            <tr key={index} className={inspected === row ? "inspected" : ""}>
-              {
-                <td className="row-number">
-                  {onInspect ? (
-                    <button
-                      aria-label={`Inspect row ${index + 1}`}
-                      onClick={() => onInspect(row)}
-                    >
-                      {index + 1}
-                    </button>
-                  ) : (
-                    index + 1
-                  )}
-                </td>
-              }
-              {row.map((cell, cellIndex) => (
-                <td
-                  key={cellIndex}
-                  className={`cell-${cell.kind.toLowerCase()}`}
-                >
-                  {onInspect ? (
-                    <button
-                      className="cell-content"
-                      onClick={() => onInspect(row)}
-                      title={cell.text}
-                    >
-                      {cell.kind === "Bool" ? (
-                        <span
-                          className={`bool ${cell.text === "true" ? "true" : "false"}`}
-                        >
-                          {cell.text}
-                        </span>
-                      ) : (
-                        cell.text
-                      )}
-                    </button>
-                  ) : (
-                    <span className="cell-content" title={cell.text}>
-                      {cell.text}
-                    </span>
-                  )}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <DataTable
+      label={table ? `${table.name} records` : "Query results"}
+      storageKey={storageKey}
+      columns={definitions}
+      rows={rows}
+      rowKey={(row) => keys.get(row)!}
+      rowLabel={(_row, index) => `row ${index + 1}`}
+      rowNumbers
+      selectKey={selectKey}
+      selection={selection}
+      onSelectionChange={onSelectionChange}
+      sort={sort}
+      descending={descending}
+      onSort={onSort}
+      onRowActivate={onInspect}
+      activeKey={inspected ? keys.get(inspected) : null}
+      toolbar={toolbar}
+      empty={
+        <Empty
+          icon={<Table2 />}
+          title="No records to show"
+          text="The table or query has no matching rows. Try a different query or insert a record."
+        />
+      }
+    />
   );
 }
 createRoot(document.getElementById("root")!).render(

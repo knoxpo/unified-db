@@ -1,0 +1,263 @@
+.dt {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.dt-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+  min-height: 44px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.dt-toolbar-start,
+.dt-toolbar-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.dt-toolbar-end {
+  margin-left: auto;
+}
+.dt-scroll {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.dt-scroll > [data-slot="checkbox-group"] {
+  display: contents;
+}
+.data-table {
+  width: 100%;
+  border-spacing: 0;
+  text-align: left;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.data-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 36px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-weight: 500;
+  border-bottom: 1px solid var(--line);
+}
+/* --w is only valid once a column has been resized; until then the fallbacks apply. */
+.data-table th,
+.data-table td {
+  width: var(--w, auto);
+  min-width: var(--w, 0);
+  max-width: var(--w, 360px);
+}
+.data-table th:not(:last-child),
+.data-table td:not(:last-child) {
+  border-right: 1px solid var(--line);
+}
+.dt-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dt-sort {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  font-size: 12px;
+  overflow: hidden;
+}
+.dt-sort:hover {
+  background: var(--surface-3);
+}
+.dt-sort > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dt-resize {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  z-index: 1;
+  width: 8px;
+  padding: 0;
+}
+.dt-resize::after {
+  content: "";
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: transparent;
+  transition: background 0.12s ease 0.1s;
+}
+.dt-resize:hover::after,
+.dt-resize:focus-visible::after {
+  background: var(--green);
+}
+.dt-resize:focus-visible {
+  outline: none;
+}
+.data-table td {
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.data-table .cell-content {
+  display: block;
+  padding: 8px 12px;
+  font-size: 14px;
+  line-height: 20px;
+  white-space: nowrap;
+  width: 100%;
+  min-width: var(--w, 110px);
+  max-width: var(--w, 360px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+.dt[data-density="compact"] .cell-content {
+  padding: 3px 10px;
+  font-size: 13px;
+  line-height: 18px;
+}
+.dt[data-density="compact"] .data-table th {
+  height: 30px;
+}
+.dt[data-density="compact"] .dt-sort {
+  padding: 6px 10px;
+}
+.data-table .dt-select,
+.data-table .dt-number {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  width: 40px;
+  min-width: 40px;
+  max-width: 40px;
+  background: var(--surface-2);
+  text-align: center;
+  font: 11px var(--mono);
+  color: var(--faint);
+}
+.data-table .dt-select + .dt-number {
+  left: 40px;
+}
+.data-table th.dt-select,
+.data-table th.dt-number {
+  z-index: 3;
+}
+.dt-number [data-slot="button"] {
+  width: 100%;
+  padding: 10px 6px;
+  color: var(--faint);
+}
+.dt[data-density="compact"] .dt-number [data-slot="button"] {
+  padding: 4px 6px;
+}
+.data-table tbody tr:hover td {
+  background: var(--surface-2);
+}
+.data-table tbody tr[data-selected] td {
+  background: var(--green-soft);
+}
+.data-table tbody tr[data-active] td {
+  background: var(--surface-3);
+}
+.dt-select [data-slot="checkbox"] {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin: 0 auto;
+  vertical-align: middle;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--on-accent);
+  cursor: pointer;
+}
+.dt-select [data-slot="checkbox"]:focus-visible {
+  outline: 2px solid #258f73;
+  outline-offset: 1px;
+}
+.dt-select [data-slot="checkbox"][data-checked],
+.dt-select [data-slot="checkbox"][data-indeterminate] {
+  border-color: var(--green);
+  background: var(--green);
+}
+.dt-select [data-slot="checkbox"][data-disabled] {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.dt-select [data-slot="checkbox-indicator"] {
+  display: inline-flex;
+}
+.dt-select [data-slot="checkbox-indicator"] svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 3;
+}
+[data-slot="checkbox-indicator"]:not([data-indeterminate]) [data-show="mixed"],
+[data-slot="checkbox-indicator"][data-indeterminate] [data-show="checked"] {
+  display: none;
+}
+.dt-density {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-2);
+}
+.dt-density [data-slot="segmented-control-item"] {
+  padding: 4px 9px;
+  border-radius: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.dt-density [data-slot="segmented-control-item"][data-checked] {
+  color: var(--green-text);
+}
+.dt-density [data-slot="segmented-control-indicator"] {
+  position: absolute;
+  z-index: -1;
+  top: var(--segmented-control-indicator-top);
+  left: var(--segmented-control-indicator-left);
+  width: var(--segmented-control-indicator-width);
+  height: var(--segmented-control-indicator-height);
+  border-radius: 3px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px var(--shadow);
+  transition:
+    left 0.15s ease,
+    width 0.15s ease;
+}
+.dt-density
+  [data-slot="segmented-control-indicator"][data-activation-direction="none"] {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dt-density [data-slot="segmented-control-indicator"],
+  .dt-resize::after {
+    transition: none;
+  }
+}
