@@ -6,69 +6,254 @@ use std::ops::{Deref, DerefMut};
 pub(super) type Identity = Arc<str>;
 /// The canonical records, by identity: the one place the engine reads and writes rows.
 ///
-/// Every access goes through these methods and returns owned handles (`Arc`s and owned
-/// identities), never references into the map, so the map can later be replaced by a store
-/// that keeps most records on disk (a memtable over sorted runs) without touching callers.
-/// Today it is one persistent in-memory map; clones share it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(super) struct Records(imbl::OrdMap<Identity, Arc<StoredRow>>);
+/// Two layers. `cold` is the sorted run written at the last run checkpoint: every durable
+/// record as of then, on disk, read a block at a time. `hot` holds the changes since, in
+/// memory; a `None` there hides a record the run still holds. A read looks in `hot` first.
+/// Clones share both layers, so snapshots stay cheap and keep reading the run they began
+/// with even after a checkpoint replaces it.
+///
+/// Every access returns owned handles and every read is fallible: a failed read of the run
+/// is an error, never a missing record.
+#[derive(Clone, Default)]
+pub(super) struct Records {
+    hot: imbl::OrdMap<Identity, Option<Arc<StoredRow>>>,
+    cold: Option<Arc<crate::storage::runs::Run>>,
+}
+
+impl std::fmt::Debug for Records {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Records")
+            .field("hot", &self.hot.len())
+            .field("cold", &self.cold.as_ref().map(|run| run.entries()))
+            .finish()
+    }
+}
+
+/// A snapshot holds the in-memory layer only; the run is named by the manifest.
+impl Serialize for Records {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.hot.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Records {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        // Older snapshots map identities to rows; a row reads as `Some`.
+        Ok(Self {
+            hot: imbl::OrdMap::deserialize(decoder)?,
+            cold: None,
+        })
+    }
+}
+
+fn decode_row(bytes: &[u8]) -> Result<Arc<StoredRow>> {
+    serde_json::from_slice(bytes)
+        .map(Arc::new)
+        .map_err(|_| Error::Corruption)
+}
 
 impl Records {
     pub(super) fn new() -> Self {
         Self::default()
     }
+
+    /// Puts `run` under the memory layer, at open, before the log is replayed over it.
+    pub(super) fn set_cold(&mut self, run: Arc<crate::storage::runs::Run>) {
+        self.cold = Some(run);
+    }
+
+    /// The same records after a run checkpoint: `run` holds every durable one, and only the
+    /// in-memory rows `keep` selects (memory-only tables, never written out) stay in memory.
+    pub(super) fn rebased(
+        &self,
+        run: Arc<crate::storage::runs::Run>,
+        mut keep: impl FnMut(&StoredRow) -> bool,
+    ) -> Self {
+        Self {
+            hot: self
+                .hot
+                .iter()
+                .filter(|(_, slot)| slot.as_ref().is_some_and(|row| keep(row)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            cold: Some(run),
+        }
+    }
+
+    /// Changes held in memory since the last run checkpoint.
+    #[cfg(test)]
+    pub(super) fn hot_len(&self) -> usize {
+        self.hot.len()
+    }
+
     /// Fallible: a record kept on disk is read, and a failed read is an error, never a
     /// missing record (a constraint check that saw "absent" would admit a duplicate).
     pub(super) fn get(&self, key: &Identity) -> Result<Option<Arc<StoredRow>>> {
-        Ok(self.0.get(key).cloned())
+        if let Some(slot) = self.hot.get(key) {
+            return Ok(slot.clone());
+        }
+        match &self.cold {
+            Some(run) => match run.get(key)? {
+                Some(Some(bytes)) => decode_row(&bytes).map(Some),
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        }
     }
-    pub(super) fn contains_key(&self, key: &Identity) -> bool {
-        self.0.contains_key(key)
+    pub(super) fn contains_key(&self, key: &Identity) -> Result<bool> {
+        Ok(self.get(key)?.is_some())
     }
-    pub(super) fn insert(&mut self, key: Identity, row: Arc<StoredRow>) -> Option<Arc<StoredRow>> {
-        self.0.insert(key, row)
+    /// Stores `row` and returns the record it replaced.
+    pub(super) fn insert(
+        &mut self,
+        key: Identity,
+        row: Arc<StoredRow>,
+    ) -> Result<Option<Arc<StoredRow>>> {
+        let old = self.get(&key)?;
+        self.hot.insert(key, Some(row));
+        Ok(old)
     }
-    pub(super) fn remove(&mut self, key: &Identity) -> Option<Arc<StoredRow>> {
-        self.0.remove(key)
+    /// Removes the record and returns it. Over a run, the removal is a tombstone.
+    pub(super) fn remove(&mut self, key: &Identity) -> Result<Option<Arc<StoredRow>>> {
+        let old = self.get(key)?;
+        if self.cold.is_some() {
+            if old.is_some() {
+                self.hot.insert(key.clone(), None);
+            }
+        } else {
+            self.hot.remove(key);
+        }
+        Ok(old)
     }
-    pub(super) fn len(&self) -> usize {
-        self.0.len()
+    /// The number of records. A full pass over the run; for status and previews.
+    pub(super) fn len(&self) -> Result<usize> {
+        let mut count = 0;
+        for entry in self.iter() {
+            entry?;
+            count += 1;
+        }
+        Ok(count)
     }
-    /// Records with identities in `range`, in identity order.
+    /// Records with identities in `range`, in identity order: the memory layer merged over
+    /// the run, newest first, tombstones hidden. The run is read only as far as consumed.
     pub(super) fn range<R: std::ops::RangeBounds<Identity>>(
         &self,
         range: R,
-    ) -> impl DoubleEndedIterator<Item = Result<(Identity, Arc<StoredRow>)>> + '_ {
-        self.0.range(range).map(|(k, v)| Ok((k.clone(), v.clone())))
+    ) -> impl Iterator<Item = Result<(Identity, Arc<StoredRow>)>> + '_ {
+        let owned = |bound: std::ops::Bound<&Identity>| bound.map(|k| k.to_string());
+        let (low, high) = (owned(range.start_bound()), owned(range.end_bound()));
+        let hot = self
+            .hot
+            .range((range.start_bound().cloned(), range.end_bound().cloned()))
+            .map(|(k, v)| (k.clone(), v.clone()));
+        let cold: Box<dyn Iterator<Item = Result<crate::storage::runs::Entry>> + '_> =
+            match &self.cold {
+                Some(run) => Box::new(run.range_bounds(low, high).map(|e| e.map_err(Into::into))),
+                None => Box::new(std::iter::empty()),
+            };
+        Merge {
+            hot: hot.peekable(),
+            cold: cold.peekable(),
+        }
     }
     /// Every record, in identity order. A full pass; callers are rebuilds and checks.
     pub(super) fn iter(&self) -> impl Iterator<Item = Result<(Identity, Arc<StoredRow>)>> + '_ {
-        self.0.iter().map(|(k, v)| Ok((k.clone(), v.clone())))
+        self.range::<std::ops::RangeFull>(..)
     }
     pub(super) fn values(&self) -> impl Iterator<Item = Result<Arc<StoredRow>>> + '_ {
-        self.0.values().map(|v| Ok(v.clone()))
-    }
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.iter().map(|entry| entry.map(|(_, row)| row))
     }
     #[cfg(test)]
     pub(super) fn keys(&self) -> impl Iterator<Item = Identity> + '_ {
-        self.0.keys().cloned()
+        self.iter().map(|entry| entry.unwrap().0)
     }
-    /// Whether two handles share one map, as after a clone with no write since.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+    /// Whether two handles share both layers, as after a clone with no write since.
     pub(super) fn ptr_eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
+        self.hot.ptr_eq(&other.hot)
+            && match (&self.cold, &other.cold) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
     }
-    pub(super) fn retain(&mut self, keep: impl FnMut(&Identity, &Arc<StoredRow>) -> bool) {
-        retain_map(&mut self.0, keep);
+    /// Keeps only the in-memory records `keep` accepts. Tombstones stay; the run holds only
+    /// durable records, which every caller keeps.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Identity, &Arc<StoredRow>) -> bool) {
+        retain_map(&mut self.hot, |key, slot| {
+            slot.as_ref().is_none_or(|row| keep(key, row))
+        });
+    }
+}
+
+/// The memory layer merged over the run: at equal identities the memory layer wins, and a
+/// tombstone yields nothing.
+struct Merge<
+    H: Iterator<Item = (Identity, Option<Arc<StoredRow>>)>,
+    C: Iterator<Item = Result<crate::storage::runs::Entry>>,
+> {
+    hot: std::iter::Peekable<H>,
+    cold: std::iter::Peekable<C>,
+}
+
+impl<H, C> Iterator for Merge<H, C>
+where
+    H: Iterator<Item = (Identity, Option<Arc<StoredRow>>)>,
+    C: Iterator<Item = Result<crate::storage::runs::Entry>>,
+{
+    type Item = Result<(Identity, Arc<StoredRow>)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(Err(_)) = self.cold.peek() {
+                return self.cold.next().map(|e| e.map(|_| unreachable!()));
+            }
+            let cold_key = self
+                .cold
+                .peek()
+                .map(|e| e.as_ref().ok().unwrap().0.as_str());
+            let hot_key = self.hot.peek().map(|(k, _)| k.as_ref());
+            match (hot_key, cold_key) {
+                (None, None) => return None,
+                (Some(h), Some(c)) if h <= c => {
+                    if h == c {
+                        self.cold.next();
+                    }
+                    let (key, slot) = self.hot.next()?;
+                    if let Some(row) = slot {
+                        return Some(Ok((key, row)));
+                    }
+                }
+                (Some(_), None) => {
+                    let (key, slot) = self.hot.next()?;
+                    if let Some(row) = slot {
+                        return Some(Ok((key, row)));
+                    }
+                }
+                _ => {
+                    let (key, value) = match self.cold.next()? {
+                        Ok(entry) => entry,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    if let Some(bytes) = value {
+                        return Some(decode_row(&bytes).map(|row| (Identity::from(key), row)));
+                    }
+                }
+            }
+        }
     }
 }
 
 impl FromIterator<(Identity, Arc<StoredRow>)> for Records {
     fn from_iter<I: IntoIterator<Item = (Identity, Arc<StoredRow>)>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        Self {
+            hot: iter.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+            cold: None,
+        }
     }
 }
 /// Derived index entries: unique claims, ordered and JSON-path index keys, graph adjacency and

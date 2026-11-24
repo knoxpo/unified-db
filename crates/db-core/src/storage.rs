@@ -9,8 +9,6 @@ use chacha20poly1305::{
 };
 use sha2::{Digest, Sha256};
 mod fs;
-// Not yet read by the engine; Records gains a cold tier over these runs next.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod runs;
 pub use fs::{FileBox, FileSystem, RealFs, StorageFile, real};
 #[cfg(any(test, feature = "simulation"))]
@@ -95,6 +93,8 @@ pub enum FaultPoint {
 struct Manifest {
     snapshot: Option<FileId>,
     wal: FileId,
+    /// The sorted run holding records written out of memory, if any.
+    run: Option<FileId>,
 }
 
 pub struct Store {
@@ -234,6 +234,7 @@ impl Store {
                 Manifest {
                     snapshot: None,
                     wal: [0; 16],
+                    run: None,
                 },
                 SnapshotRecovery {
                     checkpoint: None,
@@ -489,6 +490,35 @@ impl Store {
         self.install_snapshot(write, self.key)
     }
 
+    /// The key the current generation is encrypted under.
+    pub(crate) fn key(&self) -> [u8; 32] {
+        self.key
+    }
+
+    /// The run the current generation names, opened; `None` before the first run checkpoint.
+    pub(crate) fn open_run(&self) -> Result<Option<Arc<runs::Run>>, StorageError> {
+        self.manifest
+            .run
+            .map(|id| runs::Run::open(self.fs.clone(), &self.directory.join("runs"), id, self.key))
+            .transpose()
+            .map(|run| run.map(Arc::new))
+    }
+
+    /// Writes `entries` (every durable record, in key order) as a new run under `key`, then
+    /// installs it with a snapshot from `write` and a new empty log as one generation. The
+    /// old run and snapshot are removed only after the new generation is installed; readers
+    /// that still hold the old run keep reading it through their open handle.
+    pub(crate) fn checkpoint_with_run(
+        &mut self,
+        entries: impl IntoIterator<Item = Result<runs::Entry, StorageError>>,
+        write: impl Fn(&mut dyn Write) -> io::Result<()>,
+        key: [u8; 32],
+    ) -> Result<(), StorageError> {
+        self.require_healthy()?;
+        let run = runs::write_run(&*self.fs, &self.directory.join("runs"), &key, entries)?;
+        self.install_generation(write, key, Some(run))
+    }
+
     pub fn rotate_key(&mut self, new_key: [u8; 32], snapshot: &[u8]) -> Result<(), StorageError> {
         self.rotate_key_with(new_key, |writer| writer.write_all(snapshot))
     }
@@ -572,6 +602,13 @@ impl Store {
                 &run_path(&destination, id),
             )?;
         }
+        if let Some(id) = self.manifest.run {
+            copy_synced(
+                &*self.fs,
+                &runs::run_file(&self.directory.join("runs"), id),
+                &runs::run_file(&destination.join("runs"), id),
+            )?;
+        }
         copy_synced(
             &*self.fs,
             &self.directory.join("CURRENT"),
@@ -592,6 +629,16 @@ impl Store {
         &mut self,
         write: impl Fn(&mut dyn Write) -> io::Result<()>,
         key: [u8; 32],
+    ) -> Result<(), StorageError> {
+        self.install_generation(write, key, self.manifest.run)
+    }
+
+    /// Installs a snapshot, a new empty log and `run` as one generation, atomically.
+    fn install_generation(
+        &mut self,
+        write: impl Fn(&mut dyn Write) -> io::Result<()>,
+        key: [u8; 32],
+        run: Option<FileId>,
     ) -> Result<(), StorageError> {
         // Validate and hash before creating a generation; serialize again into bounded frames.
         let mut measured = RecordMeasure::new(MAX_SNAPSHOT_BYTES);
@@ -642,6 +689,7 @@ impl Store {
         let manifest = Manifest {
             snapshot: Some(snapshot_id),
             wal: wal_id,
+            run,
         };
         if self.take_fault(FaultPoint::BeforeManifestInstall) {
             return Err(unavailable_message("injected before manifest installation"));
@@ -667,16 +715,21 @@ impl Store {
     }
 
     fn clean_obsolete_files(&self) {
+        let runs = [
+            self.manifest.snapshot.map(|id| file_name(id, "sst")),
+            self.manifest.run.map(|id| file_name(id, "run")),
+        ];
         for (subdir, keep) in [
-            ("wal", Some(file_name(self.manifest.wal, "log"))),
-            (
-                "runs",
-                self.manifest.snapshot.map(|id| file_name(id, "sst")),
-            ),
+            ("wal", vec![Some(file_name(self.manifest.wal, "log"))]),
+            ("runs", runs.to_vec()),
         ] {
             if let Ok(entries) = self.fs.list(&self.directory.join(subdir)) {
                 for (name, _) in entries {
-                    if keep.as_deref() != name.to_str() {
+                    if !keep
+                        .iter()
+                        .flatten()
+                        .any(|kept| Some(kept.as_str()) == name.to_str())
+                    {
                         let _ = self.fs.remove_file(&self.directory.join(subdir).join(name));
                     }
                 }
@@ -1466,10 +1519,15 @@ fn install_manifest(
     let mut file = create_private(fs, &temporary)?;
     file.write_all(&file_header(CURRENT_MAGIC, id))
         .map_err(unavailable)?;
-    let mut payload = [0; 33];
+    // 33 bytes without a run, as before runs existed; 50 with one.
+    let mut payload = vec![0; if manifest.run.is_some() { 50 } else { 33 }];
     payload[0] = u8::from(manifest.snapshot.is_some());
     payload[1..17].copy_from_slice(&manifest.snapshot.unwrap_or([0; 16]));
-    payload[17..].copy_from_slice(&manifest.wal);
+    payload[17..33].copy_from_slice(&manifest.wal);
+    if let Some(run) = manifest.run {
+        payload[33] = 1;
+        payload[34..].copy_from_slice(&run);
+    }
     write_frame(
         &mut file,
         CURRENT_MAGIC,
@@ -1499,7 +1557,7 @@ fn read_manifest(
     }
     let id = header[8..].try_into().unwrap();
     let payload = match read_frame(&mut file, CURRENT_MAGIC, id, key, 0)? {
-        FrameRead::Frame(MANIFEST, payload) if payload.len() == 33 => payload,
+        FrameRead::Frame(MANIFEST, payload) if matches!(payload.len(), 33 | 50) => payload,
         _ => return Err(corruption("incomplete or invalid manifest")),
     };
     let mut extra = [0];
@@ -1511,9 +1569,15 @@ fn read_manifest(
         1 => Some(payload[1..17].try_into().unwrap()),
         _ => return Err(corruption("invalid snapshot identity")),
     };
+    let run = match payload.get(33..) {
+        None | Some([]) => None,
+        Some([1, run @ ..]) => Some(run.try_into().unwrap()),
+        Some(_) => return Err(corruption("invalid run identity")),
+    };
     Ok(Manifest {
         snapshot,
-        wal: payload[17..].try_into().unwrap(),
+        wal: payload[17..33].try_into().unwrap(),
+        run,
     })
 }
 

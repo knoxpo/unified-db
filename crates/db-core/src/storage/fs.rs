@@ -17,6 +17,9 @@ pub trait StorageFile: Read + Write + Seek + Send + Sync {
     fn sync_all(&self) -> io::Result<()>;
     fn size(&self) -> io::Result<u64>;
     fn try_clone(&self) -> io::Result<FileBox>;
+    /// Reads at `offset` without moving or sharing a cursor, so readers on clones of one
+    /// handle never disturb each other. Returns the bytes read; fewer at the end of file.
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
 }
 
 pub type FileBox = Box<dyn StorageFile>;
@@ -60,6 +63,16 @@ impl StorageFile for File {
     }
     fn try_clone(&self) -> io::Result<FileBox> {
         Ok(Box::new(File::try_clone(self)?))
+    }
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_at(self, buffer, offset)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::FileExt::seek_read(self, buffer, offset)
+        }
     }
 }
 
@@ -344,6 +357,13 @@ mod sim {
                 position: self.position,
                 writable: self.writable,
             }))
+        }
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            let node = self.node.lock().unwrap();
+            let start = (offset as usize).min(node.data.len());
+            let count = buffer.len().min(node.data.len() - start);
+            buffer[..count].copy_from_slice(&node.data[start..start + count]);
+            Ok(count)
         }
     }
 

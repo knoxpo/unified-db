@@ -38,14 +38,17 @@ pub(crate) type Entry = (String, Option<Vec<u8>>);
 struct BlockRef {
     first_key: String,
     offset: u64,
+    bytes: u64,
     first_sequence: u64,
     frames: u32,
 }
 
 /// An open run: its index and filter in memory, its blocks on disk.
 pub(crate) struct Run {
-    fs: Arc<dyn FileSystem>,
-    path: PathBuf,
+    /// Held open for the run's life: a run replaced by a checkpoint stays readable to the
+    /// snapshots that still name it. Blocks are read by position, so readers never share a
+    /// cursor.
+    file: FileBox,
     id: FileId,
     key: [u8; 32],
     blocks: Vec<BlockRef>,
@@ -125,7 +128,7 @@ pub(crate) fn write_run(
     fs: &dyn FileSystem,
     directory: &Path,
     key: &[u8; 32],
-    entries: impl IntoIterator<Item = Entry>,
+    entries: impl IntoIterator<Item = Result<Entry, StorageError>>,
 ) -> Result<FileId, StorageError> {
     let (id, mut file) = create_data_file(fs, directory, "run", RUN2_MAGIC)?;
     let mut sequence = 0u64;
@@ -148,17 +151,21 @@ pub(crate) fn write_run(
         let start = *sequence;
         let before = file.stream_position().map_err(unavailable)?;
         let frames = write_frames(file, id, key, sequence, BLOCK, block)?;
+        let bytes = file.stream_position().map_err(unavailable)? - before;
         blocks.push(BlockRef {
             first_key: first,
             offset: *offset,
+            bytes,
             first_sequence: start,
             frames,
         });
-        *offset += file.stream_position().map_err(unavailable)? - before;
+        *offset += bytes;
         block.clear();
         Ok(())
     };
-    for (entry_key, value) in entries {
+    for entry in entries {
+        // A failed read of the source aborts the run; the file stays unlisted and is removed.
+        let (entry_key, value) = entry?;
         if last.as_ref().is_some_and(|last| *last >= entry_key) {
             return Err(unavailable_message("run entries out of order"));
         }
@@ -207,6 +214,7 @@ pub(crate) fn write_run(
     for block in &blocks {
         put_bytes(&mut index, block.first_key.as_bytes());
         index.extend_from_slice(&block.offset.to_le_bytes());
+        index.extend_from_slice(&block.bytes.to_le_bytes());
         index.extend_from_slice(&block.first_sequence.to_le_bytes());
         index.extend_from_slice(&block.frames.to_le_bytes());
     }
@@ -224,6 +232,53 @@ pub(crate) fn write_run(
     file.sync_all().map_err(unavailable)?;
     sync_directory(fs, directory)?;
     Ok(id)
+}
+
+/// Authenticates and decrypts one frame at the start of `bytes`, which must carry `kind` and
+/// sequence `sequence`. Returns its plaintext and the bytes it took.
+fn decode_frame(
+    bytes: &[u8],
+    id: FileId,
+    key: &[u8; 32],
+    sequence: u64,
+    kind: u8,
+) -> Result<(Vec<u8>, usize), StorageError> {
+    let header: [u8; FRAME_HEADER] = bytes
+        .get(..FRAME_HEADER)
+        .and_then(|h| h.try_into().ok())
+        .ok_or_else(|| corruption("run frame cut short"))?;
+    if Sha256::digest(&header[..17])[..4] != header[17..] {
+        return Err(corruption("run frame header checksum mismatch"));
+    }
+    let cipher_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    let found = u64::from_le_bytes(header[4..12].try_into().unwrap());
+    let plain_len = u32::from_le_bytes(header[13..17].try_into().unwrap()) as usize;
+    if found != sequence
+        || header[12] != kind
+        || plain_len > CHUNK_BYTES
+        || cipher_len != plain_len + TAG_BYTES
+    {
+        return Err(corruption("invalid run frame"));
+    }
+    let ciphertext = bytes
+        .get(FRAME_HEADER..FRAME_HEADER + cipher_len)
+        .ok_or_else(|| corruption("run frame cut short"))?;
+    let mut nonce = [0; 24];
+    nonce[..16].copy_from_slice(&id);
+    nonce[16..].copy_from_slice(&sequence.to_be_bytes());
+    let mut aad = Vec::with_capacity(FILE_HEADER + FRAME_HEADER);
+    aad.extend_from_slice(&file_header(RUN2_MAGIC, id));
+    aad.extend_from_slice(&header);
+    let plaintext = XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| corruption("run frame authentication failed"))?;
+    Ok((plaintext, FRAME_HEADER + cipher_len))
 }
 
 /// Reads the `frames` frames starting at `offset` and returns their joined plaintext.
@@ -298,10 +353,11 @@ impl Run {
             let block = BlockRef {
                 first_key: r.text()?,
                 offset: r.u64()?,
+                bytes: r.u64()?,
                 first_sequence: r.u64()?,
                 frames: r.u32()?,
             };
-            if block.offset >= index_offset
+            if block.offset.saturating_add(block.bytes) > index_offset
                 || blocks
                     .last()
                     .is_some_and(|prior: &BlockRef| prior.first_key >= block.first_key)
@@ -315,8 +371,7 @@ impl Run {
             return Err(corruption("malformed run index"));
         }
         Ok(Self {
-            fs,
-            path,
+            file,
             id,
             key,
             blocks,
@@ -338,16 +393,32 @@ impl Run {
 
     fn block(&self, index: usize) -> Result<Vec<Entry>, StorageError> {
         let block = &self.blocks[index];
-        let mut file = open_data_file(&*self.fs, &self.path, RUN2_MAGIC, self.id)?;
-        let bytes = read_frames(
-            &mut file,
-            self.id,
-            &self.key,
-            block.offset,
-            block.first_sequence,
-            block.frames,
-            BLOCK,
-        )?;
+        let length = usize::try_from(block.bytes).map_err(|_| corruption("run block too large"))?;
+        let mut raw = vec![0; length];
+        if self
+            .file
+            .read_at(&mut raw, block.offset)
+            .map_err(unavailable)?
+            != length
+        {
+            return Err(corruption("run block cut short"));
+        }
+        let mut bytes = Vec::new();
+        let mut at = 0;
+        for n in 0..u64::from(block.frames) {
+            let (plaintext, used) = decode_frame(
+                &raw[at..],
+                self.id,
+                &self.key,
+                block.first_sequence + n,
+                BLOCK,
+            )?;
+            bytes.extend_from_slice(&plaintext);
+            at += used;
+        }
+        if at != length {
+            return Err(corruption("run block length mismatch"));
+        }
         let mut r = Reader(&bytes);
         let mut entries = Vec::new();
         while !r.0.is_empty() {
@@ -394,21 +465,50 @@ impl Run {
     }
 
     /// Entries with `start <= key < end`, in key order, read block by block.
+    #[cfg(test)]
     pub(crate) fn range(
         &self,
         start: &str,
         end: &str,
     ) -> impl Iterator<Item = Result<Entry, StorageError>> + '_ {
-        let first = self.block_for(start).unwrap_or(0);
-        let (start, end, last) = (start.to_owned(), end.to_owned(), end.to_owned());
+        self.range_bounds(
+            std::ops::Bound::Included(start.to_owned()),
+            std::ops::Bound::Excluded(end.to_owned()),
+        )
+    }
+
+    /// Entries within the bounds, in key order, read block by block and only as consumed.
+    pub(crate) fn range_bounds(
+        &self,
+        low: std::ops::Bound<String>,
+        high: std::ops::Bound<String>,
+    ) -> impl Iterator<Item = Result<Entry, StorageError>> + '_ {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let first = match &low {
+            Included(k) | Excluded(k) => self.block_for(k).unwrap_or(0),
+            Unbounded => 0,
+        };
+        let below_high = move |key: &str, high: &std::ops::Bound<String>| match high {
+            Included(h) => key <= h.as_str(),
+            Excluded(h) => key < h.as_str(),
+            Unbounded => true,
+        };
+        let block_high = high.clone();
         (first..self.blocks.len())
-            .take_while(move |i| self.blocks[*i].first_key.as_str() < last.as_str() || *i == first)
+            .take_while(move |i| *i == first || below_high(&self.blocks[*i].first_key, &block_high))
             .flat_map(move |i| match self.block(i) {
                 Ok(entries) => entries.into_iter().map(Ok).collect::<Vec<_>>(),
                 Err(error) => vec![Err(error)],
             })
             .filter(move |entry| match entry {
-                Ok((k, _)) => k.as_str() >= start.as_str() && k.as_str() < end.as_str(),
+                Ok((k, _)) => {
+                    let above = match &low {
+                        Included(l) => k >= l,
+                        Excluded(l) => k > l,
+                        Unbounded => true,
+                    };
+                    above && below_high(k, &high)
+                }
                 Err(_) => true,
             })
     }
@@ -440,7 +540,7 @@ mod tests {
     fn a_run_reads_back_every_entry_by_key_and_by_range() {
         let (_, fs, dir) = disk();
         let written = entries(5_000);
-        let id = write_run(&*fs, &dir, &[3; 32], written.clone()).unwrap();
+        let id = write_run(&*fs, &dir, &[3; 32], written.clone().into_iter().map(Ok)).unwrap();
         let run = Run::open(fs, &dir, id, [3; 32]).unwrap();
         assert!(run.blocks.len() > 10, "large enough for many blocks");
         assert_eq!(run.entries(), 5_000);
@@ -463,7 +563,7 @@ mod tests {
         let (_, fs, dir) = disk();
         let big = vec![7u8; 3 * CHUNK_BYTES + 11];
         let written = vec![("a".to_owned(), Some(big.clone())), ("b".to_owned(), None)];
-        let id = write_run(&*fs, &dir, &[3; 32], written).unwrap();
+        let id = write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok)).unwrap();
         let run = Run::open(fs, &dir, id, [3; 32]).unwrap();
         assert_eq!(run.get("a").unwrap(), Some(Some(big)));
         assert_eq!(run.get("b").unwrap(), Some(None));
@@ -472,7 +572,7 @@ mod tests {
     #[test]
     fn a_changed_byte_or_a_wrong_key_refuses_to_read() {
         let (sim, fs, dir) = disk();
-        let id = write_run(&*fs, &dir, &[3; 32], entries(500)).unwrap();
+        let id = write_run(&*fs, &dir, &[3; 32], entries(500).into_iter().map(Ok)).unwrap();
         assert!(Run::open(fs.clone(), &dir, id, [4; 32]).is_err());
         let path = run_file(&dir, id);
         let mut bytes = Vec::new();
@@ -496,9 +596,28 @@ mod tests {
     }
 
     #[test]
+    fn an_open_run_stays_readable_after_its_file_is_removed() {
+        // A checkpoint replaces the run while older snapshots may still read it.
+        for fs in [Arc::new(SimFs::new()) as Arc<dyn FileSystem>, real()] {
+            let scratch = tempfile::tempdir().unwrap();
+            let dir = scratch.path().join("runs");
+            fs.create_dir_all(&dir).unwrap();
+            let written = entries(2_000);
+            let id = write_run(&*fs, &dir, &[3; 32], written.clone().into_iter().map(Ok)).unwrap();
+            let run = Run::open(fs.clone(), &dir, id, [3; 32]).unwrap();
+            fs.remove_file(&run_file(&dir, id)).unwrap();
+            assert_eq!(
+                run.get(&written[1234].0).unwrap(),
+                Some(written[1234].1.clone())
+            );
+            assert_eq!(run.range("", "l").count(), 2_000);
+        }
+    }
+
+    #[test]
     fn entries_out_of_order_are_refused() {
         let (_, fs, dir) = disk();
         let written = vec![("b".to_owned(), None), ("a".to_owned(), None)];
-        assert!(write_run(&*fs, &dir, &[3; 32], written).is_err());
+        assert!(write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok)).is_err());
     }
 }

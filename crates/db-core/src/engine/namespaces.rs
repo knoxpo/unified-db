@@ -207,7 +207,7 @@ impl Transaction {
         for name in catalog.named_types.keys() {
             objects.insert(format!("type:{name}"));
         }
-        let records = self.working.records.len() as u64;
+        let records = self.working.records.len()? as u64;
         if objects.len() > 10_000 {
             return Err(Error::ResourceLimit("hierarchy preview objects".into()));
         }

@@ -116,7 +116,7 @@ pub(super) fn purge_expired(inner: &mut Inner, timestamp: u64) -> Result<()> {
             tables.insert(row.table.clone());
         }
         // Derived references and totals leave with the row; nothing else is rebuilt.
-        replace_record(&mut next, key, None);
+        replace_record(&mut next, key, None)?;
     }
     if tables.is_empty() {
         inner.next_expiry = next_expiry(&next)?;
@@ -178,7 +178,7 @@ impl Transaction {
                 updated.expires_unix_ms = deadline;
                 let after = encode(&updated)?.len();
                 // The deadline index changes with the row, as every derived entry does.
-                replace_record(&mut tx.working, identity.clone(), Some(Arc::new(updated)));
+                replace_record(&mut tx.working, identity.clone(), Some(Arc::new(updated)))?;
                 after.saturating_sub(before)
             };
             tx.bytes = tx
@@ -449,7 +449,7 @@ mod tests {
             for key in keys {
                 let mut record = (*next.records.get(&key).unwrap().unwrap()).clone();
                 record.expires_unix_ms = Some(0);
-                next.records.insert(key, Arc::new(record));
+                next.records.insert(key, Arc::new(record)).unwrap();
             }
             // The injection edits records directly, so their derived totals follow by hand.
             next.totals = build_totals(&next).unwrap();
@@ -659,7 +659,7 @@ mod tests {
             Err(Error::StorageUnavailable)
         );
         assert!(Arc::ptr_eq(&inner.state, &snapshot));
-        assert_eq!(inner.state.records.len(), 1);
+        assert_eq!(inner.state.records.len().unwrap(), 1);
     }
     #[test]
     fn expiring_payloads_and_deadlines_never_enter_checkpoint_backup_or_recovery() {

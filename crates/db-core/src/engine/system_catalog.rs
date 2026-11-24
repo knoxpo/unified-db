@@ -376,7 +376,7 @@ fn add(
     if tx
         .working
         .records
-        .insert(identity.clone(), Arc::new(record))
+        .insert(identity.clone(), Arc::new(record))?
         .is_some()
     {
         return Err(Error::Constraint);

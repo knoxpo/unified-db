@@ -14,6 +14,8 @@ use unicode_segmentation::UnicodeSegmentation;
 #[cfg(test)]
 mod audit_tests;
 mod cache;
+#[cfg(test)]
+mod cold_tests;
 mod dependencies;
 #[cfg(test)]
 mod group_commit_tests;
@@ -1009,6 +1011,11 @@ impl Database {
             .checkpoint
             .map(|snapshot| snapshot.state)
             .unwrap_or_default();
+        // The run holds the records written out at the last run checkpoint; the snapshot's
+        // records and the log replayed next are the changes since, layered over it.
+        if let Some(run) = store.open_run()? {
+            state.records.set_cold(run);
+        }
         for bytes in recovery.batches {
             let batch: PersistentBatch =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?;
@@ -1195,12 +1202,10 @@ impl Database {
         self.admin(session)?;
         let result = (|| {
             let mut inner = self.settled()?;
-            let state = durable_state(&inner.state);
-            if let Some(store) = inner.store.as_mut() {
-                store.checkpoint_with(|writer| {
-                    serde_json::to_writer(writer, &state_snapshot(&state))
-                        .map_err(std::io::Error::other)
-                })?;
+            let Inner { store, state, .. } = &mut *inner;
+            if let Some(store) = store.as_mut() {
+                let key = store.key();
+                *state = Arc::new(checkpoint_run(store, state, key)?);
             }
             Ok(())
         })();
@@ -1215,13 +1220,15 @@ impl Database {
         self.admin(session)?;
         let result = (|| {
             let mut inner = self.settled()?;
-            let state = durable_state(&inner.state);
-            let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
-            store.checkpoint_with(|writer| {
-                serde_json::to_writer(writer, &state_snapshot(&state))
-                    .map_err(std::io::Error::other)
-            })?;
-            let Inner { store, audit, .. } = &mut *inner;
+            let Inner {
+                store,
+                state,
+                audit,
+                ..
+            } = &mut *inner;
+            let checkpointed = store.as_mut().ok_or(Error::StorageUnavailable)?;
+            let key = checkpointed.key();
+            *state = Arc::new(checkpoint_run(checkpointed, state, key)?);
             let store = store.as_mut().ok_or(Error::StorageUnavailable)?;
             store.backup_with(destination, |destination| {
                 audit
@@ -1241,19 +1248,20 @@ impl Database {
         self.admin(session)?;
         let result = (|| {
             let mut inner = self.settled()?;
-            let state = durable_state(&inner.state);
-            let result = inner
-                .store
-                .as_mut()
-                .ok_or(Error::StorageUnavailable)?
-                .rotate_key_with(key, |writer| {
-                    serde_json::to_writer(writer, &state_snapshot(&state))
-                        .map_err(std::io::Error::other)
-                });
-            if result.is_err() {
-                inner.stopped = true;
+            // The run is rewritten under the new key with the snapshot, as one generation.
+            let Inner { store, state, .. } = &mut *inner;
+            let result =
+                checkpoint_run(store.as_mut().ok_or(Error::StorageUnavailable)?, state, key);
+            match result {
+                Ok(next) => {
+                    *state = Arc::new(next);
+                    Ok(())
+                }
+                Err(error) => {
+                    inner.stopped = true;
+                    Err(error)
+                }
             }
-            result.map_err(Into::into)
         })();
         let audit = self.record_event(session, "key_rotation", result.is_ok());
         if result.is_ok() {
@@ -1358,7 +1366,7 @@ impl Database {
         Ok(DatabaseStatus {
             sequence: i.state.sequence,
             tables: i.state.tables.len(),
-            records: i.state.records.len(),
+            records: i.state.records.len()?,
             ready: !i.stopped,
             experimental_format: object_storage::format_version(&i.state),
         })
@@ -1459,7 +1467,7 @@ impl Database {
                         if !i
                             .state
                             .records
-                            .contains_key(&record_key(parent, &r.tenant, &key)?)
+                            .contains_key(&record_key(parent, &r.tenant, &key)?)?
                         {
                             return Err(Error::Corruption);
                         }
@@ -1548,6 +1556,48 @@ fn open_audit(
     }
     Ok(audit)
 }
+fn storage_error(error: Error) -> storage::StorageError {
+    match error {
+        Error::Corruption => storage::StorageError::Corruption("record read".into()),
+        other => storage::StorageError::Unavailable(other.to_string()),
+    }
+}
+
+/// Writes every durable record into a new sorted run and installs it with a snapshot of
+/// everything else, as one generation, encrypted under `key`. Returns the state to publish:
+/// the same records, the durable ones now read from the run. Memory-only rows never reach
+/// the run and stay in memory. The rows stream from the merged layers into the file, so
+/// memory does not grow with the data.
+/// ponytail: every run checkpoint rewrites all durable rows into one run, as checkpoints
+/// rewrote the whole snapshot before; tiered runs and merging bound the write cost next.
+fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> Result<State> {
+    let durable = durable_state(state);
+    let mut snapshot = durable.clone();
+    snapshot.records = Records::new();
+    let entries = durable.records.iter().map(|entry| {
+        let (identity, row) = entry.map_err(storage_error)?;
+        let bytes = serde_json::to_vec(&*row)
+            .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
+        Ok((identity.to_string(), Some(bytes)))
+    });
+    store.checkpoint_with_run(
+        entries,
+        |writer| {
+            serde_json::to_writer(writer, &state_snapshot(&snapshot)).map_err(std::io::Error::other)
+        },
+        key,
+    )?;
+    let run = store.open_run()?.ok_or(Error::Corruption)?;
+    let mut next = state.clone();
+    next.records = state.records.rebased(run, |row| {
+        state
+            .tables
+            .get(&row.table)
+            .is_some_and(|table| table.storage != StoragePolicy::Durable)
+    });
+    Ok(next)
+}
+
 fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
     if let Some(namespaces) = b.namespaces {
         s.namespaces = namespaces.into();
@@ -1598,8 +1648,8 @@ fn apply_batch(s: &mut State, b: PersistentBatch) -> Result<()> {
     for (k, r) in b.writes {
         if let Some(r) = r {
             s.table_versions.insert(r.table.clone(), b.sequence);
-            s.records.insert(k, r);
-        } else if let Some(r) = s.records.remove(&k) {
+            s.records.insert(k, r)?;
+        } else if let Some(r) = s.records.remove(&k)? {
             s.table_versions.insert(r.table.clone(), b.sequence);
         }
     }
@@ -2309,7 +2359,7 @@ impl Transaction {
             let mut r = (*self.working.records.get(&k)?.ok_or(Error::Corruption)?).clone();
             r.derived = self.derive_written(&t, &r.tenant, &r.row)?;
             r.version = self.snapshot.sequence.saturating_add(1);
-            self.working.records.insert(k.clone(), Arc::new(r));
+            self.working.records.insert(k.clone(), Arc::new(r))?;
             self.writes.insert(k);
         }
         self.working.access = build_access(&self.working)?;
@@ -3118,7 +3168,7 @@ impl Transaction {
             return Err(Error::ResourceLimit("transaction bytes".into()));
         }
         let candidate = Arc::new(r);
-        replace_record(&mut self.working, k.clone(), Some(candidate.clone()));
+        replace_record(&mut self.working, k.clone(), Some(candidate.clone()))?;
         self.writes.insert(k);
         self.write_tables.insert(table.into());
         if !self.validate_insert_constraints(&t, &candidate)? {
@@ -3212,7 +3262,7 @@ impl Transaction {
             Some(r.row.as_ref().clone()),
             &mut row,
         )?;
-        replace_record(&mut self.working, k.clone(), None);
+        replace_record(&mut self.working, k.clone(), None)?;
         self.writes.insert(k);
         self.write_tables.insert(table.into());
         self.refresh_related(&t, Some(&r), None)?;
@@ -3389,7 +3439,7 @@ impl Transaction {
             let found = if foreign.parent_columns == parent.primary_key {
                 self.working
                     .records
-                    .contains_key(&record_key(parent, &row.tenant, &key)?)
+                    .contains_key(&record_key(parent, &row.tenant, &key)?)?
             } else {
                 let entry = format!(
                     "{}{}:{}",
@@ -3422,7 +3472,7 @@ impl Transaction {
                     &parent_table,
                     &row.tenant,
                     &key,
-                )?) {
+                )?)? {
                     return Err(Error::Constraint);
                 }
             }
@@ -3559,7 +3609,7 @@ impl Transaction {
                         .map(|c| r.row.get(c).cloned().ok_or(Error::Constraint))
                         .collect::<Result<Vec<_>>>()?;
                     let k = record_key(&pt, &r.tenant, &key)?;
-                    if !self.working.records.contains_key(&k) {
+                    if !self.working.records.contains_key(&k)? {
                         return Err(Error::Constraint);
                     }
                 }
@@ -3796,12 +3846,12 @@ impl Transaction {
             if self.metadata {
                 // Canonical access roots are rebuilt below before any publication.
                 if let Some(row) = &r {
-                    next.records.insert(k.clone(), row.clone());
+                    next.records.insert(k.clone(), row.clone())?;
                 } else {
-                    next.records.remove(k);
+                    next.records.remove(k)?;
                 }
             } else {
-                replace_record(&mut next, k.clone(), r.clone());
+                replace_record(&mut next, k.clone(), r.clone())?;
             }
             writes.push((k.clone(), r));
         }
@@ -4006,21 +4056,23 @@ impl Transaction {
             if inner.durable_since_checkpoint >= 64
                 && inner.wal_since_checkpoint.saturating_mul(2) >= inner.state.totals.resident_bytes
             {
-                let state = durable_state(&inner.state);
-                let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+                let Inner { store, state, .. } = &mut *inner;
+                let store = store.as_mut().ok_or(Error::StorageUnavailable)?;
                 // This commit and the batch before it are made durable first: a checkpoint
                 // fault then stops service without losing them.
-                let result = store.sync().and_then(|()| {
-                    store.checkpoint_with(|writer| {
-                        serde_json::to_writer(writer, &state_snapshot(&state))
-                            .map_err(std::io::Error::other)
-                    })
-                });
-                if result.is_err() {
-                    inner.stopped = true;
-                } else {
-                    inner.durable_since_checkpoint = 0;
-                    inner.wal_since_checkpoint = 0;
+                let key = store.key();
+                let result = store
+                    .sync()
+                    .map_err(Error::from)
+                    .and_then(|()| checkpoint_run(store, state, key));
+                match result {
+                    // The same records, the durable ones now read from the run.
+                    Ok(next) => {
+                        *state = Arc::new(next);
+                        inner.durable_since_checkpoint = 0;
+                        inner.wal_since_checkpoint = 0;
+                    }
+                    Err(_) => inner.stopped = true,
                 }
             }
         }
@@ -5030,11 +5082,11 @@ fn build_text_stats(s: &State) -> Result<TextStats> {
 }
 
 /// Canonical row and its mandatory derived references always change together.
-fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>) {
+fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>) -> Result<()> {
     let old = if let Some(row) = &row {
-        state.records.insert(key.clone(), row.clone())
+        state.records.insert(key.clone(), row.clone())?
     } else {
-        state.records.remove(&key)
+        state.records.remove(&key)?
     };
     if let Some(old) = &old {
         state.totals.count(old, false);
@@ -5107,6 +5159,7 @@ fn replace_record(state: &mut State, key: Identity, row: Option<Arc<StoredRow>>)
                 .insert(key.clone(), Impact { packed, record });
         });
     }
+    Ok(())
 }
 
 impl Transaction {

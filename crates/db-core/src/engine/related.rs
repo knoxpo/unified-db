@@ -358,7 +358,7 @@ impl Transaction {
                 if self.bytes > self.limits().transaction_bytes {
                     return Err(Error::ResourceLimit("transaction bytes".into()));
                 }
-                replace_record(&mut self.working, key.clone(), Some(Arc::new(row)));
+                replace_record(&mut self.working, key.clone(), Some(Arc::new(row)))?;
                 self.writes.insert(key);
                 self.write_tables.insert(a.name.clone());
             }
@@ -402,7 +402,7 @@ impl Transaction {
                 if derived != stored.derived {
                     let mut row = (*stored).clone();
                     row.derived = derived;
-                    self.working.records.insert(key.clone(), Arc::new(row));
+                    self.working.records.insert(key.clone(), Arc::new(row))?;
                     self.writes.insert(key);
                 }
             }
