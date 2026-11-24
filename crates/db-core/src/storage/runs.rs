@@ -514,9 +514,95 @@ impl Run {
     }
 }
 
+/// Sources of entries in key order, newest first.
+pub(crate) type Sources<'a> = Vec<Box<dyn Iterator<Item = Result<Entry, StorageError>> + 'a>>;
+
+/// Merges sorted `sources`, newest first, into one sorted stream: at equal keys the newest
+/// source's entry wins and the rest are skipped. Tombstones are kept unless `drop_tombstones`,
+/// which is right only when the merge covers every older run (nothing older left to hide).
+/// ponytail: linear scan for the least key; sources stay few (`MAX_RUNS` plus one).
+pub(crate) fn merge(
+    sources: Sources<'_>,
+    drop_tombstones: bool,
+) -> impl Iterator<Item = Result<Entry, StorageError>> + '_ {
+    let mut sources: Vec<_> = sources.into_iter().map(Iterator::peekable).collect();
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(failed) = sources
+                .iter_mut()
+                .position(|source| matches!(source.peek(), Some(Err(_))))
+            {
+                return sources[failed].next();
+            }
+            let mut least: Option<(usize, &String)> = None;
+            for (i, source) in sources.iter_mut().enumerate() {
+                if let Some(Ok((key, _))) = source.peek() {
+                    // Strictly less only: at a tie the earlier (newer) source stays.
+                    if least.is_none_or(|(_, lk)| key < lk) {
+                        least = Some((i, key));
+                    }
+                }
+            }
+            let chosen = least?.0;
+            let Some(Ok(entry)) = sources[chosen].next() else {
+                unreachable!("peeked an entry")
+            };
+            for source in sources.iter_mut().skip(chosen + 1) {
+                if matches!(source.peek(), Some(Ok((key, _))) if *key == entry.0) {
+                    source.next();
+                }
+            }
+            if entry.1.is_none() && drop_tombstones {
+                continue;
+            }
+            return Some(Ok(entry));
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merge_takes_the_newest_entry_per_key_and_drops_tombstones_only_when_asked() {
+        let e = |k: &str, v: Option<&str>| Ok((k.to_owned(), v.map(|v| v.as_bytes().to_vec())));
+        let sources = |_: ()| -> Sources<'static> {
+            vec![
+                Box::new(vec![e("b", None), e("d", Some("new"))].into_iter()),
+                Box::new(
+                    vec![e("a", Some("1")), e("b", Some("old")), e("d", Some("old"))].into_iter(),
+                ),
+                Box::new(vec![e("b", Some("older")), e("c", Some("3"))].into_iter()),
+            ]
+        };
+        let kept: Vec<Entry> = merge(sources(()), false).map(Result::unwrap).collect();
+        let want = |v: Vec<(&str, Option<&str>)>| -> Vec<Entry> {
+            v.into_iter()
+                .map(|(k, v)| (k.to_owned(), v.map(|v| v.as_bytes().to_vec())))
+                .collect()
+        };
+        assert_eq!(
+            kept,
+            want(vec![
+                ("a", Some("1")),
+                ("b", None),
+                ("c", Some("3")),
+                ("d", Some("new"))
+            ])
+        );
+        let dropped: Vec<Entry> = merge(sources(()), true).map(Result::unwrap).collect();
+        assert_eq!(
+            dropped,
+            want(vec![("a", Some("1")), ("c", Some("3")), ("d", Some("new"))])
+        );
+        // A failed read surfaces as an error, never as a skipped entry.
+        let failing: Sources<'static> = vec![
+            Box::new(vec![e("a", Some("1"))].into_iter()),
+            Box::new(vec![Err(StorageError::Corruption("block".into()))].into_iter()),
+        ];
+        assert!(merge(failing, false).any(|entry| entry.is_err()));
+    }
 
     fn disk() -> (SimFs, Arc<dyn FileSystem>, PathBuf) {
         let sim = SimFs::new();

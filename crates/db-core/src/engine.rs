@@ -931,6 +931,9 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 const EXPIRY_FILTER_BYTES: usize = 128 * 1024;
+/// Log bytes since the last checkpoint that trigger the next one, bounding the changes held
+/// in memory (the memtable share of the 1 GB device budget).
+const HOT_LOG_BYTES: usize = 32 << 20;
 fn expiry_positions(key: &str) -> [usize; 4] {
     let h = Sha256::digest(key.as_bytes());
     std::array::from_fn(|i| {
@@ -1047,9 +1050,7 @@ impl Database {
         };
         // The run holds the records written out at the last run checkpoint; the snapshot's
         // records and the log replayed next are the changes since, layered over it.
-        if let Some(run) = store.open_run()? {
-            state.records.set_cold(run);
-        }
+        state.records.set_cold(store.open_runs()?);
         // A run checkpoint saved the derived entries of its records. Replaying the log through
         // the mutation funnel keeps them current, so no record is read to rebuild them; a
         // schema change in the log (rare) falls back to rebuilding from every record.
@@ -1653,20 +1654,16 @@ fn check_catalog(state: &State) -> Result<()> {
     Ok(())
 }
 
-fn storage_error(error: Error) -> storage::StorageError {
-    match error {
-        Error::Corruption => storage::StorageError::Corruption("record read".into()),
-        other => storage::StorageError::Unavailable(other.to_string()),
-    }
-}
-
-/// Writes every durable record into a new sorted run and installs it with a snapshot of
-/// everything else, as one generation, encrypted under `key`. Returns the state to publish:
-/// the same records, the durable ones now read from the run. Memory-only rows never reach
-/// the run and stay in memory. The rows stream from the merged layers into the file, so
-/// memory does not grow with the data.
-/// ponytail: every run checkpoint rewrites all durable rows into one run, as checkpoints
-/// rewrote the whole snapshot before; tiered runs and merging bound the write cost next.
+/// Writes the durable records changed in memory into a new sorted run and installs it with
+/// a snapshot of everything else, as one generation, encrypted under `key`. Returns the
+/// state to publish: the same records, the durable ones now read from the runs. Memory-only
+/// rows never reach a run and stay in memory. Rows stream from the merged layers into the
+/// file, so memory does not grow with the data.
+///
+/// Tiered: the changes since the last run checkpoint become the newest run, merged with
+/// the newest existing runs only while they are no more than twice its size, so run sizes
+/// grow geometrically and a record is rewritten about log2(data / changes) times, not at
+/// every checkpoint. A new key rewrites every run under it.
 fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> Result<State> {
     // The durable records, and derived entries that describe only them: memory-only rows,
     // always in memory and never in a run, are taken out through the mutation funnel.
@@ -1688,29 +1685,71 @@ fn checkpoint_run(store: &mut storage::Store, state: &State, key: [u8; 32]) -> R
     };
     let mut snapshot = durable.clone();
     snapshot.records = Records::new();
-    let entries = durable.records.iter().map(|entry| {
-        let (identity, row) = entry.map_err(storage_error)?;
-        let bytes = serde_json::to_vec(&*row)
-            .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
-        Ok((identity.to_string(), Some(bytes)))
-    });
-    store.checkpoint_with_run(
-        entries,
-        |writer| {
-            serde_json::to_writer(writer, &run_snapshot(&snapshot, &derived))
-                .map_err(std::io::Error::other)
-        },
-        key,
-    )?;
-    let run = store.open_run()?.ok_or(Error::Corruption)?;
+    let write = |writer: &mut dyn std::io::Write| {
+        serde_json::to_writer(writer, &run_snapshot(&snapshot, &derived))
+            .map_err(std::io::Error::other)
+    };
+    let runs = durable.records.runs();
+    if runs.len() != store.run_count() {
+        return Err(Error::Corruption);
+    }
+    let replaced = runs_to_merge(
+        durable.records.hot_len() as u64,
+        &runs.iter().map(|run| run.entries()).collect::<Vec<_>>(),
+        key != store.key(),
+    );
+    if durable.records.hot_len() == 0 && replaced == 0 {
+        // Nothing changed since the runs were written (and, under a new key, there are no
+        // runs to rewrite): only the snapshot is new, encrypted under `key`.
+        store.rotate_key_with(key, write)?;
+    } else {
+        // The memory layer becomes the newest run, merged with the runs it replaces.
+        let delta = durable.records.hot_entries().map(|(identity, slot)| {
+            let bytes = slot
+                .as_ref()
+                .map(|row| serde_json::to_vec(&**row))
+                .transpose()
+                .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
+            Ok((identity.to_string(), bytes))
+        });
+        let mut sources: storage::runs::Sources<'_> = vec![Box::new(delta)];
+        for run in &runs[..replaced] {
+            sources.push(Box::new(run.range_bounds(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+            )));
+        }
+        // A merge down to the oldest run has nothing older for a tombstone to hide.
+        let entries = storage::runs::merge(sources, replaced == runs.len());
+        store.checkpoint_with_run(entries, replaced, write, key)?;
+    }
+    let runs = store.open_runs()?;
     let mut next = state.clone();
-    next.records = state.records.rebased(run, |row| {
+    next.records = state.records.rebased(runs, |row| {
         state
             .tables
             .get(&row.table)
             .is_some_and(|table| table.storage != StoragePolicy::Durable)
     });
     Ok(next)
+}
+
+/// How many of the newest runs (sizes in entries, newest first) a checkpoint writing
+/// `changes` entries merges into its new run: each next run while it is at most twice the
+/// merged size so far, and as many more as keep the count within `MAX_RUNS`. `all` merges
+/// every run (a new key).
+fn runs_to_merge(changes: u64, runs: &[u64], all: bool) -> usize {
+    if all {
+        return runs.len();
+    }
+    let (mut merged, mut k) = (changes, 0);
+    while k < runs.len()
+        && (merged.saturating_mul(2) >= runs[k] || runs.len() - k >= storage::MAX_RUNS)
+    {
+        merged = merged.saturating_add(runs[k]);
+        k += 1;
+    }
+    k
 }
 
 /// Applies one logged batch. With `maintain`, writes go through the mutation funnel so the
@@ -4172,15 +4211,18 @@ impl Transaction {
                 inner.durable_since_checkpoint += 1;
                 inner.wal_since_checkpoint = inner.wal_since_checkpoint.saturating_add(appended);
             }
-            // A checkpoint rewrites every durable row, so it waits until the log has grown as
-            // large as the data it would replace: the rewrite is then paid for by the bytes
-            // already logged, and replay stays within about one snapshot's worth of log.
+            // A run checkpoint writes the changes held in memory as a new run (merging runs
+            // only now and then), so it runs once the log, and with it the memory layer, has
+            // grown to `HOT_LOG_BYTES`, or earlier for a small database: at half the resident
+            // estimate (that estimate adds 1 KiB per row, more than a small row's log record,
+            // so the full estimate could stay ahead of the log forever).
             // ponytail: still synchronous under the commit lock; a background writer over
-            // the immutable state root is the upgrade if the stall matters.
-            // Half the resident estimate: that estimate adds 1 KiB per row, more than a small
-            // row's log record, so the full estimate could stay ahead of the log forever.
+            // the immutable state root is the upgrade if the stall matters. The snapshot
+            // still rewrites the derived entries whole at each checkpoint.
             if inner.durable_since_checkpoint >= 64
-                && inner.wal_since_checkpoint.saturating_mul(2) >= inner.state.totals.resident_bytes
+                && (inner.wal_since_checkpoint >= HOT_LOG_BYTES
+                    || inner.wal_since_checkpoint.saturating_mul(2)
+                        >= inner.state.totals.resident_bytes)
             {
                 let Inner { store, state, .. } = &mut *inner;
                 let store = store.as_mut().ok_or(Error::StorageUnavailable)?;

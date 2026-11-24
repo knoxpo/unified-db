@@ -278,3 +278,155 @@ fn derived_entries_saved_with_a_run_and_replayed_equal_a_fresh_derivation() {
     db.check_integrity().unwrap();
     assert_eq!(search(&db), before);
 }
+
+fn run_sizes(db: &Database) -> Vec<u64> {
+    let inner = db.inner.lock().unwrap();
+    inner
+        .state
+        .records
+        .runs()
+        .iter()
+        .map(|run| run.entries())
+        .collect()
+}
+
+#[test]
+fn merge_policy_grows_runs_geometrically_and_stays_within_the_bound() {
+    // A small change over a large run leaves the large run alone.
+    assert_eq!(runs_to_merge(10, &[1_000], false), 0);
+    // Comparable sizes merge, and the merged size carries on down the tiers.
+    assert_eq!(runs_to_merge(10, &[20, 40, 1_000], false), 2);
+    assert_eq!(runs_to_merge(10, &[30, 1_000], false), 0);
+    // A new key merges everything.
+    assert_eq!(runs_to_merge(0, &[1, 1_000], true), 2);
+    // At the bound, enough runs merge to keep room for the new one.
+    let full: Vec<u64> = (0..storage::MAX_RUNS as u32)
+        .map(|i| 1_000 * 4u64.pow(i))
+        .collect();
+    assert_eq!(runs_to_merge(1, &full, false), 1);
+    // Simulated checkpoints of equal-sized changes: runs stay few and sizes stay ordered.
+    let mut runs: Vec<u64> = Vec::new();
+    let mut rewritten = 0;
+    for _ in 0..1_000 {
+        let k = runs_to_merge(100, &runs, false);
+        let merged = 100 + runs[..k].iter().sum::<u64>();
+        rewritten += merged;
+        runs.splice(..k, [merged]);
+        assert!(runs.len() <= storage::MAX_RUNS);
+    }
+    // 100k entries written; each rewritten about log2(1000) times, not 1000/2 times.
+    assert!(rewritten <= 100_000 * 12, "rewrote {rewritten}");
+}
+
+#[test]
+fn tiered_checkpoints_write_only_changes_and_keep_deletes_hidden() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(table("items", StoragePolicy::Durable))
+        .unwrap();
+    let mut model = BTreeMap::new();
+    for id in 0..2_000 {
+        tx.put("items", row(id, id)).unwrap();
+        model.insert(id, id);
+    }
+    tx.commit("load").unwrap();
+    db.checkpoint(&session).unwrap();
+    assert_eq!(run_sizes(&db), vec![2_000]);
+    // A small change becomes a small newer run; the large run is not rewritten.
+    let mut tx = db.begin(&session).unwrap();
+    tx.put("items", row(5, -5)).unwrap();
+    tx.delete("items", &vec![Value::Int(6)]).unwrap();
+    tx.commit("small").unwrap();
+    model.insert(5, -5);
+    model.remove(&6);
+    db.checkpoint(&session).unwrap();
+    assert_eq!(run_sizes(&db), vec![2, 2_000], "an update and a tombstone");
+    assert_eq!(stored(&db, "items"), model);
+    let mut tx = db.begin(&session).unwrap();
+    assert!(tx.get("items", &vec![Value::Int(6)]).unwrap().is_none());
+    assert_eq!(
+        tx.get("items", &vec![Value::Int(5)])
+            .unwrap()
+            .unwrap()
+            .values()["v"],
+        Value::Int(-5)
+    );
+    drop(tx);
+    // Many seeded rounds of changes: contents always match the model, across reopens, and
+    // the runs stay within the bound.
+    let mut seed = 0x9e37_79b9_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut db = db;
+    for round in 0..40 {
+        let session = db.admin_session("tenant");
+        let mut tx = db.begin(&session).unwrap();
+        for _ in 0..(next() % 60) {
+            let id = (next() % 2_500) as i64;
+            if next() % 3 == 0 {
+                tx.delete("items", &vec![Value::Int(id)]).unwrap();
+                model.remove(&id);
+            } else {
+                let v = (next() % 1_000) as i64;
+                tx.put("items", row(id, v)).unwrap();
+                model.insert(id, v);
+            }
+        }
+        tx.commit(format!("round-{round}")).unwrap();
+        db.checkpoint(&session).unwrap();
+        assert!(run_sizes(&db).len() <= storage::MAX_RUNS);
+        assert_eq!(stored(&db, "items"), model, "round {round}");
+        if round % 7 == 0 {
+            drop(db);
+            db = Database::open(&path, KEY).unwrap();
+            assert_eq!(stored(&db, "items"), model, "reopen after round {round}");
+        }
+    }
+    db.check_integrity().unwrap();
+    // Obsolete runs are removed: only the ones the manifest names remain on disk.
+    let on_disk = std::fs::read_dir(path.join("runs"))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".run")
+        })
+        .count();
+    assert_eq!(on_disk, run_sizes(&db).len());
+    // A key rotation merges every run into one, with no tombstones left.
+    let session = db.admin_session("tenant");
+    db.rotate_key(&session, [23; 32]).unwrap();
+    assert_eq!(run_sizes(&db), vec![model.len() as u64]);
+    drop(db);
+    let db = Database::open(&path, [23; 32]).unwrap();
+    assert_eq!(stored(&db, "items"), model);
+}
+
+#[test]
+fn a_key_rotation_with_no_runs_still_moves_the_snapshot_to_the_new_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(table("items", StoragePolicy::Durable))
+        .unwrap();
+    tx.commit("schema only").unwrap();
+    db.rotate_key(&session, [24; 32]).unwrap();
+    assert!(run_sizes(&db).is_empty());
+    drop(db);
+    assert!(
+        Database::open(&path, KEY).is_err(),
+        "the old key no longer opens it"
+    );
+    Database::open(&path, [24; 32]).unwrap();
+}
