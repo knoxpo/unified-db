@@ -91,10 +91,10 @@
   min-height: 31px;
   padding-bottom: 1px;
 }
-.ge-inbound input {
+.ge-inbound .ui-checkbox {
   width: 13px;
   height: 13px;
-  accent-color: var(--green);
+  border-radius: 3px;
 }
 .ge-controls > button {
   min-height: 31px;

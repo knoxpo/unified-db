@@ -82,3 +82,20 @@ describe("explicit memory-only export", () => {
     expect(html.indexOf("digest")).toBeGreaterThan(html.indexOf("</summary>"));
   });
 });
+describe("copy controls", () => {
+  test("export authorization is an unchecked named checkbox and chunk size is a labelled field", () => {
+    const html = renderToStaticMarkup(
+      createElement(CopyPanel, { tables, run: async () => {}, busy: false }),
+    );
+    expect(html).toMatch(
+      /<label class="cp-confirm"><button[^>]*role="checkbox"[^>]*aria-checked="false"/,
+    );
+    const label = html.match(
+      /<label[^>]*id="([^"]+)"[^>]*for="([^"]+)"[^>]*>Records per chunk/,
+    );
+    expect(label).not.toBeNull();
+    expect(html).toContain(`id="${label![2]}"`);
+    expect(html).toMatch(/<input[^>]*inputMode="numeric"[^>]*value="100"/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Start copy job/);
+  });
+});

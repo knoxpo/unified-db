@@ -7,6 +7,9 @@ import {
   MemoryStick,
   Network,
 } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Input, InputGroup } from "@ui-sdk/react/input";
+import { DataTable, type DataColumn } from "./DataTable";
 import "./resource-panel.css";
 
 type Counter = number | string;
@@ -183,6 +186,76 @@ function Meter({ ratio, label }: { ratio: number | null; label: string }) {
     />
   );
 }
+
+type Operation = ResourceSample["operations"][string];
+const mono = () => "rp-mono";
+const rowHeader = () => "rp-row-header";
+const collectionColumns: DataColumn<CollectionUsage>[] = [
+  {
+    id: "table",
+    label: "Collection",
+    cellClass: rowHeader,
+    cell: (c) => c.table,
+  },
+  {
+    id: "storage",
+    label: "Storage",
+    cell: (c) => (c.storage === "MemoryOnly" ? "Memory only" : "Durable"),
+  },
+  {
+    id: "records",
+    label: "Records",
+    cellClass: mono,
+    cell: (c) => formatCount(c.records),
+  },
+  ...(
+    [
+      ["base_bytes", "Base payload"],
+      ["json_bytes", "JSON payload"],
+      ["ordered_index_bytes", "Ordered indexes"],
+      ["json_index_bytes", "JSON indexes"],
+      ["search_index_bytes", "Full-text"],
+      ["adjacency_bytes", "Adjacency"],
+    ] as const
+  ).map(([id, label]) => ({
+    id,
+    label,
+    cellClass: mono,
+    cell: (c: CollectionUsage) => formatBytes(c[id]),
+  })),
+  {
+    id: "total",
+    label: "Total estimate",
+    cellClass: mono,
+    cell: (c) => formatBytes(collectionBytes(c)?.toString()),
+  },
+];
+const operationColumns: DataColumn<[string, Operation]>[] = [
+  {
+    id: "family",
+    label: "Operation family",
+    cellClass: rowHeader,
+    cell: ([family]) => family,
+  },
+  {
+    id: "requests",
+    label: "Requests",
+    cellClass: mono,
+    cell: ([, operation]) => formatCount(operation.requests),
+  },
+  {
+    id: "errors",
+    label: "Errors",
+    cellClass: mono,
+    cell: ([, operation]) => formatCount(operation.errors),
+  },
+  {
+    id: "elapsed",
+    label: "Elapsed time",
+    cellClass: mono,
+    cell: ([, operation]) => formatMicros(operation.elapsed_micros),
+  },
+];
 
 /** `backup-YYYYMMDD-HHMMSS` in UTC: a simple name the server accepts as a file name. */
 function defaultBackupName() {
@@ -418,8 +491,7 @@ export function ResourcePanel({
             </p>
             {onCheckpoint && (
               <p className="rp-action">
-                <button
-                  type="button"
+                <Button
                   className="button compact"
                   disabled={checkpoint === "Checkpointing…"}
                   onClick={() => {
@@ -431,7 +503,7 @@ export function ResourcePanel({
                   }}
                 >
                   Checkpoint now
-                </button>
+                </Button>
                 <span role="status">{checkpoint}</span>
               </p>
             )}
@@ -448,24 +520,26 @@ export function ResourcePanel({
                   );
                 }}
               >
-                <label className="input-group">
-                  <input
+                <InputGroup className="input-group">
+                  <Input
                     aria-label="Backup name"
                     value={backupName}
                     required
                     maxLength={128}
                     pattern="[A-Za-z0-9._\-]+"
                     title="Letters, digits, dot, dash and underscore"
-                    onChange={(event) => setBackupName(event.target.value)}
+                    onChange={(event) =>
+                      setBackupName(event.currentTarget.value)
+                    }
                   />
-                </label>
-                <button
+                </InputGroup>
+                <Button
                   type="submit"
                   className="button compact"
                   disabled={backup === "Backing up…"}
                 >
                   Back up now
-                </button>
+                </Button>
                 <span role="status">{backup}</span>
               </form>
             )}
@@ -501,54 +575,20 @@ export function ResourcePanel({
               </strong>
             </span>
           </div>
-          <div className="rp-table-scroll">
-            <table className="rp-table">
-              <thead>
-                <tr>
-                  <th>Collection</th>
-                  <th>Storage</th>
-                  <th>Records</th>
-                  <th>Base payload</th>
-                  <th>JSON payload</th>
-                  <th>Ordered indexes</th>
-                  <th>JSON indexes</th>
-                  <th>Full-text</th>
-                  <th>Adjacency</th>
-                  <th>Total estimate</th>
-                </tr>
-              </thead>
-              <tbody>
-                {collections.length ? (
-                  collections.map((collection) => (
-                    <tr key={collection.table}>
-                      <th scope="row">{collection.table}</th>
-                      <td>
-                        {collection.storage === "MemoryOnly"
-                          ? "Memory only"
-                          : "Durable"}
-                      </td>
-                      <td>{formatCount(collection.records)}</td>
-                      <td>{formatBytes(collection.base_bytes)}</td>
-                      <td>{formatBytes(collection.json_bytes)}</td>
-                      <td>{formatBytes(collection.ordered_index_bytes)}</td>
-                      <td>{formatBytes(collection.json_index_bytes)}</td>
-                      <td>{formatBytes(collection.search_index_bytes)}</td>
-                      <td>{formatBytes(collection.adjacency_bytes)}</td>
-                      <td>
-                        {formatBytes(collectionBytes(collection)?.toString())}
-                      </td>
-                    </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td colSpan={10} className="rp-table-empty">
-                      No collection estimates available.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+          <DataTable
+            className="rp-dt"
+            label="Collection memory composition"
+            storageKey="resource-collections"
+            columns={collectionColumns}
+            rows={collections}
+            rowKey={(collection) => collection.table}
+            controls={false}
+            empty={
+              <p className="rp-table-empty">
+                No collection estimates available.
+              </p>
+            }
+          />
         </article>
         <article className="rp-section">
           <h2>Operation totals</h2>
@@ -556,38 +596,20 @@ export function ResourcePanel({
             Elapsed request time is not CPU attribution. SQL totals may include
             work across several data models.
           </p>
-          <div className="rp-table-scroll">
-            <table className="rp-table">
-              <thead>
-                <tr>
-                  <th>Operation family</th>
-                  <th>Requests</th>
-                  <th>Errors</th>
-                  <th>Elapsed time</th>
-                </tr>
-              </thead>
-              <tbody>
-                {Object.keys(sample.operations ?? {}).length ? (
-                  Object.entries(sample.operations)
-                    .sort(([a], [b]) => a.localeCompare(b))
-                    .map(([family, operation]) => (
-                      <tr key={family}>
-                        <th scope="row">{family}</th>
-                        <td>{formatCount(operation.requests)}</td>
-                        <td>{formatCount(operation.errors)}</td>
-                        <td>{formatMicros(operation.elapsed_micros)}</td>
-                      </tr>
-                    ))
-                ) : (
-                  <tr>
-                    <td colSpan={4} className="rp-table-empty">
-                      No operation totals available.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+          <DataTable
+            className="rp-dt"
+            label="Operation totals"
+            storageKey="resource-operations"
+            columns={operationColumns}
+            rows={Object.entries(sample.operations ?? {}).sort(([a], [b]) =>
+              a.localeCompare(b),
+            )}
+            rowKey={([family]) => family}
+            controls={false}
+            empty={
+              <p className="rp-table-empty">No operation totals available.</p>
+            }
+          />
         </article>
         <p className="rp-bottom-note">
           Measurements come from the database host. Missing values remain

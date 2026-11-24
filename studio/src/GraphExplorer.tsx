@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import {
   ArrowDownLeft,
   Braces,
+  Check,
   CircleHelp,
   CirclePlay,
   Database,
@@ -12,6 +13,9 @@ import {
   Search,
   X,
 } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import { Input } from "@ui-sdk/react/input";
 import { Select } from "./Select";
 import { stringify as losslessStringify } from "lossless-json";
 import "./graph-explorer.css";
@@ -227,10 +231,10 @@ export function GraphExplorer({
               <span>
                 Start key <small>Tagged JSON</small>
               </span>
-              <input
+              <Input
                 aria-label="Graph start key"
                 value={start}
-                onChange={(event) => setStart(event.target.value)}
+                onChange={(event) => setStart(event.currentTarget.value)}
                 placeholder={'[{"Text":"node-1"}]'}
                 spellCheck={false}
                 disabled={loading}
@@ -250,16 +254,20 @@ export function GraphExplorer({
               />
             </div>
             <label className="ge-inbound">
-              <input
-                type="checkbox"
+              <Checkbox
+                className="ui-checkbox"
                 checked={inbound}
-                onChange={(event) => setInbound(event.target.checked)}
+                onCheckedChange={(checked) => setInbound(checked === true)}
                 disabled={loading}
-              />
+              >
+                <CheckboxIndicator>
+                  <Check size={10} aria-hidden="true" />
+                </CheckboxIndicator>
+              </Checkbox>
               <ArrowDownLeft size={14} />
               Inbound
             </label>
-            <button
+            <Button
               className="button primary compact"
               type="submit"
               disabled={loading || !edgeTable}
@@ -270,7 +278,7 @@ export function GraphExplorer({
                 <CirclePlay size={15} />
               )}
               Explore
-            </button>
+            </Button>
           </form>
           {edgeTable?.edge && (
             <div className="ge-schema">
@@ -415,13 +423,13 @@ export function GraphExplorer({
                     <Braces size={15} />
                     Record details
                   </span>
-                  <button
+                  <Button
                     className="icon"
                     aria-label="Close graph record details"
                     onClick={() => setSelected(null)}
                   >
                     <X size={16} />
-                  </button>
+                  </Button>
                 </div>
                 <div className="ge-inspector-body">
                   <h2>{inspected.table}</h2>
@@ -438,7 +446,7 @@ export function GraphExplorer({
                     </div>
                   ))}
                 </div>
-                <button
+                <Button
                   className="button compact ge-open-record"
                   onClick={() =>
                     onInspect(inspected.table, stringify(inspected.key))
@@ -446,7 +454,7 @@ export function GraphExplorer({
                 >
                   <Database size={15} />
                   Open key–value record
-                </button>
+                </Button>
               </aside>
             )}
           </div>
@@ -459,23 +467,23 @@ export function GraphExplorer({
             </span>
             <span className="ge-limit-note">Bounded view · up to 8 hops</span>
             <div className="ge-zoom">
-              <button
+              <Button
                 className="icon"
                 aria-label="Zoom graph out"
                 onClick={() => setZoom((value) => Math.max(0.5, value - 0.25))}
                 disabled={zoom <= 0.5}
               >
                 <Minus size={14} />
-              </button>
+              </Button>
               <span>{Math.round(zoom * 100)}%</span>
-              <button
+              <Button
                 className="icon"
                 aria-label="Zoom graph in"
                 onClick={() => setZoom((value) => Math.min(1.75, value + 0.25))}
                 disabled={zoom >= 1.75}
               >
                 <Plus size={14} />
-              </button>
+              </Button>
             </div>
           </footer>
         </>

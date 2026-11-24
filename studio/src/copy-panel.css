@@ -26,13 +26,15 @@
   gap: 12px;
   margin-top: 14px;
 }
-.cp-fields > label {
+.cp-fields > label,
+.cp-fields > .cp-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
 }
-.cp-fields > label > span {
+.cp-fields > label > span,
+.cp-fields > .cp-field > label {
   color: var(--muted);
   font-size: 12px;
 }
@@ -59,8 +61,10 @@
   line-height: 1.6;
   margin: 13px 0;
 }
-.cp-confirm input {
-  accent-color: var(--green);
+.cp-confirm .ui-checkbox {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
   margin-top: 3px;
   flex-shrink: 0;
 }

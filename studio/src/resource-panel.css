@@ -273,49 +273,48 @@
   color: var(--text-2);
   font: 12px var(--mono, monospace);
 }
-.rp-table-scroll {
-  overflow: auto;
-  max-width: 100%;
+.rp-dt {
+  flex: none;
 }
-.rp-table {
-  width: 100%;
-  border-collapse: collapse;
-  white-space: nowrap;
-  text-align: left;
+.rp-dt .data-table {
   font-size: 12px;
 }
-.rp-table thead th {
-  padding: 10px;
+.rp-dt .data-table th {
+  height: auto;
   border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-2);
   color: var(--faint);
+}
+.rp-dt .data-table :is(th, td):not(:last-child) {
+  border-right: 0;
+}
+.rp-dt .dt-heading {
+  padding: 10px;
   font-size: 11px;
-  font-weight: 500;
 }
-.rp-table tbody th,
-.rp-table td {
-  border-bottom: 1px solid var(--line);
+.rp-dt .cell-content {
+  min-width: 0;
   padding: 11px 10px;
+  font-size: 12px;
+  line-height: normal;
   color: var(--muted);
-  font-weight: 400;
 }
-.rp-table tbody th {
+.rp-dt .rp-mono .cell-content {
+  font-family: var(--mono, monospace);
+}
+.rp-dt .rp-row-header .cell-content {
   font-family: var(--mono, monospace);
   color: var(--text-2);
 }
-.rp-table td:nth-child(n + 3) {
-  font-family: var(--mono, monospace);
-}
-.rp-table tbody tr:last-child th,
-.rp-table tbody tr:last-child td {
+.rp-dt .data-table tbody tr:last-child td {
   border-bottom: 0;
 }
-.rp-table .rp-table-empty {
+.rp-table-empty {
+  margin: 0;
+  border-top: 1px solid var(--line);
   text-align: center;
   color: var(--faint);
+  font-size: 12px;
   padding: 22px;
-  font-family: inherit;
 }
 .rp-bottom-note {
   margin: 0;
@@ -394,24 +393,26 @@
   flex: none;
 }
 /* Tables and dividers run edge to edge inside their section card. */
-.rp-section > .rp-table-scroll {
+.rp-section > .rp-dt {
   margin: 0 -15px -15px;
-  max-width: none;
   border-radius: 0 0 5px 5px;
+  overflow: hidden;
 }
 .rp-section > .rp-storage-totals {
   margin: 0 -15px;
   padding-inline: 15px;
 }
-.rp-section > .rp-table-scroll .rp-table :is(th, td):first-child {
+.rp-section
+  > .rp-dt
+  .data-table
+  :is(th, td):first-child
+  :is(.dt-heading, .cell-content) {
   padding-left: 15px;
 }
-.rp-section > .rp-table-scroll .rp-table :is(th, td):last-child {
+.rp-section
+  > .rp-dt
+  .data-table
+  :is(th, td):last-child
+  :is(.dt-heading, .cell-content) {
   padding-right: 15px;
-}
-.rp-table tbody tr {
-  transition: background-color 0.12s ease;
-}
-.rp-table tbody tr:hover {
-  background: var(--surface-2);
 }

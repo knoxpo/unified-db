@@ -1,5 +1,6 @@
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { highlightTree, tagHighlighter, tags } from "@lezer/highlight";
+import { Button } from "@ui-sdk/react/button";
 import { unifiedSql } from "./sql-completion";
 import { actionInspector, type InspectedAction } from "./native";
 
@@ -144,13 +145,12 @@ export function ActionInspector() {
             In this tab only · latest 20 · 256 KiB limit · response records are
             not captured
           </span>
-          <button
-            type="button"
+          <Button
             onClick={() => actionInspector.clear()}
             disabled={!entries.length}
           >
             Clear
-          </button>
+          </Button>
         </div>
         {entries.length ? (
           entries.map((entry) => (

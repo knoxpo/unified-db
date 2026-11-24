@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { parse, stringify } from "lossless-json";
-import { AlertCircle, Copy, X } from "lucide-react";
+import { AlertCircle, Check, Copy, X } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
 import type { NativeTable } from "./CollectionForm";
 import { Select } from "./Select";
 import "./copy-panel.css";
@@ -242,18 +246,18 @@ export function CopyPanel({
             disabled={locked || !!job || unresolved}
           />
         </label>
-        <label>
-          <span>Records per chunk · 1–1000</span>
-          <input
+        <Field className="cp-field">
+          <FieldLabel>Records per chunk · 1–1000</FieldLabel>
+          <Input
             value={chunk}
             inputMode="numeric"
             disabled={locked || !!job || unresolved}
             onChange={(event) => {
-              setChunk(event.target.value);
+              setChunk(event.currentTarget.value);
               setConfirmed(false);
             }}
           />
-        </label>
+        </Field>
       </div>
       {(!sources.length || !destinations.length) && (
         <p className="cp-note">
@@ -261,18 +265,21 @@ export function CopyPanel({
         </p>
       )}
       <label className="cp-confirm">
-        <input
-          type="checkbox"
+        <Checkbox
+          className="ui-checkbox"
           checked={confirmed}
           disabled={locked || !!job || unresolved}
-          onChange={(event) => setConfirmed(event.target.checked)}
-        />
+          onCheckedChange={(checked) => setConfirmed(checked === true)}
+        >
+          <CheckboxIndicator>
+            <Check size={10} aria-hidden="true" />
+          </CheckboxIndicator>
+        </Checkbox>
         I explicitly authorize exporting these memory-only records into durable
         persistence.
       </label>
       <div className="cp-actions">
-        <button
-          type="button"
+        <Button
           className="button compact"
           disabled={
             locked ||
@@ -285,9 +292,8 @@ export function CopyPanel({
           onClick={() => void perform("CopyBegin")}
         >
           Start copy job
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
           className="button compact"
           disabled={
             locked ||
@@ -299,16 +305,15 @@ export function CopyPanel({
           onClick={() => void perform("CopyNext")}
         >
           Commit next chunk
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
           className="button compact"
           disabled={locked || !job}
           onClick={() => void perform("CopyCancel")}
         >
           <X size={13} />
           {progress?.complete ? "Release completed job" : "Cancel copy job"}
-        </button>
+        </Button>
         {job && <code>Job {job}</code>}
       </div>
       {job && (
