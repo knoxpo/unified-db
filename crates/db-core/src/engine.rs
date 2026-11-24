@@ -28,6 +28,8 @@ mod object_storage;
 #[cfg(test)]
 mod object_storage_tests;
 #[cfg(test)]
+mod range_conflict_tests;
+#[cfg(test)]
 mod range_tests;
 mod related;
 #[cfg(test)]
@@ -49,7 +51,7 @@ pub use search::{
     SearchRequest, SearchResponse, SearchResponseHit, SearchSnippet, SearchSort, SearchSuggestion,
     search_analyzers,
 };
-use shared_state::{Access, Identity, Records, Shared, TextStats, retain_map};
+use shared_state::{Access, Identity, RecentWrites, Records, Shared, TextStats, retain_map};
 
 #[derive(Clone)]
 pub struct Session {
@@ -184,6 +186,9 @@ struct State {
     /// Running totals over `records`, maintained with `access`.
     #[serde(skip)]
     totals: Totals,
+    /// Records written by recent commits, for checking range reads at commit.
+    #[serde(skip)]
+    recent_writes: RecentWrites,
 }
 
 /// Totals a commit would otherwise recompute by walking every record.
@@ -401,6 +406,7 @@ impl Default for State {
             access: Default::default(),
             text_stats: Default::default(),
             totals: Default::default(),
+            recent_writes: Default::default(),
         }
     }
 }
@@ -1200,6 +1206,7 @@ impl Database {
             working: WorkingState(inner.state.clone()),
             read_tables: BTreeSet::new(),
             read_records: BTreeSet::new(),
+            read_ranges: Vec::new(),
             read_record_bytes: 0,
             writes: imbl::OrdSet::new(),
             write_tables: BTreeSet::new(),
@@ -1850,6 +1857,9 @@ pub struct Transaction {
     working: WorkingState,
     read_tables: BTreeSet<String>,
     read_records: BTreeSet<Identity>,
+    /// Key ranges read, by table: checked against the recent-writes window at commit. A
+    /// range read of a table already fenced whole is not kept.
+    read_ranges: Vec<(String, std::ops::Bound<Identity>, std::ops::Bound<Identity>)>,
     read_record_bytes: usize,
     writes: imbl::OrdSet<Identity>,
     write_tables: BTreeSet<String>,
@@ -2772,7 +2782,6 @@ impl Transaction {
                     self.check_field(table, field)?;
                 }
             }
-            self.read_tables.insert(table.into());
             let prefix = record_key(&t, &self.session.tenant, &vec![])?;
             let bound = |key: &Key| {
                 if key.len() != t.primary_key.len() {
@@ -2790,6 +2799,7 @@ impl Transaction {
                 Some((key, false)) => Bound::Excluded(bound(key)?),
                 None => Bound::Excluded(format!("{prefix}g").into()),
             };
+            let footprint = self.read_range(table, lo.clone(), hi.clone());
             fn value(b: &Bound<Identity>) -> &Identity {
                 match b {
                     Bound::Included(v) | Bound::Excluded(v) => v,
@@ -2804,7 +2814,7 @@ impl Transaction {
             }
             let records = self.working.records.clone();
             for (n, entry) in records.range((lo, hi)).enumerate() {
-                let (_, record) = entry?;
+                let (identity, record) = entry?;
                 self.charge(1)?;
                 if n.is_multiple_of(1024) {
                     self.check_epoch()?;
@@ -2818,6 +2828,8 @@ impl Transaction {
                 let (keep_going, row_provenance) = visit(self, &t, &record, &policy)?;
                 provenance = provenance.union(row_provenance).union(self.control);
                 if !keep_going {
+                    // Stopped early: only records up to this one were read.
+                    self.read_range_ended(footprint, identity);
                     break;
                 }
             }
@@ -2847,10 +2859,65 @@ impl Transaction {
             self.read_record_bytes = bytes;
         }
     }
+    /// Whether a read of `table` is checked at commit, as a table fence or a key range.
+    #[cfg(test)]
+    fn fences(&self, table: &str) -> bool {
+        self.read_tables.contains(table) || self.read_ranges.iter().any(|(t, _, _)| t == table)
+    }
+    /// Records a read of the records of `table` with identities between the bounds. Past the
+    /// footprint budget it widens to a fence on the whole table, as a record read does.
+    /// Returns the footprint's index while it is kept, so a read that stops early can narrow it.
+    fn read_range(
+        &mut self,
+        table: &str,
+        low: std::ops::Bound<Identity>,
+        high: std::ops::Bound<Identity>,
+    ) -> Option<usize> {
+        use std::ops::Bound;
+        if self.read_tables.contains(table) {
+            return None;
+        }
+        let size = |b: &Bound<Identity>| match b {
+            Bound::Included(k) | Bound::Excluded(k) => k.len(),
+            Bound::Unbounded => 0,
+        };
+        let bytes = self
+            .read_record_bytes
+            .saturating_add(size(&low))
+            .saturating_add(size(&high))
+            .saturating_add(table.len())
+            .saturating_add(128);
+        if bytes.saturating_add(self.bytes) > self.limits().transaction_bytes {
+            self.read_tables.insert(table.into());
+            return None;
+        }
+        self.read_ranges.push((table.into(), low, high));
+        self.read_record_bytes = bytes;
+        Some(self.read_ranges.len() - 1)
+    }
+    /// Narrows a kept range footprint to end at `last`, the last record a read reached.
+    fn read_range_ended(&mut self, footprint: Option<usize>, last: Identity) {
+        if let Some(index) = footprint {
+            self.read_ranges[index].2 = std::ops::Bound::Included(last);
+        }
+    }
     fn reads_conflict(&self, state: &State) -> Result<bool> {
         if self.read_tables.iter().any(|table| {
             state.table_versions.get(table).copied().unwrap_or(0) > self.snapshot.sequence
         }) {
+            return Ok(true);
+        }
+        // A range read stands while no record in the range was written after the snapshot.
+        // A catalog change may alter what the range means, so it conflicts.
+        if !self.read_ranges.is_empty()
+            && (state.catalog_epoch != self.snapshot.catalog_epoch
+                || self.read_ranges.iter().any(|(table, low, high)| {
+                    !self.read_tables.contains(table)
+                        && state
+                            .recent_writes
+                            .written_since(self.snapshot.sequence, (low.clone(), high.clone()))
+                }))
+        {
             return Ok(true);
         }
         let version = |state: &State, key: &Identity| -> Result<_> {
@@ -2886,8 +2953,13 @@ impl Transaction {
         self.charge(1)?;
         let t = self.table(table)?;
         self.policy(table, false)?;
-        self.read_tables.insert(table.into());
         let prefix = record_key(&t, &self.session.tenant, &vec![])?;
+        // The tenant's records of the table: writes by other tenants do not conflict.
+        self.read_range(
+            table,
+            std::ops::Bound::Included(prefix.clone()),
+            std::ops::Bound::Excluded(format!("{prefix}g").into()),
+        );
         let records = self
             .working
             .records
@@ -3047,7 +3119,6 @@ impl Transaction {
                 self.check_field(table, field)?;
             }
             self.policy(table, false)?;
-            self.read_tables.insert(table.into());
             let prefix = record_key(&t, &self.session.tenant, &vec![])?;
             let lower = start
                 .map(|key| record_key(&t, &self.session.tenant, key))
@@ -3058,6 +3129,11 @@ impl Transaction {
                 .map(|key| record_key(&t, &self.session.tenant, key))
                 .transpose()?
                 .unwrap_or_else(|| format!("{prefix}g").into());
+            let footprint = self.read_range(
+                table,
+                std::ops::Bound::Included(lower.clone()),
+                std::ops::Bound::Excluded(upper.clone()),
+            );
             let mut relation = Relation {
                 rows: Vec::new(),
                 provenance,
@@ -3066,7 +3142,7 @@ impl Transaction {
                 let records = self.working.records.clone();
                 let mut bytes = 0usize;
                 for (visited, entry) in records.range(lower..upper).enumerate() {
-                    let (_, record) = entry?;
+                    let (identity, record) = entry?;
                     self.charge(1)?;
                     if visited >= self.database.limits.rows {
                         return Err(Error::ResourceLimit("range rows".into()));
@@ -3079,6 +3155,8 @@ impl Transaction {
                         relation.provenance = relation.provenance.union(row.provenance);
                         relation.rows.push(row);
                         if relation.rows.len() == limit {
+                            // Only records up to this one were read.
+                            self.read_range_ended(footprint, identity);
                             break;
                         }
                     }
@@ -4020,6 +4098,8 @@ impl Transaction {
             }
             writes.push((k.clone(), r));
         }
+        next.recent_writes
+            .record(seq, writes.iter().map(|(k, _)| k.clone()));
         for t in &self.write_tables {
             next.table_versions.insert(t.clone(), seq);
         }

@@ -72,7 +72,7 @@ fn scan_budget_includes_decoded_scalar_row_containers() {
         Provenance::Durable
     );
     assert_eq!(count, 500);
-    assert!(stream.read_tables.contains("scalars"));
+    assert!(stream.fences("scalars"));
     let mut values = Vec::new();
     stream
         .visit_rows(
@@ -251,7 +251,7 @@ fn primary_range_pages_are_bounded_ordered_and_policy_checked() {
         ids(range),
         vec![Value::Int(125), Value::Int(126), Value::Int(127)]
     );
-    assert!(page.read_tables.contains("pages"));
+    assert!(page.fences("pages"));
     assert_eq!(
         ids(page
             .range(
@@ -395,7 +395,7 @@ fn projected_values_preserve_order_authority_labels_and_bounded_memory() {
     })
     .unwrap();
     assert_eq!(ids, (0..4).map(Value::Int).collect::<Vec<_>>());
-    assert!(tx.read_tables.contains("projected"));
+    assert!(tx.fences("projected"));
     let mut count = 0;
     tx.visit_values("projected", &[], None, None, |_, values, _| {
         assert!(values.is_empty());

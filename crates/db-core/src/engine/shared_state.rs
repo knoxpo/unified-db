@@ -549,3 +549,73 @@ mod tests {
         assert_eq!(retained.len(), 64);
     }
 }
+
+/// Bytes of record identities the recent-writes window keeps (the conflict-window share of
+/// the 1 GB device budget).
+pub(super) const RECENT_WRITE_BYTES: usize = 16 << 20;
+
+/// Record identities written by recent commits, with the sequence of each one's latest write.
+/// A transaction that read a key range checks it here at commit: a write in the range after
+/// its snapshot is a conflict. Bounded: the oldest commits are forgotten first, and `floor`
+/// says how far back the window is complete; a snapshot older than that cannot be cleared
+/// and conflicts, as a table fence would. Held in memory only; no transaction outlives a
+/// restart, so the window starts empty and complete at open.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RecentWrites {
+    keys: imbl::OrdMap<Identity, u64>,
+    batches: imbl::OrdMap<u64, Arc<[Identity]>>,
+    bytes: usize,
+    floor: u64,
+    budget: Option<usize>,
+}
+
+fn identity_cost(key: &Identity) -> usize {
+    key.len().saturating_add(64)
+}
+
+impl RecentWrites {
+    /// Records that the commit at `sequence` wrote `keys`.
+    pub(super) fn record(&mut self, sequence: u64, keys: impl IntoIterator<Item = Identity>) {
+        let keys: Arc<[Identity]> = keys.into_iter().collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys.iter() {
+            self.bytes = self.bytes.saturating_add(identity_cost(key));
+            self.keys.insert(key.clone(), sequence);
+        }
+        self.batches.insert(sequence, keys);
+        let budget = self.budget.unwrap_or(RECENT_WRITE_BYTES);
+        while self.bytes > budget {
+            let Some((oldest, keys)) = self.batches.get_min().map(|(s, k)| (*s, k.clone())) else {
+                break;
+            };
+            self.batches.remove(&oldest);
+            for key in keys.iter() {
+                self.bytes = self.bytes.saturating_sub(identity_cost(key));
+                if self.keys.get(key) == Some(&oldest) {
+                    self.keys.remove(key);
+                }
+            }
+            self.floor = self.floor.max(oldest);
+        }
+    }
+
+    /// Whether a record in `range` may have been written after sequence `since`: true for a
+    /// known write, and when the window no longer reaches back to `since`.
+    pub(super) fn written_since(
+        &self,
+        since: u64,
+        range: (std::ops::Bound<Identity>, std::ops::Bound<Identity>),
+    ) -> bool {
+        self.floor > since || self.keys.range(range).any(|(_, written)| *written > since)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_budget(budget: usize) -> Self {
+        Self {
+            budget: Some(budget),
+            ..Self::default()
+        }
+    }
+}
