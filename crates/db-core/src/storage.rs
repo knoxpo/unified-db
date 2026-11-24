@@ -528,6 +528,7 @@ impl Store {
         &mut self,
         entries: impl IntoIterator<Item = Result<runs::Entry, StorageError>>,
         replaced: usize,
+        expected: u64,
         write: impl Fn(&mut dyn Write) -> io::Result<()>,
         key: [u8; 32],
     ) -> Result<(), StorageError> {
@@ -542,7 +543,13 @@ impl Store {
                  within the run bound",
             ));
         }
-        let run = runs::write_run(&*self.fs, &self.directory.join("runs"), &key, entries)?;
+        let run = runs::write_run(
+            &*self.fs,
+            &self.directory.join("runs"),
+            &key,
+            entries,
+            expected,
+        )?;
         let mut kept = vec![run];
         kept.extend_from_slice(&self.manifest.runs[replaced..]);
         self.install_generation(write, key, kept)

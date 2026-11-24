@@ -1741,7 +1741,13 @@ fn checkpoint_run(
                 })
                 .transpose()
         });
-        store.checkpoint_with_run(entries, replaced, write, key)?;
+        // An upper bound on the new run's entries, which sizes its filter.
+        let expected = changes as u64
+            + runs[..replaced]
+                .iter()
+                .map(|run| run.entries())
+                .sum::<u64>();
+        store.checkpoint_with_run(entries, replaced, expected, write, key)?;
     }
     let runs = store.open_runs()?;
     let mut next = state.clone();

@@ -53,6 +53,8 @@ pub(crate) struct Run {
     key: [u8; 32],
     blocks: Vec<BlockRef>,
     bloom: Vec<u8>,
+    /// Bits of `bloom` in use.
+    bloom_bits: u64,
     entries: u64,
 }
 
@@ -129,12 +131,22 @@ pub(crate) fn write_run(
     directory: &Path,
     key: &[u8; 32],
     entries: impl IntoIterator<Item = Result<Entry, StorageError>>,
+    expected: u64,
 ) -> Result<FileId, StorageError> {
     let (id, mut file) = create_data_file(fs, directory, "run", RUN2_MAGIC)?;
+    // The filter is sized from `expected`, an upper bound on the entries, and filled as they
+    // stream past, so writing a run holds no per-key state. An entry count past the bound
+    // only raises the false-positive rate.
+    let bits = expected.max(1).saturating_mul(BLOOM_BITS_PER_KEY as u64);
+    let mut bloom = vec![
+        0u8;
+        usize::try_from(bits.div_ceil(8))
+            .map_err(|_| unavailable_message("run filter too large"))?
+    ];
+    let mut count = 0u64;
     let mut sequence = 0u64;
     let mut offset = FILE_HEADER as u64;
     let mut blocks = Vec::new();
-    let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut block = Vec::with_capacity(BLOCK_BYTES + 1024);
     let mut first_key: Option<String> = None;
     let mut last: Option<String> = None;
@@ -180,7 +192,10 @@ pub(crate) fn write_run(
             }
             None => block.push(0),
         }
-        keys.push(entry_key.as_bytes().to_vec());
+        for bit in probes(entry_key.as_bytes(), bits) {
+            bloom[(bit / 8) as usize] |= 1 << (bit % 8);
+        }
+        count += 1;
         last = Some(entry_key);
         if block.len() >= BLOCK_BYTES {
             flush(
@@ -201,15 +216,8 @@ pub(crate) fn write_run(
         &mut offset,
         &mut blocks,
     )?;
-    let bits = (keys.len().max(1) * BLOOM_BITS_PER_KEY) as u64;
-    let mut bloom = vec![0u8; bits.div_ceil(8) as usize];
-    for k in &keys {
-        for bit in probes(k, bits) {
-            bloom[(bit / 8) as usize] |= 1 << (bit % 8);
-        }
-    }
     let mut index = Vec::new();
-    index.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+    index.extend_from_slice(&count.to_le_bytes());
     index.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
     for block in &blocks {
         put_bytes(&mut index, block.first_key.as_bytes());
@@ -219,6 +227,8 @@ pub(crate) fn write_run(
         index.extend_from_slice(&block.frames.to_le_bytes());
     }
     put_bytes(&mut index, &bloom);
+    // The filter's bit count; runs written before it was recorded used `entries * 10`.
+    index.extend_from_slice(&bits.to_le_bytes());
     let index_sequence = sequence;
     let index_frames = write_frames(&mut file, id, key, &mut sequence, INDEX, &index)?;
     let mut footer = Vec::with_capacity(FOOTER_BYTES);
@@ -367,7 +377,16 @@ impl Run {
             blocks.push(block);
         }
         let bloom = r.bytes()?.to_vec();
-        if !r.0.is_empty() || bloom.is_empty() {
+        let bloom_bits = if r.0.is_empty() {
+            (bloom.len() as u64 * 8).min(entries.max(1) * BLOOM_BITS_PER_KEY as u64)
+        } else {
+            r.u64()?
+        };
+        if !r.0.is_empty()
+            || bloom.is_empty()
+            || bloom_bits == 0
+            || bloom_bits > bloom.len() as u64 * 8
+        {
             return Err(corruption("malformed run index"));
         }
         Ok(Self {
@@ -376,6 +395,7 @@ impl Run {
             key,
             blocks,
             bloom,
+            bloom_bits,
             entries,
         })
     }
@@ -385,9 +405,7 @@ impl Run {
     }
 
     fn may_hold(&self, key: &str) -> bool {
-        let bits = self.bloom.len() as u64 * 8;
-        let bits = bits.min((self.entries.max(1)) * BLOOM_BITS_PER_KEY as u64);
-        probes(key.as_bytes(), bits)
+        probes(key.as_bytes(), self.bloom_bits)
             .all(|bit| self.bloom[(bit / 8) as usize] & (1 << (bit % 8)) != 0)
     }
 
@@ -565,6 +583,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_filter_sized_from_a_wrong_bound_never_hides_an_entry() {
+        let (_sim, fs, dir) = disk();
+        for expected in [1, 500, 1_000_000] {
+            let written = entries(500);
+            let id = write_run(
+                &*fs,
+                &dir,
+                &[3; 32],
+                written.clone().into_iter().map(Ok),
+                expected,
+            )
+            .unwrap();
+            let run = Run::open(fs.clone(), &dir, id, [3; 32]).unwrap();
+            assert_eq!(run.entries(), 500, "the count is the actual one");
+            for (key, value) in &written {
+                assert_eq!(run.get(key).unwrap(), Some(value.clone()), "{expected}");
+            }
+        }
+    }
+
+    #[test]
     fn a_merge_takes_the_newest_entry_per_key_and_drops_tombstones_only_when_asked() {
         let e = |k: &str, v: Option<&str>| Ok((k.to_owned(), v.map(|v| v.as_bytes().to_vec())));
         let sources = |_: ()| -> Sources<'static> {
@@ -626,7 +665,14 @@ mod tests {
     fn a_run_reads_back_every_entry_by_key_and_by_range() {
         let (_, fs, dir) = disk();
         let written = entries(5_000);
-        let id = write_run(&*fs, &dir, &[3; 32], written.clone().into_iter().map(Ok)).unwrap();
+        let id = write_run(
+            &*fs,
+            &dir,
+            &[3; 32],
+            written.clone().into_iter().map(Ok),
+            10_000,
+        )
+        .unwrap();
         let run = Run::open(fs, &dir, id, [3; 32]).unwrap();
         assert!(run.blocks.len() > 10, "large enough for many blocks");
         assert_eq!(run.entries(), 5_000);
@@ -649,7 +695,7 @@ mod tests {
         let (_, fs, dir) = disk();
         let big = vec![7u8; 3 * CHUNK_BYTES + 11];
         let written = vec![("a".to_owned(), Some(big.clone())), ("b".to_owned(), None)];
-        let id = write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok)).unwrap();
+        let id = write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok), 10_000).unwrap();
         let run = Run::open(fs, &dir, id, [3; 32]).unwrap();
         assert_eq!(run.get("a").unwrap(), Some(Some(big)));
         assert_eq!(run.get("b").unwrap(), Some(None));
@@ -658,7 +704,14 @@ mod tests {
     #[test]
     fn a_changed_byte_or_a_wrong_key_refuses_to_read() {
         let (sim, fs, dir) = disk();
-        let id = write_run(&*fs, &dir, &[3; 32], entries(500).into_iter().map(Ok)).unwrap();
+        let id = write_run(
+            &*fs,
+            &dir,
+            &[3; 32],
+            entries(500).into_iter().map(Ok),
+            10_000,
+        )
+        .unwrap();
         assert!(Run::open(fs.clone(), &dir, id, [4; 32]).is_err());
         let path = run_file(&dir, id);
         let mut bytes = Vec::new();
@@ -689,7 +742,14 @@ mod tests {
             let dir = scratch.path().join("runs");
             fs.create_dir_all(&dir).unwrap();
             let written = entries(2_000);
-            let id = write_run(&*fs, &dir, &[3; 32], written.clone().into_iter().map(Ok)).unwrap();
+            let id = write_run(
+                &*fs,
+                &dir,
+                &[3; 32],
+                written.clone().into_iter().map(Ok),
+                10_000,
+            )
+            .unwrap();
             let run = Run::open(fs.clone(), &dir, id, [3; 32]).unwrap();
             fs.remove_file(&run_file(&dir, id)).unwrap();
             assert_eq!(
@@ -704,6 +764,6 @@ mod tests {
     fn entries_out_of_order_are_refused() {
         let (_, fs, dir) = disk();
         let written = vec![("b".to_owned(), None), ("a".to_owned(), None)];
-        assert!(write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok)).is_err());
+        assert!(write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok), 10_000).is_err());
     }
 }

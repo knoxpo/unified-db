@@ -1,7 +1,7 @@
 //! Resident memory of an opened database, with and without a run checkpoint.
 //!
 //! `cargo run --release --locked -p db-sim --example cold_memory -- load <dir> <rows> <checkpoint:0|1>`
-//! then `... -- open <dir>` in a fresh process. The open prints its resident set size; with
+//! then `... -- open <dir> [rows]` in a fresh process. The open prints its resident set size; with
 //! a checkpoint the durable rows are read from the run, not held in memory.
 //! `... -- churn <dir> <rounds> <rows>` updates random rows and checkpoints each round,
 //! printing bytes written per checkpoint.
@@ -30,7 +30,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             let rows: i64 = args[3].parse()?;
             let checkpoint = args[4] == "1";
             let db = Database::open(directory, KEY)?.with_limits(db_core::Limits {
-                instance_bytes: 8 << 30,
+                // The admission estimate counts every row, on disk or not; lifted here.
+                instance_bytes: usize::MAX,
                 ..Default::default()
             });
             let session = db.admin_session("probe");
@@ -53,6 +54,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 StoragePolicy::Durable,
             ))?;
             tx.commit("schema")?;
+            // Bytes of files that appear under runs/ (runs and snapshots): checkpoints write
+            // them whole within a commit, so a scan after each commit sees each one complete.
+            let started = std::time::Instant::now();
+            let mut seen = std::collections::BTreeSet::new();
+            let (mut written, mut logged) = (0u64, 0u64);
+            let mut wal_before = 0u64;
             for chunk in 0..(rows + 999) / 1000 {
                 let mut tx = db.begin(&session)?;
                 for id in chunk * 1000..((chunk + 1) * 1000).min(rows) {
@@ -68,6 +75,33 @@ fn main() -> Result<(), Box<dyn Error>> {
                     )?;
                 }
                 tx.commit(format!("load-{chunk}"))?;
+                for entry in std::fs::read_dir(directory.join("runs"))? {
+                    let entry = entry?;
+                    if seen.insert(entry.file_name()) {
+                        written += entry.metadata()?.len();
+                    }
+                }
+                let wal: u64 = std::fs::read_dir(directory.join("wal"))?
+                    .map(|e| e.and_then(|e| e.metadata()).map(|m| m.len()).unwrap_or(0))
+                    .sum();
+                if wal < wal_before {
+                    logged += wal_before;
+                }
+                wal_before = wal;
+                if (chunk + 1) % 1_000 == 0 {
+                    let runs = seen
+                        .iter()
+                        .filter(|n| n.to_string_lossy().ends_with(".run"))
+                        .count();
+                    println!(
+                        "{} rows: {:.0}s, rss_kib {}, run+snapshot bytes written {} MiB, log about {} MiB, runs created {runs}",
+                        (chunk + 1) * 1000,
+                        started.elapsed().as_secs_f64(),
+                        rss_kib(),
+                        written >> 20,
+                        (logged + wal) >> 20,
+                    );
+                }
             }
             if checkpoint {
                 db.checkpoint(&session)?;
@@ -80,7 +114,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "open" => {
             let started = std::time::Instant::now();
             let db = Database::open(directory, KEY)?.with_limits(db_core::Limits {
-                instance_bytes: 8 << 30,
+                // The admission estimate counts every row, on disk or not; lifted here.
+                instance_bytes: usize::MAX,
                 ..Default::default()
             });
             let opened = started.elapsed();
@@ -91,13 +126,43 @@ fn main() -> Result<(), Box<dyn Error>> {
                 opened.as_secs_f64(),
                 rss_kib()
             );
+            // Random point reads over the whole key space (no block cache: each reads from disk
+            // or the page cache), then the same keys again.
+            let rows: u64 = args
+                .get(3)
+                .map(|n| n.parse())
+                .transpose()?
+                .unwrap_or(200_000);
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            let keys: Vec<i64> = (0..10_000)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed % rows) as i64
+                })
+                .collect();
+            for pass in ["first", "repeat"] {
+                let started = std::time::Instant::now();
+                let mut hits = 0;
+                for id in &keys {
+                    hits += usize::from(tx.get("items", &vec![Value::Int(*id)])?.is_some());
+                }
+                let elapsed = started.elapsed();
+                println!(
+                    "{pass} pass: 10000 random gets, {hits} found, {:.1} us each, rss_kib {}",
+                    elapsed.as_secs_f64() * 1e6 / 10_000.0,
+                    rss_kib()
+                );
+            }
         }
         "churn" => {
             // Rounds of small updates, each followed by a checkpoint: bytes written to new
             // files under `runs/` (runs and snapshots) and the checkpoint's time.
             let (rounds, per_round): (u64, i64) = (args[3].parse()?, args[4].parse()?);
             let db = Database::open(directory, KEY)?.with_limits(db_core::Limits {
-                instance_bytes: 8 << 30,
+                // The admission estimate counts every row, on disk or not; lifted here.
+                instance_bytes: usize::MAX,
                 ..Default::default()
             });
             let session = db.admin_session("probe");
