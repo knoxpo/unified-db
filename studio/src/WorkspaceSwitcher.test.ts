@@ -127,3 +127,29 @@ test("profile discovery uses fetched choices and rejects unverified defaults", a
     ),
   ).not.toThrow();
 });
+
+test("the shared workspace dialog is a titled modal with a named close button", async () => {
+  const { Dialog } = await import("./WorkspaceSwitcher");
+  const render = (busy: boolean) =>
+    renderToStaticMarkup(
+      createElement(Dialog, {
+        title: "Connection profiles",
+        busy,
+        onClose: () => {},
+        className: "im-dialog",
+        closeLabel: "Close index dialog",
+        children: createElement("p", null, "Body"),
+      }),
+    );
+  const html = render(false);
+  expect(html).toContain('role="dialog"');
+  expect(html).toContain('aria-modal="true"');
+  expect(html).toContain('class="ws-dialog im-dialog"');
+  const title = html.match(/aria-labelledby="([^"]+)"/)?.[1];
+  expect(html).toContain(`id="${title}">Connection profiles</h2>`);
+  expect(html).toContain('aria-label="Close index dialog"');
+  expect(html).toContain("<p>Body</p>");
+  expect(render(true)).toMatch(
+    /aria-label="Close index dialog"[^>]*disabled=""/,
+  );
+});

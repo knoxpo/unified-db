@@ -1,7 +1,18 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { createPortal } from "react-dom";
+import { useState, type FormEvent } from "react";
 import { stringify } from "lossless-json";
-import { AlertCircle, X } from "lucide-react";
+import { AlertCircle, Check, X } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { Radio, RadioGroup, RadioIndicator } from "@ui-sdk/react/radio";
 import { validDatabaseName, validNamespaceName } from "./WorkspaceSwitcher";
 import "./hierarchy-manager.css";
 export type HierarchyAction =
@@ -44,7 +55,6 @@ export function HierarchyManager({
     [preview, setPreview] = useState<any>(),
     [error, setError] = useState(""),
     [working, setWorking] = useState(false);
-  const host = useRef<HTMLDivElement>(null);
   const locked = busy || working;
   const protectedName =
     kind === "database" ? name === "default" : name === "public";
@@ -52,11 +62,6 @@ export function HierarchyManager({
     mode === "rename"
       ? { Rename: { new_name: newName } }
       : { Delete: { cascade } };
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    host.current?.querySelector<HTMLElement>("input,button")?.focus();
-    return () => previous?.focus();
-  }, []);
   function invalidate() {
     setPreview(undefined);
     setConfirmation("");
@@ -106,95 +111,81 @@ export function HierarchyManager({
       setWorking(false);
     }
   }
-  return createPortal(
-    <div className="hm-overlay">
-      <div
-        className="hm-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="hierarchy-title"
-        ref={host}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !locked) onClose();
-          if (event.key === "Tab") {
-            const all = [
-              ...(host.current?.querySelectorAll<HTMLElement>(
-                "button:not([disabled]),input:not([disabled])",
-              ) ?? []),
-            ];
-            const first = all[0],
-              last = all.at(-1);
-            if (event.shiftKey && document.activeElement === first) {
-              event.preventDefault();
-              last?.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-              event.preventDefault();
-              first?.focus();
-            }
-          }
-        }}
-      >
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      dismissible={!locked}
+      closeOnOutsidePress={false}
+    >
+      <DialogBackdrop className="ui-backdrop" />
+      <DialogContent className="ui-dialog hm-dialog">
         <header>
-          <h2 id="hierarchy-title">
+          <DialogTitle>
             Manage {kind}: {name}
-          </h2>
-          <button
+          </DialogTitle>
+          <DialogClose
             className="icon"
             aria-label="Close database or namespace manager"
             disabled={locked}
-            onClick={onClose}
           >
             <X size={17} />
-          </button>
+          </DialogClose>
         </header>
         <form onSubmit={inspect}>
           <fieldset disabled={locked || protectedName}>
             <legend>Operation</legend>
-            <label>
-              <input
-                type="radio"
-                name="hierarchy-mode"
-                checked={mode === "rename"}
-                onChange={() => {
-                  setMode("rename");
-                  invalidate();
-                }}
-              />
-              Rename
-            </label>
-            <label>
-              <input
-                type="radio"
-                name="hierarchy-mode"
-                checked={mode === "delete"}
-                onChange={() => {
-                  setMode("delete");
-                  invalidate();
-                }}
-              />
-              Delete
-            </label>
+            <RadioGroup
+              className="hm-modes"
+              name="hierarchy-mode"
+              aria-label="Operation"
+              value={mode}
+              onValueChange={(next) => {
+                if (next !== "rename" && next !== "delete") return;
+                setMode(next);
+                invalidate();
+              }}
+            >
+              <label>
+                <Radio className="hm-radio" value="rename">
+                  <RadioIndicator />
+                </Radio>
+                Rename
+              </label>
+              <label>
+                <Radio className="hm-radio" value="delete">
+                  <RadioIndicator />
+                </Radio>
+                Delete
+              </label>
+            </RadioGroup>
             {mode === "rename" ? (
-              <label className="hm-field">
-                New {kind} name
-                <input
+              <Field className="hm-field">
+                <FieldLabel>New {kind} name</FieldLabel>
+                <Input
                   value={newName}
                   onChange={(event) => {
-                    setNewName(event.target.value);
+                    setNewName(event.currentTarget.value);
                     invalidate();
                   }}
                 />
-              </label>
+              </Field>
             ) : (
               <label className="hm-cascade">
-                <input
-                  type="checkbox"
+                <Checkbox
+                  className="ui-checkbox"
                   checked={cascade}
-                  onChange={(event) => {
-                    setCascade(event.target.checked);
+                  onCheckedChange={(checked) => {
+                    setCascade(checked === true);
                     invalidate();
                   }}
-                />
+                >
+                  <CheckboxIndicator>
+                    <Check size={12} aria-hidden="true" />
+                  </CheckboxIndicator>
+                </Checkbox>
                 CASCADE: delete contained collections and affected dependencies
               </label>
             )}
@@ -216,13 +207,13 @@ export function HierarchyManager({
               recovery; this action does not reclaim disk space.
             </p>
           )}
-          <button
+          <Button
             className="button"
             disabled={locked || protectedName}
             type="submit"
           >
             Preview changes
-          </button>
+          </Button>
         </form>
         {error && (
           <div className="error" role="alert">
@@ -259,21 +250,23 @@ export function HierarchyManager({
             {mode === "delete" && (
               <label className="hm-field">
                 Type {name} to confirm deletion
-                <input
+                <Input
                   aria-label="Confirm database or namespace name"
                   autoComplete="off"
                   value={confirmation}
-                  onChange={(event) => setConfirmation(event.target.value)}
+                  onChange={(event) =>
+                    setConfirmation(event.currentTarget.value)
+                  }
                 />
               </label>
             )}
           </section>
         )}
         <footer>
-          <button className="button" disabled={locked} onClick={onClose}>
+          <DialogClose className="button" disabled={locked}>
             Cancel
-          </button>
-          <button
+          </DialogClose>
+          <Button
             className={`button ${mode === "delete" ? "danger" : "primary"}`}
             disabled={
               locked ||
@@ -288,10 +281,9 @@ export function HierarchyManager({
               : mode === "rename"
                 ? "Apply reviewed rename"
                 : "Delete reviewed " + kind}
-          </button>
+          </Button>
         </footer>
-      </div>
-    </div>,
-    document.body,
+      </DialogContent>
+    </Dialog>
   );
 }

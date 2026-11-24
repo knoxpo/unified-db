@@ -27,10 +27,27 @@
   overflow-wrap: anywhere;
 }
 .hosted-card form,
-.hosted-card label {
+.hosted-card [data-slot="field"] {
   display: grid;
   gap: 8px;
   margin: 12px 0;
+}
+.hosted-card .hosted-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+.ui-dialog.hosted-card {
+  width: min(520px, calc(100vw - 48px));
+  max-height: 90dvh;
+  border-radius: 12px;
+  box-shadow: 0 12px 40px var(--shadow);
+}
+.ui-dialog.hosted-card [data-slot="dialog-title"] {
+  margin: 0.83em 0;
+  font-size: 1.5em;
+  font-weight: bold;
 }
 .hosted-card input:not([type="checkbox"]) {
   width: 100%;
@@ -52,15 +69,6 @@
 }
 .hosted-workbench .app {
   height: calc(100dvh - 48px);
-}
-.hosted-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  background: var(--overlay);
-  display: grid;
-  place-items: center;
-  padding: 24px;
 }
 .hosted-card ul {
   list-style: none;

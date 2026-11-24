@@ -1,4 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Check } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import {
+  PasswordInput,
+  PasswordInputControl,
+} from "@ui-sdk/react/password-input";
 import { authRequest, setCsrf } from "./hosted-auth";
 import { actionInspector, setWorkspaceContext } from "./native";
 import { HostedWorkspace } from "./HostedWorkspace";
@@ -13,7 +29,6 @@ type User = {
 export function HostedGate({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>();
   const currentUser = useRef(user);
-  const panelElement = useRef<HTMLElement>(null);
   currentUser.current = user;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -23,12 +38,6 @@ export function HostedGate({ children }: { children: ReactNode }) {
   const [panel, setPanel] = useState<"password" | "accounts">();
   const [users, setUsers] = useState<User[]>([]);
   const [newAdmin, setNewAdmin] = useState(false);
-  useEffect(() => {
-    if (!panel) return;
-    const previous = document.activeElement as HTMLElement | null;
-    panelElement.current?.querySelector<HTMLElement>("button,input")?.focus();
-    return () => previous?.focus();
-  }, [panel]);
   const clear = () => {
     actionInspector.clear();
     setWorkspaceContext({
@@ -112,45 +121,44 @@ export function HostedGate({ children }: { children: ReactNode }) {
       }}
     >
       {!changing && (
-        <label>
-          Username
-          <input
+        <Field>
+          <FieldLabel>Username</FieldLabel>
+          <Input
             autoComplete="username"
             required
             maxLength={64}
             value={username}
-            onChange={(e) => setUsername(e.target.value)}
+            onChange={(e) => setUsername(e.currentTarget.value)}
           />
-        </label>
+        </Field>
       )}
-      <label>
-        {changing ? "Current password" : "Password"}
-        <input
-          type="password"
+      <Field>
+        <FieldLabel>{changing ? "Current password" : "Password"}</FieldLabel>
+        <PasswordInput
           autoComplete="current-password"
           required
-          maxLength={256}
           value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-      </label>
+          onValueChange={setPassword}
+        >
+          <PasswordInputControl maxLength={256} />
+        </PasswordInput>
+      </Field>
       {changing && (
-        <label>
-          New password
-          <input
-            type="password"
+        <Field>
+          <FieldLabel>New password</FieldLabel>
+          <PasswordInput
             autoComplete="new-password"
             required
-            minLength={12}
-            maxLength={256}
             value={nextPassword}
-            onChange={(e) => setNextPassword(e.target.value)}
-          />
-        </label>
+            onValueChange={setNextPassword}
+          >
+            <PasswordInputControl minLength={12} maxLength={256} />
+          </PasswordInput>
+        </Field>
       )}
-      <button className="button primary" disabled={busy}>
+      <Button type="submit" className="button primary" disabled={busy}>
         {changing ? "Change password and sign out" : "Sign in"}
-      </button>
+      </Button>
     </form>
   );
   if (user === undefined)
@@ -168,7 +176,7 @@ export function HostedGate({ children }: { children: ReactNode }) {
           {error && <p role="alert">{error}</p>}
           {passwordForm(!!user)}
           {user && (
-            <button
+            <Button
               className="button"
               disabled={busy}
               onClick={() =>
@@ -179,7 +187,7 @@ export function HostedGate({ children }: { children: ReactNode }) {
               }
             >
               Sign out
-            </button>
+            </Button>
           )}
         </section>
       </main>
@@ -189,7 +197,7 @@ export function HostedGate({ children }: { children: ReactNode }) {
       <header className="hosted-toolbar">
         <strong>Unified Studio</strong>
         <span>{user.username}</span>
-        <button
+        <Button
           className="button compact"
           disabled={busy}
           onClick={() => {
@@ -199,9 +207,9 @@ export function HostedGate({ children }: { children: ReactNode }) {
           }}
         >
           Change password
-        </button>
+        </Button>
         {user.admin && (
-          <button
+          <Button
             className="button compact"
             disabled={busy}
             onClick={() =>
@@ -212,9 +220,9 @@ export function HostedGate({ children }: { children: ReactNode }) {
             }
           >
             Users
-          </button>
+          </Button>
         )}
-        <button
+        <Button
           className="button compact"
           disabled={busy}
           onClick={() =>
@@ -225,56 +233,31 @@ export function HostedGate({ children }: { children: ReactNode }) {
           }
         >
           Sign out
-        </button>
+        </Button>
       </header>
       <div className="hosted-workbench">
         <HostedWorkspace>{children}</HostedWorkspace>
       </div>
       {panel && (
-        <div className="hosted-overlay">
-          <section
-            className="hosted-card"
-            ref={panelElement}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && !busy) {
-                setPanel(undefined);
-                setPassword("");
-                setNextPassword("");
-              }
-              if (event.key !== "Tab") return;
-              const controls = [
-                ...event.currentTarget.querySelectorAll<HTMLElement>(
-                  "button:not([disabled]),input:not([disabled])",
-                ),
-              ];
-              const first = controls[0],
-                last = controls.at(-1);
-              if (event.shiftKey && document.activeElement === first) {
-                event.preventDefault();
-                last?.focus();
-              } else if (!event.shiftKey && document.activeElement === last) {
-                event.preventDefault();
-                first?.focus();
-              }
-            }}
-            role="dialog"
-            aria-modal="true"
-            aria-label={
-              panel === "accounts" ? "Studio users" : "Change password"
-            }
-          >
-            <button
-              className="button compact"
-              disabled={busy}
-              onClick={() => {
-                setPanel(undefined);
-                setPassword("");
-                setNextPassword("");
-              }}
-            >
+        <Dialog
+          open
+          onOpenChange={(next) => {
+            if (next) return;
+            setPanel(undefined);
+            setPassword("");
+            setNextPassword("");
+          }}
+          dismissible={!busy}
+          closeOnOutsidePress={false}
+        >
+          <DialogBackdrop className="ui-backdrop" />
+          <DialogContent className="ui-dialog hosted-card">
+            <DialogClose className="button compact" disabled={busy}>
               Close
-            </button>
-            <h2>{panel === "accounts" ? "Studio users" : "Change password"}</h2>
+            </DialogClose>
+            <DialogTitle>
+              {panel === "accounts" ? "Studio users" : "Change password"}
+            </DialogTitle>
             {error && <p role="alert">{error}</p>}
             {panel === "password" ? (
               passwordForm(true)
@@ -300,50 +283,58 @@ export function HostedGate({ children }: { children: ReactNode }) {
                     });
                   }}
                 >
-                  <label>
-                    New username
-                    <input
+                  <Field>
+                    <FieldLabel>New username</FieldLabel>
+                    <Input
                       required
                       maxLength={64}
                       value={username}
-                      onChange={(e) => setUsername(e.target.value)}
+                      onChange={(e) => setUsername(e.currentTarget.value)}
                     />
-                  </label>
-                  <label>
-                    Temporary password
-                    <input
-                      type="password"
+                  </Field>
+                  <Field>
+                    <FieldLabel>Temporary password</FieldLabel>
+                    <PasswordInput
                       required
-                      minLength={12}
-                      maxLength={256}
                       autoComplete="new-password"
                       value={nextPassword}
-                      onChange={(e) => setNextPassword(e.target.value)}
-                    />
-                  </label>
-                  <label>
-                    <input
-                      type="checkbox"
+                      onValueChange={setNextPassword}
+                    >
+                      <PasswordInputControl minLength={12} maxLength={256} />
+                    </PasswordInput>
+                  </Field>
+                  <label className="hosted-check">
+                    <Checkbox
+                      className="ui-checkbox"
                       checked={newAdmin}
-                      onChange={(e) => setNewAdmin(e.target.checked)}
-                    />{" "}
+                      onCheckedChange={(checked) =>
+                        setNewAdmin(checked === true)
+                      }
+                    >
+                      <CheckboxIndicator>
+                        <Check size={12} aria-hidden="true" />
+                      </CheckboxIndicator>
+                    </Checkbox>
                     Studio administrator
                   </label>
-                  <button className="button primary" disabled={busy}>
+                  <Button
+                    type="submit"
+                    className="button primary"
+                    disabled={busy}
+                  >
                     Create user
-                  </button>
+                  </Button>
                 </form>
-                <label>
-                  Password for selected reset
-                  <input
-                    type="password"
+                <Field>
+                  <FieldLabel>Password for selected reset</FieldLabel>
+                  <PasswordInput
                     autoComplete="new-password"
-                    minLength={12}
-                    maxLength={256}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                  />
-                </label>
+                    onValueChange={setPassword}
+                  >
+                    <PasswordInputControl minLength={12} maxLength={256} />
+                  </PasswordInput>
+                </Field>
                 <ul>
                   {users.map((entry) => (
                     <li key={entry.id}>
@@ -351,7 +342,7 @@ export function HostedGate({ children }: { children: ReactNode }) {
                       {entry.admin ? "Administrator" : "User"} ·{" "}
                       {entry.disabled ? "Disabled" : "Active"}
                       <div>
-                        <button
+                        <Button
                           className="button compact"
                           disabled={busy || password.length < 12}
                           onClick={() =>
@@ -368,8 +359,8 @@ export function HostedGate({ children }: { children: ReactNode }) {
                           }
                         >
                           Reset password
-                        </button>
-                        <button
+                        </Button>
+                        <Button
                           className="button compact"
                           disabled={busy}
                           onClick={() =>
@@ -385,15 +376,15 @@ export function HostedGate({ children }: { children: ReactNode }) {
                           }
                         >
                           {entry.disabled ? "Enable" : "Disable"}
-                        </button>
+                        </Button>
                       </div>
                     </li>
                   ))}
                 </ul>
               </>
             )}
-          </section>
-        </div>
+          </DialogContent>
+        </Dialog>
       )}
     </div>
   );

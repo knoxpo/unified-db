@@ -1,18 +1,10 @@
-.record-form-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 1200;
-  background: var(--overlay);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.record-form {
+.ui-dialog.record-form {
   display: flex;
   flex-direction: column;
-  width: min(720px, 100%);
+  width: min(720px, calc(100vw - 48px));
+  max-width: none;
   max-height: calc(100dvh - 48px);
+  padding: 0;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
@@ -41,7 +33,7 @@
   color: var(--muted);
   flex-shrink: 0;
 }
-.rf-heading h2 {
+.record-form .rf-heading h2 {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
@@ -117,12 +109,12 @@
   font-size: 11px;
   white-space: nowrap;
 }
-.rf-null input,
-.rf-boolean input {
+.rf-null .ui-checkbox,
+.rf-boolean .ui-checkbox {
   width: 13px;
   height: 13px;
-  accent-color: var(--green);
-  margin: 0;
+  border-radius: 3px;
+  flex-shrink: 0;
 }
 .rf-field > input,
 .rf-field > textarea {
@@ -242,17 +234,15 @@
   gap: 8px;
 }
 @media (max-width: 760px) {
-  .record-form-overlay {
-    padding: 12px;
-  }
-  .record-form {
+  .ui-dialog.record-form {
+    width: calc(100vw - 24px);
     max-height: calc(100dvh - 24px);
   }
   .rf-heading {
     padding: 10px 12px;
     gap: 8px;
   }
-  .rf-heading h2 {
+  .record-form .rf-heading h2 {
     font-size: 14px;
   }
   .rf-heading > div > svg {

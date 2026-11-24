@@ -1,7 +1,7 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   ChevronDown,
   Database,
@@ -14,6 +14,17 @@ import {
   X,
 } from "lucide-react";
 import { stringify } from "lossless-json";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import {
+  Dialog as UiDialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
 import { Select } from "./Select";
 import { isHosted } from "./hosted-auth";
 import "./workspace-switcher.css";
@@ -184,79 +195,31 @@ export function Dialog({
   className?: string;
   closeLabel?: string;
 }) {
-  const label = useId();
-  const host = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const background = [...document.body.children].filter(
-      (element): element is HTMLElement =>
-        element instanceof HTMLElement &&
-        element !== host.current?.parentElement,
-    );
-    const inert = background.map((element) => element.inert);
-    background.forEach((element) => {
-      element.inert = true;
-    });
-    host.current
-      ?.querySelector<HTMLElement>(
-        "input:not([disabled]),button:not([disabled])",
-      )
-      ?.focus();
-    return () => {
-      background.forEach((element, index) => {
-        element.inert = inert[index];
-      });
-      if (previous?.isConnected) previous.focus();
-    };
-  }, []);
-  return createPortal(
-    <div className="ws-overlay">
-      <div
-        className={`ws-dialog ${className}`.trim()}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={label}
-        ref={host}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !busy) {
-            event.preventDefault();
-            event.stopPropagation();
-            onClose();
-          }
-          if (event.key === "Tab") {
-            const controls = [
-              ...(host.current?.querySelectorAll<HTMLElement>(
-                'input:not([disabled]),button:not([disabled]),textarea:not([disabled]),[tabindex="0"]',
-              ) ?? []),
-            ];
-            const first = controls[0],
-              last = controls.at(-1);
-            if (event.shiftKey && document.activeElement === first) {
-              event.preventDefault();
-              last?.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-              event.preventDefault();
-              first?.focus();
-            }
-          }
-        }}
-      >
+  return (
+    <UiDialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      dismissible={!busy}
+      closeOnOutsidePress={false}
+    >
+      <DialogBackdrop className="ui-backdrop" />
+      <DialogContent className={`ws-dialog ${className}`.trim()}>
         <header>
-          <h2 id={label}>{title}</h2>
-          <button
+          <DialogTitle>{title}</DialogTitle>
+          <DialogClose
             type="button"
             className="icon"
             aria-label={closeLabel}
             disabled={busy}
-            onClick={onClose}
           >
             <X size={17} />
-          </button>
+          </DialogClose>
         </header>
         {children}
-      </div>
-    </div>,
-    document.body,
+      </DialogContent>
+    </UiDialog>
   );
 }
 function TextField({
@@ -273,16 +236,16 @@ function TextField({
   hint?: string;
 }) {
   return (
-    <label className="ws-field">
-      <span>{label}</span>
-      <input
+    <Field className="ws-field" disabled={disabled}>
+      <FieldLabel>{label}</FieldLabel>
+      <Input
         value={value}
         disabled={disabled}
-        onChange={(event) => onChange(event.target.value)}
+        onChange={(event) => onChange(event.currentTarget.value)}
         spellCheck={false}
       />
-      {hint && <small>{hint}</small>}
-    </label>
+      {hint && <FieldDescription>{hint}</FieldDescription>}
+    </Field>
   );
 }
 export function WorkspaceSwitcher({
@@ -747,7 +710,7 @@ export function WorkspaceSwitcher({
       className="workspace-switcher"
       aria-label="Connection, database and namespace"
     >
-      <button
+      <Button
         type="button"
         className="ws-summary"
         aria-expanded={expanded}
@@ -768,7 +731,7 @@ export function WorkspaceSwitcher({
           </small>
         </span>
         <ChevronDown size={15} className="ws-summary-chevron" />
-      </button>
+      </Button>
       {/* ponytail: visibility (not inert) hides the closed panel, so the
           narrow top-bar layout can force it visible with CSS alone. */}
       <div className="ws-panel" data-open={expanded || undefined}>
@@ -798,7 +761,7 @@ export function WorkspaceSwitcher({
                   }}
                   disabled={locked}
                 />
-                <button
+                <Button
                   type="button"
                   className="icon"
                   aria-label="Manage connections"
@@ -807,7 +770,7 @@ export function WorkspaceSwitcher({
                   onClick={openConnections}
                 >
                   <Settings2 size={15} />
-                </button>
+                </Button>
               </div>
             </div>
             <div className="ws-level ws-level--nested">
@@ -834,7 +797,7 @@ export function WorkspaceSwitcher({
                 {admin && (
                   <>
                     {manageHierarchy && (
-                      <button
+                      <Button
                         type="button"
                         className="icon"
                         aria-label="Manage database"
@@ -847,9 +810,9 @@ export function WorkspaceSwitcher({
                         onClick={() => manageHierarchy("database")}
                       >
                         <Settings2 size={14} />
-                      </button>
+                      </Button>
                     )}
-                    <button
+                    <Button
                       type="button"
                       className="icon"
                       aria-label="Create database"
@@ -858,7 +821,7 @@ export function WorkspaceSwitcher({
                       onClick={() => openCreate("database")}
                     >
                       <Plus size={14} />
-                    </button>
+                    </Button>
                   </>
                 )}
               </div>
@@ -887,7 +850,7 @@ export function WorkspaceSwitcher({
                 {admin && (
                   <>
                     {manageHierarchy && (
-                      <button
+                      <Button
                         type="button"
                         className="icon"
                         aria-label="Manage namespace"
@@ -900,9 +863,9 @@ export function WorkspaceSwitcher({
                         onClick={() => manageHierarchy("namespace")}
                       >
                         <Settings2 size={14} />
-                      </button>
+                      </Button>
                     )}
-                    <button
+                    <Button
                       type="button"
                       className="icon"
                       aria-label="Create namespace"
@@ -915,7 +878,7 @@ export function WorkspaceSwitcher({
                       onClick={() => openCreate("namespace")}
                     >
                       <Plus size={14} />
-                    </button>
+                    </Button>
                   </>
                 )}
               </div>
@@ -932,7 +895,7 @@ export function WorkspaceSwitcher({
           <div className="ws-manager">
             <aside>
               <div className="ws-manager-actions">
-                <button
+                <Button
                   type="button"
                   className="button compact"
                   disabled={locked}
@@ -940,8 +903,8 @@ export function WorkspaceSwitcher({
                 >
                   <Plus size={13} />
                   New
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   className="icon"
                   aria-label="Refresh connection profiles"
@@ -949,11 +912,11 @@ export function WorkspaceSwitcher({
                   onClick={() => void refresh()}
                 >
                   <RefreshCw size={14} />
-                </button>
+                </Button>
               </div>
               <div className="ws-profile-list">
                 {profiles.map((profile) => (
-                  <button
+                  <Button
                     type="button"
                     key={profile.id}
                     data-active={editing?.id === profile.id}
@@ -965,7 +928,7 @@ export function WorkspaceSwitcher({
                     {profile.id === "default" && (
                       <small>Host default · protected</small>
                     )}
-                  </button>
+                  </Button>
                 ))}
               </div>
             </aside>
@@ -1129,37 +1092,41 @@ export function WorkspaceSwitcher({
                     disabled={locked}
                   />
                   <div className="ws-save-actions">
-                    <button
+                    <Button
                       type="submit"
                       className="button primary compact"
                       disabled={locked}
                     >
                       Save profile
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
                       className="button compact"
                       disabled={locked}
                       onClick={() => void perform("test")}
                     >
                       Test connection
-                    </button>
+                    </Button>
                   </div>
                   {editing.id !== "default" &&
                     profiles.some((profile) => profile.id === editing.id) && (
                       <div className="ws-remove">
                         <label>
-                          <input
-                            type="checkbox"
+                          <Checkbox
+                            className="ui-checkbox"
                             checked={removeConfirmed}
                             disabled={locked}
-                            onChange={(event) =>
-                              setRemoveConfirmed(event.target.checked)
+                            onCheckedChange={(checked) =>
+                              setRemoveConfirmed(checked === true)
                             }
-                          />
+                          >
+                            <CheckboxIndicator>
+                              <Check size={12} aria-hidden="true" />
+                            </CheckboxIndicator>
+                          </Checkbox>
                           Confirm removing {editing.name}
                         </label>
-                        <button
+                        <Button
                           type="button"
                           className="button compact"
                           disabled={locked || !removeConfirmed}
@@ -1167,7 +1134,7 @@ export function WorkspaceSwitcher({
                         >
                           <Trash2 size={13} />
                           Remove profile
-                        </button>
+                        </Button>
                       </div>
                     )}
                 </form>
@@ -1226,21 +1193,20 @@ export function WorkspaceSwitcher({
               </p>
             )}
             <div className="ws-save-actions">
-              <button
+              <DialogClose
                 type="button"
                 className="button compact"
                 disabled={locked}
-                onClick={() => setDialog(undefined)}
               >
                 Cancel
-              </button>
-              <button
+              </DialogClose>
+              <Button
                 type="submit"
                 className="button primary compact"
                 disabled={locked || !name || !admin}
               >
                 Create {dialog}
-              </button>
+              </Button>
             </div>
           </form>
         </Dialog>

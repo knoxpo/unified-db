@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { Button } from "@ui-sdk/react/button";
 import {
   connectionProfiles,
   getWorkspaceContext,
@@ -47,14 +48,14 @@ export function HostedWorkspace({ children }: { children: ReactNode }) {
       <main className="hosted-login">
         <section className="hosted-card">
           <p role="alert">{error}</p>
-          <button
+          <Button
             className="button"
             onClick={() =>
               window.dispatchEvent(new Event("studio-connections-changed"))
             }
           >
             Reload connections
-          </button>
+          </Button>
         </section>
       </main>
     );

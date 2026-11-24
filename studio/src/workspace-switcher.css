@@ -191,27 +191,36 @@
   padding-left: 10px;
   border-left: 1px solid var(--line);
 }
-.ws-overlay {
+/* No shared ui-dialog class here: other panels widen this wrapper with
+   .ws-dialog.<modifier>, which must not tie with .ui-dialog.ws-dialog. */
+.ws-dialog {
   position: fixed;
   inset: 0;
-  z-index: 950;
-  background: var(--overlay);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.ws-dialog {
+  height: fit-content;
   display: flex;
   flex-direction: column;
-  width: min(880px, 100%);
+  width: min(880px, calc(100vw - 48px));
   max-height: calc(100dvh - 48px);
   min-height: 0;
+  margin: auto;
+  padding: 0;
+  color: var(--ink);
+  transition:
+    opacity 0.15s ease,
+    transform 0.15s ease;
   background: var(--surface);
   border: 1px solid var(--line);
   box-shadow: 0 16px 60px var(--shadow);
   border-radius: 7px;
   overflow: hidden;
+}
+.ws-dialog::backdrop {
+  background: transparent;
+}
+.ws-dialog[data-starting-style],
+.ws-dialog[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.97);
 }
 .ws-dialog > header {
   display: flex;
@@ -295,7 +304,8 @@
   margin-bottom: 12px;
   min-width: 0;
 }
-.ws-field > span {
+.ws-field > span,
+.ws-field > [data-slot="field-label"] {
   font-size: 12px;
   color: var(--muted);
 }
@@ -310,10 +320,14 @@
   font: 13px/1.6 var(--mono, monospace);
 }
 .ws-field small,
+.ws-field [data-slot="field-description"],
 .ws-note {
   font-size: 11px;
   color: var(--faint);
   line-height: 1.7;
+}
+.ws-field [data-slot="field-description"] {
+  margin: 0;
 }
 .ws-field-grid {
   display: grid;
@@ -344,9 +358,16 @@
   color: #a29080;
   line-height: 1.7;
 }
-.ws-remove input {
+.ws-remove .ui-checkbox {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
   margin-top: 3px;
-  accent-color: #a28b6c;
+  border-radius: 3px;
+}
+.ws-remove .ui-checkbox[data-checked] {
+  border-color: #a28b6c;
+  background: #a28b6c;
 }
 .ws-remove button {
   color: #a57963;
@@ -412,20 +433,18 @@
   justify-content: flex-end;
   margin-top: 16px;
 }
-.ws-overlay button:disabled {
+.ws-dialog button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
-.ws-overlay :focus-visible,
+.ws-dialog :focus-visible,
 .workspace-switcher :focus-visible {
   outline: 2px solid #64a78a;
   outline-offset: 2px;
 }
 @media (max-width: 760px) {
-  .ws-overlay {
-    padding: 12px;
-  }
   .ws-dialog {
+    width: min(880px, calc(100vw - 24px));
     max-height: calc(100dvh - 24px);
   }
   .ws-manager {

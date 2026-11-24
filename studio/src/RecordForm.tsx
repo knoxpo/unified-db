@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -9,6 +9,17 @@ import {
   X,
 } from "lucide-react";
 import { isLosslessNumber, parse, stringify } from "lossless-json";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@ui-sdk/react/dialog";
+import { Input } from "@ui-sdk/react/input";
+import { Textarea } from "@ui-sdk/react/textarea";
 import "./record-form.css";
 import { nativeRequest } from "./native";
 
@@ -467,17 +478,8 @@ export function RecordForm({
   const [fields, setFields] = useState(() => initialFields(table, row));
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const dialog = useRef<HTMLDivElement>(null);
   const title = useId();
   const locked = busy || saving;
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const first = dialog.current?.querySelector<HTMLElement>(
-      "input:not([disabled]),textarea:not([disabled]),button:not([disabled])",
-    );
-    first?.focus();
-    return () => previous?.focus();
-  }, []);
   function update(name: string, change: Partial<RecordFieldDraft>) {
     setFields((current) => ({
       ...current,
@@ -518,59 +520,35 @@ export function RecordForm({
     }
   }
   return (
-    <div className="record-form-overlay">
-      <div
-        className="record-form"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={title}
-        ref={dialog}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.stopPropagation();
-            if (!locked) {
-              event.preventDefault();
-              onClose();
-            }
-          }
-          if (event.key === "Tab") {
-            const items = [
-              ...(dialog.current?.querySelectorAll<HTMLElement>(
-                'button:not([disabled]),input:not([disabled]),textarea:not([disabled]),[tabindex="0"]',
-              ) ?? []),
-            ];
-            const first = items[0],
-              last = items.at(-1);
-            if (event.shiftKey && document.activeElement === first) {
-              event.preventDefault();
-              last?.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-              event.preventDefault();
-              first?.focus();
-            }
-          }
-        }}
-      >
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      dismissible={!locked}
+      closeOnOutsidePress={false}
+    >
+      <DialogBackdrop className="ui-backdrop" />
+      <DialogContent className="ui-dialog record-form">
         <header className="rf-heading">
           <div>
             <Database size={18} />
-            <h2 id={title}>
+            <DialogTitle>
               {mode === "insert"
                 ? "Create record"
                 : mode === "cas"
                   ? "Compare-and-set record"
                   : "Edit record"}
-            </h2>
+            </DialogTitle>
             <code title={table.name}>{table.name}</code>
           </div>
-          <button
+          <DialogClose
             className="icon"
             aria-label="Close record form"
-            onClick={onClose}
             disabled={locked}
           >
             <X size={17} />
-          </button>
+          </DialogClose>
         </header>
         <form onSubmit={(event) => void save(event)}>
           <div className="rf-body">
@@ -615,18 +593,22 @@ export function RecordForm({
                       </label>
                       {column.nullable && !absent && (
                         <label className="rf-null">
-                          <input
-                            type="checkbox"
+                          <Checkbox
+                            className="ui-checkbox"
                             aria-label={`${column.name} SQL NULL`}
                             checked={field.sqlNull}
-                            onChange={(event) =>
+                            onCheckedChange={(checked) =>
                               update(column.name, {
-                                sqlNull: event.target.checked,
+                                sqlNull: checked === true,
                                 present: true,
                               })
                             }
                             disabled={readonly}
-                          />
+                          >
+                            <CheckboxIndicator>
+                              <Check size={10} aria-hidden="true" />
+                            </CheckboxIndicator>
+                          </Checkbox>
                           SQL NULL
                         </label>
                       )}
@@ -678,7 +660,7 @@ export function RecordForm({
                           }}
                         />
                         {row && (
-                          <button
+                          <Button
                             type="button"
                             className="button compact"
                             disabled={locked}
@@ -725,28 +707,32 @@ export function RecordForm({
                             }}
                           >
                             Download stored file
-                          </button>
+                          </Button>
                         )}
                       </div>
                     ) : kind === "Bool" ? (
                       <label className="rf-boolean">
-                        <input
+                        <Checkbox
                           id={`${title}-${column.name}`}
-                          type="checkbox"
+                          className="ui-checkbox"
                           checked={field.boolean}
-                          onChange={(event) =>
+                          onCheckedChange={(checked) =>
                             update(column.name, {
-                              boolean: event.target.checked,
+                              boolean: checked === true,
                               present: true,
                             })
                           }
                           disabled={readonly}
-                        />
+                        >
+                          <CheckboxIndicator>
+                            <Check size={10} aria-hidden="true" />
+                          </CheckboxIndicator>
+                        </Checkbox>
                         {field.boolean ? "true" : "false"}
                         <span>Unchecked stores false.</span>
                       </label>
                     ) : complex ? (
-                      <textarea
+                      <Textarea
                         id={`${title}-${column.name}`}
                         aria-label={`${column.name} value`}
                         value={field.text}
@@ -775,7 +761,7 @@ export function RecordForm({
                         }
                       />
                     ) : (
-                      <input
+                      <Input
                         id={`${title}-${column.name}`}
                         aria-label={`${column.name} value`}
                         className={
@@ -843,15 +829,14 @@ export function RecordForm({
                 : "One authorized record operation."}
             </span>
             <div>
-              <button
+              <DialogClose
                 type="button"
                 className="button compact"
                 disabled={locked}
-                onClick={onClose}
               >
                 Cancel
-              </button>
-              <button
+              </DialogClose>
+              <Button
                 type="submit"
                 className="button primary compact"
                 disabled={locked}
@@ -862,11 +847,11 @@ export function RecordForm({
                   <Save size={15} />
                 )}
                 Save record
-              </button>
+              </Button>
             </div>
           </footer>
         </form>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

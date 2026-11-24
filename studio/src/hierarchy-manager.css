@@ -1,15 +1,8 @@
-.hm-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 1100;
-  background: var(--overlay);
-  display: grid;
-  place-items: center;
-  padding: 16px;
-}
-.hm-dialog {
-  width: min(720px, 100%);
+.ui-dialog.hm-dialog {
+  width: min(720px, calc(100vw - 32px));
+  max-width: none;
   max-height: calc(100dvh - 32px);
+  padding: 0;
   overflow: auto;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -26,7 +19,7 @@
   padding: 16px;
   border-bottom: 1px solid var(--line);
 }
-.hm-dialog h2 {
+.hm-dialog header [data-slot="dialog-title"] {
   margin: 0;
   font-size: 16px;
 }
@@ -46,12 +39,39 @@
   align-items: center;
   gap: 7px;
 }
+.hm-modes {
+  display: flex;
+  gap: 16px;
+}
+.hm-radio {
+  display: inline-grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--surface);
+}
+.hm-radio[data-checked] {
+  border-color: var(--green);
+}
+.hm-radio [data-slot="radio-indicator"] {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+}
+.hm-radio[data-disabled],
+.hm-dialog .ui-checkbox[data-disabled] {
+  opacity: 0.5;
+}
 .hm-dialog .hm-field {
   display: grid;
   width: 100%;
   gap: 7px;
 }
-.hm-dialog input:not([type="radio"]):not([type="checkbox"]) {
+.hm-dialog [data-slot="input"] {
   padding: 8px;
   border: 1px solid var(--line);
   border-radius: 4px;
