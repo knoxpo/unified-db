@@ -7,12 +7,16 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
+mod fs;
+pub use fs::{FileBox, FileSystem, RealFs, StorageFile, real};
+#[cfg(any(test, feature = "simulation"))]
+pub use fs::{SimFs, SimOp};
+
 use std::{
-    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use thiserror::Error;
 
@@ -33,10 +37,18 @@ const LOG_EXTENT_MAX: u64 = 16 * 1024 * 1024;
 const SECTOR: u64 = 512;
 /// The longest stretch one unsynced record can leave after the last complete one.
 const MAX_LOG_TAIL: u64 = MAX_BATCH_BYTES as u64 + 1024 * 1024;
+/// Zero bytes read past the tail's last nonzero byte. A frame ends in its 16 random tag bytes;
+/// the chance that its last 64 bytes are all zero is negligible.
+const TRAILING_ZEROS: u64 = 64;
 const BEGIN: u8 = 1;
 const CHUNK: u8 = 2;
 const COMMIT: u8 = 3;
 const MANIFEST: u8 = 4;
+/// A log record holding several payloads of one group-commit batch. Single payloads are
+/// written as they are, so older logs and single commits read unchanged.
+const GROUP_MAGIC: &[u8; 8] = b"UDBGRP01";
+const GROUP_HEADER: usize = 12;
+const GROUP_ENTRY: usize = 8;
 type FileId = [u8; 16];
 
 #[derive(Debug, Error)]
@@ -83,11 +95,12 @@ struct Manifest {
 }
 
 pub struct Store {
+    fs: Arc<dyn FileSystem>,
     directory: PathBuf,
     key: [u8; 32],
-    _lock: File,
+    _lock: Box<dyn Send + Sync>,
     manifest: Manifest,
-    wal: File,
+    wal: FileBox,
     /// Offset after the last record written; the file cursor rests here.
     wal_end: u64,
     /// Zero-filled length of the log file.
@@ -96,6 +109,11 @@ pub struct Store {
     poisoned: bool,
     /// Records written since the last sync. Their outcome is unknown until `sync` returns.
     unsynced: bool,
+    /// Payloads accepted since the last sync, written as one record when the sync begins.
+    /// Recovery can tell a torn tail from damage only while at most one record is unsynced,
+    /// so a group commit's batch reaches the log as a single record.
+    pending: Vec<Vec<u8>>,
+    pending_bytes: usize,
     /// Completed log syncs.
     syncs: u64,
     fault: Option<FaultPoint>,
@@ -103,17 +121,27 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<(Self, Recovery), StorageError> {
-        let (store, recovered) = Self::open_with_checkpoint(path, key, |reader, length| {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(
-                    usize::try_from(length)
-                        .map_err(|_| unavailable_message("record exceeds the address space"))?,
-                )
-                .map_err(|_| unavailable_message("insufficient memory for recovery"))?;
-            reader.read_to_end(&mut bytes).map_err(unavailable)?;
-            Ok(bytes)
-        })?;
+        Self::open_in(real(), path, key)
+    }
+
+    /// Opens the store on `filesystem` instead of the operating system's.
+    pub fn open_in(
+        filesystem: Arc<dyn FileSystem>,
+        path: impl AsRef<Path>,
+        key: [u8; 32],
+    ) -> Result<(Self, Recovery), StorageError> {
+        let (store, recovered) =
+            Self::open_with_checkpoint_in(filesystem, path, key, |reader, length| {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(
+                        usize::try_from(length)
+                            .map_err(|_| unavailable_message("record exceeds the address space"))?,
+                    )
+                    .map_err(|_| unavailable_message("insufficient memory for recovery"))?;
+                reader.read_to_end(&mut bytes).map_err(unavailable)?;
+                Ok(bytes)
+            })?;
         Ok((
             store,
             Recovery {
@@ -123,25 +151,40 @@ impl Store {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn open_with_checkpoint<T>(
         path: impl AsRef<Path>,
         key: [u8; 32],
         decode: impl FnOnce(&mut dyn Read, u64) -> Result<T, StorageError>,
     ) -> Result<(Self, SnapshotRecovery<T>), StorageError> {
-        let directory = create_directory_tree(path.as_ref())?;
-        let lock = open_lock(&directory.join("LOCK"))?;
-        lock.try_lock_exclusive()
-            .map_err(|_| unavailable_message("database directory is already locked"))?;
-        if directory.join("INCOMPLETE").exists() {
+        Self::open_with_checkpoint_in(real(), path, key, decode)
+    }
+
+    pub(crate) fn open_with_checkpoint_in<T>(
+        filesystem: Arc<dyn FileSystem>,
+        path: impl AsRef<Path>,
+        key: [u8; 32],
+        decode: impl FnOnce(&mut dyn Read, u64) -> Result<T, StorageError>,
+    ) -> Result<(Self, SnapshotRecovery<T>), StorageError> {
+        let fs = &*filesystem;
+        let directory = create_directory_tree(fs, path.as_ref())?;
+        let lock = fs.lock(&directory.join("LOCK")).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                unavailable_message("database directory is already locked")
+            } else {
+                unavailable(error)
+            }
+        })?;
+        if fs.exists(&directory.join("INCOMPLETE")) {
             return Err(corruption("incomplete backup"));
         }
         let current = directory.join("CURRENT");
-        let (manifest, recovery) = if current.exists() {
-            let manifest = read_manifest(&current, &key)?;
+        let (manifest, recovery) = if fs.exists(&current) {
+            let manifest = read_manifest(fs, &current, &key)?;
             let mut metadata = None;
             let checkpoint = match manifest.snapshot {
                 Some(id) => {
-                    let mut reader = SnapshotReader::open(&run_path(&directory, id), id, key)?;
+                    let mut reader = SnapshotReader::open(fs, &run_path(&directory, id), id, key)?;
                     let length = u64::from_le_bytes(reader.metadata[..8].try_into().unwrap());
                     let decoded = decode(&mut reader, length);
                     if let Some(error) = reader.failure.take() {
@@ -157,6 +200,7 @@ impl Store {
                 None => None,
             };
             let batches = read_records(
+                fs,
                 &wal_path(&directory, manifest.wal),
                 WAL_MAGIC,
                 manifest.wal,
@@ -164,6 +208,7 @@ impl Store {
                 MAX_BATCH_BYTES as u64,
                 true,
             )?;
+            let batches = ungroup(batches)?;
             (
                 manifest,
                 SnapshotRecovery {
@@ -173,8 +218,8 @@ impl Store {
                 },
             )
         } else {
-            for entry in fs::read_dir(&directory).map_err(unavailable)? {
-                if entry.map_err(unavailable)?.file_name() != "LOCK" {
+            for (name, _) in fs.list(&directory).map_err(unavailable)? {
+                if name != "LOCK" {
                     return Err(corruption(
                         "missing CURRENT in a nonempty database directory",
                     ));
@@ -192,10 +237,10 @@ impl Store {
                 },
             )
         };
-        prepare_directories(&directory)?;
+        prepare_directories(fs, &directory)?;
         // shortcut: rewrite the recovered WAL on open to obtain a fresh nonce
         // namespace; replace this when segmented logs need bounded startup I/O.
-        let (wal_id, mut wal) = create_data_file(&directory.join("wal"), "log", WAL_MAGIC)?;
+        let (wal_id, mut wal) = create_data_file(fs, &directory.join("wal"), "log", WAL_MAGIC)?;
         let mut sequence = 0;
         for batch in &recovery.batches {
             write_record(&mut wal, WAL_MAGIC, wal_id, &key, &mut sequence, batch)?;
@@ -203,13 +248,14 @@ impl Store {
         let wal_end = wal.stream_position().map_err(unavailable)?;
         let wal_len = extend_log(&mut wal, wal_end, wal_end, 1).map_err(unavailable)?;
         wal.sync_all().map_err(unavailable)?;
-        sync_directory(&directory.join("wal"))?;
+        sync_directory(fs, &directory.join("wal"))?;
         let manifest = Manifest {
             wal: wal_id,
             ..manifest
         };
-        install_manifest(&directory, manifest, &key)?;
+        install_manifest(fs, &directory, manifest, &key)?;
         let store = Self {
+            fs: filesystem.clone(),
             directory,
             key,
             _lock: lock,
@@ -220,6 +266,8 @@ impl Store {
             sequence,
             poisoned: false,
             unsynced: false,
+            pending: Vec::new(),
+            pending_bytes: 0,
             syncs: 0,
             fault: None,
         };
@@ -248,13 +296,21 @@ impl Store {
 
     /// Whether a written record is not yet known to be on stable storage.
     pub fn has_unsynced(&self) -> bool {
-        self.unsynced
+        self.unsynced || !self.pending.is_empty()
+    }
+
+    /// Drops payloads accepted but not yet written, for a batch refused before any byte of
+    /// it reached the log.
+    pub fn discard_pending(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
     }
 
     /// Starts a sync the caller performs on the returned handle, without holding the store.
     /// Nothing else may use the store until `finish_sync`.
-    pub fn begin_sync(&mut self) -> Result<File, StorageError> {
+    pub fn begin_sync(&mut self) -> Result<FileBox, StorageError> {
         self.require_healthy()?;
+        self.flush_pending()?;
         if self.take_fault(FaultPoint::BeforeSync) {
             return self.unknown();
         }
@@ -281,6 +337,7 @@ impl Store {
     /// Makes every record written so far durable, with one sync for all of them.
     pub fn sync(&mut self) -> Result<(), StorageError> {
         self.require_healthy()?;
+        self.flush_pending()?;
         if !self.unsynced {
             return Ok(());
         }
@@ -300,8 +357,9 @@ impl Store {
         Ok(())
     }
 
-    /// Writes one record without making it durable. It is on stable storage only once `sync`
-    /// returns; a caller must not report success before then.
+    /// Accepts one payload without making it durable. It is written with the others of its
+    /// batch when the next sync begins and is on stable storage only once that sync returns;
+    /// a caller must not report success before then.
     pub fn append_unsynced(&mut self, payload: &[u8]) -> Result<(), StorageError> {
         self.require_healthy()?;
         if payload.len() > MAX_BATCH_BYTES {
@@ -310,6 +368,36 @@ impl Store {
         if self.take_fault(FaultPoint::BeforeAppend) {
             return Err(unavailable_message("injected before append"));
         }
+        // A group record holds at most one batch's worth; earlier payloads that would push
+        // it past that are made durable first, so the log still holds one unsynced record.
+        if !self.pending.is_empty()
+            && self.pending_bytes + payload.len() + GROUP_ENTRY > MAX_BATCH_BYTES - GROUP_HEADER
+        {
+            self.sync()?;
+        }
+        self.pending_bytes += payload.len() + GROUP_ENTRY;
+        self.pending.push(payload.to_vec());
+        Ok(())
+    }
+
+    /// Writes the accepted payloads as one record: the single payload itself, or a group.
+    fn flush_pending(&mut self) -> Result<(), StorageError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let payloads = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        // From here a failure may leave part of the record on the file: the payloads are of
+        // unknown outcome until a sync returns, unless refused before any byte is written.
+        let was_unsynced = self.unsynced;
+        self.unsynced = true;
+        let grouped;
+        let payload: &[u8] = if payloads.len() == 1 {
+            &payloads[0]
+        } else {
+            grouped = group(&payloads);
+            &grouped
+        };
         if self.take_fault(FaultPoint::MidFrame) {
             let metadata = record_metadata(payload);
             let frame = encode_frame(
@@ -361,6 +449,7 @@ impl Store {
                 }
                 Err(error) => {
                     self.sequence = first_sequence;
+                    self.unsynced = was_unsynced;
                     if self.wal.seek(SeekFrom::Start(self.wal_end)).is_err() {
                         return self.unknown();
                     }
@@ -411,7 +500,7 @@ impl Store {
         let checkpoint = match self.manifest.snapshot {
             Some(id) => {
                 let mut reader =
-                    SnapshotReader::open(&run_path(&self.directory, id), id, self.key)?;
+                    SnapshotReader::open(&*self.fs, &run_path(&self.directory, id), id, self.key)?;
                 let mut bytes = Vec::new();
                 let read = reader.read_to_end(&mut bytes);
                 if let Some(error) = reader.failure.take() {
@@ -423,6 +512,7 @@ impl Store {
             None => None,
         };
         let batches = read_records(
+            &*self.fs,
             &wal_path(&self.directory, self.manifest.wal),
             WAL_MAGIC,
             self.manifest.wal,
@@ -430,6 +520,7 @@ impl Store {
             MAX_BATCH_BYTES as u64,
             true,
         )?;
+        let batches = ungroup(batches)?;
         Ok(Recovery {
             checkpoint,
             batches,
@@ -448,32 +539,40 @@ impl Store {
         extra: impl FnOnce(&Path) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         self.require_healthy()?;
-        if destination.exists() {
+        if self.fs.exists(destination) {
             return Err(unavailable_message("backup destination already exists"));
         }
         self.wal.sync_all().map_err(unavailable)?;
-        fs::create_dir(destination).map_err(unavailable)?;
-        let destination = fs::canonicalize(destination).map_err(unavailable)?;
-        let marker = create_private(&destination.join("INCOMPLETE"))?;
+        self.fs.create_dir(destination).map_err(unavailable)?;
+        let destination = self.fs.canonicalize(destination).map_err(unavailable)?;
+        let marker = create_private(&*self.fs, &destination.join("INCOMPLETE"))?;
         marker.sync_all().map_err(unavailable)?;
-        prepare_directories(&destination)?;
+        prepare_directories(&*self.fs, &destination)?;
         copy_synced(
+            &*self.fs,
             &wal_path(&self.directory, self.manifest.wal),
             &wal_path(&destination, self.manifest.wal),
         )?;
         if let Some(id) = self.manifest.snapshot {
-            copy_synced(&run_path(&self.directory, id), &run_path(&destination, id))?;
+            copy_synced(
+                &*self.fs,
+                &run_path(&self.directory, id),
+                &run_path(&destination, id),
+            )?;
         }
         copy_synced(
+            &*self.fs,
             &self.directory.join("CURRENT"),
             &destination.join("CURRENT"),
         )?;
-        sync_directory(&destination.join("wal"))?;
-        sync_directory(&destination.join("runs"))?;
+        sync_directory(&*self.fs, &destination.join("wal"))?;
+        sync_directory(&*self.fs, &destination.join("runs"))?;
         extra(&destination)?;
-        sync_directory(&destination)?;
-        fs::remove_file(destination.join("INCOMPLETE")).map_err(unavailable)?;
-        sync_directory_chain(&destination)?;
+        sync_directory(&*self.fs, &destination)?;
+        self.fs
+            .remove_file(&destination.join("INCOMPLETE"))
+            .map_err(unavailable)?;
+        sync_directory_chain(&*self.fs, &destination)?;
         Ok(())
     }
 
@@ -487,7 +586,7 @@ impl Store {
         write(&mut measured).map_err(unavailable)?;
         let metadata = measured.metadata();
         let (snapshot_id, mut snapshot) =
-            create_data_file(&self.directory.join("runs"), "sst", RUN_MAGIC)?;
+            create_data_file(&*self.fs, &self.directory.join("runs"), "sst", RUN_MAGIC)?;
         let mut sequence = 0;
         write_frame(
             &mut snapshot,
@@ -521,12 +620,13 @@ impl Store {
             &metadata,
         )?;
         snapshot.sync_all().map_err(unavailable)?;
-        sync_directory(&self.directory.join("runs"))?;
-        let (wal_id, mut wal) = create_data_file(&self.directory.join("wal"), "log", WAL_MAGIC)?;
+        sync_directory(&*self.fs, &self.directory.join("runs"))?;
+        let (wal_id, mut wal) =
+            create_data_file(&*self.fs, &self.directory.join("wal"), "log", WAL_MAGIC)?;
         let wal_end = FILE_HEADER as u64;
         let wal_len = extend_log(&mut wal, wal_end, wal_end, 1).map_err(unavailable)?;
         wal.sync_all().map_err(unavailable)?;
-        sync_directory(&self.directory.join("wal"))?;
+        sync_directory(&*self.fs, &self.directory.join("wal"))?;
         let manifest = Manifest {
             snapshot: Some(snapshot_id),
             wal: wal_id,
@@ -534,7 +634,7 @@ impl Store {
         if self.take_fault(FaultPoint::BeforeManifestInstall) {
             return Err(unavailable_message("injected before manifest installation"));
         }
-        if install_manifest(&self.directory, manifest, &key).is_err() {
+        if install_manifest(&*self.fs, &self.directory, manifest, &key).is_err() {
             return self.unknown();
         }
         if self.take_fault(FaultPoint::AfterManifestInstall) {
@@ -546,6 +646,7 @@ impl Store {
         self.sequence = 0;
         // The snapshot holds everything the old log did, written or not yet synced.
         self.unsynced = false;
+        self.discard_pending();
         self.manifest = manifest;
         self.key = key;
         self.clean_obsolete_files();
@@ -560,10 +661,10 @@ impl Store {
                 self.manifest.snapshot.map(|id| file_name(id, "sst")),
             ),
         ] {
-            if let Ok(entries) = fs::read_dir(self.directory.join(subdir)) {
-                for entry in entries.flatten() {
-                    if keep.as_deref() != entry.file_name().to_str() {
-                        let _ = fs::remove_file(entry.path());
+            if let Ok(entries) = self.fs.list(&self.directory.join(subdir)) {
+                for (name, _) in entries {
+                    if keep.as_deref() != name.to_str() {
+                        let _ = self.fs.remove_file(&self.directory.join(subdir).join(name));
                     }
                 }
             }
@@ -593,49 +694,32 @@ impl Store {
     }
 }
 
-fn prepare_directories(directory: &Path) -> Result<(), StorageError> {
+fn prepare_directories(fs: &dyn FileSystem, directory: &Path) -> Result<(), StorageError> {
     for name in ["wal", "runs"] {
-        fs::create_dir_all(directory.join(name)).map_err(unavailable)?;
+        fs.create_dir_all(&directory.join(name))
+            .map_err(unavailable)?;
     }
-    sync_directory(directory)
+    sync_directory(fs, directory)
 }
 
-fn create_directory_tree(directory: &Path) -> Result<PathBuf, StorageError> {
-    fs::create_dir_all(directory).map_err(unavailable)?;
-    let directory = fs::canonicalize(directory).map_err(unavailable)?;
+fn create_directory_tree(fs: &dyn FileSystem, directory: &Path) -> Result<PathBuf, StorageError> {
+    fs.create_dir_all(directory).map_err(unavailable)?;
+    let directory = fs.canonicalize(directory).map_err(unavailable)?;
     // Persist every parent entry, including ancestors left by an interrupted
     // initialization. Canonicalization keeps relative paths on their real tree.
-    sync_directory_chain(&directory)?;
+    sync_directory_chain(fs, &directory)?;
     Ok(directory)
 }
 
-fn sync_directory_chain(directory: &Path) -> Result<(), StorageError> {
+fn sync_directory_chain(fs: &dyn FileSystem, directory: &Path) -> Result<(), StorageError> {
     for ancestor in directory.ancestors() {
-        sync_directory(ancestor)?;
+        sync_directory(fs, ancestor)?;
     }
     Ok(())
 }
 
-fn open_lock(path: &Path) -> Result<File, StorageError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).map_err(unavailable)
-}
-
-fn create_private(path: &Path) -> Result<File, StorageError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).map_err(unavailable)
+fn create_private(fs: &dyn FileSystem, path: &Path) -> Result<FileBox, StorageError> {
+    fs.create_new(path).map_err(unavailable)
 }
 
 fn random_id() -> Result<FileId, StorageError> {
@@ -645,17 +729,18 @@ fn random_id() -> Result<FileId, StorageError> {
 }
 
 fn create_data_file(
+    fs: &dyn FileSystem,
     directory: &Path,
     extension: &str,
     magic: &[u8; 8],
-) -> Result<(FileId, File), StorageError> {
+) -> Result<(FileId, FileBox), StorageError> {
     for _ in 0..8 {
         let id = random_id()?;
         let path = directory.join(file_name(id, extension));
-        if path.exists() {
+        if fs.exists(&path) {
             continue;
         }
-        let mut file = create_private(&path)?;
+        let mut file = create_private(fs, &path)?;
         file.write_all(&file_header(magic, id))
             .map_err(unavailable)?;
         return Ok((id, file));
@@ -663,6 +748,49 @@ fn create_data_file(
     Err(unavailable_message(
         "could not allocate a unique file identity",
     ))
+}
+
+fn group(payloads: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(
+        GROUP_HEADER
+            + payloads
+                .iter()
+                .map(|p| p.len() + GROUP_ENTRY)
+                .sum::<usize>(),
+    );
+    bytes.extend_from_slice(GROUP_MAGIC);
+    bytes.extend_from_slice(&(payloads.len() as u32).to_le_bytes());
+    for payload in payloads {
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(payload);
+    }
+    bytes
+}
+
+/// Splits group records back into the payloads they hold, in order.
+fn ungroup(records: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, StorageError> {
+    let mut payloads = Vec::with_capacity(records.len());
+    for record in records {
+        let Some(rest) = record.strip_prefix(GROUP_MAGIC.as_slice()) else {
+            payloads.push(record);
+            continue;
+        };
+        let malformed = || corruption("malformed group record");
+        let count = u32::from_le_bytes(rest.get(..4).ok_or_else(malformed)?.try_into().unwrap());
+        let mut rest = &rest[4..];
+        for _ in 0..count {
+            let length =
+                u64::from_le_bytes(rest.get(..8).ok_or_else(malformed)?.try_into().unwrap());
+            let length = usize::try_from(length).map_err(|_| malformed())?;
+            let payload = rest.get(8..8 + length).ok_or_else(malformed)?;
+            payloads.push(payload.to_vec());
+            rest = &rest[8 + length..];
+        }
+        if !rest.is_empty() {
+            return Err(malformed());
+        }
+    }
+    Ok(payloads)
 }
 
 fn file_header(magic: &[u8; 8], id: FileId) -> [u8; FILE_HEADER] {
@@ -715,7 +843,7 @@ impl Write for RecordMeasure {
 }
 
 struct SnapshotWriter<'a> {
-    file: &'a mut File,
+    file: &'a mut FileBox,
     id: FileId,
     key: &'a [u8; 32],
     sequence: &'a mut u64,
@@ -836,7 +964,7 @@ enum FrameRead {
 // Only authenticated chunks reach the decoder; publication waits for the record's
 // complete length/hash, COMMIT and end-of-file checks, even if the decoder stops early.
 struct SnapshotReader {
-    file: File,
+    file: FileBox,
     id: FileId,
     key: [u8; 32],
     sequence: u64,
@@ -848,8 +976,13 @@ struct SnapshotReader {
     failure: Option<StorageError>,
 }
 impl SnapshotReader {
-    fn open(path: &Path, id: FileId, key: [u8; 32]) -> Result<Self, StorageError> {
-        let mut file = open_data_file(path, RUN_MAGIC, id)?;
+    fn open(
+        fs: &dyn FileSystem,
+        path: &Path,
+        id: FileId,
+        key: [u8; 32],
+    ) -> Result<Self, StorageError> {
+        let mut file = open_data_file(fs, path, RUN_MAGIC, id)?;
         let FrameRead::Frame(BEGIN, bytes) = read_frame(&mut file, RUN_MAGIC, id, &key, 0)? else {
             return Err(corruption("invalid snapshot begin"));
         };
@@ -857,7 +990,7 @@ impl SnapshotReader {
             .try_into()
             .map_err(|_| corruption("invalid snapshot metadata"))?;
         let length = u64::from_le_bytes(metadata[..8].try_into().unwrap());
-        if length > MAX_SNAPSHOT_BYTES || length > file.metadata().map_err(unavailable)?.len() {
+        if length > MAX_SNAPSHOT_BYTES || length > file.size().map_err(unavailable)? {
             return Err(corruption("record length exceeds bounds"));
         }
         Ok(Self {
@@ -936,7 +1069,7 @@ impl Read for SnapshotReader {
 }
 
 fn read_frame(
-    file: &mut File,
+    file: &mut FileBox,
     magic: &[u8; 8],
     id: FileId,
     key: &[u8; 32],
@@ -993,8 +1126,13 @@ fn read_frame(
     Ok(FrameRead::Frame(header[12], plaintext))
 }
 
-fn open_data_file(path: &Path, magic: &[u8; 8], id: FileId) -> Result<File, StorageError> {
-    let mut file = File::open(path).map_err(unavailable)?;
+fn open_data_file(
+    fs: &dyn FileSystem,
+    path: &Path,
+    magic: &[u8; 8],
+    id: FileId,
+) -> Result<FileBox, StorageError> {
+    let mut file = fs.open(path).map_err(unavailable)?;
     let mut header = [0; FILE_HEADER];
     file.read_exact(&mut header)
         .map_err(|_| corruption("truncated file header"))?;
@@ -1007,6 +1145,7 @@ fn open_data_file(path: &Path, magic: &[u8; 8], id: FileId) -> Result<File, Stor
 }
 
 fn read_records(
+    fs: &dyn FileSystem,
     path: &Path,
     magic: &[u8; 8],
     id: FileId,
@@ -1014,8 +1153,8 @@ fn read_records(
     max_payload: u64,
     allow_incomplete: bool,
 ) -> Result<Vec<Vec<u8>>, StorageError> {
-    let mut file = open_data_file(path, magic, id)?;
-    let file_size = file.metadata().map_err(unavailable)?.len();
+    let mut file = open_data_file(fs, path, magic, id)?;
+    let file_size = file.size().map_err(unavailable)?;
     let mut sequence = 0;
     let mut records = Vec::new();
     let mut pending: Option<([u8; 40], Vec<u8>)> = None;
@@ -1114,7 +1253,7 @@ fn read_records(
 
 /// Zero-fills the log from `len` until `need` more bytes fit after `end`, syncs the new
 /// length, and returns the cursor to `end`. Returns the new length.
-fn extend_log(file: &mut File, end: u64, len: u64, need: u64) -> io::Result<u64> {
+fn extend_log(file: &mut FileBox, end: u64, len: u64, need: u64) -> io::Result<u64> {
     let mut target = len;
     while end + need > target {
         target += target.clamp(LOG_EXTENT_MIN, LOG_EXTENT_MAX);
@@ -1155,7 +1294,7 @@ struct LogTail<'a> {
 }
 impl LogTail<'_> {
     /// `Ok` when the log ends here: only zeros follow, or one torn record does.
-    fn classify(&self, file: &mut File) -> Result<(), StorageError> {
+    fn classify(&self, file: &mut FileBox) -> Result<(), StorageError> {
         let Some(tail) = self.read(file)? else {
             return Ok(());
         };
@@ -1178,6 +1317,12 @@ impl LogTail<'_> {
         for (index, byte) in header.iter_mut().enumerate() {
             *byte = at(index);
         }
+        // A frame that starts mid-sector shares that sector with the record before it. If the
+        // sector never reached the disk, this frame's part of it reads as zeros, however few
+        // bytes that is. Only a header that fails its checksum can be cut that way: a header
+        // whose bytes all landed passes it.
+        let shared = ((SECTOR - self.offset % SECTOR) % SECTOR) as usize;
+        let shared_missing = shared > 0 && zero(0, shared.min(FRAME_HEADER));
         let torn = if Sha256::digest(&header[..17])[..4] == header[17..] {
             // The header was written whole, so its claims are the writer's.
             let cipher_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
@@ -1193,7 +1338,7 @@ impl LogTail<'_> {
             // An authentication tag of zeros was never written.
             zero(extent - TAG_BYTES, extent) || missing_sector(extent)
         } else {
-            zero(17, FRAME_HEADER) || missing_sector(FRAME_HEADER)
+            shared_missing || zero(17, FRAME_HEADER) || missing_sector(FRAME_HEADER)
         };
         if !torn {
             return Err(corruption("log frame changed after it was written"));
@@ -1232,7 +1377,7 @@ impl LogTail<'_> {
     }
 
     /// The tail up to its last nonzero byte; `None` when it is all zeros.
-    fn read(&self, file: &mut File) -> Result<Option<Vec<u8>>, StorageError> {
+    fn read(&self, file: &mut FileBox) -> Result<Option<Vec<u8>>, StorageError> {
         file.seek(SeekFrom::Start(self.offset))
             .map_err(unavailable)?;
         let mut buffer = vec![0; 64 * 1024];
@@ -1250,7 +1395,11 @@ impl LogTail<'_> {
         let Some(end) = end else {
             return Ok(None);
         };
-        if end - self.offset > MAX_LOG_TAIL {
+        // The last frame may itself end in zero bytes (its tag is random), so the tail runs a
+        // little past the last nonzero byte; cut there, that frame would go unrecognised and
+        // acknowledged records after damage would pass for a torn tail.
+        let end = (end + TRAILING_ZEROS).min(position);
+        if end - self.offset > MAX_LOG_TAIL + TRAILING_ZEROS {
             return Err(corruption("log tail is longer than one record"));
         }
         let mut tail = vec![0; (end - self.offset) as usize];
@@ -1294,13 +1443,14 @@ impl LogTail<'_> {
 }
 
 fn install_manifest(
+    fs: &dyn FileSystem,
     directory: &Path,
     manifest: Manifest,
     key: &[u8; 32],
 ) -> Result<(), StorageError> {
     let id = random_id()?;
     let temporary = directory.join(format!("CURRENT-{}", hex(id)));
-    let mut file = create_private(&temporary)?;
+    let mut file = create_private(fs, &temporary)?;
     file.write_all(&file_header(CURRENT_MAGIC, id))
         .map_err(unavailable)?;
     let mut payload = [0; 33];
@@ -1317,12 +1467,17 @@ fn install_manifest(
         &payload,
     )?;
     file.sync_all().map_err(unavailable)?;
-    fs::rename(&temporary, directory.join("CURRENT")).map_err(unavailable)?;
-    sync_directory(directory)
+    fs.rename(&temporary, &directory.join("CURRENT"))
+        .map_err(unavailable)?;
+    sync_directory(fs, directory)
 }
 
-fn read_manifest(path: &Path, key: &[u8; 32]) -> Result<Manifest, StorageError> {
-    let mut file = File::open(path).map_err(unavailable)?;
+fn read_manifest(
+    fs: &dyn FileSystem,
+    path: &Path,
+    key: &[u8; 32],
+) -> Result<Manifest, StorageError> {
+    let mut file = fs.open(path).map_err(unavailable)?;
     let mut header = [0; FILE_HEADER];
     file.read_exact(&mut header)
         .map_err(|_| corruption("truncated manifest header"))?;
@@ -1349,17 +1504,15 @@ fn read_manifest(path: &Path, key: &[u8; 32]) -> Result<Manifest, StorageError> 
     })
 }
 
-fn copy_synced(source: &Path, destination: &Path) -> Result<(), StorageError> {
-    let mut input = File::open(source).map_err(unavailable)?;
-    let mut output = create_private(destination)?;
+fn copy_synced(fs: &dyn FileSystem, source: &Path, destination: &Path) -> Result<(), StorageError> {
+    let mut input = fs.open(source).map_err(unavailable)?;
+    let mut output = create_private(fs, destination)?;
     io::copy(&mut input, &mut output).map_err(unavailable)?;
     output.sync_all().map_err(unavailable)
 }
 
-fn sync_directory(directory: &Path) -> Result<(), StorageError> {
-    File::open(directory)
-        .and_then(|file| file.sync_all())
-        .map_err(unavailable)?;
+fn sync_directory(fs: &dyn FileSystem, directory: &Path) -> Result<(), StorageError> {
+    fs.sync_dir(directory).map_err(unavailable)?;
     #[cfg(test)]
     DIRECTORY_SYNCS.with(|paths| paths.borrow_mut().push(directory.to_path_buf()));
     Ok(())
@@ -1402,6 +1555,7 @@ fn unavailable(error: io::Error) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, OpenOptions};
     use std::io::{Seek, SeekFrom};
     use tempfile::TempDir;
 
@@ -1657,9 +1811,13 @@ mod tests {
             })
             .unwrap();
         let snapshot_id = store.manifest.snapshot.unwrap();
-        let mut reader =
-            SnapshotReader::open(&run_path(&store.directory, snapshot_id), snapshot_id, KEY)
-                .unwrap();
+        let mut reader = SnapshotReader::open(
+            &RealFs,
+            &run_path(&store.directory, snapshot_id),
+            snapshot_id,
+            KEY,
+        )
+        .unwrap();
         let mut block = [0; 7919];
         while reader.read(&mut block).unwrap() != 0 {
             assert!(reader.chunk.capacity() <= CHUNK_BYTES + TAG_BYTES);
@@ -1667,6 +1825,7 @@ mod tests {
         assert!(reader.complete);
         assert_eq!(
             read_records(
+                &RealFs,
                 &run_path(&store.directory, snapshot_id),
                 RUN_MAGIC,
                 snapshot_id,
@@ -1682,7 +1841,7 @@ mod tests {
         let (_, recovery) = open(&directory);
         assert_eq!(recovery.checkpoint.as_deref(), Some(payload.as_slice()));
 
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file: FileBox = Box::new(tempfile::tempfile().unwrap());
         let mut sequence = 0;
         let mut writer = SnapshotWriter {
             file: &mut file,
@@ -2032,5 +2191,59 @@ mod tests {
             Store::open(&path, KEY),
             Err(StorageError::Corruption(_))
         ));
+    }
+
+    fn simulated() -> (SimFs, Arc<dyn FileSystem>) {
+        let disk = SimFs::new();
+        let shared: Arc<dyn FileSystem> = Arc::new(disk.clone());
+        (disk, shared)
+    }
+
+    #[test]
+    fn a_write_that_fails_partway_leaves_its_records_unsynced_and_the_store_poisoned() {
+        let (disk, fs) = simulated();
+        let (mut store, _) = Store::open_in(fs, "/db", KEY).unwrap();
+        store.append_unsynced(b"first").unwrap();
+        store.append_unsynced(b"second").unwrap();
+        disk.fail_next(SimOp::Write);
+        assert!(matches!(store.sync(), Err(StorageError::CommitUnknown)));
+        // Group commit reads this to decide whether a batch still needs a sync: a store
+        // that lost its pending payloads to a failed write must not look settled.
+        assert!(store.has_unsynced());
+        assert!(store.is_poisoned());
+    }
+
+    #[test]
+    fn a_batch_reaches_the_log_as_one_record_and_reads_back_as_its_payloads() {
+        let (disk, fs) = simulated();
+        let (mut store, _) = Store::open_in(fs, "/db", KEY).unwrap();
+        for payload in [b"a".as_slice(), b"bb", b"ccc"] {
+            store.append_unsynced(payload).unwrap();
+        }
+        store.sync().unwrap();
+        drop(store);
+        let (_, recovery) = Store::open_in(Arc::new(disk.crash(|_, _| false)), "/db", KEY).unwrap();
+        assert_eq!(
+            recovery.batches,
+            [b"a".to_vec(), b"bb".to_vec(), b"ccc".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_record_whose_first_shared_sector_never_landed_is_a_torn_tail() {
+        // The second record starts at byte 511, so one byte of its first frame shares sector 0
+        // with the synced record before it. A crash that loses sector 0 but lands sector 1
+        // cuts the header after its first byte; that is a torn tail, not damage.
+        let (disk, fs) = simulated();
+        let (mut store, _) = Store::open_in(fs, "/db", KEY).unwrap();
+        let first = vec![1; 511 - FILE_HEADER - 191];
+        store.append(&first).unwrap();
+        assert_eq!(store.logged_bytes() + FILE_HEADER as u64, 511);
+        store.append_unsynced(&[2; 64]).unwrap();
+        store.begin_sync().unwrap();
+        drop(store);
+        let after = disk.crash(|_, sector| sector >= 1);
+        let (_, recovery) = Store::open_in(Arc::new(after), "/db", KEY).unwrap();
+        assert_eq!(recovery.batches, [first]);
     }
 }

@@ -405,10 +405,15 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> std::
     }
     let mut data = vec![0; len];
     reader.read_exact(&mut data)?;
-    crate::json::check_unique_json(&data).map_err(|_| {
+    decode_payload(&data)
+}
+/// Decodes one frame's payload. Every reader of protocol frames, the server's included, uses
+/// this: a JSON object with a repeated key is refused rather than read as one of its values.
+pub fn decode_payload<T: for<'de> Deserialize<'de>>(data: &[u8]) -> std::io::Result<T> {
+    crate::json::check_unique_json(data).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid protocol JSON")
     })?;
-    serde_json::from_slice(&data)
+    serde_json::from_slice(data)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid protocol frame"))
 }
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> std::io::Result<()> {
@@ -437,4 +442,20 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> std::io:
     bytes.0[..4].copy_from_slice(&length.to_be_bytes());
     writer.write_all(&bytes.0)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_whose_object_repeats_a_key_is_refused_by_every_reader() {
+        let repeated = br#"{"version":6,"version":1,"request_id":"r","transaction":null,"operation":"Status"}"#;
+        assert!(decode_payload::<Request>(repeated).is_err());
+        let mut framed = (repeated.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(repeated);
+        assert!(read_frame::<Request>(&mut std::io::Cursor::new(framed)).is_err());
+        let once = br#"{"version":6,"request_id":"r","transaction":null,"operation":"Status"}"#;
+        decode_payload::<Request>(once).unwrap();
+    }
 }

@@ -33,3 +33,62 @@ jobs:
           path: ${{ env.UDB_VALIDATION_OUTPUT_DIR }}
           if-no-files-found: error
           retention-days: 30
+
+  fuzz-smoke:
+    # A short coverage-guided pass per target on every change; a smoke run, not a campaign.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "nightly-2026-11-19"
+          components: llvm-tools-preview
+      - name: Install cargo-fuzz
+        run: cargo +nightly-2026-11-19 install cargo-fuzz --version 0.13.2 --locked
+      - name: Run each target for two minutes
+        working-directory: fuzz
+        run: |
+          for target in json wire sql search schema; do
+            cargo +nightly-2026-11-19 fuzz run --codegen-units 16 "$target" -- \
+              -max_total_time=120 -max_len=16384 -timeout=5 -rss_limit_mb=2048 \
+              -print_final_stats=1
+          done
+      - name: Preserve crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: fuzz/artifacts
+          retention-days: 30
+
+  security:
+    # RustSec advisories against the exact lockfile, and the SBOM inventory.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.1"
+      - name: Install audit tools
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked --root "$RUNNER_TEMP/audit-tools"
+          cargo install cargo-cyclonedx --version 0.5.10 --locked --root "$RUNNER_TEMP/audit-tools"
+      - name: Run the security check
+        env:
+          CARGO_AUDIT_BIN: ${{ runner.temp }}/audit-tools/bin/cargo-audit
+          CARGO_CYCLONEDX_BIN: ${{ runner.temp }}/audit-tools/bin/cargo-cyclonedx
+          SECURITY_OUTPUT_DIR: ${{ runner.temp }}/security
+        run: sh scripts/security-check.sh
+      - name: Preserve security evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/security
+          retention-days: 30

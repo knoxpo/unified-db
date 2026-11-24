@@ -533,18 +533,34 @@ fn lead<'a>(
         .as_ref()
         .is_some_and(|store| store.has_unsynced());
     let audit_unsynced = inner.audit.has_unsynced();
+    let mut refused = false;
     let durable = if log_unsynced || audit_unsynced {
         let batch = published(&inner);
         publish(&mut inner, before);
         // The batch's audit events are synced with its log records: an acknowledged commit
         // always has them, and a failure of either leaves the whole batch unknown.
-        let files = (|| -> Result<Vec<std::fs::File>> {
+        // Beginning a sync writes the batch's records. A refusal before any byte of the batch
+        // reached a file (a full device while extending the log) is a plain failure of the
+        // whole batch; anything else leaves it unknown.
+        let files = (|| -> Result<Vec<storage::FileBox>> {
             let mut files = Vec::new();
             if log_unsynced {
                 let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
-                files.push(store.begin_sync()?);
+                match store.begin_sync() {
+                    Ok(file) => files.push(file),
+                    Err(error) => {
+                        refused = !store.is_poisoned();
+                        return Err(error.into());
+                    }
+                }
             }
-            files.extend(inner.audit.begin_sync()?);
+            match inner.audit.begin_sync() {
+                Ok(file) => files.extend(file),
+                Err(error) => {
+                    refused = !log_unsynced && !inner.audit.is_poisoned();
+                    return Err(error);
+                }
+            }
             Ok(files)
         })();
         let durable = match files {
@@ -576,6 +592,9 @@ fn lead<'a>(
                 // The batch is durable; only writes after it stop.
                 inner.stopped = true;
             }
+        } else if refused {
+            // Nothing of the batch was written: its events go with it, and writes go on.
+            inner.audit.discard_pending();
         } else {
             inner.stopped = true;
         }
@@ -585,6 +604,7 @@ fn lead<'a>(
     };
     for (outcome, reply) in outcomes {
         let _ = reply.send(match outcome {
+            Ok(_) if refused => Err(Error::StorageUnavailable),
             Ok(_) if !durable => Err(Error::CommitUnknown),
             settled => settled,
         });
@@ -918,9 +938,17 @@ impl Database {
         })
     }
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+        Self::open_in(storage::real(), path, key)
+    }
+    /// Opens the database on `filesystem`: the operating system's, or a simulated disk in tests.
+    pub fn open_in(
+        filesystem: Arc<dyn storage::FileSystem>,
+        path: impl AsRef<Path>,
+        key: [u8; 32],
+    ) -> Result<Self> {
         let path = path.as_ref();
         let (mut store, recovery) =
-            storage::Store::open_with_checkpoint(path, key, |reader, _| {
+            storage::Store::open_with_checkpoint_in(filesystem.clone(), path, key, |reader, _| {
                 serde_json::from_reader::<_, RestoredSnapshot>(std::io::BufReader::with_capacity(
                     64 * 1024,
                     reader,
@@ -947,12 +975,16 @@ impl Database {
                     .unwrap_or("database")
             ));
             store.backup(&destination)?;
-            let (verification, recovered) =
-                storage::Store::open_with_checkpoint(&destination, key, |reader, _| {
+            let (verification, recovered) = storage::Store::open_with_checkpoint_in(
+                filesystem.clone(),
+                &destination,
+                key,
+                |reader, _| {
                     std::io::copy(reader, &mut std::io::sink())
                         .map(|_| ())
                         .map_err(|e| storage::StorageError::Unavailable(e.to_string()))
-                })?;
+                },
+            )?;
             if recovered.metadata != recovery.metadata || recovered.batches != recovery.batches {
                 return Err(Error::Corruption);
             }
@@ -983,7 +1015,7 @@ impl Database {
         state.access = build_access(&state);
         state.text_stats = build_text_stats(&state);
         state.totals = build_totals(&state);
-        let audit = open_audit(path, &mut store, &mut state)?;
+        let audit = open_audit(&filesystem, path, &mut store, &mut state)?;
         let db = Self {
             inner: Arc::new(Mutex::new(Inner {
                 snapshots: Vec::new(),
@@ -1452,14 +1484,21 @@ fn durable_state(s: &State) -> State {
 /// The key lives in the state, so it is made durable by a checkpoint before anything the log
 /// holds can be relied on. A log left by a first open that stopped before that checkpoint
 /// holds nothing acknowledged (only copies of events still in the state) and is replaced.
-fn open_audit(path: &Path, store: &mut storage::Store, state: &mut State) -> Result<AuditLog> {
+fn open_audit(
+    filesystem: &Arc<dyn storage::FileSystem>,
+    path: &Path,
+    store: &mut storage::Store,
+    state: &mut State,
+) -> Result<AuditLog> {
     let directory = path.join("audit");
     let created = state.audit_key.is_none();
     let key = match state.audit_key {
         Some(key) => key,
         None => {
-            if directory.exists() {
-                std::fs::remove_dir_all(&directory).map_err(|_| Error::StorageUnavailable)?;
+            if filesystem.exists(&directory) {
+                filesystem
+                    .remove_dir_all(&directory)
+                    .map_err(|_| Error::StorageUnavailable)?;
             }
             let mut key = [0; 32];
             getrandom::getrandom(&mut key).map_err(|_| Error::StorageUnavailable)?;
@@ -1467,7 +1506,7 @@ fn open_audit(path: &Path, store: &mut storage::Store, state: &mut State) -> Res
             key
         }
     };
-    let mut audit = AuditLog::open(&directory, key)?;
+    let mut audit = AuditLog::open(filesystem.clone(), &directory, key)?;
     let migrating = !state.legacy_audit.is_empty();
     if migrating {
         // A migration interrupted before its checkpoint left a prefix of these behind.

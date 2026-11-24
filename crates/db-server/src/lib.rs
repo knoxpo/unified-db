@@ -2910,8 +2910,7 @@ async fn read_request(
         .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "request frame allocation"))?;
     payload.resize(length, 0);
     reader.read_exact(&mut payload).await?;
-    let request = serde_json::from_slice(&payload)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid protocol frame"))?;
+    let request = db_core::wire::decode_payload(&payload)?;
     Ok((request, reservation))
 }
 

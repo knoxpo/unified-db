@@ -9,9 +9,10 @@
 //! reported, it is synced with that commit's batch, and an ambiguous write or sync leaves the
 //! outcome unknown and stops writes. Events of a commit whose outcome was unknown may remain.
 
+use crate::storage::FileBox;
 use crate::{AuditEvent, Error, Limits, Result, storage::Store};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fs::File, path::Path};
+use std::{collections::VecDeque, path::Path};
 
 /// Which commits leave an audit event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +96,12 @@ impl AuditLog {
         }
     }
 
-    pub(crate) fn open(path: &Path, key: [u8; 32]) -> Result<Self> {
-        let (store, _) = Store::open(path, key)?;
+    pub(crate) fn open(
+        filesystem: std::sync::Arc<dyn crate::storage::FileSystem>,
+        path: &Path,
+        key: [u8; 32],
+    ) -> Result<Self> {
+        let (store, _) = Store::open_in(filesystem, path, key)?;
         Ok(Self::Durable(Box::new(store)))
     }
 
@@ -135,7 +140,13 @@ impl AuditLog {
         matches!(self, Self::Durable(store) if store.has_unsynced())
     }
 
-    pub(crate) fn begin_sync(&mut self) -> Result<Option<File>> {
+    pub(crate) fn discard_pending(&mut self) {
+        if let Self::Durable(store) = self {
+            store.discard_pending();
+        }
+    }
+
+    pub(crate) fn begin_sync(&mut self) -> Result<Option<FileBox>> {
         match self {
             Self::Durable(store) if store.has_unsynced() => Ok(Some(store.begin_sync()?)),
             _ => Ok(None),

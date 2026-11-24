@@ -51,3 +51,10 @@ path = "fuzz_targets/schema.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "write_path"
+path = "fuzz_targets/write_path.rs"
+test = false
+doc = false
+bench = false

@@ -22,6 +22,10 @@ out of the server. Keep shared runtime package versions aligned with Cargo.lock.
 - `json`: parse/encode/parse identity, containment reflexivity, JSON path errors,
   and schema/instance pairs encoded as a two-element JSON array. Includes local
   reference, exact-number, reserved-key, and expansion regressions.
+- `write_path`: each 3-byte step is a put, delete, savepoint, rollback to it, commit or
+  rollback, applied to the engine and to a `BTreeMap` with a savepoint stack; committed
+  rows and every in-transaction read must match the model. Added 24 November 2026; it ran
+  500 random 600-byte inputs uninstrumented. **No coverage-guided campaign yet.**
 - `schema`: schema language source; an accepted schema must print to text that
   parses back to the same model, lower to catalog tables and plan against an
   empty catalog. Added 23 November 2026 with two seeds. **No campaign has run

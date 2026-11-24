@@ -514,4 +514,10 @@ mod json_schema_vectors;
 mod core_recovery_tests;
 
 #[cfg(test)]
+mod crash_model_tests;
+
+#[cfg(test)]
+mod wide_histories;
+
+#[cfg(test)]
 mod index_lifecycle_tests;
