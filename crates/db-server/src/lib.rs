@@ -428,11 +428,53 @@ const CONNECTION_REQUESTS: usize = wire::MAX_IN_FLIGHT;
 /// A request that finished within this is taken as a sign the connection's next one will too.
 const QUICK_REQUEST: Duration = Duration::from_millis(1);
 
-/// Whether the calling task may run blocking work where it stands. A worker of the
-/// multi-thread runtime can give its queue to another thread first; nothing else can.
-fn may_block_in_place() -> bool {
-    tokio::runtime::Handle::try_current()
-        .is_ok_and(|runtime| runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+/// Requests running where they were read, on runtime threads, across all connections.
+static IN_PLACE: AtomicUsize = AtomicUsize::new(0);
+
+/// Half the cores, at least one. Read once: on Linux the core count comes from cgroup files.
+fn in_place_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT
+        .get_or_init(|| thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1)))
+}
+
+/// Leave to run one request on the calling runtime thread instead of a worker.
+///
+/// `block_in_place` hands the thread's queue to a replacement drawn from the blocking pool.
+/// Unbounded, enough connections doing that at once would leave too few runtime threads for
+/// I/O, the accept loop, and the refusals that must not need a worker. At most half the cores'
+/// worth run in place; past that, and outside a multi-thread runtime, requests go to workers.
+struct InPlace(());
+impl InPlace {
+    fn claim() -> Option<Self> {
+        let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+            runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
+        if !multi_thread {
+            return None;
+        }
+        let limit = in_place_limit();
+        IN_PLACE
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |running| {
+                (running < limit).then_some(running + 1)
+            })
+            .ok()
+            .map(|_| Self(()))
+    }
+
+    /// Runs `work` on this thread. A panic is returned as an error, as a worker's would be.
+    fn run<T>(self, work: impl FnOnce() -> T) -> io::Result<T> {
+        let result = tokio::task::block_in_place(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        });
+        drop(self);
+        result.map_err(|_| io::Error::other("request worker panicked"))
+    }
+}
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        IN_PLACE.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Threads that execute requests. Connections themselves hold none while idle.
@@ -1053,10 +1095,10 @@ impl Reading<'_> {
             if self.quick.load(Ordering::Relaxed)
                 && self.permits.available_permits() + 1 == CONNECTION_REQUESTS
                 && reader.buffer().is_empty()
-                && may_block_in_place()
+                && let Some(in_place) = InPlace::claim()
             {
                 let begun = Instant::now();
-                let reply = tokio::task::block_in_place(|| {
+                let reply = in_place.run(|| {
                     serve(
                         self.core,
                         self.gate,
@@ -1068,6 +1110,10 @@ impl Reading<'_> {
                 });
                 self.quick
                     .store(begun.elapsed() < QUICK_REQUEST, Ordering::Relaxed);
+                // A panic leaves the request unanswered, which closes the connection.
+                let Ok(reply) = reply else {
+                    return Ok(());
+                };
                 unanswered.answered = true;
                 drop(admitted);
                 if self.outbox.send(reply).await.is_err() {
@@ -1125,13 +1171,9 @@ async fn serve_in_order(
         };
         // These run one at a time in any case, so nothing is gained by sending each to a
         // worker and waiting for it to come back: this task runs it where it stands.
-        let reply = if may_block_in_place() {
-            tokio::task::block_in_place(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                    .map_err(|_| io::Error::other("request worker panicked"))
-            })
-        } else {
-            blocking(work).await
+        let reply = match InPlace::claim() {
+            Some(in_place) => in_place.run(work),
+            None => blocking(work).await,
         };
         waiting.fetch_sub(1, Ordering::AcqRel);
         let Ok(reply) = reply else {
@@ -2788,6 +2830,42 @@ async fn read_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_run_in_place_only_on_a_multi_thread_runtime_and_never_past_the_limit() {
+        assert!(InPlace::claim().is_none(), "outside any runtime");
+        let single = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(single.block_on(async { InPlace::claim().is_none() }));
+        let limit = in_place_limit();
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        multi.block_on(async {
+            // Other tests' servers may hold claims of their own; the bound is process-wide.
+            let held: Vec<_> = std::iter::from_fn(InPlace::claim).take(limit + 8).collect();
+            assert!(held.len() <= limit);
+            assert!(IN_PLACE.load(Ordering::Acquire) <= limit);
+            assert!(InPlace::claim().is_none());
+            drop(held);
+            // Work runs, and a panic comes back as an error with the claim released.
+            let claim = std::iter::repeat_with(InPlace::claim)
+                .take(10_000)
+                .flatten()
+                .next()
+                .expect("a claim once others finish");
+            assert_eq!(claim.run(|| 7).unwrap(), 7);
+            let claim = std::iter::repeat_with(InPlace::claim)
+                .take(10_000)
+                .flatten()
+                .next()
+                .expect("a claim once others finish");
+            assert!(claim.run(|| -> u8 { panic!("request panicked") }).is_err());
+            assert!(IN_PLACE.load(Ordering::Acquire) <= limit);
+        });
+    }
     use db_core::{
         AccessPolicy, Column, DataType, PolicyCheck, Role, RoleChange, Row, SchemaMigration,
         SearchIndex, StoragePolicy, Table,
