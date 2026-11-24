@@ -1,5 +1,14 @@
-import { useState } from "react";
-import { Copy, CopyPlus, Download, PencilLine, Trash2, X } from "lucide-react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import {
+  Check,
+  Copy,
+  CopyPlus,
+  Download,
+  Ellipsis,
+  PencilLine,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   AlertDialog,
   AlertDialogBackdrop,
@@ -33,7 +42,6 @@ import {
   ToolbarButton,
   ToolbarSeparator,
 } from "@ui-sdk/react/toolbar";
-import { Check } from "lucide-react";
 import {
   encodeRecordField,
   recordFieldKind,
@@ -42,6 +50,56 @@ import {
 import { Select } from "./Select";
 
 export type ExportKind = "copy-json" | "json" | "csv";
+type BatchAction = "set-field" | "duplicate" | "export" | "delete";
+const ACTIONS: BatchAction[] = ["set-field", "duplicate", "export", "delete"];
+const GAP = 6;
+const exportKinds = new Set(["copy-json", "json", "csv"]);
+
+// Actions keep their order; the More button only takes space when something overflows.
+export function fittingActions(
+  available: number,
+  widths: number[],
+  moreWidth: number,
+): number {
+  let used = 0;
+  for (let index = 0; index < widths.length; index++) {
+    used += widths[index] + GAP;
+    const reserve = index === widths.length - 1 ? 0 : moreWidth + GAP;
+    if (used + reserve > available) return index;
+  }
+  return widths.length;
+}
+
+const actionLabels: Record<BatchAction, [typeof Copy, string]> = {
+  "set-field": [PencilLine, "Set field"],
+  duplicate: [CopyPlus, "Duplicate"],
+  export: [Download, "Export"],
+  delete: [Trash2, "Delete"],
+};
+
+function ActionLabel({ action }: { action: BatchAction }) {
+  const [Icon, text] = actionLabels[action];
+  return (
+    <>
+      <Icon size={14} aria-hidden="true" />
+      {text}
+    </>
+  );
+}
+
+function ExportItems() {
+  return (
+    <>
+      <MenuItem value="copy-json">
+        <Copy size={14} aria-hidden="true" />
+        Copy as JSON
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem value="json">Download JSON</MenuItem>
+      <MenuItem value="csv">Download CSV</MenuItem>
+    </>
+  );
+}
 
 export function BatchActions({
   count,
@@ -66,52 +124,111 @@ export function BatchActions({
 }) {
   const [confirm, setConfirm] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [shown, setShown] = useState(ACTIONS.length);
+  const wrap = useRef<HTMLDivElement>(null);
+  const sizes = useRef<HTMLDivElement>(null);
   const records = `${count} ${count === 1 ? "record" : "records"}`;
+  useLayoutEffect(() => {
+    const root = wrap.current;
+    const probe = sizes.current;
+    if (!root || !probe) return;
+    const fit = () => {
+      const [badge, more, clear, ...widths] = [...probe.children].map(
+        (child) => child.getBoundingClientRect().width,
+      );
+      // badge margin, separator with its margins, and the gaps around it
+      const fixed = badge + 4 + 5 + GAP * 2 + clear + 2;
+      setShown(fittingActions(root.clientWidth - fixed, widths, more));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [count]);
+  const disabled = (action: BatchAction) =>
+    action === "export"
+      ? false
+      : busy || readOnly || (action === "set-field" && !columns.length);
+  const run = (action: BatchAction) => {
+    if (action === "set-field") setEditing(true);
+    else if (action === "delete") setConfirm(true);
+    else if (action === "duplicate") void onDuplicate().catch(() => {});
+  };
+  const overflow = ACTIONS.slice(shown);
   return (
-    <>
+    <div className="batch-wrap" ref={wrap}>
       <Toolbar aria-label="Selected records" className="batch-bar">
         <span className="batch-count" aria-live="polite">
           {count} selected
         </span>
-        <ToolbarButton
-          className="button compact"
-          disabled={busy || readOnly || !columns.length}
-          onClick={() => setEditing(true)}
-        >
-          <PencilLine size={14} aria-hidden="true" />
-          Set field
-        </ToolbarButton>
-        <ToolbarButton
-          className="button compact"
-          disabled={busy || readOnly}
-          onClick={() => void onDuplicate().catch(() => {})}
-        >
-          <CopyPlus size={14} aria-hidden="true" />
-          Duplicate
-        </ToolbarButton>
-        <Menu onAction={(value) => onExport(String(value) as ExportKind)}>
-          <ToolbarButton render={<MenuTrigger />} className="button compact">
-            <Download size={14} aria-hidden="true" />
-            Export
-          </ToolbarButton>
-          <MenuContent className="select-menu menu-popup" sideOffset={4}>
-            <MenuItem value="copy-json">
-              <Copy size={14} aria-hidden="true" />
-              Copy as JSON
-            </MenuItem>
-            <MenuSeparator />
-            <MenuItem value="json">Download JSON</MenuItem>
-            <MenuItem value="csv">Download CSV</MenuItem>
-          </MenuContent>
-        </Menu>
-        <ToolbarButton
-          className="button compact danger"
-          disabled={busy || readOnly}
-          onClick={() => setConfirm(true)}
-        >
-          <Trash2 size={14} aria-hidden="true" />
-          Delete
-        </ToolbarButton>
+        {ACTIONS.slice(0, shown).map((action) =>
+          action === "export" ? (
+            <Menu
+              key={action}
+              onAction={(value) => onExport(String(value) as ExportKind)}
+            >
+              <ToolbarButton
+                render={<MenuTrigger />}
+                className="button compact"
+              >
+                <ActionLabel action={action} />
+              </ToolbarButton>
+              <MenuContent className="select-menu menu-popup" sideOffset={4}>
+                <ExportItems />
+              </MenuContent>
+            </Menu>
+          ) : (
+            <ToolbarButton
+              key={action}
+              className={`button compact${action === "delete" ? " danger" : ""}`}
+              disabled={disabled(action)}
+              onClick={() => run(action)}
+            >
+              <ActionLabel action={action} />
+            </ToolbarButton>
+          ),
+        )}
+        {overflow.length > 0 && (
+          <Menu
+            onAction={(value) => {
+              const choice = String(value);
+              if (exportKinds.has(choice)) onExport(choice as ExportKind);
+              else run(choice as BatchAction);
+            }}
+          >
+            <ToolbarButton
+              render={<MenuTrigger />}
+              className="icon bordered"
+              aria-label="More actions"
+            >
+              <Ellipsis size={14} aria-hidden="true" />
+            </ToolbarButton>
+            <MenuContent
+              className="select-menu menu-popup"
+              sideOffset={4}
+              align="end"
+            >
+              {overflow.map((action, index) =>
+                action === "export" ? (
+                  <Fragment key={action}>
+                    {index > 0 && <MenuSeparator />}
+                    <ExportItems />
+                    {index < overflow.length - 1 && <MenuSeparator />}
+                  </Fragment>
+                ) : (
+                  <MenuItem
+                    key={action}
+                    value={action}
+                    disabled={disabled(action)}
+                    className={action === "delete" ? "danger" : undefined}
+                  >
+                    <ActionLabel action={action} />
+                  </MenuItem>
+                ),
+              )}
+            </MenuContent>
+          </Menu>
+        )}
         <ToolbarSeparator className="batch-separator" />
         <ToolbarButton
           className="icon"
@@ -121,6 +238,16 @@ export function BatchActions({
           <X size={14} aria-hidden="true" />
         </ToolbarButton>
       </Toolbar>
+      <div className="batch-probe" ref={sizes} aria-hidden="true">
+        <span className="batch-count">{count} selected</span>
+        <span className="icon bordered" />
+        <span className="icon" />
+        {ACTIONS.map((action) => (
+          <span key={action} className="button compact">
+            <ActionLabel action={action} />
+          </span>
+        ))}
+      </div>
       <ConfirmDelete
         open={confirm}
         onOpenChange={setConfirm}
@@ -137,7 +264,7 @@ export function BatchActions({
         busy={busy}
         onSave={onPatch}
       />
-    </>
+    </div>
   );
 }
 

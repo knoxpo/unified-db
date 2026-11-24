@@ -23,7 +23,11 @@
   gap: 8px;
   min-width: 0;
 }
+.dt-toolbar-start {
+  flex: 1;
+}
 .dt-toolbar-end {
+  flex-shrink: 0;
   margin-left: auto;
 }
 .dt-scroll {

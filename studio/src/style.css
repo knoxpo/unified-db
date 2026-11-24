@@ -2004,10 +2004,30 @@ kbd {
 .ui-switch[data-checked] [data-slot="switch-thumb"] {
   transform: translateX(14px);
 }
+.batch-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
 .batch-bar {
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+}
+.batch-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.batch-probe > * {
+  flex-shrink: 0;
 }
 .batch-count {
   margin-right: 4px;
