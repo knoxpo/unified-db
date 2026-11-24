@@ -81,8 +81,15 @@ export function rowsToJson(columns: string[], rows: Row[]): string {
 const csvField = (text: string) =>
   /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 
+const numericKinds = new Set(["Int", "Decimal", "Float"]);
+// Spreadsheets run cells starting with these as formulas; numbers stay exact.
+const inertText = (cell: Cell) =>
+  !numericKinds.has(cell.kind) && /^[=+\-@\t\r]/.test(cell.text)
+    ? `'${cell.text}`
+    : cell.text;
+
 export function rowsToCsv(columns: string[], rows: Cell[][]): string {
-  return [columns, ...rows.map((row) => row.map((cell) => cell.text))]
+  return [columns, ...rows.map((row) => row.map(inertText))]
     .map((line) => line.map(csvField).join(","))
     .join("\r\n");
 }

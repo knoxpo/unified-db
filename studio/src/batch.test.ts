@@ -67,6 +67,21 @@ describe("batch operations", () => {
       "primary key",
     );
   });
+  test("CSV export keeps formula-leading text inert but numbers exact", () => {
+    const cell = (kind: string, text: string) => ({ kind, text, raw: "" });
+    expect(
+      rowsToCsv(
+        ["a", "b", "c"],
+        [
+          [
+            cell("Text", "=HYPERLINK(1)"),
+            cell("Int", "-5"),
+            cell("Text", "@x,y"),
+          ],
+        ],
+      ),
+    ).toBe("a,b,c\r\n'=HYPERLINK(1),-5,\"'@x,y\"");
+  });
   test("exports keep exact values and quote CSV fields", () => {
     expect(rowsToJson(["id"], [rows[0]])).toBe(
       '[{"id":{"Int":9007199254740993}}]',
