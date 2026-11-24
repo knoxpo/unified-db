@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { parse, stringify } from "lossless-json";
 import {
   addSynonym,
@@ -11,6 +13,7 @@ import {
   saveOperation,
   toggleRelated,
 } from "./search-settings";
+import { SearchSettingsPanel } from "./SearchSettings";
 
 /** A stored definition as Studio receives it: numbers are lossless objects. */
 const stored = parse(`{
@@ -251,5 +254,78 @@ describe("search settings draft", () => {
     const draft = freshDraft("shop.notes", [], ["title", "body"]);
     expect(draft.name).toBe("shop_notes_search");
     expect(draft.fields.map((field) => field.name)).toEqual(["title", "body"]);
+  });
+});
+
+describe("search settings panel markup", () => {
+  const table: any = {
+    name: "docs",
+    columns: [
+      { name: "id", data_type: "Int" },
+      { name: "title", data_type: "Text" },
+    ],
+    primary_key: ["id"],
+    search: [json(stored)],
+  };
+  const render = (canManage: boolean) =>
+    renderToStaticMarkup(
+      createElement(SearchSettingsPanel, {
+        table,
+        tables: [table],
+        execute: async () => null,
+        busy: false,
+        canManage,
+        cell: String,
+      }),
+    );
+
+  test("sections are named tabs with exactly one selected and a labelled panel", () => {
+    const html = render(true);
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('aria-label="Search settings"');
+    const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>([^<]*)</g)];
+    expect(tabs.map((tab) => tab[1])).toEqual([
+      "Attributes",
+      "Related data",
+      "Facets",
+      "Ranking",
+      "Typos",
+      "Language",
+      "Synonyms",
+      "Typeahead",
+      "Display",
+      "Maintenance",
+    ]);
+    expect(
+      tabs.filter((tab) => tab[0].includes('aria-selected="true"')),
+    ).toHaveLength(1);
+    expect(html).toMatch(
+      /role="tabpanel"[^>]*aria-label="Attributes"|aria-label="Attributes"[^>]*role="tabpanel"/,
+    );
+    // Rebuilding sections still warn before anything is changed.
+    expect(html).toContain('title="Changes here rebuild the index"');
+  });
+
+  test("row controls keep their accessible names and the delete confirm stays closed", () => {
+    const html = render(true);
+    for (const name of [
+      "title weight",
+      "Move title up",
+      "Move title down",
+      "Remove title",
+      "Duplicate text",
+      "Delete text",
+      "New index",
+    ])
+      expect(html).toContain(`aria-label="${name}"`);
+    // The weight input is connected to its visible label.
+    expect(html).toMatch(
+      /<label[^>]*data-slot="field-label"[^>]*>Weight<\/label>/,
+    );
+    expect(html).not.toContain('role="alertdialog"');
+  });
+
+  test("a reader without manage rights sees no editor tabs", () => {
+    expect(render(false)).not.toContain('role="tab"');
   });
 });

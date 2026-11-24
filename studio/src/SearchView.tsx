@@ -1,4 +1,9 @@
-import { ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Search, X } from "lucide-react";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import { Field, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { Select } from "./Select";
 import { useId, useRef, useState } from "react";
 import "./search-view.css";
 import {
@@ -184,15 +189,15 @@ export function SearchView({
       >
         <label className="input-group sv-input">
           <Search size={15} aria-hidden="true" />
-          <input
+          <Input
             aria-label="Search query"
             placeholder='cotton~ (twill OR "blue denim") NOT wool'
             value={query}
             list={completionList}
             autoComplete="off"
             onChange={(event) => {
-              setQuery(event.target.value);
-              void complete(event.target.value);
+              setQuery(event.currentTarget.value);
+              void complete(event.currentTarget.value);
             }}
           />
           <datalist id={completionList}>
@@ -201,40 +206,37 @@ export function SearchView({
             ))}
           </datalist>
         </label>
-        <button
+        <Button
           type="submit"
           className="button primary compact"
           disabled={busy || !query.trim()}
         >
           Search
-        </button>
-        <label className="sv-sort">
-          Sort
-          <select
+        </Button>
+        <span className="sv-sort">
+          <span aria-hidden="true">Sort</span>
+          <Select
+            label="Sort"
             value={sortValue}
-            onChange={(event) => {
-              const [field, direction] = event.target.value.split(":");
+            options={[
+              { value: "default", label: "Index default" },
+              { value: "score", label: "Best match" },
+              ...columns.flatMap((column) => [
+                { value: `${column}:asc`, label: `${column} ascending` },
+                { value: `${column}:desc`, label: `${column} descending` },
+              ]),
+            ]}
+            onChange={(value) => {
+              const [field, direction] = value.split(":");
               void run({
                 sort:
-                  event.target.value === "default" ||
-                  event.target.value === "score"
-                    ? event.target.value
+                  value === "default" || value === "score"
+                    ? value
                     : { field, descending: direction === "desc" },
               });
             }}
-          >
-            <option value="default">Index default</option>
-            <option value="score">Best match</option>
-            {columns.flatMap((column) => [
-              <option key={`${column}:asc`} value={`${column}:asc`}>
-                {column} ascending
-              </option>,
-              <option key={`${column}:desc`} value={`${column}:desc`}>
-                {column} descending
-              </option>,
-            ])}
-          </select>
-        </label>
+          />
+        </span>
       </form>
       <p className="sv-hint">
         Terms, <code>field:term</code>, <code>"phrases"</code>,{" "}
@@ -253,12 +255,11 @@ export function SearchView({
             <legend>Count by</legend>
             {columns.map((column) => (
               <label key={column}>
-                <input
-                  type="checkbox"
+                <Tick
                   checked={facetFields.includes(column)}
-                  onChange={(event) =>
+                  onChange={(checked) =>
                     void run({
-                      facetFields: event.target.checked
+                      facetFields: checked
                         ? [...facetFields, column]
                         : facetFields.filter((field) => field !== column),
                       offset: 0,
@@ -273,12 +274,11 @@ export function SearchView({
             <legend>Summarize</legend>
             {columns.map((column) => (
               <label key={column}>
-                <input
-                  type="checkbox"
+                <Tick
                   checked={statFields.includes(column)}
-                  onChange={(event) =>
+                  onChange={(checked) =>
                     void run({
-                      statFields: event.target.checked
+                      statFields: checked
                         ? [...statFields, column]
                         : statFields.filter((field) => field !== column),
                       offset,
@@ -292,33 +292,39 @@ export function SearchView({
           {histogramColumns.length > 0 && (
             <fieldset>
               <legend>Histogram</legend>
-              <select
-                aria-label="Histogram column"
+              <Select
+                label="Histogram column"
                 value={histogramField}
-                onChange={(event) =>
-                  void run({ histogramField: event.target.value, offset })
+                options={[
+                  { value: "", label: "None" },
+                  ...histogramColumns.map((column) => ({
+                    value: column,
+                    label: column,
+                  })),
+                ]}
+                onChange={(field) =>
+                  void run({ histogramField: field, offset })
                 }
+              />
+              <Field
+                className="sv-width"
+                invalid={histogramInterval(histogramWidth) === null}
               >
-                <option value="">None</option>
-                {histogramColumns.map((column) => (
-                  <option key={column} value={column}>
-                    {column}
-                  </option>
-                ))}
-              </select>
-              <label>
-                Bucket width
-                <input
+                <FieldLabel>Bucket width</FieldLabel>
+                <Input
                   type="number"
                   min={1}
                   step={1}
                   aria-invalid={histogramInterval(histogramWidth) === null}
                   value={histogramWidth}
                   onChange={(event) =>
-                    void run({ histogramWidth: event.target.value, offset })
+                    void run({
+                      histogramWidth: event.currentTarget.value,
+                      offset,
+                    })
                   }
                 />
-              </label>
+              </Field>
             </fieldset>
           )}
           {filters.length > 0 && (
@@ -326,8 +332,7 @@ export function SearchView({
               {filters.map((filter, position) => (
                 <li key={`${filter.field}:${chip(filter)}`}>
                   {filter.field}: {chip(filter)}
-                  <button
-                    type="button"
+                  <Button
                     aria-label={`Remove filter ${filter.field} ${chip(filter)}`}
                     onClick={() =>
                       void run({
@@ -336,7 +341,7 @@ export function SearchView({
                     }
                   >
                     <X size={12} aria-hidden="true" />
-                  </button>
+                  </Button>
                 </li>
               ))}
             </ul>
@@ -375,8 +380,7 @@ export function SearchView({
               <ul>
                 {facet.buckets.map((bucket) => (
                   <li key={chip(bucket)}>
-                    <button
-                      type="button"
+                    <Button
                       disabled={filters.some(
                         (filter) =>
                           filter.field === facet.field &&
@@ -399,7 +403,7 @@ export function SearchView({
                     >
                       <span>{chip(bucket)}</span>
                       <span>{smallInteger(bucket.count)}</span>
-                    </button>
+                    </Button>
                   </li>
                 ))}
               </ul>
@@ -418,8 +422,7 @@ export function SearchView({
                   : `${offset + 1}–${offset + response.hits.length} of ${total}`}
               </strong>
               <span className="sv-pager">
-                <button
-                  type="button"
+                <Button
                   className="icon bordered"
                   aria-label="Previous page"
                   disabled={busy || offset === 0}
@@ -428,16 +431,15 @@ export function SearchView({
                   }
                 >
                   <ChevronLeft size={15} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
                   className="icon bordered"
                   aria-label="Next page"
                   disabled={busy || offset + SEARCH_PAGE >= total}
                   onClick={() => void run({ offset: offset + SEARCH_PAGE })}
                 >
                   <ChevronRight size={15} aria-hidden="true" />
-                </button>
+                </Button>
               </span>
             </header>
           )}
@@ -499,5 +501,25 @@ export function SearchView({
         </section>
       </div>
     </div>
+  );
+}
+
+function Tick({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <Checkbox
+      className="ui-checkbox"
+      checked={checked}
+      onCheckedChange={(next) => onChange(next === true)}
+    >
+      <CheckboxIndicator>
+        <Check size={12} aria-hidden="true" />
+      </CheckboxIndicator>
+    </Checkbox>
   );
 }

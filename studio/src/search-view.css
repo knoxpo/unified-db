@@ -24,14 +24,6 @@
   font-size: 12px;
   color: var(--muted);
 }
-.sv-sort select {
-  height: 28px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
-}
 .sv-hint {
   margin: 0;
   font-size: 11px;
@@ -70,7 +62,8 @@
   font-weight: 600;
   color: var(--muted);
 }
-.sv-facets label {
+.sv-facets label,
+.sv-width {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -218,7 +211,6 @@
 .sv-card {
   grid-column: 1 / -1;
 }
-.sv-facets select,
 .sv-facets input[type="number"] {
   height: 26px;
   min-width: 0;
@@ -249,4 +241,10 @@
   text-align: right;
   font-family: var(--mono);
   overflow-wrap: anywhere;
+}
+.sv-width {
+  flex-direction: row;
+}
+.sv-width > [data-slot="field-label"] {
+  color: inherit;
 }

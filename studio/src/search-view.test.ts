@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { SearchView } from "./SearchView";
 import {
   completionTarget,
   excerpt,
@@ -227,4 +230,32 @@ test("a histogram width must be a positive whole number", () => {
     "99999999999999999999",
   ])
     expect(histogramInterval(text)).toBeNull();
+});
+
+test("the search form keeps named controls for query, sort, facets and histogram", () => {
+  const html = renderToStaticMarkup(
+    createElement(SearchView, {
+      table: "docs",
+      index: "text",
+      indexFields: ["title"],
+      columns: ["brand", "price"],
+      histogramColumns: ["price"],
+      defaultFacets: ["brand"],
+      execute: async () => null,
+      cell: String,
+    }),
+  );
+  expect(html).toContain('aria-label="Search query"');
+  expect(html).toMatch(/<button[^>]*type="submit"[^>]*>Search<\/button>/);
+  expect(html).toContain('aria-label="Sort"');
+  expect(html).toContain('aria-label="Histogram column"');
+  // One checkbox per column in each of Count by and Summarize; stored facets start checked.
+  const boxes = [...html.matchAll(/<button[^>]*role="checkbox"[^>]*>/g)];
+  expect(boxes).toHaveLength(4);
+  expect(
+    boxes.filter((box) => box[0].includes('aria-checked="true"')),
+  ).toHaveLength(1);
+  expect(html).toMatch(
+    /<label[^>]*data-slot="field-label"[^>]*>Bucket width<\/label>/,
+  );
 });

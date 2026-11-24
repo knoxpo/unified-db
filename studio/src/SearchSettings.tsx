@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   Copy,
   Plus,
   Search,
@@ -9,9 +10,26 @@ import {
   X,
 } from "lucide-react";
 import { stringify } from "lossless-json";
+import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+} from "@ui-sdk/react/alert-dialog";
+import { Button } from "@ui-sdk/react/button";
+import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
+import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field";
+import { Input } from "@ui-sdk/react/input";
+import { Radio, RadioGroup, RadioIndicator } from "@ui-sdk/react/radio";
+import { Switch, SwitchThumb } from "@ui-sdk/react/switch";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
+import { Textarea } from "@ui-sdk/react/textarea";
 import type { NativeTable } from "./CollectionForm";
+import { DataTable } from "./DataTable";
 import { SearchView } from "./SearchView";
-import { Dialog } from "./WorkspaceSwitcher";
+import { Select } from "./Select";
 import { SEARCH_ANALYZERS, suggestRequest } from "./search-view";
 import {
   addSynonym,
@@ -50,6 +68,11 @@ const SECTIONS = [
 type Section = (typeof SECTIONS)[number][0];
 /** Sections whose changes replace the index and rebuild its data. */
 const REBUILDS: Section[] = ["searchable", "related", "language", "synonyms"];
+const PREFIX_MODES: [PrefixMode, string][] = [
+  ["None", "Off: only whole words match"],
+  ["Last", "Last word: the word still being typed"],
+  ["All", "All words"],
+];
 
 function Reorder({
   label,
@@ -66,37 +89,34 @@ function Reorder({
 }) {
   return (
     <span className="ss-row-actions">
-      <button
-        type="button"
+      <Button
         className="icon"
         aria-label={`Move ${label} up`}
         disabled={position === 0}
         onClick={() => onMove(-1)}
       >
         <ArrowUp size={14} />
-      </button>
-      <button
-        type="button"
+      </Button>
+      <Button
         className="icon"
         aria-label={`Move ${label} down`}
         disabled={position === count - 1}
         onClick={() => onMove(1)}
       >
         <ArrowDown size={14} />
-      </button>
-      <button
-        type="button"
+      </Button>
+      <Button
         className="icon"
         aria-label={`Remove ${label}`}
         onClick={onRemove}
       >
         <X size={14} />
-      </button>
+      </Button>
     </span>
   );
 }
 
-/** A native select that adds the chosen column to a list and resets itself. */
+/** A select that adds the chosen column to a list and resets itself. */
 function AddColumn({
   label,
   options,
@@ -108,21 +128,36 @@ function AddColumn({
 }) {
   if (!options.length) return null;
   return (
-    <label className="ss-add">
+    <span className="ss-add">
       <Plus size={14} aria-hidden="true" />
-      <select
-        aria-label={label}
+      <Select
+        label={label}
         value=""
-        onChange={(event) => event.target.value && onAdd(event.target.value)}
-      >
-        <option value="">{label}…</option>
-        {options.map((option) => (
-          <option key={option} value={option}>
-            {option}
-          </option>
-        ))}
-      </select>
-    </label>
+        placeholder={`${label}…`}
+        options={options.map((option) => ({ value: option, label: option }))}
+        onChange={(column) => column && onAdd(column)}
+      />
+    </span>
+  );
+}
+
+function Tick({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <Checkbox
+      className="ui-checkbox"
+      checked={checked}
+      onCheckedChange={(next) => onChange(next === true)}
+    >
+      <CheckboxIndicator>
+        <Check size={12} aria-hidden="true" />
+      </CheckboxIndicator>
+    </Checkbox>
   );
 }
 
@@ -142,12 +177,11 @@ function Checks({
       <legend>{legend}</legend>
       {options.map((option) => (
         <label key={option}>
-          <input
-            type="checkbox"
+          <Tick
             checked={value.includes(option)}
-            onChange={(event) =>
+            onChange={(checked) =>
               onChange(
-                event.target.checked
+                checked
                   ? [...value, option]
                   : value.filter((item) => item !== option),
               )
@@ -157,6 +191,29 @@ function Checks({
         </label>
       ))}
     </fieldset>
+  );
+}
+
+function Toggle({
+  checked,
+  onChange,
+  children,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  children: ReactNode;
+}) {
+  return (
+    <label className="ss-switch">
+      <Switch
+        className="ui-switch"
+        checked={checked}
+        onCheckedChange={(next) => onChange(next === true)}
+      >
+        <SwitchThumb />
+      </Switch>
+      {children}
+    </label>
   );
 }
 
@@ -170,14 +227,37 @@ function Labeled({
   children: ReactNode;
 }) {
   return (
-    <label className="ss-field">
-      <span>{label}</span>
+    <Field className="ss-field">
+      <FieldLabel>{label}</FieldLabel>
       {children}
-      {hint && <small>{hint}</small>}
-    </label>
+      {hint && <FieldDescription>{hint}</FieldDescription>}
+    </Field>
   );
 }
 
+/** A short value typed beside its label inside a list row. */
+function Inline({
+  label,
+  name,
+  value,
+  onChange,
+}: {
+  label: string;
+  name: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <Field className="ss-inline">
+      <FieldLabel>{label}</FieldLabel>
+      <Input
+        aria-label={name}
+        value={value}
+        onChange={(event) => onChange(event.currentTarget.value)}
+      />
+    </Field>
+  );
+}
 /** The Search tab of a collection: index settings beside a live preview. */
 export function SearchSettingsPanel({
   table,
@@ -225,6 +305,15 @@ export function SearchSettingsPanel({
     edited?.source === source ? edited.draft : draftFromIndex(original);
   const change = (patch: Partial<SearchDraft>) =>
     setEdited({ source, draft: { ...draft, ...patch } });
+  const editSynonym = (
+    position: number,
+    patch: Partial<SearchDraft["synonyms"][number]>,
+  ) =>
+    change({
+      synonyms: draft.synonyms.map((item, at) =>
+        at === position ? { ...item, ...patch } : item,
+      ),
+    });
 
   const columns = table.columns.map((column) => column.name);
   const textColumns = table.columns
@@ -318,22 +407,18 @@ export function SearchSettingsPanel({
             <li key={field.name}>
               <span className="ss-order">{position + 1}</span>
               <code>{field.name}</code>
-              <label className="ss-inline">
-                Weight
-                <input
-                  aria-label={`${field.name} weight`}
-                  value={field.weight}
-                  onChange={(event) =>
-                    change({
-                      fields: draft.fields.map((item) =>
-                        item === field
-                          ? { ...item, weight: event.target.value }
-                          : item,
-                      ),
-                    })
-                  }
-                />
-              </label>
+              <Inline
+                label="Weight"
+                name={`${field.name} weight`}
+                value={field.weight}
+                onChange={(weight) =>
+                  change({
+                    fields: draft.fields.map((item) =>
+                      item === field ? { ...item, weight } : item,
+                    ),
+                  })
+                }
+              />
               <Reorder
                 label={field.name}
                 position={position}
@@ -392,18 +477,10 @@ export function SearchSettingsPanel({
               </legend>
               {relation.textColumns.map((column) => (
                 <label key={column}>
-                  <input
-                    type="checkbox"
+                  <Tick
                     checked={indexed.includes(`${alias}.${column}`)}
-                    onChange={(event) =>
-                      change(
-                        toggleRelated(
-                          draft,
-                          relation,
-                          column,
-                          event.target.checked,
-                        ),
-                      )
+                    onChange={(checked) =>
+                      change(toggleRelated(draft, relation, column, checked))
                     }
                   />
                   <code>
@@ -445,50 +522,44 @@ export function SearchSettingsPanel({
               <li key={facet.field}>
                 <code>{facet.field}</code>
                 {histogramColumns.includes(facet.field) && (
-                  <select
-                    aria-label={`${facet.field} facet kind`}
+                  <Select
+                    label={`${facet.field} facet kind`}
                     value={facet.kind}
-                    onChange={(event) =>
-                      edit({ kind: event.target.value as typeof facet.kind })
+                    options={[
+                      { value: "terms", label: "Values" },
+                      { value: "histogram", label: "Histogram" },
+                    ]}
+                    onChange={(kind) =>
+                      edit({ kind: kind as typeof facet.kind })
                     }
-                  >
-                    <option value="terms">Values</option>
-                    <option value="histogram">Histogram</option>
-                  </select>
+                  />
                 )}
                 {facet.kind === "histogram" ? (
-                  <label className="ss-inline">
-                    Bucket width
-                    <input
-                      aria-label={`${facet.field} bucket width`}
-                      value={facet.interval}
-                      onChange={(event) =>
-                        edit({ interval: event.target.value })
-                      }
-                    />
-                  </label>
+                  <Inline
+                    label="Bucket width"
+                    name={`${facet.field} bucket width`}
+                    value={facet.interval}
+                    onChange={(interval) => edit({ interval })}
+                  />
                 ) : (
                   <>
-                    <label className="ss-inline">
-                      Show
-                      <input
-                        aria-label={`${facet.field} facet size`}
-                        value={facet.size}
-                        onChange={(event) => edit({ size: event.target.value })}
-                      />
-                    </label>
-                    <select
-                      aria-label={`${facet.field} facet order`}
+                    <Inline
+                      label="Show"
+                      name={`${facet.field} facet size`}
+                      value={facet.size}
+                      onChange={(size) => edit({ size })}
+                    />
+                    <Select
+                      label={`${facet.field} facet order`}
                       value={facet.order}
-                      onChange={(event) =>
-                        edit({
-                          order: event.target.value as typeof facet.order,
-                        })
+                      options={[
+                        { value: "Count", label: "Most frequent first" },
+                        { value: "Alpha", label: "By value" },
+                      ]}
+                      onChange={(order) =>
+                        edit({ order: order as typeof facet.order })
                       }
-                    >
-                      <option value="Count">Most frequent first</option>
-                      <option value="Alpha">By value</option>
-                    </select>
+                    />
                   </>
                 )}
                 <Reorder
@@ -567,15 +638,14 @@ export function SearchSettingsPanel({
         <div className="ss-chips">
           {RANKING_RULES.filter((rule) => !draft.ranking.includes(rule.id)).map(
             (rule) => (
-              <button
-                type="button"
+              <Button
                 key={rule.id}
                 title={rule.hint}
                 onClick={() => change({ ranking: [...draft.ranking, rule.id] })}
               >
                 <Plus size={12} aria-hidden="true" />
                 {rule.label}
-              </button>
+              </Button>
             ),
           )}
         </div>
@@ -589,22 +659,23 @@ export function SearchSettingsPanel({
             <li key={rank.field}>
               <span className="ss-order">{position + 1}</span>
               <code>{rank.field}</code>
-              <select
-                aria-label={`${rank.field} direction`}
+              <Select
+                label={`${rank.field} direction`}
                 value={rank.descending ? "desc" : "asc"}
-                onChange={(event) =>
+                options={[
+                  { value: "desc", label: "Highest first" },
+                  { value: "asc", label: "Lowest first" },
+                ]}
+                onChange={(direction) =>
                   change({
                     customRanking: draft.customRanking.map((item) =>
                       item === rank
-                        ? { ...item, descending: event.target.value === "desc" }
+                        ? { ...item, descending: direction === "desc" }
                         : item,
                     ),
                   })
                 }
-              >
-                <option value="desc">Highest first</option>
-                <option value="asc">Lowest first</option>
-              </select>
+              />
               <Reorder
                 label={`${rank.field} ranking`}
                 position={position}
@@ -645,15 +716,22 @@ export function SearchSettingsPanel({
           label="Order results by"
           hint="Used when a request names no order. A request can still ask for relevance or another column."
         >
-          <select
-            aria-label="Default sort"
+          <Select
+            label="Default sort"
             value={
               draft.defaultSort.field
                 ? `${draft.defaultSort.field}:${draft.defaultSort.descending ? "desc" : "asc"}`
                 : ""
             }
-            onChange={(event) => {
-              const [field, direction] = event.target.value.split(":");
+            options={[
+              { value: "", label: "Relevance and the rules above" },
+              ...columns.flatMap((column) => [
+                { value: `${column}:asc`, label: `${column} ascending` },
+                { value: `${column}:desc`, label: `${column} descending` },
+              ]),
+            ]}
+            onChange={(value) => {
+              const [field, direction] = value.split(":");
               change({
                 defaultSort: {
                   field: field ?? "",
@@ -661,49 +739,33 @@ export function SearchSettingsPanel({
                 },
               });
             }}
-          >
-            <option value="">Relevance and the rules above</option>
-            {columns.flatMap((column) => [
-              <option key={`${column}:asc`} value={`${column}:asc`}>
-                {column} ascending
-              </option>,
-              <option key={`${column}:desc`} value={`${column}:desc`}>
-                {column} descending
-              </option>,
-            ])}
-          </select>
+          />
         </Labeled>
         <h4>Distinct</h4>
         <Labeled
           label="Keep one result per value of"
           hint="Only the best-ranked row of each value is returned. Facet counts still describe every matching row."
         >
-          <select
+          <Select
+            label="Keep one result per value of"
             value={draft.distinct}
-            onChange={(event) => change({ distinct: event.target.value })}
-          >
-            <option value="">Off</option>
-            {columns.map((column) => (
-              <option key={column} value={column}>
-                {column}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "Off" },
+              ...columns.map((column) => ({ value: column, label: column })),
+            ]}
+            onChange={(distinct) => change({ distinct })}
+          />
         </Labeled>
       </>
     ),
     typos: (
       <>
-        <label className="ss-switch">
-          <input
-            type="checkbox"
-            checked={draft.typo.enabled}
-            onChange={(event) =>
-              change({ typo: { ...draft.typo, enabled: event.target.checked } })
-            }
-          />
+        <Toggle
+          checked={draft.typo.enabled}
+          onChange={(enabled) => change({ typo: { ...draft.typo, enabled } })}
+        >
           Match words with spelling mistakes
-        </label>
+        </Toggle>
         <p className="ss-note">
           Applies to plain words. Phrases, <code>NOT</code> terms and words
           written with <code>*</code>, <code>?</code> or <code>~</code> keep
@@ -712,20 +774,24 @@ export function SearchSettingsPanel({
         </p>
         <div className="ss-pair">
           <Labeled label="Word length for 1 typo">
-            <input
+            <Input
               inputMode="numeric"
               value={draft.typo.minOne}
               onChange={(event) =>
-                change({ typo: { ...draft.typo, minOne: event.target.value } })
+                change({
+                  typo: { ...draft.typo, minOne: event.currentTarget.value },
+                })
               }
             />
           </Labeled>
           <Labeled label="Word length for 2 typos">
-            <input
+            <Input
               inputMode="numeric"
               value={draft.typo.minTwo}
               onChange={(event) =>
-                change({ typo: { ...draft.typo, minTwo: event.target.value } })
+                change({
+                  typo: { ...draft.typo, minTwo: event.currentTarget.value },
+                })
               }
             />
           </Labeled>
@@ -742,13 +808,13 @@ export function SearchSettingsPanel({
           label="Words that must match exactly (one per line)"
           hint="Brand names and codes are common choices."
         >
-          <textarea
+          <Textarea
             rows={3}
             spellCheck={false}
             value={draft.typo.exemptWords}
             onChange={(event) =>
               change({
-                typo: { ...draft.typo, exemptWords: event.target.value },
+                typo: { ...draft.typo, exemptWords: event.currentTarget.value },
               })
             }
           />
@@ -761,41 +827,42 @@ export function SearchSettingsPanel({
           label="Analyzer"
           hint="unicode_v1 splits words and lowercases; folded_v1 also strips accents; language analyzers also stem, so plural and singular forms match."
         >
-          <select
+          <Select
+            label="Analyzer"
             value={draft.analyzer}
-            onChange={(event) => change({ analyzer: event.target.value })}
-          >
-            {SEARCH_ANALYZERS.map((analyzer) => (
-              <option key={analyzer} value={analyzer}>
-                {analyzer}
-              </option>
-            ))}
-          </select>
+            options={SEARCH_ANALYZERS.map((analyzer) => ({
+              value: analyzer,
+              label: analyzer,
+            }))}
+            onChange={(analyzer) => change({ analyzer })}
+          />
         </Labeled>
         <Labeled
           label="Stop words (one per line)"
           hint="Ignored when indexing and searching. There is no built-in list per language."
         >
-          <textarea
+          <Textarea
             rows={4}
             spellCheck={false}
             value={draft.stopWords}
-            onChange={(event) => change({ stopWords: event.target.value })}
+            onChange={(event) =>
+              change({ stopWords: event.currentTarget.value })
+            }
           />
         </Labeled>
         <details className="ss-advanced">
           <summary>Relevance score tuning</summary>
           <div className="ss-pair">
             <Labeled label="BM25 k1" hint="How much repeats of a word add.">
-              <input
+              <Input
                 value={draft.k1}
-                onChange={(event) => change({ k1: event.target.value })}
+                onChange={(event) => change({ k1: event.currentTarget.value })}
               />
             </Labeled>
             <Labeled label="BM25 b" hint="How much long texts are discounted.">
-              <input
+              <Input
                 value={draft.b}
-                onChange={(event) => change({ b: event.target.value })}
+                onChange={(event) => change({ b: event.currentTarget.value })}
               />
             </Labeled>
           </div>
@@ -808,138 +875,146 @@ export function SearchSettingsPanel({
           A searched word also matches its alternatives. Synonyms are single
           words; a two-way synonym is stored as one entry in each direction.
         </p>
-        <table className="ss-table">
-          <thead>
-            <tr>
-              <th>Word</th>
-              <th>Also matches</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {draft.synonyms.map((row, position) => {
-              const edit = (patch: Partial<typeof row>) =>
-                change({
-                  synonyms: draft.synonyms.map((item, at) =>
-                    at === position ? { ...item, ...patch } : item,
-                  ),
-                });
-              return (
-                <tr key={position}>
-                  <td>
-                    <input
-                      aria-label={`Synonym word ${position + 1}`}
-                      value={row.word}
-                      onChange={(event) => edit({ word: event.target.value })}
-                    />
-                  </td>
-                  <td>
-                    <input
-                      aria-label={`Alternatives of ${row.word || "word"}`}
-                      value={row.alternatives}
-                      onChange={(event) =>
-                        edit({ alternatives: event.target.value })
-                      }
-                    />
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      className="icon"
-                      aria-label={`Remove synonym ${row.word}`}
-                      onClick={() =>
-                        change({
-                          synonyms: draft.synonyms.filter(
-                            (_, at) => at !== position,
-                          ),
-                        })
-                      }
-                    >
-                      <X size={14} />
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-            <tr>
-              <td>
-                <input
-                  aria-label="New synonym word"
-                  placeholder="sofa"
-                  value={synonym.word}
-                  onChange={(event) =>
-                    setSynonym({ ...synonym, word: event.target.value })
-                  }
-                />
-              </td>
-              <td>
-                <input
-                  aria-label="New synonym alternatives"
-                  placeholder="couch, settee"
-                  value={synonym.alternatives}
-                  onChange={(event) =>
-                    setSynonym({ ...synonym, alternatives: event.target.value })
-                  }
-                />
-              </td>
-              <td>
-                <button
-                  type="button"
-                  className="button compact"
-                  disabled={
-                    !synonym.word.trim() || !synonym.alternatives.trim()
-                  }
-                  onClick={() => {
-                    change({
-                      synonyms: addSynonym(
-                        draft.synonyms,
-                        synonym.word,
-                        synonym.alternatives,
-                        synonym.twoWay,
-                      ),
-                    });
-                    setSynonym({ ...synonym, word: "", alternatives: "" });
-                  }}
-                >
-                  Add
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <label className="ss-switch">
-          <input
-            type="checkbox"
-            checked={synonym.twoWay}
-            onChange={(event) =>
-              setSynonym({ ...synonym, twoWay: event.target.checked })
-            }
-          />
+        <DataTable
+          className="ss-synonyms"
+          label="Synonyms"
+          storageKey="search-synonyms"
+          controls={false}
+          rows={[...draft.synonyms.map((_, position) => position), null]}
+          rowKey={(position) => (position === null ? "new" : String(position))}
+          columns={[
+            {
+              id: "word",
+              label: "Word",
+              resizable: false,
+              cell: (position) =>
+                position === null ? (
+                  <Input
+                    aria-label="New synonym word"
+                    placeholder="sofa"
+                    value={synonym.word}
+                    onChange={(event) =>
+                      setSynonym({
+                        ...synonym,
+                        word: event.currentTarget.value,
+                      })
+                    }
+                  />
+                ) : (
+                  <Input
+                    aria-label={`Synonym word ${position + 1}`}
+                    value={draft.synonyms[position].word}
+                    onChange={(event) =>
+                      editSynonym(position, {
+                        word: event.currentTarget.value,
+                      })
+                    }
+                  />
+                ),
+            },
+            {
+              id: "alternatives",
+              label: "Also matches",
+              resizable: false,
+              cell: (position) =>
+                position === null ? (
+                  <Input
+                    aria-label="New synonym alternatives"
+                    placeholder="couch, settee"
+                    value={synonym.alternatives}
+                    onChange={(event) =>
+                      setSynonym({
+                        ...synonym,
+                        alternatives: event.currentTarget.value,
+                      })
+                    }
+                  />
+                ) : (
+                  <Input
+                    aria-label={`Alternatives of ${draft.synonyms[position].word || "word"}`}
+                    value={draft.synonyms[position].alternatives}
+                    onChange={(event) =>
+                      editSynonym(position, {
+                        alternatives: event.currentTarget.value,
+                      })
+                    }
+                  />
+                ),
+            },
+            {
+              id: "actions",
+              label: "Actions",
+              header: "",
+              resizable: false,
+              cell: (position) =>
+                position === null ? (
+                  <Button
+                    className="button compact"
+                    disabled={
+                      !synonym.word.trim() || !synonym.alternatives.trim()
+                    }
+                    onClick={() => {
+                      change({
+                        synonyms: addSynonym(
+                          draft.synonyms,
+                          synonym.word,
+                          synonym.alternatives,
+                          synonym.twoWay,
+                        ),
+                      });
+                      setSynonym({ ...synonym, word: "", alternatives: "" });
+                    }}
+                  >
+                    Add
+                  </Button>
+                ) : (
+                  <Button
+                    className="icon"
+                    aria-label={`Remove synonym ${draft.synonyms[position].word}`}
+                    onClick={() =>
+                      change({
+                        synonyms: draft.synonyms.filter(
+                          (_, at) => at !== position,
+                        ),
+                      })
+                    }
+                  >
+                    <X size={14} />
+                  </Button>
+                ),
+            },
+          ]}
+        />
+        <Toggle
+          checked={synonym.twoWay}
+          onChange={(twoWay) => setSynonym({ ...synonym, twoWay })}
+        >
           Add as two-way
-        </label>
+        </Toggle>
       </>
     ),
     typeahead: (
       <>
         <fieldset className="ss-checks">
           <legend>Match the start of a word</legend>
-          {(
-            [
-              ["None", "Off: only whole words match"],
-              ["Last", "Last word: the word still being typed"],
-              ["All", "All words"],
-            ] as [PrefixMode, string][]
-          ).map(([mode, label]) => (
-            <label key={mode}>
-              <input
-                type="radio"
-                name="ss-prefix"
-                checked={draft.prefix === mode}
-                onChange={() => change({ prefix: mode })}
-              />
-              {label}
-            </label>
-          ))}
+          <RadioGroup
+            className="ss-radios"
+            aria-label="Match the start of a word"
+            name="ss-prefix"
+            value={draft.prefix}
+            onValueChange={(mode) =>
+              mode && change({ prefix: mode as PrefixMode })
+            }
+          >
+            {PREFIX_MODES.map(([mode, label]) => (
+              <label key={mode}>
+                <Radio className="ss-radio" value={mode}>
+                  <RadioIndicator />
+                </Radio>
+                {label}
+              </label>
+            ))}
+          </RadioGroup>
         </fieldset>
         <p className="ss-note">
           With “Last word”, <code>blue den</code> finds <em>blue denim</em>{" "}
@@ -950,11 +1025,11 @@ export function SearchSettingsPanel({
           label="Try a prefix"
           hint="Indexed terms that complete it, with the rows that hold each."
         >
-          <input
+          <Input
             value={typed}
             placeholder="co"
             disabled={!original}
-            onChange={(event) => void complete(event.target.value)}
+            onChange={(event) => void complete(event.currentTarget.value)}
           />
         </Labeled>
         <ul className="ss-chips" aria-label="Completions">
@@ -973,11 +1048,13 @@ export function SearchSettingsPanel({
           label="Default page size"
           hint="Used when a request does not say how many results it wants. Empty: every request must say."
         >
-          <input
+          <Input
             inputMode="numeric"
             placeholder="none"
             value={draft.defaultLimit}
-            onChange={(event) => change({ defaultLimit: event.target.value })}
+            onChange={(event) =>
+              change({ defaultLimit: event.currentTarget.value })
+            }
           />
         </Labeled>
         <Checks
@@ -994,25 +1071,20 @@ export function SearchSettingsPanel({
           {draft.snippets.map((snippet) => (
             <li key={snippet.field}>
               <code>{snippet.field}</code>
-              <label className="ss-inline">
-                Words
-                <input
-                  aria-label={`${snippet.field} snippet words`}
-                  value={snippet.words}
-                  onChange={(event) =>
-                    change({
-                      snippets: draft.snippets.map((item) =>
-                        item === snippet
-                          ? { ...item, words: event.target.value }
-                          : item,
-                      ),
-                    })
-                  }
-                />
-              </label>
+              <Inline
+                label="Words"
+                name={`${snippet.field} snippet words`}
+                value={snippet.words}
+                onChange={(words) =>
+                  change({
+                    snippets: draft.snippets.map((item) =>
+                      item === snippet ? { ...item, words } : item,
+                    ),
+                  })
+                }
+              />
               <span className="ss-row-actions">
-                <button
-                  type="button"
+                <Button
                   className="icon"
                   aria-label={`Remove ${snippet.field} snippet`}
                   onClick={() =>
@@ -1024,7 +1096,7 @@ export function SearchSettingsPanel({
                   }
                 >
                   <X size={14} />
-                </button>
+                </Button>
               </span>
             </li>
           ))}
@@ -1047,8 +1119,7 @@ export function SearchSettingsPanel({
           Rebuilding re-derives every index of this collection from its rows.
         </p>
         <div className="mp-actions">
-          <button
-            type="button"
+          <Button
             className="button compact"
             disabled={busy}
             onClick={() =>
@@ -1058,7 +1129,7 @@ export function SearchSettingsPanel({
             }
           >
             Rebuild all collection indexes
-          </button>
+          </Button>
         </div>
       </>
     ),
@@ -1080,8 +1151,7 @@ export function SearchSettingsPanel({
         <strong>Indices</strong>
         <span>{indexes.length}</span>
         {canManage && (
-          <button
-            type="button"
+          <Button
             className="icon bordered"
             aria-label="New index"
             title="New index"
@@ -1089,16 +1159,16 @@ export function SearchSettingsPanel({
             onClick={() => start()}
           >
             <Plus size={14} />
-          </button>
+          </Button>
         )}
       </header>
       <ul>
         {creating && (
           <li>
-            <button type="button" className="active" aria-current="true">
+            <Button className="active" aria-current="true">
               <strong>{draft.name || "New index"}</strong>
               <small>Not saved yet</small>
-            </button>
+            </Button>
           </li>
         )}
         {indexes.map((index) => {
@@ -1106,8 +1176,7 @@ export function SearchSettingsPanel({
           const active = !creating && index.name === original?.name;
           return (
             <li key={index.name}>
-              <button
-                type="button"
+              <Button
                 className={active ? "active" : ""}
                 aria-current={active}
                 disabled={!active && !!edited}
@@ -1126,7 +1195,7 @@ export function SearchSettingsPanel({
                     ? `${stored.defaultSort.field} ${stored.defaultSort.descending ? "↓" : "↑"}`
                     : "relevance"}
                 </small>
-              </button>
+              </Button>
             </li>
           );
         })}
@@ -1146,15 +1215,14 @@ export function SearchSettingsPanel({
             hold several, each ordered differently.
           </p>
           {canManage && (
-            <button
-              type="button"
+            <Button
               className="button primary compact"
               disabled={busy}
               onClick={() => start()}
             >
               <Plus size={14} aria-hidden="true" />
               Create index
-            </button>
+            </Button>
           )}
         </section>
       </div>
@@ -1176,12 +1244,12 @@ export function SearchSettingsPanel({
       <div className="ss-work">
         <header className="ss-bar">
           {creating ? (
-            <input
+            <Input
               className="ss-name"
               aria-label="Index name"
               placeholder="products_search"
               value={draft.name}
-              onChange={(event) => change({ name: event.target.value })}
+              onChange={(event) => change({ name: event.currentTarget.value })}
             />
           ) : (
             <strong className="ss-name">{original?.name}</strong>
@@ -1196,8 +1264,7 @@ export function SearchSettingsPanel({
           </span>
           {original && (
             <>
-              <button
-                type="button"
+              <Button
                 className="icon bordered"
                 aria-label={`Duplicate ${original.name}`}
                 title="Duplicate, to order the same data differently"
@@ -1205,9 +1272,8 @@ export function SearchSettingsPanel({
                 onClick={() => start(original)}
               >
                 <Copy size={14} />
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
                 className="icon bordered"
                 aria-label={`Delete ${original.name}`}
                 title="Delete index"
@@ -1215,11 +1281,10 @@ export function SearchSettingsPanel({
                 onClick={() => setRemoving(true)}
               >
                 <Trash2 size={14} />
-              </button>
+              </Button>
             </>
           )}
-          <button
-            type="button"
+          <Button
             className="button compact"
             disabled={busy || !edited}
             onClick={() => {
@@ -1228,9 +1293,8 @@ export function SearchSettingsPanel({
             }}
           >
             Discard
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
             className="button primary compact"
             disabled={busy || !pending}
             onClick={() => void save()}
@@ -1240,88 +1304,84 @@ export function SearchSettingsPanel({
               : pending?.kind === "rebuild"
                 ? "Save and rebuild"
                 : "Save"}
-          </button>
+          </Button>
         </header>
         {error && (
           <p className="mp-error" role="alert">
             {error}
           </p>
         )}
-        <nav className="ss-tabs" role="tablist" aria-label="Search settings">
-          {SECTIONS.map(([id, label]) => (
-            <button
-              type="button"
-              key={id}
-              role="tab"
-              aria-selected={section === id}
-              className={section === id ? "active" : ""}
-              title={
-                REBUILDS.includes(id) ? "Changes here rebuild the index" : ""
-              }
-              onClick={() => setSection(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
-        <div className="ss-panes">
-          <section className="ss-editor" role="tabpanel" aria-label={title}>
-            <h3>{title}</h3>
-            {editor[section]}
-          </section>
-          {preview || (
-            <section className="ss-preview" aria-label="Preview">
-              <h3>Preview</h3>
-              <p className="ss-note">Create the index to search it here.</p>
-            </section>
-          )}
-        </div>
-      </div>
-      {removing && original && (
-        <Dialog
-          title={`Delete ${original.name}?`}
-          busy={busy}
-          onClose={() => setRemoving(false)}
-          className="im-dialog"
-          closeLabel="Close delete dialog"
+        <Tabs
+          className="ss-tabset"
+          value={section}
+          onValueChange={(next) => next && setSection(next as Section)}
         >
-          <div className="im-create">
-            <fieldset>
-              <p>
-                Removes the index with its settings and synonyms. Rows of{" "}
-                {table.name} are not changed.
-              </p>
-            </fieldset>
-            <footer>
-              <span />
-              <span className="im-actions">
-                <button
-                  type="button"
-                  className="button compact"
-                  onClick={() => setRemoving(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="button compact danger"
-                  disabled={busy}
-                  onClick={() =>
-                    void attempt(async () => {
-                      setRemoving(false);
-                      setEdited(null);
-                      await execute({
-                        DropIndex: { table: table.name, name: original.name },
-                      });
-                    })
-                  }
-                >
-                  Delete index
-                </button>
-              </span>
-            </footer>
+          <TabsList className="ss-tabs" aria-label="Search settings">
+            {SECTIONS.map(([id, label]) => (
+              <TabsTab
+                key={id}
+                value={id}
+                title={
+                  REBUILDS.includes(id) ? "Changes here rebuild the index" : ""
+                }
+              >
+                {label}
+              </TabsTab>
+            ))}
+          </TabsList>
+          <div className="ss-panes">
+            <TabsPanel value={section} className="ss-editor" aria-label={title}>
+              <h3>{title}</h3>
+              {editor[section]}
+            </TabsPanel>
+            {preview || (
+              <section className="ss-preview" aria-label="Preview">
+                <h3>Preview</h3>
+                <p className="ss-note">Create the index to search it here.</p>
+              </section>
+            )}
           </div>
-        </Dialog>
+        </Tabs>
+      </div>
+      {original && (
+        <AlertDialog
+          open={removing}
+          onOpenChange={(next, details) => {
+            if (!next && details.returnValue === "confirm") {
+              void attempt(async () => {
+                setRemoving(false);
+                setEdited(null);
+                await execute({
+                  DropIndex: { table: table.name, name: original.name },
+                });
+              });
+              return;
+            }
+            if (!busy) setRemoving(next);
+          }}
+        >
+          <AlertDialogBackdrop className="ui-backdrop" />
+          <AlertDialogContent className="ui-dialog">
+            <AlertDialogTitle>{`Delete ${original.name}?`}</AlertDialogTitle>
+            <AlertDialogDescription>
+              Removes the index with its settings and synonyms. Rows of{" "}
+              {table.name} are not changed.
+            </AlertDialogDescription>
+            <div className="ui-dialog-actions">
+              <AlertDialogClose className="button compact">
+                Cancel
+              </AlertDialogClose>
+              <AlertDialogClose
+                className="button compact danger"
+                value="confirm"
+                disabled={busy}
+                data-agent-confirm
+              >
+                Delete index
+              </AlertDialogClose>
+            </div>
+          </AlertDialogContent>
+        </AlertDialog>
       )}
     </div>
   );
