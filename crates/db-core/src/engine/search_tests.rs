@@ -3219,3 +3219,276 @@ fn page_rows_built_from_postings_equal_point_reads_over_runs_and_later_writes() 
         }
     }
 }
+
+/// Facet columns of every kind a code covers or leaves out: short and long text, Null, an
+/// integer with more than 64 distinct values, booleans, timestamps and arrays.
+fn tagged(path: &std::path::Path) -> Database {
+    let db = Database::open(path, [43; 32]).unwrap();
+    let mut tx = db.begin(&db.admin_session("t")).unwrap();
+    let column = |name: &str, data_type, nullable| Column {
+        name: name.into(),
+        data_type,
+        nullable,
+    };
+    tx.create_table(Table::new(
+        "docs",
+        vec![
+            column("id", DataType::Int, false),
+            column("title", DataType::Text, false),
+            column("tag", DataType::Text, true),
+            column("n", DataType::Int, true),
+            column("flag", DataType::Bool, true),
+            column("at", DataType::Timestamp, true),
+            column("labels", DataType::Array(Box::new(DataType::Text)), true),
+        ],
+        vec!["id".into()],
+        StoragePolicy::Durable,
+    ))
+    .unwrap();
+    tx.create_search_index("docs", SearchIndex::new("text", [("title".into(), 1.0)]))
+        .unwrap();
+    for id in 0..240i64 {
+        tx.insert("docs", tagged_row(id, 0)).unwrap();
+    }
+    tx.create_index(
+        "docs",
+        OrderedIndex {
+            name: "by_tag".into(),
+            columns: vec!["tag".into()],
+            unique: false,
+            state: IndexState::Ready,
+        },
+    )
+    .unwrap();
+    tx.commit("tagged").unwrap();
+    db
+}
+
+fn tagged_row(id: i64, round: i64) -> Row {
+    let shift = id + round;
+    let tag = if shift % 9 == 0 {
+        Value::Null
+    } else if shift % 4 == 0 {
+        // Longer than a code holds: counted from the row.
+        Value::Text(format!("a tag longer than fifteen bytes {}", shift % 3))
+    } else {
+        Value::Text(format!("t{}", shift % 6))
+    };
+    let labels = if id % 3 == 0 {
+        Value::Null
+    } else {
+        let label = |n: i64| Value::Text(format!("l{}", n % 4));
+        Value::Array(vec![label(shift), label(shift), label(shift + 1)])
+    };
+    Row::from([
+        ("id".into(), Value::Int(id)),
+        (
+            "title".into(),
+            Value::Text(text(id as u64, 1 + id as u64 % 4)),
+        ),
+        ("tag".into(), tag),
+        (
+            "n".into(),
+            if id % 10 == 0 {
+                Value::Null
+            } else {
+                Value::Int(shift % 90 - 20)
+            },
+        ),
+        ("flag".into(), Value::Bool(shift % 2 == 0)),
+        ("at".into(), Value::Timestamp(shift % 5 * 1_000)),
+        ("labels".into(), labels),
+    ])
+}
+
+/// Every record a posting holds carries the codes its row derives under its table now.
+fn assert_codes_fresh(tx: &Transaction) {
+    let mut checked = 0;
+    for (_, records) in tx.working.totals.impacts.iter() {
+        for (_, impact) in records.iter() {
+            let record = &impact.record;
+            let table = &tx.working.tables[&record.table];
+            assert_eq!(record.derived.codes, facet_codes(table, &record.row));
+            assert_eq!(record.derived.codes.len(), table.columns.len());
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn facet_codes_follow_every_write_migration_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = tagged(directory.path());
+    let session = db.admin_session("t");
+    let mut tx = db.begin(&session).unwrap();
+    assert_codes_fresh(&tx);
+    for id in (0..240).step_by(7) {
+        tx.put("docs", tagged_row(id, 1)).unwrap();
+    }
+    tx.delete("docs", &vec![Value::Int(5)]).unwrap();
+    let rewrite = tx.savepoint();
+    tx.put("docs", tagged_row(11, 2)).unwrap();
+    tx.rollback_to(rewrite).unwrap();
+    assert_codes_fresh(&tx);
+    tx.commit("writes").unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    tx.put("docs", tagged_row(12, 3)).unwrap();
+    tx.rollback().unwrap();
+
+    // Adding a column moves no code: every row is derived again under the new table.
+    let mut tx = db.begin(&session).unwrap();
+    let catalog = tx.admin_catalog().unwrap();
+    tx.apply_migration(&SchemaMigration {
+        catalog_epoch: catalog.catalog_epoch,
+        security_epoch: catalog.security_epoch,
+        changes: vec![SchemaChange::AddColumn {
+            table: "docs".into(),
+            column: Column {
+                name: "added".into(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+            default: Some(text_value("x")),
+        }],
+        cascade: false,
+    })
+    .unwrap();
+    assert_codes_fresh(&tx);
+    tx.commit("added").unwrap();
+    drop(db);
+
+    // Codes are not saved: postings rebuilt at open derive them again.
+    let db = Database::open(directory.path(), [43; 32]).unwrap();
+    let tx = db.begin(&db.admin_session("t")).unwrap();
+    assert_codes_fresh(&tx);
+}
+
+#[test]
+fn facet_codes_are_equal_exactly_when_buckets_are() {
+    let values = [
+        Value::Null,
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::Int(0),
+        Value::Int(-1),
+        Value::Int(i64::MAX),
+        Value::Timestamp(0),
+        Value::Text(String::new()),
+        text_value("a"),
+        text_value("a\u{0}"),
+        text_value("fourteen bytes"),
+        text_value("exactly fifteen"),
+        text_value("more than fifteen bytes"),
+        Value::Float(1.0),
+        Value::Array(vec![text_value("a")]),
+    ];
+    for a in &values {
+        let code = facet_code(a);
+        if code != 0 {
+            assert!(encode_key(&vec![a.clone()]).unwrap().len() < 16);
+        }
+        for b in &values {
+            let other = facet_code(b);
+            if code != 0 && other != 0 {
+                assert_eq!(
+                    code == other,
+                    encode_key(&vec![a.clone()]).unwrap() == encode_key(&vec![b.clone()]).unwrap(),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(facet_code(&Value::Null), 0);
+    assert_eq!(facet_code(&text_value("more than fifteen bytes")), 0);
+    assert_ne!(facet_code(&text_value("t1")), 0);
+}
+
+#[test]
+fn facets_counted_while_merging_equal_counts_over_every_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = tagged(directory.path());
+    let session = db.admin_session("t");
+    let mut tx = db.begin(&session).unwrap();
+    // Uncommitted writes and a record decoded without codes are counted the same way.
+    tx.put("docs", tagged_row(3, 4)).unwrap();
+    tx.delete("docs", &vec![Value::Int(8)]).unwrap();
+    let facets = || {
+        ["tag", "n", "flag", "at", "labels"]
+            .into_iter()
+            .map(|field| SearchFacet::Terms {
+                field: field.into(),
+                size: 100,
+            })
+            .collect::<Vec<_>>()
+    };
+    let filters = [
+        vec![],
+        vec![equals("tag", text_value("t1"))],
+        vec![equals(
+            "tag",
+            text_value("a tag longer than fifteen bytes 2"),
+        )],
+        // Not answered by an index: the request keeps counting every match.
+        vec![range("n", Some((Value::Int(0), true)), None)],
+    ];
+    for query in [
+        "cotton",
+        "cotton OR linen",
+        "cotton linen",
+        "\"cotton linen\"",
+        "cot*",
+    ] {
+        for narrow in &filters {
+            for (offset, limit) in [(0, 10), (3, 2), (0, 1_000)] {
+                let mut merged = request(query);
+                merged.facets = facets();
+                merged.filters = narrow.clone();
+                merged.offset = offset;
+                merged.limit = Some(limit);
+                // Stats need every match, so this one counts them all.
+                let mut every = merged.clone();
+                every.stats = vec!["id".into()];
+                let label = format!("{query} {narrow:?} {offset} {limit}");
+                let fast = tx.search_request(&merged).unwrap();
+                let slow = tx.search_request(&every).unwrap();
+                assert_eq!(fast.total, slow.total, "{label}");
+                assert_eq!(
+                    format!("{:?}", fast.facets),
+                    format!("{:?}", slow.facets),
+                    "{label}"
+                );
+                assert_eq!(
+                    fast.hits
+                        .iter()
+                        .map(|h| (h.hit.key.clone(), h.hit.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    slow.hits
+                        .iter()
+                        .map(|h| (h.hit.key.clone(), h.hit.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    "{label}"
+                );
+            }
+        }
+    }
+    // The fast path is the one taken for an unfiltered term query.
+    let columns = [2usize, 3, 6];
+    let (results, _) = tx
+        .search_inner_ordered(
+            "docs",
+            "text",
+            "cotton",
+            usize::MAX,
+            false,
+            &[],
+            true,
+            false,
+            10,
+            Some((&columns, 10)),
+        )
+        .unwrap();
+    assert!(results.counted.is_some());
+    assert!(results.hits.len() <= 10);
+    assert!(results.matched > 10);
+}

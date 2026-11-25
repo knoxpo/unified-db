@@ -129,6 +129,11 @@ struct Derived {
     terms: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
     lengths: BTreeMap<String, usize>,
     adjacency: Vec<String>,
+    /// For a table with a search index: one facet code per column, in column order
+    /// (`facet_code`), so facet counts read no row. Not saved: computed by `derive` and again
+    /// when postings are rebuilt at open, the only records counting reads.
+    #[serde(skip)]
+    codes: Vec<u128>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredRow {
@@ -387,6 +392,7 @@ fn build_totals(s: &State) -> Result<Totals> {
             totals.expiring.insert((deadline, key.clone()));
         }
         if let Some(table) = s.tables.get(&row.table) {
+            let row = coded(table, row);
             visit_impacts(table, &row, |entry, packed| {
                 let record = row.clone();
                 totals
@@ -5516,7 +5522,50 @@ fn derive(t: &Table, row: &Row) -> Result<Derived> {
                 .push(format!("{dir}:{}", hex(&encode_key(&key)?)));
         }
     }
+    d.codes = facet_codes(t, row);
     Ok(d)
+}
+
+/// `row` with its facet codes, for a posting to hold: a record read from a run has none.
+fn coded(table: &Table, row: Arc<StoredRow>) -> Arc<StoredRow> {
+    if row.derived.codes.len() == table.columns.len() || table.search.is_empty() {
+        return row;
+    }
+    let mut row = Arc::unwrap_or_clone(row);
+    row.derived.codes = facet_codes(table, &row.row);
+    Arc::new(row)
+}
+
+/// The facet code of every column of a search-indexed table, in column order; none otherwise.
+fn facet_codes(t: &Table, row: &Row) -> Vec<u128> {
+    if t.search.is_empty() {
+        return Vec::new();
+    }
+    t.columns
+        .iter()
+        .map(|c| row.get(&c.name).map_or(0, facet_code))
+        .collect()
+}
+
+/// A value as one exact facet bucket: its key encoding (as `bucket_key` gives it) behind its
+/// length, when that fits in 16 bytes; 0, never a code, when it does not or the value is
+/// not a single bucket. Equal codes are equal encodings, so nothing collides.
+fn facet_code(value: &Value) -> u128 {
+    if !matches!(
+        value,
+        Value::Bool(_) | Value::Int(_) | Value::Text(_) | Value::Timestamp(_)
+    ) {
+        return 0;
+    }
+    match crate::model::encode_values(std::iter::once(value)) {
+        Ok(bytes) if bytes.len() < 16 => {
+            let mut packed = [0u8; 16];
+            packed[0] = bytes.len() as u8;
+            packed[1..=bytes.len()].copy_from_slice(&bytes);
+            u128::from_be_bytes(packed)
+        }
+        _ => 0,
+    }
 }
 
 fn access_prefix(t: &Table, tenant: &str, family: &str) -> String {
@@ -5547,6 +5596,7 @@ fn build_impacts(s: &State) -> Result<imbl::OrdMap<Identity, imbl::OrdMap<Identi
     for table in s.tables.values().filter(|t| !t.search.is_empty()) {
         for row in table_rows(&s.records, table) {
             let row = row?;
+            let row = coded(table, row);
             let key = record_key(table, &row.tenant, &row.key)?;
             visit_impacts(table, &row, |entry, packed| {
                 impacts.entry(entry.into()).or_default().insert(
@@ -5817,6 +5867,51 @@ pub struct SearchResults {
     pub provenance: Provenance,
     /// Records that matched, before `limit` cut the list to `hits`.
     pub matched: usize,
+    /// Facet counts taken while merging, one per column asked for; `None` when this path
+    /// did not count, and `hits` then holds every match.
+    counted: Option<Vec<CodeTally>>,
+}
+/// Matches per facet code of one column, counted while merging, each code with one record
+/// that holds it to read its value from; matches without a code are counted from their rows.
+#[derive(Debug, Clone, Default)]
+struct CodeTally {
+    few: Vec<(u128, u64, Arc<StoredRow>)>,
+    many: FastMap<u128, (u64, Arc<StoredRow>)>,
+    uncoded: Vec<Arc<StoredRow>>,
+}
+impl CodeTally {
+    fn add(&mut self, code: u128, record: &Arc<StoredRow>) {
+        if code == 0 {
+            self.uncoded.push(record.clone());
+            return;
+        }
+        // A facet column usually holds few values: a short list searched in place, then a
+        // hash table past 32.
+        if self.many.is_empty() {
+            if let Some(entry) = self.few.iter_mut().find(|entry| entry.0 == code) {
+                entry.1 += 1;
+                return;
+            }
+            if self.few.len() < 32 {
+                self.few.push((code, 1, record.clone()));
+                return;
+            }
+            self.many.extend(
+                self.few
+                    .drain(..)
+                    .map(|(code, rows, record)| (code, (rows, record))),
+            );
+        }
+        self.many
+            .entry(code)
+            .or_insert_with(|| (0, record.clone()))
+            .0 += 1;
+    }
+    /// Rows per distinct code with a record holding it; the records without a code stay.
+    fn drain(&mut self) -> Vec<(u64, Arc<StoredRow>)> {
+        let few = self.few.drain(..).map(|(_, rows, record)| (rows, record));
+        few.chain(self.many.drain().map(|(_, held)| held)).collect()
+    }
 }
 /// Scores of one SQL search query, reused while a statement evaluates it row by row.
 struct SearchMemo {
@@ -5895,6 +5990,7 @@ impl Transaction {
             settings,
             rows,
             usize::MAX,
+            None,
         )
     }
     /// `search_inner` where only the first `ordered` hits need to be in score order; the
@@ -5911,6 +6007,7 @@ impl Transaction {
         settings: bool,
         rows: bool,
         ordered: usize,
+        count: Option<(&[usize], usize)>,
     ) -> Result<(SearchResults, bool)> {
         // Read authority first: a caller without it learns nothing about index names.
         let t = self.readable_table(table)?;
@@ -5932,7 +6029,7 @@ impl Transaction {
         if whole_corpus
             && !force_reference
             && let Some(results) =
-                self.search_merged(&t, &i, &parsed, limit, rows, narrow, ordered)?
+                self.search_merged(&t, &i, &parsed, limit, rows, narrow, ordered, count)?
         {
             return Ok((results, true));
         }
@@ -6074,6 +6171,7 @@ impl Transaction {
         rows: bool,
         narrow: &[SearchFilter],
         ordered: usize,
+        count: Option<(&[usize], usize)>,
     ) -> Result<Option<SearchResults>> {
         let terms = parsed.terms();
         if !parsed.mergeable() || terms.len() > 64 {
@@ -6088,7 +6186,24 @@ impl Transaction {
         // the request checks every filter again on the matches it keeps. Both the set and
         // every posting are in identity order, so each stream keeps only allowed records as
         // it is built, walking the set alongside; scoring statistics still count every one.
-        let allowed = self.search_filter_set(t, narrow)?;
+        let (allowed, answered) = self.search_filter_answer(t, narrow)?;
+        // Counting facets here skips the request's second filter check, so it needs the set to
+        // be exact: every filter answered by an index. Otherwise every match goes back.
+        if count.is_some() && answered < narrow.len() {
+            return Ok(None);
+        }
+        // A filter no index answers drops matches after this returns, so a page cut from the
+        // leading hits would reach unordered ones: then every hit is ordered.
+        let ordered = if answered < narrow.len() {
+            usize::MAX
+        } else {
+            ordered
+        };
+        // When counting, only the page is kept; every match is counted as it arrives.
+        let (limit, mut tallies) = match count {
+            Some((columns, page)) => (page, Some(vec![CodeTally::default(); columns.len()])),
+            None => (limit, None),
+        };
         // Every match holds each required term, so the records of its rarest one-word term
         // bound the matches. With the filters' set, they are the only records a stream keeps:
         // a phrase or AND with a word in most documents no longer copies that word's postings.
@@ -6297,6 +6412,15 @@ impl Transaction {
             }
             // Every stream holds allowed records only, so this match passes the filters.
             matched += 1;
+            if let (Some(tallies), Some((columns, _))) = (&mut tallies, count) {
+                // Codes follow column order; a record whose codes do not cover the table's
+                // columns is counted from its row.
+                let codes = &stored.derived.codes;
+                let coded = codes.len() == t.columns.len();
+                for (tally, column) in tallies.iter_mut().zip(columns) {
+                    tally.add(if coded { codes[*column] } else { 0 }, stored);
+                }
+            }
             if every {
                 all.push(Kept {
                     score,
@@ -6363,6 +6487,7 @@ impl Transaction {
             hits,
             provenance: provenance.union(self.control),
             matched,
+            counted: tallies,
         }))
     }
 
@@ -6487,6 +6612,7 @@ impl Transaction {
             hits,
             provenance: provenance.union(self.control),
             matched,
+            counted: None,
         })
     }
 
@@ -6593,6 +6719,7 @@ impl Transaction {
             hits,
             provenance: relation.provenance,
             matched,
+            counted: None,
         })
     }
     fn traverse_inner(
@@ -7107,9 +7234,18 @@ impl Transaction {
         t: &Table,
         filters: &[SearchFilter],
     ) -> Result<Option<Vec<Identity>>> {
+        Ok(self.search_filter_answer(t, filters)?.0)
+    }
+    /// `search_filter_set` and how many of the filters it answered; the set is exact when all.
+    fn search_filter_answer(
+        &mut self,
+        t: &Table,
+        filters: &[SearchFilter],
+    ) -> Result<(Option<Vec<Identity>>, usize)> {
         // Sorted record lists: an index entry's holders arrive in identity order, so the
         // filters intersect by walking them, with no set built per query.
         let mut allowed: Option<Vec<Identity>> = None;
+        let mut answered = 0;
         for filter in filters {
             let field = filter.field();
             let Some(column) = t.columns.iter().find(|c| c.name == field) else {
@@ -7165,6 +7301,7 @@ impl Transaction {
                 _ => continue,
             }
             self.charge(1)?;
+            answered += 1;
             allowed = Some(match allowed {
                 Some(mut allowed) => {
                     let mut holds = ascending_member(&found);
@@ -7174,7 +7311,7 @@ impl Transaction {
                 None => found,
             });
         }
-        Ok(allowed)
+        Ok((allowed, answered))
     }
     fn range_index_inner(
         &mut self,

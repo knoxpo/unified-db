@@ -236,6 +236,42 @@ fn hit_value<'a>(hit: &'a SearchHit, field: &str) -> &'a Value {
     }
 }
 
+/// A column of a stored record.
+fn stored_value<'a>(record: &'a StoredRow, field: &str) -> &'a Value {
+    record.row.get(field).unwrap_or(&Value::Null)
+}
+
+/// Term facet buckets by encoded value: the value and its matches.
+type Buckets = BTreeMap<Vec<u8>, (Value, u64)>;
+
+/// Adds `rows` matches to `value`'s bucket; Null has none.
+fn add_bucket(counts: &mut Buckets, value: &Value, rows: u64) -> Result<()> {
+    if value != &Value::Null {
+        counts
+            .entry(bucket_key(value)?)
+            .or_insert_with(|| (value.clone(), 0))
+            .1 += rows;
+        if counts.len() > MAX_FACET_VALUES {
+            return Err(Error::ResourceLimit("distinct facet values".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Counts one match's value: a row counts once per distinct element of an array it holds.
+fn tally_row(counts: &mut Buckets, value: &Value) -> Result<()> {
+    let Value::Array(elements) = value else {
+        return add_bucket(counts, value, 1);
+    };
+    let mut seen = BTreeSet::new();
+    for element in elements {
+        if element != &Value::Null && seen.insert(bucket_key(element)?) {
+            add_bucket(counts, element, 1)?;
+        }
+    }
+    Ok(())
+}
+
 /// A value usable as a facet bucket or sort key, with a total order through its encoding.
 fn bucket_key(value: &Value) -> Result<Vec<u8>> {
     encode_key(&vec![value.clone()])
@@ -490,6 +526,28 @@ impl Transaction {
             && !ranked
             && distinct.is_none()
             && request.after.is_none();
+        // Term facets on columns, and nothing else that needs every match, are counted from
+        // facet codes while the matches merge; that path keeps only the page. Any other path
+        // still returns every match, counted below.
+        let count: Option<Vec<usize>> = if !facets.is_empty()
+            && request.stats.is_empty()
+            && sort == SearchSort::Score
+            && !ranked
+            && distinct.is_none()
+            && request.after.is_none()
+        {
+            facets
+                .iter()
+                .map(|(facet, _)| match facet {
+                    SearchFacet::Terms { field, .. } => {
+                        table.columns.iter().position(|c| &c.name == field)
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            None
+        };
 
         // Filters an ordered index answers narrow the candidates before any record is
         // read; every filter is still checked on the matches below.
@@ -520,9 +578,13 @@ impl Transaction {
             true,
             page_only,
             ordered,
+            count
+                .as_deref()
+                .map(|columns| (columns, request.offset.saturating_add(limit))),
         )?;
         let _ = from_postings;
         let matched = results.matched;
+        let mut counted = results.counted;
         let mut provenance = results.provenance;
         let mut hits = Vec::new();
         for hit in results.hits {
@@ -535,7 +597,7 @@ impl Transaction {
                 hits.push(hit);
             }
         }
-        let mut total = if page_only {
+        let mut total = if page_only || counted.is_some() {
             matched as u64
         } else {
             hits.len() as u64
@@ -543,79 +605,68 @@ impl Transaction {
 
         let resolved = facets;
         let mut facets = Vec::with_capacity(resolved.len());
-        for (facet, order) in &resolved {
+        for (position, (facet, order)) in resolved.iter().enumerate() {
             facets.push(match facet {
                 SearchFacet::Configured { .. } => return Err(Error::Corruption),
                 SearchFacet::Terms { field, size } => {
-                    let mut counts: BTreeMap<Vec<u8>, (Value, u64)> = BTreeMap::new();
-                    let mut count = |value: &Value| -> Result<()> {
-                        if value != &Value::Null {
-                            counts
-                                .entry(bucket_key(value)?)
-                                .or_insert_with(|| (value.clone(), 0))
-                                .1 += 1;
-                            if counts.len() > MAX_FACET_VALUES {
-                                return Err(Error::ResourceLimit("distinct facet values".into()));
-                            }
+                    let mut counts: Buckets = BTreeMap::new();
+                    if let Some(mut tally) = counted
+                        .as_mut()
+                        .map(|tallies| std::mem::take(&mut tallies[position]))
+                    {
+                        // Counted while merging, by code: each distinct value is read from
+                        // one record that holds it; matches without a code from their rows.
+                        let coded = tally.drain();
+                        for (rows, record) in &coded {
+                            self.charge(1)?;
+                            add_bucket(&mut counts, stored_value(record, field), *rows)?;
                         }
-                        Ok(())
-                    };
-                    // Text and integer values, the usual facet columns, are tallied by
-                    // borrowed value and encoded once per distinct value afterwards.
-                    // A facet column usually holds a few distinct values: a short list
-                    // searched in place beats hashing every value; it moves to a hash
-                    // table past 64. The buckets are ordered once below.
-                    let mut texts: Tally<&str> = Tally::default();
-                    let mut integers: Tally<i64> = Tally::default();
-                    for hit in &hits {
-                        self.charge(1)?;
-                        match hit_value(hit, field) {
-                            Value::Text(text) => {
-                                texts.add(text.as_str());
-                                if texts.len() > MAX_FACET_VALUES {
-                                    return Err(Error::ResourceLimit(
-                                        "distinct facet values".into(),
-                                    ));
-                                }
-                            }
-                            Value::Int(integer) => {
-                                integers.add(*integer);
-                                if integers.len() > MAX_FACET_VALUES {
-                                    return Err(Error::ResourceLimit(
-                                        "distinct facet values".into(),
-                                    ));
-                                }
-                            }
-                            // A row counts once per distinct element it holds.
-                            Value::Array(elements) => {
-                                let mut seen = BTreeSet::new();
-                                for element in elements {
-                                    if element != &Value::Null && seen.insert(bucket_key(element)?)
-                                    {
-                                        count(element)?;
+                        for record in &tally.uncoded {
+                            self.charge(1)?;
+                            tally_row(&mut counts, stored_value(record, field))?;
+                        }
+                    } else {
+                        // Text and integer values, the usual facet columns, are tallied by
+                        // borrowed value and encoded once per distinct value afterwards.
+                        // A facet column usually holds a few distinct values: a short list
+                        // searched in place beats hashing every value; it moves to a hash
+                        // table past 64. The buckets are ordered once below.
+                        let mut texts: Tally<&str> = Tally::default();
+                        let mut integers: Tally<i64> = Tally::default();
+                        for hit in &hits {
+                            self.charge(1)?;
+                            match hit_value(hit, field) {
+                                Value::Text(text) => {
+                                    texts.add(text.as_str());
+                                    if texts.len() > MAX_FACET_VALUES {
+                                        return Err(Error::ResourceLimit(
+                                            "distinct facet values".into(),
+                                        ));
                                     }
                                 }
+                                Value::Int(integer) => {
+                                    integers.add(*integer);
+                                    if integers.len() > MAX_FACET_VALUES {
+                                        return Err(Error::ResourceLimit(
+                                            "distinct facet values".into(),
+                                        ));
+                                    }
+                                }
+                                value => tally_row(&mut counts, value)?,
                             }
-                            value => count(value)?,
                         }
-                    }
-                    let tallied = texts
-                        .drain()
-                        .into_iter()
-                        .map(|(text, rows)| (Value::Text(text.to_owned()), rows))
-                        .chain(
-                            integers
-                                .drain()
-                                .into_iter()
-                                .map(|(integer, rows)| (Value::Int(integer), rows)),
-                        );
-                    for (value, rows) in tallied {
-                        counts
-                            .entry(bucket_key(&value)?)
-                            .or_insert_with(|| (value, 0))
-                            .1 += rows;
-                        if counts.len() > MAX_FACET_VALUES {
-                            return Err(Error::ResourceLimit("distinct facet values".into()));
+                        let tallied = texts
+                            .drain()
+                            .into_iter()
+                            .map(|(text, rows)| (Value::Text(text.to_owned()), rows))
+                            .chain(
+                                integers
+                                    .drain()
+                                    .into_iter()
+                                    .map(|(integer, rows)| (Value::Int(integer), rows)),
+                            );
+                        for (value, rows) in tallied {
+                            add_bucket(&mut counts, &value, rows)?;
                         }
                     }
                     let mut buckets: Vec<_> = counts.into_iter().collect();
