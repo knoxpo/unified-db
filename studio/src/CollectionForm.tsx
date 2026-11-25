@@ -90,6 +90,8 @@ type Props = {
   run: (op: unknown | string) => Promise<any>;
   onSaved: () => void;
   onClose: () => void;
+  /** Renders in the page instead of a dialog; foreign keys and endpoints stay in the Relationships tab. */
+  inline?: boolean;
 };
 const types = [
   "Bool",
@@ -467,11 +469,14 @@ export function CollectionForm({
   run,
   onSaved,
   onClose,
+  inline,
 }: Props) {
   const [draft, setDraft] = useState(() => ({
     ...collectionDraft(table),
     storage: table?.storage ?? initialStorage ?? "Durable",
   }));
+  const initial = useRef(draft).current;
+  const dirty = text(draft) !== text(initial);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
@@ -598,6 +603,7 @@ export function CollectionForm({
     setError("");
   }
   useEffect(() => {
+    if (inline) return;
     return () => {
       if (opener.current instanceof HTMLElement) opener.current.focus();
     };
@@ -670,6 +676,7 @@ export function CollectionForm({
           throw new Error("Preview this exact draft before applying it.");
         unwrap(await run({ ApplyMigration: preview.migration }), "Receipt");
       } else unwrap(await run({ CreateTable: await prepare() }), "Receipt");
+      setPreview(null);
       onSaved();
       onClose();
     } catch (cause) {
@@ -979,226 +986,187 @@ export function CollectionForm({
       () => "cf-action-cell",
     ),
   ];
-  return (
-    <Dialog
-      open
-      closeOnOutsidePress={false}
-      onOpenChange={(next, details) => {
-        if (next) return;
-        if (locked) details.cancel();
-        else onClose();
-      }}
-    >
-      <DialogBackdrop className="ui-backdrop" />
-      <DialogContent
-        ref={dialog}
-        className="ui-dialog collection-form"
-        initialFocus={() => nameInput.current}
-      >
-        <header>
-          <div>
-            <DialogTitle>
-              {table ? `Manage ${table.name}` : "Create collection"}
-            </DialogTitle>
-            <DialogDescription>
-              {table
-                ? "Preview a version-checked schema migration"
-                : "One collection across data models"}
-            </DialogDescription>
-          </div>
-          <DialogClose
-            className="cf-icon"
-            aria-label="Close collection editor"
-            disabled={locked}
-          >
-            <X size={17} aria-hidden="true" />
-          </DialogClose>
-        </header>
-        <div className="cf-body">
-          <fieldset disabled={locked} className="cf-fields">
-            <div className="cf-basic">
-              <Field>
-                <FieldLabel>Collection name</FieldLabel>
-                <Input
-                  ref={nameInput}
-                  value={draft.name}
-                  onChange={(event) =>
-                    update({ name: event.currentTarget.value })
-                  }
-                />
-              </Field>
-              <label>
-                Storage
-                <Select
-                  label="Collection storage"
-                  value={draft.storage}
-                  disabled={!!table || !!initialStorage || locked}
-                  options={[
-                    { value: "Durable", label: "Durable" },
-                    { value: "MemoryOnly", label: "Memory only" },
-                  ]}
-                  onChange={(value) =>
-                    update({ storage: value as CollectionDraft["storage"] })
-                  }
-                />
-                {table && (
-                  <small>
-                    Storage conversion requires an authorized explicit copy.
-                  </small>
-                )}
-              </label>
-            </div>
-            <section className="cf-section">
-              <div className="cf-section-heading">
-                <h3>Columns</h3>
-                <Button className="cf-button" onClick={addColumn}>
-                  <Plus size={13} aria-hidden="true" />
-                  Add column
-                </Button>
-              </div>
-              <div
-                className="cf-table-scroll"
-                role="region"
-                aria-label="Column editor"
-                tabIndex={0}
-              >
-                <DataTable
-                  label="Column definitions"
-                  storageKey="collection-columns"
-                  className="cf-schema-table"
-                  controls={false}
-                  columns={schemaColumns}
-                  rows={columnRows}
-                  rowKey={(row) => row.column.key}
-                />
-                {columnRows
-                  .filter(
-                    ({ column, extra, open }) =>
-                      extra && open && !column.removed,
-                  )
-                  .map(({ column, label, changedType }) => (
-                    <div
-                      key={column.key}
-                      className="cf-column-detail"
-                      id={`${titleId}-${column.key}`}
-                      role="group"
-                      aria-label={`Details for ${label}`}
-                    >
-                      <strong>{label}</strong>
-                      <div className="cf-detail-fields">
-                        {column.type === "Json" && (
-                          <JsonSchemaEditor
-                            source={column.advanced}
-                            onChange={(advanced) =>
-                              updateColumn(column.key, { advanced })
-                            }
-                          />
-                        )}
-                        {column.type === "Advanced" && (
-                          <Field>
-                            <FieldLabel>Native type definition</FieldLabel>
-                            <Textarea
-                              aria-label={`Native type definition for ${label}`}
-                              rows={3}
-                              value={column.advanced}
-                              onChange={(event) =>
-                                updateColumn(column.key, {
-                                  advanced: event.currentTarget.value,
-                                })
-                              }
-                              spellCheck={false}
-                              placeholder={
-                                '{"Decimal":{"precision":20,"scale":2}}'
-                              }
-                            />
-                          </Field>
-                        )}
-                        {table && !column.original && (
-                          <Field>
-                            <FieldLabel>
-                              Typed default{" "}
-                              {column.nullable ? "(optional)" : "(required)"}
-                            </FieldLabel>
-                            <Input
-                              aria-label={`Typed default for ${label}`}
-                              value={column.defaultValue}
-                              onChange={(event) =>
-                                updateColumn(column.key, {
-                                  defaultValue: event.currentTarget.value,
-                                })
-                              }
-                              placeholder={
-                                '{"Int":123} · {"Text":"example"} · "Null"'
-                              }
-                              spellCheck={false}
-                            />
-                          </Field>
-                        )}
-                        {changedType && (
-                          <Field>
-                            <FieldLabel>
-                              Conversion expression (required for this type
-                              change)
-                            </FieldLabel>
-                            <Input
-                              aria-label={`Conversion expression for ${label}`}
-                              value={column.conversion}
-                              onChange={(event) =>
-                                updateColumn(column.key, {
-                                  conversion: event.currentTarget.value,
-                                })
-                              }
-                              placeholder="Use value for the old field value"
-                              spellCheck={false}
-                            />
-                            <small>
-                              Compiled by the server; conversions are never
-                              inferred.
-                            </small>
-                          </Field>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-              </div>
-              <small className="cf-key-order">
-                Primary key order: {primaryKey(draft).join(" → ") || "none"}.
-                Single-column uniqueness is reflected in the constraint rows
-                below.
+  const body = (
+    <div className="cf-body">
+      <fieldset disabled={locked} className="cf-fields">
+        <div className="cf-basic">
+          <Field>
+            <FieldLabel>Collection name</FieldLabel>
+            <Input
+              ref={nameInput}
+              value={draft.name}
+              onChange={(event) => update({ name: event.currentTarget.value })}
+            />
+          </Field>
+          <label>
+            Storage
+            <Select
+              label="Collection storage"
+              value={draft.storage}
+              disabled={!!table || !!initialStorage || locked}
+              options={[
+                { value: "Durable", label: "Durable" },
+                { value: "MemoryOnly", label: "Memory only" },
+              ]}
+              onChange={(value) =>
+                update({ storage: value as CollectionDraft["storage"] })
+              }
+            />
+            {table && (
+              <small>
+                Storage conversion requires an authorized explicit copy.
               </small>
-            </section>
-            <section className="cf-section">
-              <div className="cf-section-heading">
-                <h3>Unique constraints</h3>
-                <Button className="cf-button" onClick={addUnique}>
-                  <Plus size={13} aria-hidden="true" />
-                  Add constraint
-                </Button>
-              </div>
-              <div
-                className="cf-table-scroll"
-                role="region"
-                aria-label="Unique constraint editor"
-                tabIndex={0}
-              >
-                <DataTable
-                  label="Unique constraints"
-                  storageKey="collection-unique"
-                  className="cf-constraint-table"
-                  controls={false}
-                  columns={uniqueColumns}
-                  rows={draft.unique.map((group, index) => ({ group, index }))}
-                  // Unique groups have no identity apart from their position.
-                  rowKey={(row) => String(row.index)}
-                  empty={
-                    <div className="cf-table-empty">
-                      No unique constraints. Use a column's Unique checkbox or
-                      add an ordered group.
-                    </div>
-                  }
-                />
-              </div>
-            </section>
+            )}
+          </label>
+        </div>
+        <section className="cf-section">
+          <div className="cf-section-heading">
+            <h3>Columns</h3>
+            <Button className="cf-button" onClick={addColumn}>
+              <Plus size={13} aria-hidden="true" />
+              Add column
+            </Button>
+          </div>
+          <div
+            className="cf-table-scroll"
+            role="region"
+            aria-label="Column editor"
+            tabIndex={0}
+          >
+            <DataTable
+              label="Column definitions"
+              storageKey="collection-columns"
+              className="cf-schema-table"
+              controls={false}
+              columns={schemaColumns}
+              rows={columnRows}
+              rowKey={(row) => row.column.key}
+            />
+            {columnRows
+              .filter(
+                ({ column, extra, open }) => extra && open && !column.removed,
+              )
+              .map(({ column, label, changedType }) => (
+                <div
+                  key={column.key}
+                  className="cf-column-detail"
+                  id={`${titleId}-${column.key}`}
+                  role="group"
+                  aria-label={`Details for ${label}`}
+                >
+                  <strong>{label}</strong>
+                  <div className="cf-detail-fields">
+                    {column.type === "Json" && (
+                      <JsonSchemaEditor
+                        source={column.advanced}
+                        onChange={(advanced) =>
+                          updateColumn(column.key, { advanced })
+                        }
+                      />
+                    )}
+                    {column.type === "Advanced" && (
+                      <Field>
+                        <FieldLabel>Native type definition</FieldLabel>
+                        <Textarea
+                          aria-label={`Native type definition for ${label}`}
+                          rows={3}
+                          value={column.advanced}
+                          onChange={(event) =>
+                            updateColumn(column.key, {
+                              advanced: event.currentTarget.value,
+                            })
+                          }
+                          spellCheck={false}
+                          placeholder={'{"Decimal":{"precision":20,"scale":2}}'}
+                        />
+                      </Field>
+                    )}
+                    {table && !column.original && (
+                      <Field>
+                        <FieldLabel>
+                          Typed default{" "}
+                          {column.nullable ? "(optional)" : "(required)"}
+                        </FieldLabel>
+                        <Input
+                          aria-label={`Typed default for ${label}`}
+                          value={column.defaultValue}
+                          onChange={(event) =>
+                            updateColumn(column.key, {
+                              defaultValue: event.currentTarget.value,
+                            })
+                          }
+                          placeholder={
+                            '{"Int":123} · {"Text":"example"} · "Null"'
+                          }
+                          spellCheck={false}
+                        />
+                      </Field>
+                    )}
+                    {changedType && (
+                      <Field>
+                        <FieldLabel>
+                          Conversion expression (required for this type change)
+                        </FieldLabel>
+                        <Input
+                          aria-label={`Conversion expression for ${label}`}
+                          value={column.conversion}
+                          onChange={(event) =>
+                            updateColumn(column.key, {
+                              conversion: event.currentTarget.value,
+                            })
+                          }
+                          placeholder="Use value for the old field value"
+                          spellCheck={false}
+                        />
+                        <small>
+                          Compiled by the server; conversions are never
+                          inferred.
+                        </small>
+                      </Field>
+                    )}
+                  </div>
+                </div>
+              ))}
+          </div>
+          <small className="cf-key-order">
+            Primary key order: {primaryKey(draft).join(" → ") || "none"}.
+            Single-column uniqueness is reflected in the constraint rows below.
+          </small>
+        </section>
+        <section className="cf-section">
+          <div className="cf-section-heading">
+            <h3>Unique constraints</h3>
+            <Button className="cf-button" onClick={addUnique}>
+              <Plus size={13} aria-hidden="true" />
+              Add constraint
+            </Button>
+          </div>
+          <div
+            className="cf-table-scroll"
+            role="region"
+            aria-label="Unique constraint editor"
+            tabIndex={0}
+          >
+            <DataTable
+              label="Unique constraints"
+              storageKey="collection-unique"
+              className="cf-constraint-table"
+              controls={false}
+              columns={uniqueColumns}
+              rows={draft.unique.map((group, index) => ({ group, index }))}
+              // Unique groups have no identity apart from their position.
+              rowKey={(row) => String(row.index)}
+              empty={
+                <div className="cf-table-empty">
+                  No unique constraints. Use a column's Unique checkbox or add
+                  an ordered group.
+                </div>
+              }
+            />
+          </div>
+        </section>
+        {!inline && (
+          <>
             <section className="cf-section">
               <div className="cf-section-heading">
                 <h3>Foreign keys</h3>
@@ -1314,110 +1282,180 @@ export function CollectionForm({
                 </>
               )}
             </section>
-            <details className="cf-section">
-              <summary>Advanced check expressions</summary>
-              <p>
-                Native expression definitions. Literals remain unchanged during
-                structural renames.
-              </p>
-              <Textarea
-                aria-label="Check expression definitions"
-                rows={5}
-                value={draft.checks}
-                onChange={(event) =>
-                  update({ checks: event.currentTarget.value })
-                }
-                spellCheck={false}
-              />
-            </details>
-            {table && (
-              <>
-                <section className="cf-section cf-danger">
-                  <label className="cf-check">
-                    <Tick
-                      checked={draft.drop}
-                      onChange={(checked) => update({ drop: checked })}
-                    />
-                    Drop this collection
-                  </label>
-                  <small>
-                    Previews only collection removal. Review every affected
-                    object before applying.
-                  </small>
-                </section>
-                <label className="cf-check cf-cascade">
-                  <Tick
-                    checked={draft.cascade}
-                    onChange={(checked) => update({ cascade: checked })}
-                  />
-                  Explicit CASCADE — include dependent objects in the preview
-                </label>
-              </>
-            )}
-          </fieldset>
-          {preview && (
-            <section className="cf-preview" aria-live="polite">
-              <strong>
-                {reviewed
-                  ? "Migration preview"
-                  : "Draft changed — preview again"}
-              </strong>
-              {preview.affected.length ? (
-                <>
-                  <p>Affected objects</p>
-                  <ul>
-                    {preview.affected.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
-                </>
-              ) : (
-                <p>No dependent objects reported.</p>
-              )}
-              {preview.warnings.map((warning, index) => (
-                <p className="cf-warning" key={index}>
-                  {warning}
-                </p>
-              ))}
-              <details>
-                <summary>Exact migration</summary>
-                <pre>{text(preview.migration, 2)}</pre>
-              </details>
+          </>
+        )}
+        <details className="cf-section">
+          <summary>Advanced check expressions</summary>
+          <p>
+            Native expression definitions. Literals remain unchanged during
+            structural renames.
+          </p>
+          <Textarea
+            aria-label="Check expression definitions"
+            rows={5}
+            value={draft.checks}
+            onChange={(event) => update({ checks: event.currentTarget.value })}
+            spellCheck={false}
+          />
+        </details>
+        {table && (
+          <>
+            <section className="cf-section cf-danger">
+              <label className="cf-check">
+                <Tick
+                  checked={draft.drop}
+                  onChange={(checked) => update({ drop: checked })}
+                />
+                Drop this collection
+              </label>
+              <small>
+                Previews only collection removal. Review every affected object
+                before applying.
+              </small>
             </section>
+            <label className="cf-check cf-cascade">
+              <Tick
+                checked={draft.cascade}
+                onChange={(checked) => update({ cascade: checked })}
+              />
+              Explicit CASCADE — include dependent objects in the preview
+            </label>
+          </>
+        )}
+      </fieldset>
+      {preview && (
+        <section className="cf-preview" aria-live="polite">
+          <strong>
+            {reviewed ? "Migration preview" : "Draft changed — preview again"}
+          </strong>
+          {preview.affected.length ? (
+            <>
+              <p>Affected objects</p>
+              <ul>
+                {preview.affected.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p>No dependent objects reported.</p>
           )}
-          {error && (
-            <div className="cf-error" role="alert">
-              {error}
-            </div>
-          )}
+          {preview.warnings.map((warning, index) => (
+            <p className="cf-warning" key={index}>
+              {warning}
+            </p>
+          ))}
+          <details>
+            <summary>Exact migration</summary>
+            <pre>{text(preview.migration, 2)}</pre>
+          </details>
+        </section>
+      )}
+      {error && (
+        <div className="cf-error" role="alert">
+          {error}
         </div>
-        <footer>
-          <span>
-            {pending
-              ? "Waiting for server…"
-              : table
-                ? "Default: RESTRICT · no automatic mutation retries"
-                : "Validated by the database core"}
-          </span>
-          <DialogClose className="cf-button" disabled={locked}>
-            Cancel
-          </DialogClose>
-          {table && (
+      )}
+    </div>
+  );
+  const status = (
+    <span>
+      {pending
+        ? "Waiting for server…"
+        : inline && !dirty
+          ? ""
+          : inline
+            ? "Unsaved schema changes · nothing applies until you review"
+            : table
+              ? "Default: RESTRICT · no automatic mutation retries"
+              : "Validated by the database core"}
+    </span>
+  );
+  const actions = (
+    <>
+      {table && (
+        <Button
+          className="cf-button"
+          disabled={locked}
+          onClick={() => void previewMigration()}
+        >
+          Preview migration
+        </Button>
+      )}
+      <Button
+        className={`cf-button cf-primary${draft.drop ? " cf-destructive" : ""}`}
+        disabled={locked || (!!table && !reviewed)}
+        onClick={() => void save()}
+      >
+        {table ? "Apply reviewed migration" : "Create collection"}
+      </Button>
+    </>
+  );
+  if (inline)
+    return (
+      <div ref={dialog} className="collection-form cf-inline">
+        {body}
+        {(dirty || pending) && (
+          <footer role="group" aria-label="Unsaved schema changes">
+            {status}
             <Button
               className="cf-button"
               disabled={locked}
-              onClick={() => void previewMigration()}
+              onClick={() => {
+                setDraft(initial);
+                setPreview(null);
+                setError("");
+              }}
             >
-              Preview migration
+              Discard
             </Button>
-          )}
-          <Button
-            className={`cf-button cf-primary${draft.drop ? " cf-destructive" : ""}`}
-            disabled={locked || (!!table && !reviewed)}
-            onClick={() => void save()}
+            {actions}
+          </footer>
+        )}
+      </div>
+    );
+  return (
+    <Dialog
+      open
+      closeOnOutsidePress={false}
+      onOpenChange={(next, details) => {
+        if (next) return;
+        if (locked) details.cancel();
+        else onClose();
+      }}
+    >
+      <DialogBackdrop className="ui-backdrop" />
+      <DialogContent
+        ref={dialog}
+        className="ui-dialog collection-form"
+        initialFocus={() => nameInput.current}
+      >
+        <header>
+          <div>
+            <DialogTitle>
+              {table ? `Manage ${table.name}` : "Create collection"}
+            </DialogTitle>
+            <DialogDescription>
+              {table
+                ? "Preview a version-checked schema migration"
+                : "One collection across data models"}
+            </DialogDescription>
+          </div>
+          <DialogClose
+            className="cf-icon"
+            aria-label="Close collection editor"
+            disabled={locked}
           >
-            {table ? "Apply reviewed migration" : "Create collection"}
-          </Button>
+            <X size={17} aria-hidden="true" />
+          </DialogClose>
+        </header>
+        {body}
+        <footer>
+          {status}
+          <DialogClose className="cf-button" disabled={locked}>
+            Cancel
+          </DialogClose>
+          {actions}
         </footer>
       </DialogContent>
     </Dialog>

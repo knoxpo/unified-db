@@ -602,6 +602,16 @@ describe("collection editor markup", () => {
     expect(html).toContain("No unique constraints.");
     expect(html).toContain("No foreign keys.");
   });
+  test("inline, the editor is part of the page and shows no actions until the draft changes", () => {
+    const html = render({ inline: true });
+    expect(html).not.toContain('role="dialog"');
+    expect(html).toContain('aria-label="Column definitions"');
+    expect(html).not.toContain("Apply reviewed migration");
+    expect(html).not.toContain("Unsaved schema changes");
+    // Foreign keys and endpoints are edited in the Relationships tab only.
+    expect(html).not.toContain("Foreign keys");
+    expect(html).not.toContain("Graph endpoints");
+  });
   test("a busy editor disables every control and its close button", () => {
     const html = render({ busy: true });
     expect(html).toMatch(/<fieldset disabled=""/);

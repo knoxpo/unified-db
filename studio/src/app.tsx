@@ -466,7 +466,6 @@ function App() {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${location.hash.slice(1)}`,
             ...workspaceHeaders(),
           },
           body: JSON.stringify({ request_id: crypto.randomUUID() }),
@@ -987,15 +986,6 @@ function App() {
             </span>
           </div>
           <div className="table-heading-actions">
-            {canManage && (
-              <Button
-                className="button compact"
-                onClick={() => setCollection({ table: nativeTable })}
-              >
-                <Columns3 size={14} />
-                Edit collection
-              </Button>
-            )}
             <span className="column-count">{table.columns.length} columns</span>
             <Button
               className="icon bordered"
@@ -1996,67 +1986,85 @@ function App() {
                     )}
                   </div>
                 ) : view === "schema" ? (
-                  <div className="schema-wrap">
-                    <DataTable
-                      label={`${table.name} schema`}
-                      storageKey="schema"
-                      className="schema-table"
-                      columns={[
-                        {
-                          id: "column",
-                          label: "Column",
-                          cell: (column) => (
-                            <span className="schema-name">
-                              <Columns3 size={14} aria-hidden="true" />
-                              {column.name}
-                            </span>
-                          ),
-                        },
-                        {
-                          id: "type",
-                          label: "Type",
-                          cell: (column) => <code>{column.data_type}</code>,
-                        },
-                        {
-                          id: "nullable",
-                          label: "Nullable",
-                          cell: (column) => (column.nullable ? "Yes" : "No"),
-                        },
-                        {
-                          id: "key",
-                          label: "Key",
-                          cell: (column) => {
-                            const primary = table.primary_key.includes(
-                              column.name,
-                            );
-                            const unique = nativeTable?.unique?.some((group) =>
-                              group.includes(column.name),
-                            );
-                            return (
-                              <>
-                                {primary && (
-                                  <span className="key-label">
-                                    <KeyRound size={13} aria-hidden="true" />
-                                    Primary key
-                                  </span>
-                                )}
-                                {unique && (
-                                  <span className="key-label">Unique</span>
-                                )}
-                                {!primary && !unique && "—"}
-                              </>
-                            );
+                  canManage && nativeTable && adminCatalog ? (
+                    <div className="schema-wrap">
+                      <CollectionForm
+                        // A changed definition restarts the draft; an unchanged refresh keeps it.
+                        key={encodeNative(nativeTable)}
+                        inline
+                        table={nativeTable}
+                        tables={nativeTables}
+                        catalogEpoch={adminCatalog.catalog_epoch}
+                        securityEpoch={adminCatalog.security_epoch}
+                        busy={nativeBusy}
+                        run={runCollection}
+                        onSaved={changed}
+                        onClose={() => {}}
+                      />
+                    </div>
+                  ) : (
+                    <div className="schema-wrap">
+                      <DataTable
+                        label={`${table.name} schema`}
+                        storageKey="schema"
+                        className="schema-table"
+                        columns={[
+                          {
+                            id: "column",
+                            label: "Column",
+                            cell: (column) => (
+                              <span className="schema-name">
+                                <Columns3 size={14} aria-hidden="true" />
+                                {column.name}
+                              </span>
+                            ),
                           },
-                        },
-                      ]}
-                      rows={table.columns}
-                      rowKey={(column) => column.name}
-                    />
-                    <p className="schema-note">
-                      Only fully readable columns appear here. Restricted fields
-                      and policy expressions are omitted.
-                    </p>
-                  </div>
+                          {
+                            id: "type",
+                            label: "Type",
+                            cell: (column) => <code>{column.data_type}</code>,
+                          },
+                          {
+                            id: "nullable",
+                            label: "Nullable",
+                            cell: (column) => (column.nullable ? "Yes" : "No"),
+                          },
+                          {
+                            id: "key",
+                            label: "Key",
+                            cell: (column) => {
+                              const primary = table.primary_key.includes(
+                                column.name,
+                              );
+                              const unique = nativeTable?.unique?.some(
+                                (group) => group.includes(column.name),
+                              );
+                              return (
+                                <>
+                                  {primary && (
+                                    <span className="key-label">
+                                      <KeyRound size={13} aria-hidden="true" />
+                                      Primary key
+                                    </span>
+                                  )}
+                                  {unique && (
+                                    <span className="key-label">Unique</span>
+                                  )}
+                                  {!primary && !unique && "—"}
+                                </>
+                              );
+                            },
+                          },
+                        ]}
+                        rows={table.columns}
+                        rowKey={(column) => column.name}
+                      />
+                      <p className="schema-note">
+                        Only fully readable columns appear here. Restricted
+                        fields and policy expressions are omitted.
+                      </p>
+                    </div>
+                  )
                 ) : (
                   <>
                     <div className="table-toolbar">

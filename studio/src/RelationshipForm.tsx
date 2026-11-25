@@ -688,7 +688,7 @@ export function Relationships({
                 <p>
                   The new collection gets a text <code>id</code> primary key and
                   one <code>from_…</code> / <code>to_…</code> column per
-                  endpoint key column. Add more columns with Edit collection.
+                  endpoint key column. Add more columns in the Schema tab.
                 </p>
               )}
               <div className="im-fields rel-side">
