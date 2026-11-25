@@ -981,17 +981,38 @@ impl Limits {
         self.memory_bytes.unwrap_or_else(device_memory_budget)
     }
     pub fn budget(&self) -> Budget {
-        let total = self.memory();
-        let block_cache = total / 2;
-        let partition_cache = total / 25;
-        Budget {
-            block_cache,
-            partition_cache,
-            layer: (total / 12).max(1 << 20),
-            admission: self
-                .instance_bytes
-                .unwrap_or(total - block_cache - partition_cache),
+        let mut budget = split(self.memory(), self.memory_bytes.is_none());
+        if let Some(admission) = self.instance_bytes {
+            budget.admission = admission;
         }
+        budget
+    }
+}
+
+/// Per-database ceilings on a budget sized from the device. Every database a server hosts
+/// gets its own copy of the limits, so a share of the whole device per database would
+/// multiply with their number; these keep the defaults that held before the budget. The
+/// caches are shared by the process, so they are not capped.
+/// ponytail: per-database caps; one process budget divided across hosted databases is the
+/// upgrade.
+const DERIVED_ADMISSION_MAX: usize = 256 << 20;
+const DERIVED_LAYER_MAX: usize = 32 << 20;
+
+/// Splits `total`; `derived` when it was sized from the device rather than set.
+fn split(total: usize, derived: bool) -> Budget {
+    let block_cache = total / 2;
+    let partition_cache = total / 25;
+    let mut layer = (total / 12).max(1 << 20);
+    let mut admission = total - block_cache - partition_cache;
+    if derived {
+        layer = layer.min(DERIVED_LAYER_MAX);
+        admission = admission.min(DERIVED_ADMISSION_MAX);
+    }
+    Budget {
+        block_cache,
+        partition_cache,
+        layer,
+        admission,
     }
 }
 
@@ -1076,6 +1097,15 @@ mod budget_tests {
             ..Limits::default()
         };
         assert_eq!(set.budget().admission, 5);
+        // Sized from a large device, each database keeps the earlier per-database defaults;
+        // the shared caches take their shares.
+        let derived = split(6 << 30, true);
+        assert_eq!(derived.block_cache, 3 << 30);
+        assert_eq!(derived.admission, 256 << 20);
+        assert_eq!(derived.layer, 32 << 20);
+        assert_eq!(split(400 << 20, true).admission, 184 << 20);
+        let unset = Limits::default().budget();
+        assert!(unset.admission <= 256 << 20 && unset.layer <= 32 << 20);
     }
 }
 
