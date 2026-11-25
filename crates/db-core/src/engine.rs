@@ -359,14 +359,24 @@ fn impact_bytes(impacts: &imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>
 
 /// What admission counts against `Limits::instance_bytes`: the memory layer of records
 /// (memory-only tables and changes not yet in a run) and the derived entries held in memory
-/// for every record. Records in runs on disk cost nothing.
-/// ponytail: text statistics, receipts and the recent-writes window are not counted; they
-/// are bounded by vocabulary, retention and their own budget.
+/// for every record: index entries, search postings, expiry deadlines and text statistics.
+/// Records in runs on disk cost nothing else.
+/// ponytail: deadlines and text statistics pay a flat `PER_ENTRY` each (both set lengths
+/// are O(1)); a long key or term costs more than that, exact counters are the upgrade.
+/// Receipts and the recent-writes window are bounded by retention and their own budget.
 fn memory_bytes(s: &State) -> usize {
+    const PER_ENTRY: usize = 128;
     s.records
         .hot_bytes()
         .saturating_add(s.access.bytes())
         .saturating_add(s.totals.impact_bytes)
+        .saturating_add(
+            s.totals
+                .expiring
+                .len()
+                .saturating_add(s.text_stats.len())
+                .saturating_mul(PER_ENTRY),
+        )
 }
 fn build_totals(s: &State) -> Result<Totals> {
     let mut totals = Totals::default();

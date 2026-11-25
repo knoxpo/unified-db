@@ -525,4 +525,19 @@ fn admission_counts_memory_not_rows_written_out_to_runs() {
     let db = Database::open(&path, KEY).unwrap().with_limits(limits);
     assert_eq!(admitted(&db), resident);
     db.check_integrity().unwrap();
+    // Expiry deadlines are held beside the rows and count too.
+    let session = db.admin_session("tenant");
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..100 {
+        tx.put("cache", row(id, id)).unwrap();
+    }
+    tx.commit("cache-3").unwrap();
+    let before = admitted(&db);
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..100 {
+        tx.expire("cache", &vec![Value::Int(id)], Some(3_600_000))
+            .unwrap();
+    }
+    tx.commit("expire").unwrap();
+    assert!(admitted(&db) >= before + 100 * 128);
 }
