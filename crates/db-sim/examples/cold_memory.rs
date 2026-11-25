@@ -5,7 +5,8 @@
 //! a checkpoint the durable rows are read from the run, not held in memory.
 //! `... -- churn <dir> <rounds> <rows>` updates random rows and checkpoints each round,
 //! printing bytes written per checkpoint.
-//! Development evidence only; macOS and Linux (`ps` reports the resident set).
+//! Development evidence only; macOS (`ps` reports the resident set) and Linux (`/proc`, which
+//! also gives the peak).
 use db_core::{
     Column, DataType, Database, IndexState, OrderedIndex, Row, StoragePolicy, Table, Value,
 };
@@ -13,7 +14,17 @@ use std::error::Error;
 
 const KEY: [u8; 32] = [61; 32];
 
+/// A field of `/proc/self/status` in KiB (Linux only).
+fn status_kib(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with(field))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
 fn rss_kib() -> u64 {
+    if let Some(kib) = status_kib("VmRSS:") {
+        return kib;
+    }
     let out = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
@@ -25,6 +36,14 @@ fn rss_kib() -> u64 {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    run()?;
+    if let Some(peak) = status_kib("VmHWM:") {
+        println!("peak rss_kib {peak}");
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     let directory = std::path::Path::new(&args[2]);
     match args[1].as_str() {
