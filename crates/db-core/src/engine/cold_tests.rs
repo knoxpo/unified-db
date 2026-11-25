@@ -878,3 +878,55 @@ fn a_schema_change_over_runs_hides_entries_no_record_holds() {
         .unwrap();
     assert_eq!(hit.rows.len(), 1);
 }
+
+#[test]
+fn a_memory_layer_grown_by_durable_commits_starts_a_checkpoint_before_the_log_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    let mut items = table("items", StoragePolicy::Durable);
+    items.indexes.push(by_v());
+    let mut cache = table("cache", StoragePolicy::MemoryOnly);
+    cache.indexes.push(by_v());
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(items).unwrap();
+    tx.create_table(cache).unwrap();
+    tx.commit("schema").unwrap();
+    // Memory-only rows never leave memory: they never count toward the trigger.
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..20_000 {
+        tx.put("cache", row(id, id)).unwrap();
+    }
+    tx.commit("cache").unwrap();
+    assert_eq!(db.inner.lock().unwrap().layer_since_checkpoint, 0);
+    // Few large durable commits: far fewer than 64, and less log than `HOT_LOG_BYTES`.
+    let mut commits = 0;
+    let mut id = 0;
+    let (mut wal, mut layer) = (0, 0);
+    while db.inner.lock().unwrap().checkpoint.is_none() {
+        {
+            let inner = db.inner.lock().unwrap();
+            (wal, layer) = (inner.wal_since_checkpoint, inner.layer_since_checkpoint);
+        }
+        let mut tx = db.begin(&session).unwrap();
+        for _ in 0..20_000 {
+            tx.put("items", row(id, id)).unwrap();
+            id += 1;
+        }
+        tx.commit(format!("load-{commits}")).unwrap();
+        commits += 1;
+        assert!(commits < 64, "no checkpoint started");
+    }
+    // The commit that started it took the layer past the trigger; the log was far short.
+    assert!(layer > 0 && layer < HOT_MEMORY_BYTES, "{layer}");
+    assert!(wal < HOT_LOG_BYTES / 2, "{wal}");
+    assert_eq!(db.inner.lock().unwrap().layer_since_checkpoint, 0);
+    wait_for_checkpoint_files(&db);
+    let mut tx = db.begin(&session).unwrap();
+    tx.put("items", row(id, id)).unwrap();
+    tx.commit("after").unwrap();
+    assert_eq!(stored(&db, "items").len() as i64, id + 1);
+    assert_eq!(stored(&db, "cache").len(), 20_000);
+    db.check_integrity().unwrap();
+}

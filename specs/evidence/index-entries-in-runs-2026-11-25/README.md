@@ -77,3 +77,54 @@ from already has none; kept as a second guard.
 
 Also fixed in passing: a memory-only row removed after a run existed left a tombstone
 carrying its record key, which the next checkpoint wrote into the run.
+
+## Follow-up: checkpoint on memory-layer size
+
+The peak above came from the size of the in-memory change layer, not from index
+entries in runs. At each checkpoint start the layer held about 64,000 rows: about 98 MB
+of row estimate plus 22 MB of index entries, beside the 16 MiB recent-writes window.
+The background checkpoint then let a second layer of that size build up. The trigger
+counted log bytes (32 MiB), and the 64-commit minimum meant for small databases also
+held back the size triggers. At 1,000 rows per commit, that minimum alone meant 64,000
+rows.
+
+Now a checkpoint starts once durable commits have logged 32 MiB *or* grown the
+memory layer (rows and their index entries, as admission estimates them) by 32 MiB,
+whichever comes first. The 64-commit minimum applies only to the small-database rule.
+Memory-only rows never count toward the trigger, since a checkpoint does not free them.
+Commits wait on an in-flight checkpoint at the same sizes. A layer now holds about
+18,000 indexed or 23,000 unindexed rows of this shape.
+
+Same probe, 3,000,000 rows, 1,000 per commit, default limits; the machine was under
+other load, so times are rough:
+
+| | Indexed, before | Indexed, after | Unindexed, before | Unindexed, after |
+|---|---|---|---|---|
+| Peak resident set | 542 MB | 429 MB (a repeat ended at 356 MB) | 349 MB | 246 MB |
+| Peak resident set at 1M rows | 418 MB | 231 MB | 239 MB | 170 MB |
+| Load time | 163 s | 180 s | 96 s | 116 s |
+| Commits over 100 ms | 44 | 115 | 18 | 39 |
+| Slowest commit | 22.2 s | 18.0 s | 11.5 s | 14.9 s |
+| Runs created | 46 | 163 | 41 | 128 |
+| Run and snapshot bytes written (GiB) | 10.8 | 13.8 | 6.6 | 9.9 |
+| Reopen | 0.18 s, 79 MB | 0.17 s, 79 MB | 0.09 s | 0.09 s, 41 MB |
+
+The trade: smaller, more frequent checkpoints use less memory but write more (28 % more for
+the indexed load, 50 % more unindexed) and show more slow commits under a sustained load. That costs SD-card wear on a Pi.
+
+Still open:
+- **Memory grows with the data.** The indexed load still climbs with row count (219,
+  351 and 400 MB at 1, 2 and 3M rows). The live heap grew from 146 to 170 MB over the
+  load, then about 985,000 allocations. Each open run keeps its block index (a first key
+  per 16 KiB block) and filter in memory, so this part scales with data and is not
+  bounded yet. A repeat run's peak physical footprint, as macOS reports it, was 293 MB.
+- **Not yet within 400 MiB for indexed loads.** The 429 MB peak is just over 400 MiB
+  (419 MB), and peaks vary between runs.
+- **Not measured on a Pi or under a 1 GB cgroup.**
+
+Test: `a_memory_layer_grown_by_durable_commits_starts_a_checkpoint_before_the_log_does`.
+Memory-only rows leave the counter at 0. Fewer than 64 large durable commits, with
+less than half the log trigger logged, start a checkpoint. Mutations caught: no
+memory-layer trigger, memory-only writes counted, 64-commit minimum restored for every
+trigger. Not covered by a test: commits waiting on an in-flight checkpoint at the layer
+size.

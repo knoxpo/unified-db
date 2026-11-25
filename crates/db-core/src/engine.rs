@@ -501,6 +501,9 @@ struct Inner {
     durable_since_checkpoint: usize,
     /// Log bytes appended since the last checkpoint.
     wal_since_checkpoint: usize,
+    /// Growth of the memory layer (`memory_layer`) from durable commits since the last
+    /// checkpoint. Memory-only rows, which never leave it, do not count.
+    layer_since_checkpoint: usize,
     next_expiry: Option<u64>,
     /// Unix second of the next receipt retention pass; lookups check expiry themselves.
     receipt_prune_at: u64,
@@ -615,7 +618,7 @@ struct Pending {
 }
 
 /// What a commit changes in `Inner`. A batch's result is held here while its sync runs.
-type Published = (Arc<State>, Option<u64>, u64, usize, usize);
+type Published = (Arc<State>, Option<u64>, u64, usize, usize, usize);
 
 fn published(inner: &Inner) -> Published {
     (
@@ -624,6 +627,7 @@ fn published(inner: &Inner) -> Published {
         inner.receipt_prune_at,
         inner.durable_since_checkpoint,
         inner.wal_since_checkpoint,
+        inner.layer_since_checkpoint,
     )
 }
 
@@ -634,6 +638,7 @@ fn publish(inner: &mut Inner, to: Published) {
         inner.receipt_prune_at,
         inner.durable_since_checkpoint,
         inner.wal_since_checkpoint,
+        inner.layer_since_checkpoint,
     ) = to;
 }
 
@@ -650,9 +655,11 @@ fn lead<'a>(
 ) -> Result<std::sync::MutexGuard<'a, Inner>> {
     // A finished background checkpoint is installed before the batch, so a batch that fails
     // goes back to a state the store's generation agrees with. Commits wait for one still
-    // being written once the new log has grown to the trigger size, so at most two memory
-    // layers of that size exist: a load faster than merges is held to their pace.
-    let behind = inner.wal_since_checkpoint >= HOT_LOG_BYTES;
+    // being written once the new log or memory layer has grown to the trigger size, so at
+    // most two memory layers of that size exist: a load faster than merges is held to their
+    // pace.
+    let behind = inner.wal_since_checkpoint >= HOT_LOG_BYTES
+        || inner.layer_since_checkpoint >= HOT_MEMORY_BYTES;
     // A failure stops writes; the batch's commits then fail.
     let _ = finish_checkpoint(&mut inner, behind);
     let waiting = std::mem::take(
@@ -1067,6 +1074,16 @@ fn now() -> u64 {
 /// Log bytes since the last checkpoint that trigger the next one, bounding the changes held
 /// in memory (the memtable share of the 1 GB device budget).
 const HOT_LOG_BYTES: usize = 32 << 20;
+/// Growth of the memory layer since the last checkpoint that also triggers the next one: a
+/// log byte of an indexed row costs about twice that in memory, so the log alone let each
+/// layer reach about 120 MB of estimate.
+const HOT_MEMORY_BYTES: usize = 32 << 20;
+
+/// What a checkpoint frees from memory: the changes since the last one and their index
+/// entries, as admission estimates them.
+fn memory_layer(s: &State) -> usize {
+    s.records.hot_bytes().saturating_add(s.access.bytes())
+}
 
 impl Database {
     pub fn inherit_object_storage(mut self, source: &Database) -> Self {
@@ -1087,6 +1104,7 @@ impl Database {
                 syncing: false,
                 durable_since_checkpoint: 0,
                 wal_since_checkpoint: 0,
+                layer_since_checkpoint: 0,
                 next_expiry: None,
                 receipt_prune_at: 0,
                 checkpoint: None,
@@ -1224,6 +1242,7 @@ impl Database {
                 syncing: false,
                 durable_since_checkpoint: 0,
                 wal_since_checkpoint: 0,
+                layer_since_checkpoint: 0,
                 next_expiry: None,
                 receipt_prune_at: 0,
                 checkpoint: None,
@@ -4512,18 +4531,22 @@ impl Transaction {
         }
         inner.next_expiry = next_expiry;
         inner.receipt_prune_at = receipt_prune_at;
+        let grown = memory_layer(&next).saturating_sub(memory_layer(&inner.state));
         inner.state = next;
         if durable {
             if checkpointed {
                 inner.durable_since_checkpoint = 0;
                 inner.wal_since_checkpoint = 0;
+                inner.layer_since_checkpoint = 0;
             } else {
                 inner.durable_since_checkpoint += 1;
                 inner.wal_since_checkpoint = inner.wal_since_checkpoint.saturating_add(appended);
+                inner.layer_since_checkpoint = inner.layer_since_checkpoint.saturating_add(grown);
             }
             // A run checkpoint writes the changes held in memory as a new run (merging runs
-            // only now and then), so it runs once the log, and with it the memory layer, has
-            // grown to `HOT_LOG_BYTES`, or earlier for a small database: at half its size,
+            // only now and then), so it runs once the log has grown to `HOT_LOG_BYTES` or the
+            // memory layer by `HOT_MEMORY_BYTES`, whichever is first, or, after 64 commits,
+            // earlier for a small database: at half its size,
             // taken as the memory layer's estimate plus 1 KiB per run entry (the estimate
             // adds 1 KiB per row, more than a small row's log record, so the full estimate
             // could stay ahead of the log forever).
@@ -4532,19 +4555,20 @@ impl Transaction {
             // into a new one meanwhile. The snapshot still rewrites the derived entries
             // whole at each checkpoint.
             if inner.checkpoint.is_none()
-                && inner.durable_since_checkpoint >= 64
                 && (inner.wal_since_checkpoint >= HOT_LOG_BYTES
-                    || inner.wal_since_checkpoint.saturating_mul(2)
-                        >= inner.state.records.hot_bytes().saturating_add(
-                            inner
-                                .state
-                                .records
-                                .runs()
-                                .iter()
-                                .map(|run| run.entries() as usize)
-                                .sum::<usize>()
-                                .saturating_mul(1024),
-                        ))
+                    || inner.layer_since_checkpoint >= HOT_MEMORY_BYTES
+                    || inner.durable_since_checkpoint >= 64
+                        && inner.wal_since_checkpoint.saturating_mul(2)
+                            >= inner.state.records.hot_bytes().saturating_add(
+                                inner
+                                    .state
+                                    .records
+                                    .runs()
+                                    .iter()
+                                    .map(|run| run.entries() as usize)
+                                    .sum::<usize>()
+                                    .saturating_mul(1024),
+                            ))
             {
                 let horizon = self.database.limits.receipt_expired_horizon_seconds;
                 let started = (|| -> Result<CheckpointJob> {
@@ -4576,6 +4600,7 @@ impl Transaction {
                         inner.checkpoint = Some(job);
                         inner.durable_since_checkpoint = 0;
                         inner.wal_since_checkpoint = 0;
+                        inner.layer_since_checkpoint = 0;
                     }
                     Err(_) => inner.stopped = true,
                 }
@@ -4631,15 +4656,10 @@ mod snapshot_allocation_tests {
             tx.commit(format!("large-load-{batch}")).unwrap();
         }
         let mut tx = db.begin(&session).unwrap();
-        let values = tx
-            .snapshot
-            .records
-            .values()
-            .next()
-            .unwrap()
-            .unwrap()
-            .row
-            .clone();
+        // A row still in memory: the load passes the memory-layer checkpoint trigger, and a
+        // row read from a run is decoded afresh, so only rows in memory can share values.
+        let (key, row) = tx.snapshot.records.changed().next().unwrap();
+        let values = row.row.clone();
         let index = |name: &str| OrderedIndex {
             name: name.into(),
             columns: vec!["id".into()],
@@ -4647,7 +4667,7 @@ mod snapshot_allocation_tests {
             state: IndexState::Ready,
         };
         tx.create_index("large", index("first")).unwrap();
-        assert!(values.ptr_eq(&tx.working.records.values().next().unwrap().unwrap().row));
+        assert!(values.ptr_eq(&tx.working.records.get(&key).unwrap().unwrap().row));
         assert!(tx.commit("large-index").unwrap().durable);
         db.inner
             .lock()
