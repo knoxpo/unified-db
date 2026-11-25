@@ -1,0 +1,92 @@
+.erd {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.erd-toolbar {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+.erd-toolbar > span {
+  margin-right: auto;
+}
+.erd-canvas {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: var(--surface);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.erd-canvas:active {
+  cursor: grabbing;
+}
+.erd-node {
+  cursor: pointer;
+  outline: none;
+}
+.erd-box {
+  fill: var(--surface-2);
+  stroke: var(--line-strong);
+}
+.erd-node.edge .erd-box {
+  stroke-dasharray: 5 3;
+}
+.erd-node:hover .erd-box,
+.erd-node:focus-visible .erd-box {
+  stroke: var(--green);
+  stroke-width: 2;
+}
+.erd-head {
+  stroke: var(--line);
+}
+.erd-title {
+  fill: var(--ink);
+  font: 600 13px var(--sans, system-ui);
+}
+.erd-column {
+  fill: var(--ink);
+  font: 12px var(--mono, monospace);
+}
+.erd-column.primary {
+  fill: var(--green-text);
+}
+.erd-type,
+.erd-tag {
+  fill: var(--muted);
+  font: 11px var(--mono, monospace);
+  text-anchor: end;
+}
+.erd-link path {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+}
+.erd-link.edge path {
+  stroke-dasharray: 5 3;
+}
+.erd-link:hover path {
+  stroke: var(--green);
+}
+.erd-legend,
+.erd-empty {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+.erd-empty {
+  border: 0;
+  padding: 24px 14px;
+}

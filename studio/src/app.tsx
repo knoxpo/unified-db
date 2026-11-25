@@ -59,6 +59,7 @@ import { ResourcePanel, type ResourceSample } from "./ResourcePanel";
 import { RecordForm } from "./RecordForm";
 import { CollectionForm, type NativeTable } from "./CollectionForm";
 import { RawSchema } from "./RawSchema";
+import { Erd } from "./Erd";
 import {
   SegmentedControl,
   SegmentedControlIndicator,
@@ -118,6 +119,7 @@ import {
   ListTree,
   LockKeyhole,
   MemoryStick,
+  Network,
   Workflow,
 } from "lucide-react";
 import "./workbench.css";
@@ -159,6 +161,7 @@ function storedSidebar(): SidebarLayout {
 }
 type Workspace =
   | "relational"
+  | "diagram"
   | "memory"
   | "overview"
   | "access"
@@ -169,6 +172,7 @@ type Workspace =
 const workspaces = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "relational", label: "Data", icon: Table2 },
+  { id: "diagram", label: "Diagram", icon: Network },
   { id: "memory", label: "Memory cache", icon: MemoryStick },
   { id: "logic", label: "Logic", icon: Workflow },
   { id: "transactions", label: "Transactions", icon: ListTree },
@@ -1153,6 +1157,7 @@ function App() {
                     {
                       overview: "telemetry",
                       relational: "records",
+                      diagram: "records",
                       memory: "records",
                       logic: "routines",
                       transactions: "transactions",
@@ -1482,6 +1487,17 @@ function App() {
                 }
               />
             </>
+          )}
+          {workspace === "diagram" && (
+            <Erd
+              tables={scopedTables}
+              storageKey={contextKey(connectionContext)}
+              onOpen={(name) => {
+                setSelected(name);
+                setPage(0);
+                navigate("relational");
+              }}
+            />
           )}
           {workspace === "storage" && adminCatalog && (
             <StoragePanel
