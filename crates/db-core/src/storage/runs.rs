@@ -88,13 +88,19 @@ impl Partition {
     }
 }
 
-/// Decoded partitions of every open run, least recently used dropped first.
+/// Decoded partitions of every open run, least recently used dropped first. Keyed by the
+/// open run's own `instance`, never by file identity: two open runs can share a file id
+/// (a database and a backup of it, or a planted copy), and one must never read the other's
+/// index or filter.
 /// ponytail: eviction scans for the oldest; entries stay a few hundred at this budget.
 struct PartitionCache {
-    held: std::collections::HashMap<(FileId, usize), (Arc<Partition>, u64)>,
+    held: std::collections::HashMap<(u64, usize), (Arc<Partition>, u64)>,
     bytes: usize,
     tick: u64,
 }
+
+/// Numbers open runs for the partition cache.
+static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static PARTITIONS: std::sync::LazyLock<std::sync::Mutex<PartitionCache>> =
     std::sync::LazyLock::new(|| {
@@ -106,7 +112,18 @@ static PARTITIONS: std::sync::LazyLock<std::sync::Mutex<PartitionCache>> =
     });
 
 impl PartitionCache {
-    fn get(&mut self, at: (FileId, usize)) -> Option<Arc<Partition>> {
+    /// Drops every partition of the open run `instance`.
+    fn forget(&mut self, instance: u64) {
+        let bytes = &mut self.bytes;
+        self.held.retain(|(run, _), (part, _)| {
+            let keep = *run != instance;
+            if !keep {
+                *bytes -= part.size();
+            }
+            keep
+        });
+    }
+    fn get(&mut self, at: (u64, usize)) -> Option<Arc<Partition>> {
         self.tick += 1;
         let tick = self.tick;
         self.held.get_mut(&at).map(|(part, used)| {
@@ -114,7 +131,7 @@ impl PartitionCache {
             part.clone()
         })
     }
-    fn put(&mut self, at: (FileId, usize), part: Arc<Partition>) {
+    fn put(&mut self, at: (u64, usize), part: Arc<Partition>) {
         self.tick += 1;
         self.bytes += part.size();
         if let Some((old, _)) = self.held.insert(at, (part, self.tick)) {
@@ -148,7 +165,18 @@ pub(crate) struct Run {
     partitions: Vec<Section>,
     /// A run written before partitions: its one partition, held for the run's life.
     pinned: Option<Arc<Partition>>,
+    /// Unique to this open run, for the partition cache.
+    instance: u64,
     entries: u64,
+}
+
+/// A closed run's partitions leave the cache with it.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = PARTITIONS.lock() {
+            cache.forget(self.instance);
+        }
+    }
 }
 
 fn fnv(bytes: &[u8], seed: u64) -> u64 {
@@ -612,6 +640,7 @@ impl Run {
             magic,
             partitions,
             pinned,
+            instance: NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             entries,
         })
     }
@@ -670,7 +699,7 @@ impl Run {
         if let Some(part) = &self.pinned {
             return Ok(part.clone());
         }
-        let at = (self.id, index);
+        let at = (self.instance, index);
         if let Some(part) = PARTITIONS
             .lock()
             .map_err(|_| unavailable_message("partition cache"))?
@@ -1171,16 +1200,13 @@ mod tests {
         };
         let quarter = PARTITION_CACHE_BYTES / 4;
         for i in 0..4 {
-            cache.put(([i; 16], 0), part(quarter));
+            cache.put((i, 0), part(quarter));
         }
-        assert!(cache.get(([0; 16], 0)).is_some(), "used again, so newest");
-        cache.put(([9; 16], 0), part(quarter));
+        assert!(cache.get((0, 0)).is_some(), "used again, so newest");
+        cache.put((9, 0), part(quarter));
         assert!(cache.bytes <= PARTITION_CACHE_BYTES);
-        assert!(cache.get(([0; 16], 0)).is_some());
-        assert!(
-            cache.get(([1; 16], 0)).is_none(),
-            "the least recently used went"
-        );
+        assert!(cache.get((0, 0)).is_some());
+        assert!(cache.get((1, 0)).is_none(), "the least recently used went");
         assert_eq!(
             cache.bytes,
             cache.held.values().map(|(p, _)| p.size()).sum::<usize>()
@@ -1231,5 +1257,56 @@ mod tests {
         for g in 0..200 {
             assert!(run.may_hold(&format!("g{g:04}")).unwrap(), "group {g}");
         }
+    }
+
+    #[test]
+    fn a_copy_with_the_same_file_id_never_reads_another_runs_cached_partitions() {
+        // A database and a copy of it (a backup, or a planted file) can be open at once with
+        // the same file id; a partition cached for one must not stand in for the other's.
+        let (sim, fs, dir) = disk();
+        let value = vec![7u8; 2048];
+        let written: Vec<Entry> = (0..3_000)
+            .map(|i| (format!("k{i:06}"), Some(value.clone())))
+            .collect();
+        let id = write_run(&*fs, &dir, &[3; 32], written.clone().into_iter().map(Ok)).unwrap();
+        let original = Run::open(fs.clone(), &dir, id, [3; 32]).unwrap();
+        assert!(original.partitions.len() > 2);
+        for (key, value) in written.iter().step_by(50) {
+            assert_eq!(original.get(key).unwrap(), Some(value.clone()));
+        }
+        // The copy differs in one byte inside its second partition.
+        let target = &original.partitions[1];
+        let mut bytes = Vec::new();
+        fs.open(&run_file(&dir, id))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes[(target.offset + target.bytes / 2) as usize] ^= 1;
+        let copy_fs: Arc<dyn FileSystem> = Arc::new(sim.crash(|_, _| false));
+        let other = PathBuf::from("/db/copy");
+        copy_fs.create_dir_all(&other).unwrap();
+        let mut file = copy_fs.create_new(&run_file(&other, id)).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+        let copy = Run::open(copy_fs, &other, id, [3; 32]).unwrap();
+        assert!(
+            copy.get(&target.first_key).is_err(),
+            "the copy reads its own, tampered partition"
+        );
+        assert_eq!(
+            original.get(&target.first_key).unwrap(),
+            Some(Some(value.clone()))
+        );
+        // A closed run's partitions leave the cache.
+        let instance = original.instance;
+        drop(original);
+        assert!(
+            !PARTITIONS
+                .lock()
+                .unwrap()
+                .held
+                .keys()
+                .any(|(run, _)| *run == instance)
+        );
     }
 }
