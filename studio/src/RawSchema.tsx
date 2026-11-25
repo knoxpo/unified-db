@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import { Button } from "@ui-sdk/react/button";
 import { Checkbox, CheckboxIndicator } from "@ui-sdk/react/checkbox";
-import { Textarea } from "@ui-sdk/react/textarea";
+import { SchemaEditor, type SchemaEditorHandle } from "./SchemaEditor";
 import { request } from "./native";
 import "./collection-form.css";
 
@@ -13,8 +13,6 @@ type Plan = {
   notes: string[];
   warnings: string[];
 };
-
-const LINE = 20;
 
 /** The 0-based line where `table`'s model starts, by model name or `@@map`. */
 export function modelLine(source: string, table: string): number {
@@ -37,7 +35,6 @@ async function ask(action: Parameters<typeof request>[0]): Promise<any> {
   return result;
 }
 
-// ponytail: plain textarea, no highlighting; CodeMirror with a schema grammar if this gets heavy use.
 export function RawSchema({
   table,
   busy,
@@ -54,7 +51,7 @@ export function RawSchema({
   const [accept, setAccept] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
-  const area = useRef<HTMLTextAreaElement>(null);
+  const area = useRef<SchemaEditorHandle>(null);
   const locked = busy || pending;
   const dirty = source !== null && text !== source;
   const reviewed = plan?.reviewed === text;
@@ -65,7 +62,11 @@ export function RawSchema({
     try {
       await job();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setError(message);
+      // Schema errors carry their position; put the cursor there.
+      const at = /^schema:(\d+):(\d+):/.exec(message);
+      if (at) area.current?.reveal(Number(at[1]), Number(at[2]));
     } finally {
       setPending(false);
     }
@@ -83,8 +84,7 @@ export function RawSchema({
     void load();
   }, []);
   useEffect(() => {
-    if (source !== null && area.current)
-      area.current.scrollTop = modelLine(source, table) * LINE;
+    if (source !== null) area.current?.reveal(modelLine(source, table) + 1);
   }, [source, table]);
 
   const review = () =>
@@ -113,19 +113,21 @@ export function RawSchema({
 
   return (
     <div className="collection-form cf-inline raw-schema">
-      <Textarea
-        ref={area}
-        className="raw-schema-text"
-        aria-label="Database schema"
-        spellCheck={false}
-        wrap="off"
-        readOnly={locked || source === null}
-        value={source === null && !error ? "Loading schema…" : text}
-        onChange={(event) => {
-          setText(event.currentTarget.value);
-          setError("");
-        }}
-      />
+      {source === null ? (
+        <p className="raw-schema-loading">
+          {error ? "The schema could not be loaded." : "Loading schema…"}
+        </p>
+      ) : (
+        <SchemaEditor
+          ref={area}
+          value={text}
+          readOnly={locked}
+          onChange={(next) => {
+            setText(next);
+            setError("");
+          }}
+        />
+      )}
       {(notes.length > 0 || plan || error) && (
         <div className="raw-schema-report" aria-live="polite">
           {notes.map((note) => (

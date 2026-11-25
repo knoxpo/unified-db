@@ -120,6 +120,7 @@ import {
   LockKeyhole,
   MemoryStick,
   Network,
+  Settings2,
   Workflow,
 } from "lucide-react";
 import "./workbench.css";
@@ -358,6 +359,7 @@ function App() {
   const nativeTable = nativeTables.find((t) => t.name === selected);
   const systemCatalog = connectionContext.database === "unified";
   const [schemaMode, setSchemaMode] = useState<"table" | "raw">("table");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const canManage = !!capabilities?.admin && !systemCatalog;
   useEffect(() => {
     if (systemCatalog && workspace !== "sql") setWorkspace("relational");
@@ -998,6 +1000,19 @@ function App() {
             </span>
           </div>
           <div className="table-heading-actions">
+            {canManage && (
+              <Button
+                className="button compact"
+                onClick={() => {
+                  setView("schema");
+                  setSchemaMode("table");
+                  setSettingsOpen(true);
+                }}
+              >
+                <Settings2 size={14} />
+                Settings
+              </Button>
+            )}
             <span className="column-count">{table.columns.length} columns</span>
             <Button
               className="icon bordered"
@@ -2041,6 +2056,8 @@ function App() {
                           // A changed definition restarts the draft; an unchanged refresh keeps it.
                           key={encodeNative(nativeTable)}
                           inline
+                          settingsOpen={settingsOpen}
+                          onSettingsOpenChange={setSettingsOpen}
                           table={nativeTable}
                           tables={nativeTables}
                           catalogEpoch={adminCatalog.catalog_epoch}

@@ -40,7 +40,7 @@ export const sqlHighlightStyle = HighlightStyle.define([
 ]);
 export const sqlSyntaxHighlighting = syntaxHighlighting(sqlHighlightStyle);
 
-const theme = EditorView.theme({
+export const editorTheme = EditorView.theme({
   "&.cm-editor": {
     height: "100%",
     fontSize: "14px",
@@ -131,7 +131,7 @@ export const SqlEditor = forwardRef<
           EditorView.lineWrapping,
           unifiedSql.extension,
           sqlSyntaxHighlighting,
-          theme,
+          editorTheme,
           tooltips({ parent: document.body }),
           EditorView.contentAttributes.of({
             "aria-label": "SQL query",

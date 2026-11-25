@@ -602,15 +602,27 @@ describe("collection editor markup", () => {
     expect(html).toContain("No unique constraints.");
     expect(html).toContain("No foreign keys.");
   });
-  test("inline, the editor is part of the page and shows no actions until the draft changes", () => {
+  test("inline, the editor is a plain table whose cells open for editing on request", () => {
     const html = render({ inline: true });
     expect(html).not.toContain('role="dialog"');
-    expect(html).toContain('aria-label="Column definitions"');
+    expect(html).toContain('aria-label="records schema"');
+    // Names and types are text until asked for; each has a named way in.
+    expect(html).not.toMatch(/<input[^>]*aria-label="Column name/);
+    expect(html).toContain('aria-label="Rename id"');
+    expect(html).toContain('aria-label="Change type of id"');
+    expect(html).toContain("Add column");
     expect(html).not.toContain("Apply reviewed migration");
-    expect(html).not.toContain("Unsaved schema changes");
-    // Foreign keys and endpoints are edited in the Relationships tab only.
+    // Constraints, rename and drop live in Settings; foreign keys in Relationships.
+    expect(html).not.toContain("Drop this collection");
     expect(html).not.toContain("Foreign keys");
-    expect(html).not.toContain("Graph endpoints");
+  });
+  test("settings hold the rename, unique groups, checks and drop controls", () => {
+    const html = render({ inline: true, settingsOpen: true });
+    expect(html).toContain("records settings");
+    expect(html).toContain("Collection name");
+    expect(html).toContain("Unique constraints");
+    expect(html).toContain("Drop this collection");
+    expect(html).not.toContain("Foreign keys");
   });
   test("a busy editor disables every control and its close button", () => {
     const html = render({ busy: true });
