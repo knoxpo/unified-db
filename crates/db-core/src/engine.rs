@@ -540,7 +540,7 @@ fn write_background(
     let replaced = checkpoint_files(from, false, horizon, &mut |run, write| {
         written = Some(match run {
             None => rotation.write_snapshot(write)?,
-            Some((entries, _, expected)) => rotation.write(entries, expected, write)?,
+            Some((entries, _)) => rotation.write(entries, write)?,
         });
         Ok(())
     })?;
@@ -1842,9 +1842,7 @@ fn checkpoint_run(
         // Nothing changed since the runs were written (and, under a new key, there are no
         // runs to rewrite): only the snapshot is new, encrypted under `key`.
         None => store.rotate_key_with(key, write),
-        Some((entries, replaced, expected)) => {
-            store.checkpoint_with_run(entries, replaced, expected, write, key)
-        }
+        Some((entries, replaced)) => store.checkpoint_with_run(entries, replaced, write, key),
     })?;
     let runs = store.open_runs()?;
     Ok(rebased_state(state, state, runs))
@@ -1855,10 +1853,10 @@ type RunEntries<'a> =
     Box<dyn Iterator<Item = std::result::Result<storage::runs::Entry, storage::StorageError>> + 'a>;
 
 /// Where a run checkpoint's files go: a new run (its entries, how many of the newest runs it
-/// replaces, an upper bound on its entries) and a snapshot from the writer, or the snapshot
+/// replaces) and a snapshot from the writer, or the snapshot
 /// alone when nothing durable changed.
 type CheckpointSink<'s> = dyn for<'a> FnMut(
-        Option<(RunEntries<'a>, usize, u64)>,
+        Option<(RunEntries<'a>, usize)>,
         &'a dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()>,
     ) -> std::result::Result<(), storage::StorageError>
     + 's;
@@ -1962,14 +1960,7 @@ fn checkpoint_files(
             })
             .transpose()
     });
-    // An upper bound on what the new run's filter files, which sizes it: each pair is a key
-    // and may start a group, and a replaced run's filter was sized the same way.
-    let expected = (changes + pairs) as u64
-        + runs[..replaced]
-            .iter()
-            .map(|run| run.filter_keys())
-            .sum::<u64>();
-    sink(Some((Box::new(entries), replaced, expected)), &write)?;
+    sink(Some((Box::new(entries), replaced)), &write)?;
     Ok(replaced)
 }
 

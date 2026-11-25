@@ -492,16 +492,24 @@ impl Access {
             // `;` follows the prefix's `:`, so every entry key sorts below it.
             None => Excluded("!a;".to_owned()),
         };
-        let sources = self
-            .cold
-            .iter()
-            .filter(|run| filed.as_ref().is_none_or(|g| run.may_hold(g)))
-            .map(|run| {
-                Box::new(
-                    run.range_bounds(Included(format!("{ENTRY_PREFIX}{low}")), cold_high.clone()),
-                ) as Box<dyn Iterator<Item = _>>
-            })
-            .collect();
+        let sources =
+            self.cold
+                .iter()
+                .filter_map(|run| {
+                    // A failed filter read is an error in the merge, never "not here".
+                    match filed.as_ref().map(|g| run.may_hold(g)) {
+                        Some(Ok(false)) => None,
+                        Some(Err(error)) => {
+                            Some(Box::new(std::iter::once(Err(error)))
+                                as Box<dyn Iterator<Item = _>>)
+                        }
+                        _ => Some(Box::new(run.range_bounds(
+                            Included(format!("{ENTRY_PREFIX}{low}")),
+                            cold_high.clone(),
+                        )) as Box<dyn Iterator<Item = _>>),
+                    }
+                })
+                .collect();
         let mut cold = crate::storage::runs::merge(sources, true).peekable();
         std::iter::from_fn(move || {
             loop {
