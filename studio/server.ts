@@ -17,21 +17,35 @@ const headers = {
   "Content-Security-Policy":
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
+export function sessionCookie(origin: string): string {
+  // Cookies on 127.0.0.1 are shared across ports, so the name carries the port.
+  return `studio_session_${new URL(origin).port}`;
+}
+function same(supplied: string, expected: string): boolean {
+  const suppliedBytes = Buffer.from(supplied);
+  const expectedBytes = Buffer.from(expected);
+  return (
+    suppliedBytes.byteLength === expectedBytes.byteLength &&
+    timingSafeEqual(suppliedBytes, expectedBytes)
+  );
+}
 export function authorized(
   request: Request,
   origin: string,
   token: string,
 ): boolean {
-  const supplied = request.headers.get("authorization") ?? "";
-  const expected = `Bearer ${token}`;
-  const suppliedBytes = Buffer.from(supplied);
-  const expectedBytes = Buffer.from(expected);
+  const name = `${sessionCookie(origin)}=`;
+  const cookie = (request.headers.get("cookie") ?? "")
+    .split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(name))
+    ?.slice(name.length);
   return (
     request.headers.get("host") === new URL(origin).host &&
     (!request.headers.has("origin") ||
       request.headers.get("origin") === origin) &&
-    suppliedBytes.byteLength === expectedBytes.byteLength &&
-    timingSafeEqual(suppliedBytes, expectedBytes)
+    (same(request.headers.get("authorization") ?? "", `Bearer ${token}`) ||
+      (cookie !== undefined && same(cookie, token)))
   );
 }
 
@@ -109,8 +123,8 @@ export async function start(options: {
     port: options.port,
     maxRequestBodySize: 16 * 1024 * 1024,
     idleTimeout: 255,
-    async fetch(request) {
-      const origin =
+    async fetch(request): Promise<Response> {
+      const origin: string =
         options.hosted?.origin ?? `http://127.0.0.1:${server.port}`;
       const url = new URL(request.url);
       if (request.headers.get("host") !== new URL(origin).host)
@@ -122,6 +136,26 @@ export async function start(options: {
           responseHeaders,
         );
         if (response) return response;
+      }
+      if (!options.hosted && url.pathname === "/api/unlock") {
+        if (request.method !== "POST") return reply({ error: "Use POST" }, 405);
+        if (!authorized(request, origin, token))
+          return reply(
+            {
+              error:
+                "That token does not match this Studio launch. Open the URL printed in the Studio terminal.",
+            },
+            403,
+          );
+        return Response.json(
+          { ok: true },
+          {
+            headers: {
+              ...responseHeaders,
+              "Set-Cookie": `${sessionCookie(origin)}=${token}; HttpOnly; SameSite=Strict; Path=/`,
+            },
+          },
+        );
       }
       if (
         url.pathname === "/api/request" ||

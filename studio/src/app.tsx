@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { HostedGate } from "./HostedGate";
 import { isHosted, studioFetch } from "./hosted-auth";
+import { LocalGate } from "./LocalGate";
 import {
   ArrowDown,
   ArrowUp,
@@ -2614,6 +2615,8 @@ createRoot(document.getElementById("root")!).render(
       <App />
     </HostedGate>
   ) : (
-    <App />
+    <LocalGate>
+      <App />
+    </LocalGate>
   ),
 );

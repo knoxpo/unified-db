@@ -153,3 +153,71 @@ test("HTTP host rejects unauthorized, cross-origin, oversized, and unsupported r
     dispose();
   }
 });
+
+test("Session cookie authorizes only its own port's launch token", () => {
+  const origin = "http://127.0.0.1:5555";
+  const make = (headers: Record<string, string>) =>
+    new Request(`${origin}/api/request`, { method: "POST", headers });
+  const base = { host: "127.0.0.1:5555", origin };
+  const check = (cookie: string, extra = {}) =>
+    authorized(make({ ...base, cookie, ...extra }), origin, "private");
+  expect(check("studio_session_5555=private")).toBe(true);
+  expect(check("other=1; studio_session_5555=private")).toBe(true);
+  expect(check("studio_session_5555=wrong")).toBe(false);
+  expect(check("studio_session_5555=")).toBe(false);
+  expect(check("studio_session_5556=private")).toBe(false);
+  expect(check("xstudio_session_5555=private")).toBe(false);
+  expect(
+    check("studio_session_5555=private", { origin: "https://example.com" }),
+  ).toBe(false);
+});
+
+test("Unlock exchanges the launch token for an HttpOnly cookie", async () => {
+  const { start } = await import("./server");
+  const { server, token, dispose } = await start({
+    client: "unused",
+    bridge: "/usr/bin/false",
+    port: 0,
+    workingDirectory: import.meta.dir,
+  });
+  const origin = `http://127.0.0.1:${server.port}`;
+  const unlock = (headers: Record<string, string>) =>
+    fetch(`${origin}/api/unlock`, { method: "POST", headers });
+  try {
+    const bad = await unlock({ Authorization: "Bearer wrong" });
+    expect(bad.status).toBe(403);
+    expect(bad.headers.get("set-cookie")).toBeNull();
+    expect((await unlock({})).status).toBe(403);
+    expect(
+      (
+        await unlock({
+          Authorization: `Bearer ${token}`,
+          Origin: "https://example.com",
+        })
+      ).status,
+    ).toBe(403);
+    const good = await unlock({ Authorization: `Bearer ${token}` });
+    expect(good.status).toBe(200);
+    const cookie = good.headers.get("set-cookie")!;
+    expect(cookie).toContain(`studio_session_${server.port}=${token}`);
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).toContain("SameSite=Strict");
+    const pair = cookie.split(";")[0];
+    expect((await unlock({ Cookie: pair })).status).toBe(200);
+    expect(
+      (
+        await fetch(`${origin}/api/reconnect`, {
+          method: "POST",
+          headers: {
+            Cookie: pair,
+            "Content-Type": "application/json",
+            "X-Studio-Session": crypto.randomUUID(),
+          },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+  } finally {
+    dispose();
+  }
+});

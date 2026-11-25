@@ -85,7 +85,6 @@ export async function connectionProfiles(body: unknown): Promise<any> {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${location.hash.slice(1)}`,
     },
     body: JSON.stringify({
       request_id: crypto.randomUUID(),
@@ -104,7 +103,6 @@ export async function reconnectSession(): Promise<void> {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${location.hash.slice(1)}`,
       ...workspaceHeaders(),
     },
     body: "{}",
@@ -135,7 +133,6 @@ export async function request(
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${location.hash.slice(1)}`,
           ...headers,
         },
         body,

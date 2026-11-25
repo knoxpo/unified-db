@@ -24,6 +24,8 @@ export async function studioFetch(input: string, init: RequestInit = {}) {
     headers,
     credentials: "same-origin",
   });
+  if (!isHosted && response.status === 403 && input !== "/api/unlock")
+    window.dispatchEvent(new Event("studio-locked"));
   if (isHosted && requestCsrf !== csrf)
     throw Error(
       "Studio session changed. Reconcile pending request IDs before retrying.",
