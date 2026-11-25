@@ -6075,10 +6075,56 @@ impl Transaction {
         self.charge(1)?;
         self.read_tables.insert(t.name.clone());
         // Filters an ordered index answers narrow the matches without touching their rows;
-        // the request checks every filter again on the matches it keeps.
-        let allowed: Option<FastSet<Identity>> = self
-            .search_filter_set(t, narrow)?
-            .map(|set| set.into_iter().collect());
+        // the request checks every filter again on the matches it keeps. Both the set and
+        // every posting are in identity order, so each stream keeps only allowed records as
+        // it is built, walking the set alongside; scoring statistics still count every one.
+        let allowed = self.search_filter_set(t, narrow)?;
+        // Every match holds each required term, so the records of its rarest one-word term
+        // bound the matches. With the filters' set, they are the only records a stream keeps:
+        // a phrase or AND with a word in most documents no longer copies that word's postings.
+        // Scoring statistics still count every posting.
+        let required = parsed.required(i, &mut 0);
+        let text = access_prefix(t, &self.session.tenant, "text");
+        let mut rarest: Option<(usize, Vec<String>)> = None;
+        if terms.len() > 1 {
+            for (position, term) in terms.iter().enumerate() {
+                if required >> position & 1 == 0 || !term.one_word() {
+                    continue;
+                }
+                let entries: Vec<String> = i
+                    .fields
+                    .keys()
+                    .filter(|field| term.field.as_ref().is_none_or(|f| f == *field))
+                    .map(|field| format!("{text}{}:{field}:{}", i.name, term.literal_prefix()))
+                    .collect();
+                self.charge(entries.len() as u64)?;
+                let size = entries
+                    .iter()
+                    .filter_map(|entry| self.working.totals.impacts.get(entry.as_str()))
+                    .map(|records| records.len())
+                    .sum::<usize>();
+                if rarest.as_ref().is_none_or(|(least, _)| size < *least) {
+                    rarest = Some((size, entries));
+                }
+            }
+        }
+        let mut keep: Option<Vec<Identity>> = allowed.map(|set| set.into_iter().collect());
+        if let Some((size, entries)) = rarest {
+            self.charge(size as u64)?;
+            let mut bound: Vec<Identity> = Vec::with_capacity(size);
+            for entry in &entries {
+                if let Some(records) = self.working.totals.impacts.get(entry.as_str()) {
+                    bound.extend(records.keys().cloned());
+                }
+            }
+            bound.sort_unstable();
+            bound.dedup();
+            if let Some(allowed) = &keep {
+                let mut allows = ascending_member(allowed);
+                bound.retain(|key| allows(key));
+            }
+            keep = Some(bound);
+        }
         let stats = format!("{}:{}:", t.id, hex(self.session.tenant.as_bytes()));
         let n = self
             .working
@@ -6088,8 +6134,8 @@ impl Transaction {
             .unwrap_or(0) as f64;
         // One stream per field and term: the records holding a matching word of that field,
         // in identity order, each with its share of the score.
-        let mut streams: Vec<(usize, Vec<Share>)> = Vec::new();
-        for (field, weight) in &i.fields {
+        let mut streams: Vec<(usize, usize, Vec<Share>)> = Vec::new();
+        for (field_number, (field, weight)) in i.fields.iter().enumerate() {
             let scope = format!("{}:{field}", i.name);
             let total_length = self
                 .working
@@ -6109,14 +6155,32 @@ impl Transaction {
                 let mut held: Vec<(Identity, Impact)> = Vec::new();
                 // A shared handle (O(1)), so postings are read while work is charged.
                 let impacts = self.working.totals.impacts.clone();
+                let df;
                 if term.one_word() {
                     if let Some(records) = impacts.get(start.as_str()) {
                         self.charge(records.len() as u64)?;
-                        held.extend(
-                            records
-                                .iter()
-                                .map(|(key, held)| (key.clone(), held.clone())),
-                        );
+                        match keep.as_deref() {
+                            // Far fewer kept records than postings: each is looked up.
+                            Some(keep) if keep.len() < records.len() / 16 => {
+                                held.extend(keep.iter().filter_map(|key| {
+                                    records.get(key).map(|held| (key.clone(), held.clone()))
+                                }));
+                            }
+                            keep => {
+                                let mut allows = keep.map(ascending_member);
+                                held.extend(
+                                    records
+                                        .iter()
+                                        .filter(|(key, _)| {
+                                            allows.as_mut().is_none_or(|allows| allows(key))
+                                        })
+                                        .map(|(key, held)| (key.clone(), held.clone())),
+                                );
+                            }
+                        }
+                        df = records.len();
+                    } else {
+                        df = 0;
                     }
                 } else {
                     let mut entries = 0u64;
@@ -6152,8 +6216,13 @@ impl Transaction {
                             same
                         });
                     }
+                    df = held.len();
+                    if let Some(keep) = &keep {
+                        let mut allows = ascending_member(keep);
+                        held.retain(|(key, _)| allows(key));
+                    }
                 }
-                let df = held.len() as f64;
+                let df = df as f64;
                 let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
                 let scored = held
                     .into_iter()
@@ -6167,12 +6236,14 @@ impl Transaction {
                         (key, share, held.record)
                     })
                     .collect();
-                streams.push((position, scored));
+                streams.push((field_number, position, scored));
             }
         }
         // Record by record across the streams: which terms it holds decides the match, and
         // the shares it holds add up to its score.
         let mut cursors = vec![0usize; streams.len()];
+        // The terms each field holds: a phrase matches within one field only.
+        let mut per_field = vec![0u64; i.fields.len()];
         // Matches arrive in identity order, the tie order of equal scores, so a match is
         // numbered as it arrives and the best `limit` are kept without comparing identities:
         // a later match displaces the worst kept one only with a strictly higher score.
@@ -6183,7 +6254,7 @@ impl Transaction {
         let mut matched = 0usize;
         loop {
             let mut least: Option<&Identity> = None;
-            for ((_, stream), cursor) in streams.iter().zip(&cursors) {
+            for ((_, _, stream), cursor) in streams.iter().zip(&cursors) {
                 if let Some((key, _, _)) = stream.get(*cursor)
                     && least.is_none_or(|least| key < least)
                 {
@@ -6195,46 +6266,46 @@ impl Transaction {
             };
             self.charge(1)?;
             let (mut held, mut score) = (0u64, 0.0);
+            per_field.fill(0);
             let mut stored = None;
-            for ((position, stream), cursor) in streams.iter().zip(&mut cursors) {
+            for ((field, position, stream), cursor) in streams.iter().zip(&mut cursors) {
                 if let Some((key, share, row)) = stream.get(*cursor)
                     && (Arc::ptr_eq(key, &record) || *key == record)
                 {
                     held |= 1 << position;
+                    per_field[*field] |= 1 << position;
                     score += share;
                     stored = Some(row);
                     *cursor += 1;
                 }
             }
             let Some(stored) = stored else { continue };
-            if !parsed.holds(i, held, &mut 0) || (confirm && !parsed.matches(i, &stored.derived)) {
+            if !parsed.holds(i, held, &per_field, &mut 0)
+                || (confirm && !parsed.matches(i, &stored.derived))
+            {
                 continue;
             }
-            if allowed
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(&record))
-            {
-                matched += 1;
-                if every {
-                    all.push(Kept {
-                        score,
-                        arrival: matched,
-                        stored: stored.clone(),
-                    });
-                } else if best.len() < limit {
-                    best.push(Kept {
-                        score,
-                        arrival: matched,
-                        stored: stored.clone(),
-                    });
-                } else if best.peek().is_some_and(|worst| score > worst.score) {
-                    best.pop();
-                    best.push(Kept {
-                        score,
-                        arrival: matched,
-                        stored: stored.clone(),
-                    });
-                }
+            // Every stream holds allowed records only, so this match passes the filters.
+            matched += 1;
+            if every {
+                all.push(Kept {
+                    score,
+                    arrival: matched,
+                    stored: stored.clone(),
+                });
+            } else if best.len() < limit {
+                best.push(Kept {
+                    score,
+                    arrival: matched,
+                    stored: stored.clone(),
+                });
+            } else if best.peek().is_some_and(|worst| score > worst.score) {
+                best.pop();
+                best.push(Kept {
+                    score,
+                    arrival: matched,
+                    stored: stored.clone(),
+                });
             }
         }
         // Ascending by `Kept`'s order is best first. A stable sort by score alone keeps
@@ -6754,38 +6825,82 @@ fn field_postings<'a>(
     })
 }
 
+/// Membership in sorted `keys` for keys asked in ascending order, walking them once.
+fn ascending_member(keys: &[Identity]) -> impl FnMut(&Identity) -> bool + '_ {
+    let mut at = 0;
+    move |key| {
+        while keys.get(at).is_some_and(|held| held < key) {
+            at += 1;
+        }
+        keys.get(at) == Some(key)
+    }
+}
+
 impl SearchQuery {
     /// Whether a record holding the terms set in `held` matches. Bit `n` is the query's
     /// `n`th term in the order `terms` lists them; `next` walks that order.
-    /// For a phrase, that every one of its indexed words is held somewhere in the record:
-    /// necessary, and confirmed against positions by `matches`.
-    fn holds(&self, index: &SearchIndex, held: u64, next: &mut usize) -> bool {
+    /// For a phrase, that every one of its indexed words is held in one field of the record,
+    /// `per_field` giving the terms each field holds: necessary, and confirmed against
+    /// positions by `matches`.
+    fn holds(&self, index: &SearchIndex, held: u64, per_field: &[u64], next: &mut usize) -> bool {
         match self {
             Self::Term(_) => {
                 *next += 1;
                 held >> (*next - 1) & 1 == 1
             }
             Self::Phrase { words, .. } => {
-                let (mut all, mut any) = (true, false);
+                let mut wanted = 0u64;
                 for word in words {
                     *next += 1;
                     if !index.stop_words.contains(word) {
-                        any = true;
-                        all &= held >> (*next - 1) & 1 == 1;
+                        wanted |= 1 << (*next - 1);
                     }
                 }
-                all && any
+                wanted != 0 && per_field.iter().any(|field| field & wanted == wanted)
             }
             // Both sides are always walked so the term numbering stays in step.
             Self::And(a, b) => {
-                let (a, b) = (a.holds(index, held, next), b.holds(index, held, next));
+                let (a, b) = (
+                    a.holds(index, held, per_field, next),
+                    b.holds(index, held, per_field, next),
+                );
                 a && b
             }
             Self::Or(a, b) => {
-                let (a, b) = (a.holds(index, held, next), b.holds(index, held, next));
+                let (a, b) = (
+                    a.holds(index, held, per_field, next),
+                    b.holds(index, held, per_field, next),
+                );
                 a || b
             }
             Self::Not(_) => false,
+        }
+    }
+    /// The terms every match holds, numbered as `holds` numbers them: a term, a phrase's
+    /// indexed words, both sides of AND; nothing of OR.
+    fn required(&self, index: &SearchIndex, next: &mut usize) -> u64 {
+        match self {
+            Self::Term(_) => {
+                *next += 1;
+                1 << (*next - 1)
+            }
+            Self::Phrase { words, .. } => {
+                let mut held = 0;
+                for word in words {
+                    *next += 1;
+                    if !index.stop_words.contains(word) {
+                        held |= 1 << (*next - 1);
+                    }
+                }
+                held
+            }
+            Self::And(a, b) => a.required(index, next) | b.required(index, next),
+            Self::Or(a, b) => {
+                a.required(index, next);
+                b.required(index, next);
+                0
+            }
+            Self::Not(_) => 0,
         }
     }
     /// Whether `search_merged` can answer this query: anything but a negation.
@@ -6875,36 +6990,25 @@ impl SearchQuery {
                 let Some((first, word)) = significant.first() else {
                     return false;
                 };
-                index
-                    .fields
-                    .keys()
-                    .filter(|f| field.as_ref().is_none_or(|tf| tf == *f))
-                    .any(|f| {
-                        d.terms
-                            .get(&format!("{}:{f}", index.name))
-                            .is_some_and(|p| {
-                                p.get(*word).is_some_and(|positions| {
-                                    // From each start, every later word takes its earliest
-                                    // position no nearer than the phrase puts it, which
-                                    // spreads the match least; slop bounds that spread.
-                                    positions.iter().any(|start| {
-                                        let (mut at, mut offset) = (*start, *first);
-                                        significant.iter().skip(1).all(|(i, w)| {
-                                            let next = p.get(*w).and_then(|ps| {
-                                                ps.iter()
-                                                    .copied()
-                                                    .filter(|x| *x >= at + i - offset)
-                                                    .min()
-                                            });
-                                            next.is_some_and(|next| {
-                                                (at, offset) = (next, *i);
-                                                at - start <= i - first + slop
-                                            })
-                                        })
-                                    })
+                field_postings(index, d, field.as_deref()).any(|p| {
+                    p.get(*word).is_some_and(|positions| {
+                        // From each start, every later word takes its earliest position no
+                        // nearer than the phrase puts it, which spreads the match least; slop
+                        // bounds that spread.
+                        positions.iter().any(|start| {
+                            let (mut at, mut offset) = (*start, *first);
+                            significant.iter().skip(1).all(|(i, w)| {
+                                let next = p.get(*w).and_then(|ps| {
+                                    ps.iter().copied().filter(|x| *x >= at + i - offset).min()
+                                });
+                                next.is_some_and(|next| {
+                                    (at, offset) = (next, *i);
+                                    at - start <= i - first + slop
                                 })
                             })
+                        })
                     })
+                })
             }
             Self::And(a, b) => a.matches(index, d) && b.matches(index, d),
             Self::Or(a, b) => a.matches(index, d) || b.matches(index, d),

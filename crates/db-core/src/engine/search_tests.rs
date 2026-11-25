@@ -1396,7 +1396,14 @@ fn narrowed_requests_answer_like_unnarrowed_ones() {
             tx.insert("docs", item(200)).unwrap();
             tx.delete("docs", &vec![Value::Int(9)]).unwrap();
         }
-        for query in ["cotton OR linen", "cot*", "cotton NOT linen", "NOT cotton"] {
+        for query in [
+            "cotton",
+            "\"cotton linen\"",
+            "cotton OR linen",
+            "cot*",
+            "cotton NOT linen",
+            "NOT cotton",
+        ] {
             for filter in &filters {
                 let mut narrowed = request(query);
                 narrowed.filters = vec![filter.clone(), range("id", int(3, true), None)];
@@ -1432,6 +1439,96 @@ fn narrowed_requests_answer_like_unnarrowed_ones() {
             }
         }
     }
+    // A phrase never matches across fields, on the merged path as on the reference scan.
+    let phrased = Database::memory().unwrap();
+    let mut tx = phrased.begin(&phrased.admin_session("t")).unwrap();
+    let column = |name: &str| Column {
+        name: name.into(),
+        data_type: if name == "id" {
+            DataType::Int
+        } else {
+            DataType::Text
+        },
+        nullable: false,
+    };
+    tx.create_table(Table::new(
+        "docs",
+        vec![column("id"), column("title"), column("body")],
+        vec!["id".into()],
+        StoragePolicy::MemoryOnly,
+    ))
+    .unwrap();
+    tx.create_search_index(
+        "docs",
+        SearchIndex::new("text", [("title".into(), 2.0), ("body".into(), 1.0)]),
+    )
+    .unwrap();
+    tx.commit("schema").unwrap();
+    let mut tx = phrased.begin(&phrased.admin_session("t")).unwrap();
+    for (id, title, body) in [
+        (0, "cotton", "linen"),
+        (1, "wool", "cotton linen"),
+        (2, "cotton linen", "wool"),
+        (3, "linen", "cotton"),
+        (4, "cotton wool", "wool linen"),
+    ] {
+        tx.insert(
+            "docs",
+            Row::from([
+                ("id".into(), Value::Int(id)),
+                ("title".into(), text_value(title)),
+                ("body".into(), text_value(body)),
+            ]),
+        )
+        .unwrap();
+    }
+    for query in [
+        "\"cotton linen\"",
+        "\"cotton linen\"~1",
+        "\"cotton linen\" OR wool",
+    ] {
+        let (fast, postings) = tx
+            .search_inner("docs", "text", query, usize::MAX, false, &[], false, true)
+            .unwrap();
+        let (reference, _) = tx
+            .search_inner("docs", "text", query, usize::MAX, true, &[], false, true)
+            .unwrap();
+        assert!(postings, "{query}");
+        let shape = |results: &SearchResults| {
+            let mut hits: Vec<_> = results
+                .hits
+                .iter()
+                .map(|hit| (format!("{:?}", hit.key), hit.score.to_bits()))
+                .collect();
+            hits.sort();
+            hits
+        };
+        assert_eq!(shape(&fast), shape(&reference), "{query}");
+    }
+    let (fast, _) = tx
+        .search_inner(
+            "docs",
+            "text",
+            "\"cotton linen\"",
+            10,
+            false,
+            &[],
+            false,
+            true,
+        )
+        .unwrap();
+    let mut found: Vec<_> = fast
+        .hits
+        .iter()
+        .map(|hit| format!("{:?}", hit.key))
+        .collect();
+    found.sort();
+    let expected: Vec<_> = [1, 2]
+        .map(|id| format!("{:?}", vec![Value::Int(id)]))
+        .into();
+    assert_eq!(found, expected);
+    drop(tx);
+
     // The narrowing is real: a filter no row satisfies leaves nothing to read or score.
     let mut tx = db.begin(&db.admin_session("t")).unwrap();
     let mut none = request("cotton OR linen");
