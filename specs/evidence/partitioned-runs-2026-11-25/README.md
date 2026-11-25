@@ -51,7 +51,7 @@ random reads pay the partition read each time.
 - Not measured on a Pi, under a 1 GB cgroup, or at 10M or 100M rows.
 - The top-level index still grows with the data, at about 100 bytes per MiB of entries
   (about 10 MB at 100 GB).
-- No block cache: every block read decrypts its block.
+- No block cache: every block read decrypts its block. Since added: [decoded-block cache](../block-cache-2026-11-26/README.md).
 - The cache budget is a constant, not part of a memory knob yet.
 
 ## Tests

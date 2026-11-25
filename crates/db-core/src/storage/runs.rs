@@ -21,8 +21,8 @@
 //! bounded by `PARTITION_CACHE_BYTES`, so memory does not grow with the data. Runs written
 //! before partitions (`UDBSST02`) keep their whole index and filter in memory, as before.
 //!
-//! ponytail: no block cache yet; every read decrypts its block. Add a bounded cache of
-//! decrypted blocks when reads of cold data show up in measurements.
+//! Decoded blocks a point lookup reads stay in a second shared cache, bounded by
+//! `BLOCK_CACHE_BYTES`; range reads use it but never fill it.
 
 use super::*;
 
@@ -34,6 +34,9 @@ const BLOCK_BYTES: usize = 16 * 1024;
 const PARTITION_BLOCKS: usize = 64;
 /// Decoded partitions kept in memory across every open run.
 const PARTITION_CACHE_BYTES: usize = 16 << 20;
+/// Decoded blocks kept in memory across every open run, filled by point lookups only.
+/// ponytail: a constant; becomes the block-cache share of one memory budget knob.
+const BLOCK_CACHE_BYTES: usize = 64 << 20;
 /// Bloom filter bits per key and probes; about 1 % false positives.
 const BLOOM_BITS_PER_KEY: usize = 10;
 const BLOOM_PROBES: u64 = 7;
@@ -88,66 +91,98 @@ impl Partition {
     }
 }
 
-/// Decoded partitions of every open run, least recently used dropped first. Keyed by the
-/// open run's own `instance`, never by file identity: two open runs can share a file id
-/// (a database and a backup of it, or a planted copy), and one must never read the other's
-/// index or filter.
-/// ponytail: eviction scans for the oldest; entries stay a few hundred at this budget.
-struct PartitionCache {
-    held: std::collections::HashMap<(u64, usize), (Arc<Partition>, u64)>,
-    bytes: usize,
-    tick: u64,
+/// What a cache charges for a value it holds.
+trait Charged {
+    fn charge(&self) -> usize;
 }
 
-/// Numbers open runs for the partition cache.
+impl Charged for Partition {
+    fn charge(&self) -> usize {
+        self.size()
+    }
+}
+
+/// A decoded block: its entries in key order.
+type Block = Vec<Entry>;
+
+impl Charged for Block {
+    fn charge(&self) -> usize {
+        self.iter()
+            .map(|(key, value)| {
+                std::mem::size_of::<Entry>() + key.len() + value.as_ref().map_or(0, Vec::len)
+            })
+            .sum()
+    }
+}
+
+/// Decoded parts of every open run, least recently used dropped first beyond `budget`.
+/// Keyed by the open run's own `instance` and a position in it, never by file identity: two
+/// open runs can share a file id (a database and a backup of it, or a planted copy), and one
+/// must never read the other's index, filter or entries.
+struct Cache<V> {
+    held: std::collections::HashMap<(u64, u64), (Arc<V>, u64)>,
+    /// Keys by last use, oldest first.
+    by_use: std::collections::BTreeMap<u64, (u64, u64)>,
+    bytes: usize,
+    tick: u64,
+    budget: usize,
+}
+
+/// Numbers open runs for the caches.
 static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-static PARTITIONS: std::sync::LazyLock<std::sync::Mutex<PartitionCache>> =
-    std::sync::LazyLock::new(|| {
-        std::sync::Mutex::new(PartitionCache {
+/// Partitions, keyed by their index in the run.
+static PARTITIONS: std::sync::LazyLock<std::sync::Mutex<Cache<Partition>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Cache::new(PARTITION_CACHE_BYTES)));
+
+/// Blocks, keyed by their offset in the run.
+static BLOCKS: std::sync::LazyLock<std::sync::Mutex<Cache<Block>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Cache::new(BLOCK_CACHE_BYTES)));
+
+impl<V: Charged> Cache<V> {
+    fn new(budget: usize) -> Self {
+        Self {
             held: std::collections::HashMap::new(),
+            by_use: std::collections::BTreeMap::new(),
             bytes: 0,
             tick: 0,
-        })
-    });
-
-impl PartitionCache {
-    /// Drops every partition of the open run `instance`.
+            budget,
+        }
+    }
+    /// Drops everything of the open run `instance`.
     fn forget(&mut self, instance: u64) {
         let bytes = &mut self.bytes;
-        self.held.retain(|(run, _), (part, _)| {
+        self.held.retain(|(run, _), (value, _)| {
             let keep = *run != instance;
             if !keep {
-                *bytes -= part.size();
+                *bytes -= value.charge();
             }
             keep
         });
+        self.by_use.retain(|_, (run, _)| *run != instance);
     }
-    fn get(&mut self, at: (u64, usize)) -> Option<Arc<Partition>> {
+    fn get(&mut self, at: (u64, u64)) -> Option<Arc<V>> {
+        let (value, used) = self.held.get_mut(&at)?;
+        self.by_use.remove(used);
         self.tick += 1;
-        let tick = self.tick;
-        self.held.get_mut(&at).map(|(part, used)| {
-            *used = tick;
-            part.clone()
-        })
+        *used = self.tick;
+        self.by_use.insert(self.tick, at);
+        Some(value.clone())
     }
-    fn put(&mut self, at: (u64, usize), part: Arc<Partition>) {
+    fn put(&mut self, at: (u64, u64), value: Arc<V>) {
         self.tick += 1;
-        self.bytes += part.size();
-        if let Some((old, _)) = self.held.insert(at, (part, self.tick)) {
-            self.bytes -= old.size();
+        self.bytes += value.charge();
+        if let Some((old, used)) = self.held.insert(at, (value, self.tick)) {
+            self.bytes -= old.charge();
+            self.by_use.remove(&used);
         }
-        while self.bytes > PARTITION_CACHE_BYTES && self.held.len() > 1 {
-            let Some(oldest) = self
-                .held
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(at, _)| *at)
-            else {
+        self.by_use.insert(self.tick, at);
+        while self.bytes > self.budget && self.held.len() > 1 {
+            let Some((_, oldest)) = self.by_use.pop_first() else {
                 break;
             };
             if let Some((old, _)) = self.held.remove(&oldest) {
-                self.bytes -= old.size();
+                self.bytes -= old.charge();
             }
         }
     }
@@ -165,15 +200,18 @@ pub(crate) struct Run {
     partitions: Vec<Section>,
     /// A run written before partitions: its one partition, held for the run's life.
     pinned: Option<Arc<Partition>>,
-    /// Unique to this open run, for the partition cache.
+    /// Unique to this open run, for the caches.
     instance: u64,
     entries: u64,
 }
 
-/// A closed run's partitions leave the cache with it.
+/// A closed run's partitions and blocks leave the caches with it.
 impl Drop for Run {
     fn drop(&mut self) {
         if let Ok(mut cache) = PARTITIONS.lock() {
+            cache.forget(self.instance);
+        }
+        if let Ok(mut cache) = BLOCKS.lock() {
             cache.forget(self.instance);
         }
     }
@@ -699,7 +737,7 @@ impl Run {
         if let Some(part) = &self.pinned {
             return Ok(part.clone());
         }
-        let at = (self.instance, index);
+        let at = (self.instance, index as u64);
         if let Some(part) = PARTITIONS
             .lock()
             .map_err(|_| unavailable_message("partition cache"))?
@@ -728,7 +766,29 @@ impl Run {
         Ok(part)
     }
 
-    fn block(&self, block: &Section) -> Result<Vec<Entry>, StorageError> {
+    /// A block from the block cache, if held there.
+    fn cached_block(&self, block: &Section) -> Result<Option<Arc<Block>>, StorageError> {
+        Ok(BLOCKS
+            .lock()
+            .map_err(|_| unavailable_message("block cache"))?
+            .get((self.instance, block.offset)))
+    }
+
+    /// A block for a point lookup: from the block cache, or decoded and kept there.
+    fn kept_block(&self, block: &Section) -> Result<Arc<Block>, StorageError> {
+        if let Some(held) = self.cached_block(block)? {
+            return Ok(held);
+        }
+        let entries = Arc::new(self.block(block)?);
+        BLOCKS
+            .lock()
+            .map_err(|_| unavailable_message("block cache"))?
+            .put((self.instance, block.offset), entries.clone());
+        Ok(entries)
+    }
+
+    /// Reads and decodes a block.
+    fn block(&self, block: &Section) -> Result<Block, StorageError> {
         let bytes = self.read_section(block, BLOCK)?;
         let mut r = Reader(&bytes);
         let mut entries = Vec::new();
@@ -790,11 +850,11 @@ impl Run {
         let Some(block) = part.block_for(key) else {
             return Ok(None);
         };
-        Ok(self
-            .block(&part.blocks[block])?
-            .into_iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, value)| value))
+        let entries = self.kept_block(&part.blocks[block])?;
+        Ok(entries
+            .binary_search_by(|(k, _)| k.as_str().cmp(key))
+            .ok()
+            .map(|at| entries[at].1.clone()))
     }
 
     /// Entries with `start <= key < end`, in key order, read block by block.
@@ -889,7 +949,14 @@ impl Run {
                 }
                 first_block = false;
                 *at += 1;
-                match self.block(block) {
+                // Scans and merges read the cache but never fill it, so one pass over a
+                // run does not push out the blocks lookups keep using.
+                let read = match self.cached_block(block) {
+                    Ok(Some(held)) => Ok(held.to_vec()),
+                    Ok(None) => self.block(block),
+                    Err(error) => Err(error),
+                };
+                match read {
                     Ok(entries) => buffer = entries.into_iter(),
                     Err(error) => {
                         done = true;
@@ -1193,11 +1260,7 @@ mod tests {
                 bloom_bits: 8,
             })
         };
-        let mut cache = PartitionCache {
-            held: std::collections::HashMap::new(),
-            bytes: 0,
-            tick: 0,
-        };
+        let mut cache = Cache::new(PARTITION_CACHE_BYTES);
         let quarter = PARTITION_CACHE_BYTES / 4;
         for i in 0..4 {
             cache.put((i, 0), part(quarter));
@@ -1207,6 +1270,14 @@ mod tests {
         assert!(cache.bytes <= PARTITION_CACHE_BYTES);
         assert!(cache.get((0, 0)).is_some());
         assert!(cache.get((1, 0)).is_none(), "the least recently used went");
+        assert_eq!(
+            cache.bytes,
+            cache.held.values().map(|(p, _)| p.size()).sum::<usize>()
+        );
+        assert_eq!(cache.by_use.len(), cache.held.len());
+        cache.forget(9);
+        assert!(cache.get((9, 0)).is_none());
+        assert_eq!(cache.by_use.len(), cache.held.len());
         assert_eq!(
             cache.bytes,
             cache.held.values().map(|(p, _)| p.size()).sum::<usize>()
@@ -1259,8 +1330,49 @@ mod tests {
         }
     }
 
+    /// Blocks of the open run `instance` held in the block cache.
+    fn cached_blocks(instance: u64) -> usize {
+        BLOCKS
+            .lock()
+            .unwrap()
+            .held
+            .keys()
+            .filter(|(run, _)| *run == instance)
+            .count()
+    }
+
     #[test]
-    fn a_copy_with_the_same_file_id_never_reads_another_runs_cached_partitions() {
+    fn point_lookups_keep_blocks_and_scans_only_read_them() {
+        let (_, fs, dir) = disk();
+        let value = vec![5u8; 512];
+        let written: Vec<Entry> = (0..2_000)
+            .map(|i| (format!("k{i:05}"), (i % 7 != 0).then(|| value.clone())))
+            .collect();
+        let id = write_run(&*fs, &dir, &[3; 32], written.clone().into_iter().map(Ok)).unwrap();
+        let run = Run::open(fs, &dir, id, [3; 32]).unwrap();
+        let all = |run: &Run| run.range("", "l").map(Result::unwrap).collect::<Vec<_>>();
+        // A full pass, as a merge makes, leaves no block behind.
+        assert_eq!(all(&run), written);
+        assert_eq!(cached_blocks(run.instance), 0);
+        for (key, value) in &written {
+            assert_eq!(run.get(key).unwrap(), Some(value.clone()), "{key}");
+            assert_eq!(run.get(&format!("{key}x")).unwrap(), None);
+        }
+        let kept = cached_blocks(run.instance);
+        assert!(kept > 1, "lookups keep their blocks");
+        // Served from the cache, lookups and passes return the same entries.
+        for (key, value) in &written {
+            assert_eq!(run.get(key).unwrap(), Some(value.clone()), "{key}");
+        }
+        assert_eq!(all(&run), written);
+        assert_eq!(cached_blocks(run.instance), kept);
+        let instance = run.instance;
+        drop(run);
+        assert_eq!(cached_blocks(instance), 0, "a closed run's blocks leave");
+    }
+
+    #[test]
+    fn a_copy_with_the_same_file_id_never_reads_another_runs_cached_parts() {
         // A database and a copy of it (a backup, or a planted file) can be open at once with
         // the same file id; a partition cached for one must not stand in for the other's.
         let (sim, fs, dir) = disk();
@@ -1282,6 +1394,10 @@ mod tests {
             .read_to_end(&mut bytes)
             .unwrap();
         bytes[(target.offset + target.bytes / 2) as usize] ^= 1;
+        // And in a block of its first partition, which the original holds in the block cache.
+        let block = original.partition(0).unwrap().blocks[0].clone();
+        assert!(cached_blocks(original.instance) > 0);
+        bytes[(block.offset + block.bytes / 2) as usize] ^= 1;
         let copy_fs: Arc<dyn FileSystem> = Arc::new(sim.crash(|_, _| false));
         let other = PathBuf::from("/db/copy");
         copy_fs.create_dir_all(&other).unwrap();
@@ -1293,6 +1409,10 @@ mod tests {
             copy.get(&target.first_key).is_err(),
             "the copy reads its own, tampered partition"
         );
+        assert!(
+            copy.get(&written[0].0).is_err(),
+            "the copy reads its own, tampered block"
+        );
         assert_eq!(
             original.get(&target.first_key).unwrap(),
             Some(Some(value.clone()))
@@ -1300,6 +1420,7 @@ mod tests {
         // A closed run's partitions leave the cache.
         let instance = original.instance;
         drop(original);
+        assert_eq!(cached_blocks(instance), 0);
         assert!(
             !PARTITIONS
                 .lock()

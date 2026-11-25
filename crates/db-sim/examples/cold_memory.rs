@@ -148,8 +148,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 opened.as_secs_f64(),
                 rss_kib()
             );
-            // Random point reads over the whole key space (no block cache: each reads from disk
-            // or the page cache), then the same keys again.
+            // Random point reads over the whole key space, then the same keys again, then a hot
+            // set: 1,000 of them read ten times over, which fits the block cache.
             let rows: u64 = args
                 .get(3)
                 .map(|n| n.parse())
@@ -177,6 +177,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                     rss_kib()
                 );
             }
+            let started = std::time::Instant::now();
+            let mut hits = 0;
+            for id in keys[..1_000].iter().cycle().take(10_000) {
+                hits += usize::from(tx.get("items", &vec![Value::Int(*id)])?.is_some());
+            }
+            println!(
+                "hot pass: 10000 gets over 1000 keys, {hits} found, {:.1} us each, rss_kib {}",
+                started.elapsed().as_secs_f64() * 1e6 / 10_000.0,
+                rss_kib()
+            );
             if args.get(4).is_some_and(|a| a == "indexed") {
                 let started = std::time::Instant::now();
                 let mut hits = 0;
