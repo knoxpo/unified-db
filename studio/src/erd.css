@@ -12,7 +12,7 @@
   gap: 6px;
   padding: 8px 14px;
   border-bottom: 1px solid var(--line);
-  color: var(--muted);
+  color: var(--text-2);
   font-size: 12px;
 }
 .erd-toolbar > span {
@@ -36,7 +36,7 @@
 }
 .erd-box {
   fill: var(--surface-2);
-  stroke: var(--line-strong);
+  stroke: var(--muted);
 }
 .erd-node.edge .erd-box {
   stroke-dasharray: 5 3;
@@ -62,7 +62,7 @@
 }
 .erd-type,
 .erd-tag {
-  fill: var(--muted);
+  fill: var(--text-2);
   font: 11px var(--mono, monospace);
   text-anchor: end;
 }
@@ -83,7 +83,7 @@
   margin: 0;
   padding: 8px 14px;
   border-top: 1px solid var(--line);
-  color: var(--muted);
+  color: var(--text-2);
   font-size: 11px;
 }
 .erd-empty {

@@ -562,7 +562,7 @@ tr:hover .cf-cell-edit,
   border: 0;
   border-bottom: 1px dashed var(--line);
   background: none;
-  color: var(--muted);
+  color: var(--text-2);
   font-size: 12px;
   text-align: left;
   cursor: pointer;
@@ -577,8 +577,12 @@ tr:hover .cf-cell-edit,
   flex-wrap: wrap;
   gap: 4px;
 }
-.cf-attention {
-  color: var(--warn);
+.cf-uses .key-label,
+.cf-live .cf-key-order {
+  color: var(--text-2);
+}
+.cf-uses .cf-attention {
+  color: var(--error);
 }
 .cf-live .cf-key-order,
 .cf-live .cf-column-detail,
