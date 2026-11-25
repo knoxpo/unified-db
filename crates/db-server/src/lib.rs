@@ -265,7 +265,7 @@ impl Server {
             .with_single_cert(certificates(&config.tls_cert)?, key.1)
             .map_err(|_| configuration("invalid server TLS certificate or key"))?;
         let max_request_bytes = config.limits.request_bytes.min(wire::MAX_FRAME);
-        let admission_limit = config.limits.instance_bytes;
+        let admission_limit = config.limits.budget().admission;
         let database = Database::open(&data_dir, key.0)
             .map_err(io::Error::other)?
             .with_limits(config.limits.clone())

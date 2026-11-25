@@ -450,7 +450,7 @@ fn admission_counts_memory_not_rows_written_out_to_runs() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
     let limits = Limits {
-        instance_bytes: 512 << 10,
+        instance_bytes: Some(512 << 10),
         ..Limits::default()
     };
     let db = Database::open(&path, KEY)
@@ -900,7 +900,8 @@ fn a_memory_layer_grown_by_durable_commits_starts_a_checkpoint_before_the_log_do
     }
     tx.commit("cache").unwrap();
     assert_eq!(db.inner.lock().unwrap().layer_since_checkpoint, 0);
-    // Few large durable commits: far fewer than 64, and less log than `HOT_LOG_BYTES`.
+    // Few large durable commits: far fewer than 64, and less log than the layer budget.
+    let trigger = db.limits.budget().layer;
     let mut commits = 0;
     let mut id = 0;
     let (mut wal, mut layer) = (0, 0);
@@ -919,8 +920,8 @@ fn a_memory_layer_grown_by_durable_commits_starts_a_checkpoint_before_the_log_do
         assert!(commits < 64, "no checkpoint started");
     }
     // The commit that started it took the layer past the trigger; the log was far short.
-    assert!(layer > 0 && layer < HOT_MEMORY_BYTES, "{layer}");
-    assert!(wal < HOT_LOG_BYTES / 2, "{wal}");
+    assert!(layer > 0 && layer < trigger, "{layer}");
+    assert!(wal < trigger / 2, "{wal}");
     assert_eq!(db.inner.lock().unwrap().layer_since_checkpoint, 0);
     wait_for_checkpoint_files(&db);
     let mut tx = db.begin(&session).unwrap();
@@ -929,4 +930,69 @@ fn a_memory_layer_grown_by_durable_commits_starts_a_checkpoint_before_the_log_do
     assert_eq!(stored(&db, "items").len() as i64, id + 1);
     assert_eq!(stored(&db, "cache").len(), 20_000);
     db.check_integrity().unwrap();
+}
+
+/// Durable commits of 1,000 rows each until a background checkpoint starts; how many.
+fn commits_until_checkpoint(db: &Database, session: &Session) -> usize {
+    let mut commits = 0;
+    while db.inner.lock().unwrap().checkpoint.is_none() && commits < 64 {
+        let mut tx = db.begin(session).unwrap();
+        for i in 0..1_000 {
+            let id = (commits * 1_000 + i) as i64;
+            tx.put("items", row(id, id)).unwrap();
+        }
+        tx.commit(format!("load-{commits}")).unwrap();
+        commits += 1;
+    }
+    commits
+}
+
+#[test]
+fn one_memory_budget_sizes_the_checkpoint_layer_and_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        memory_bytes: Some(48 << 20),
+        ..Limits::default()
+    };
+    let budget = limits.budget();
+    assert_eq!(budget.layer, 4 << 20);
+    let small = Database::open(directory.path().join("small"), KEY)
+        .unwrap()
+        .with_limits(limits);
+    let session = small.admin_session("tenant");
+    items_and_cache(&small, &session);
+    let early = commits_until_checkpoint(&small, &session);
+    // The same load at the default budget runs far longer before its first checkpoint.
+    let default = Database::open(directory.path().join("default"), KEY).unwrap();
+    let default_session = default.admin_session("tenant");
+    items_and_cache(&default, &default_session);
+    let late = commits_until_checkpoint(&default, &default_session);
+    assert!(
+        early * 4 <= late,
+        "small budget {early} commits, default {late}"
+    );
+    // Memory-only rows are refused once they pass the admission share, which the default
+    // budget would still admit.
+    let mut refused = None;
+    for round in 0..64 {
+        let mut tx = small.begin(&session).unwrap();
+        for i in 0..1_000 {
+            let id = round * 1_000 + i;
+            tx.put("cache", row(id, id)).unwrap();
+        }
+        if let Err(error) = tx.commit(format!("cache-{round}")) {
+            refused = Some((round, error));
+            break;
+        }
+    }
+    let (round, error) = refused.expect("admission never refused");
+    assert!(matches!(error, Error::ResourceLimit(_)), "{error:?}");
+    assert!(admitted(&small) <= budget.admission);
+    let mut tx = default.begin(&default_session).unwrap();
+    for id in 0..(round + 1) * 1_000 {
+        tx.put("cache", row(id, id)).unwrap();
+    }
+    tx.commit("cache").unwrap();
+    // The process caches follow the last limits set; put the defaults back for other tests.
+    storage::runs::set_cache_budgets(&Limits::default().budget());
 }

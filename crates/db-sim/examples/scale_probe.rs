@@ -159,7 +159,7 @@ fn probe(rows: usize) -> Result<serde_json::Value, Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     // The default 256 MiB admission estimate (payload plus 1 KiB per row) is below 100k-row runs.
     let db = Database::open(directory.path().join("db"), [83; 32])?.with_limits(db_core::Limits {
-        instance_bytes: 4 << 30,
+        instance_bytes: Some(4 << 30),
         ..Default::default()
     });
     let mut tx = db.begin(&db.admin_session("probe"))?;

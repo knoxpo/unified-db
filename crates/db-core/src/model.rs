@@ -921,10 +921,15 @@ pub struct Limits {
     pub graph_expansions: usize,
     pub routine_steps: u64,
     pub routine_frames: usize,
+    /// Memory the database plans for, split by `Limits::budget`. `None` sizes it from the
+    /// device: 40 % of physical memory or of the cgroup memory limit, whichever is less, and
+    /// 40 % of 1 GiB where neither can be read.
+    pub memory_bytes: Option<usize>,
     /// Admission budget for what the database holds in memory: changes not yet in a run,
     /// memory-only rows, and the index entries and search postings kept for every record.
-    /// Records in runs on disk do not count. An estimate, not a process-RSS ceiling.
-    pub instance_bytes: usize,
+    /// Records in runs on disk do not count. An estimate, not a process-RSS ceiling. `None`
+    /// takes what `memory_bytes` leaves after the caches.
+    pub instance_bytes: Option<usize>,
     /// Bytes of audit trail kept on disk (or in memory for a memory database); the oldest
     /// events are dropped past it. Never a reason to refuse a commit.
     pub audit_bytes: u64,
@@ -945,12 +950,132 @@ impl Default for Limits {
             graph_expansions: 100_000,
             routine_steps: 1_000_000,
             routine_frames: 32,
-            instance_bytes: 256 * 1024 * 1024,
+            memory_bytes: None,
+            instance_bytes: None,
             audit_bytes: 32 * 1024 * 1024,
             audit_retention_seconds: 86400,
             receipt_retention_seconds: 86400,
             receipt_expired_horizon_seconds: 7 * 86400,
         }
+    }
+}
+
+/// How `Limits::memory_bytes` is spent. The shares follow the 1 GB device plan: about
+/// 400 MiB in all, half of it decoded blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Decoded run blocks kept for point lookups (half).
+    pub block_cache: usize,
+    /// Decoded run partitions: block indexes and filters (1/25).
+    pub partition_cache: usize,
+    /// Log bytes, or growth of the in-memory changes, that start a checkpoint (1/12). Two
+    /// such layers exist while one is written out.
+    pub layer: usize,
+    /// What admission lets the database hold in memory (`Limits::instance_bytes`, else
+    /// the rest).
+    pub admission: usize,
+}
+
+impl Limits {
+    pub fn memory(&self) -> usize {
+        self.memory_bytes.unwrap_or_else(device_memory_budget)
+    }
+    pub fn budget(&self) -> Budget {
+        let total = self.memory();
+        let block_cache = total / 2;
+        let partition_cache = total / 25;
+        Budget {
+            block_cache,
+            partition_cache,
+            layer: (total / 12).max(1 << 20),
+            admission: self
+                .instance_bytes
+                .unwrap_or(total - block_cache - partition_cache),
+        }
+    }
+}
+
+/// 40 % of the device's memory, read once.
+fn device_memory_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let read = |path: &str| std::fs::read_to_string(path).ok();
+        device_memory(
+            read("/proc/meminfo").as_deref(),
+            read("/sys/fs/cgroup/memory.max")
+                .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+                .as_deref(),
+        ) / 5
+            * 2
+    })
+}
+
+/// The memory a process may use: physical memory (`MemTotal` of `/proc/meminfo`) or the
+/// cgroup limit, whichever is less; 1 GiB where neither is known.
+/// ponytail: Linux only; elsewhere the 1 GiB guess holds until `memory_bytes` is set.
+fn device_memory(meminfo: Option<&str>, cgroup: Option<&str>) -> usize {
+    let physical = meminfo.and_then(|text| {
+        let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+        let kib: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+        kib.checked_mul(1024)
+    });
+    // "max" (cgroup v2) or a huge number (v1) means no limit.
+    let limit = cgroup.and_then(|text| text.trim().parse::<usize>().ok());
+    match (physical, limit) {
+        (Some(p), Some(l)) => p.min(l),
+        (Some(n), None) | (None, Some(n)) => n,
+        (None, None) => 1 << 30,
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn device_memory_takes_the_lesser_of_ram_and_the_cgroup_limit() {
+        let meminfo = "MemTotal:        3884512 kB\nMemFree:  100 kB\n";
+        assert_eq!(device_memory(Some(meminfo), None), 3884512 * 1024);
+        assert_eq!(device_memory(Some(meminfo), Some("max\n")), 3884512 * 1024);
+        assert_eq!(device_memory(Some(meminfo), Some("1073741824\n")), 1 << 30);
+        assert_eq!(
+            device_memory(Some(meminfo), Some("9223372036854771712\n")),
+            3884512 * 1024
+        );
+        assert_eq!(device_memory(None, None), 1 << 30);
+        assert_eq!(device_memory(Some("garbage"), Some("garbage")), 1 << 30);
+    }
+
+    #[test]
+    fn the_budget_splits_memory_and_never_spends_more_than_it() {
+        for total in [1 << 20, 400 << 20, 410 << 20, 6 << 30] {
+            let limits = Limits {
+                memory_bytes: Some(total),
+                ..Limits::default()
+            };
+            let b = limits.budget();
+            assert_eq!(b.block_cache, total / 2);
+            assert!(b.block_cache + b.partition_cache + b.admission <= total);
+            // Two layers live at once, and admission counts them.
+            assert!(total < 24 << 20 || 2 * b.layer <= b.admission, "{total}");
+        }
+        // About the 1 GB device plan.
+        let pi = Limits {
+            memory_bytes: Some(400 << 20),
+            ..Limits::default()
+        }
+        .budget();
+        assert_eq!(pi.block_cache, 200 << 20);
+        assert_eq!(pi.partition_cache, 16 << 20);
+        assert_eq!(pi.layer, (400 << 20) / 12);
+        assert_eq!(pi.admission, 184 << 20);
+        // An explicit admission budget wins.
+        let set = Limits {
+            memory_bytes: Some(400 << 20),
+            instance_bytes: Some(5),
+            ..Limits::default()
+        };
+        assert_eq!(set.budget().admission, 5);
     }
 }
 

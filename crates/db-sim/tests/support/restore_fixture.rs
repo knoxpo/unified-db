@@ -59,7 +59,7 @@ impl Config {
             verify_chunk_rows: 32,
             verify_pause_ms: 0,
             limits: Limits {
-                instance_bytes: 32 * GIB as usize,
+                instance_bytes: Some(32 * GIB as usize),
                 ..Limits::default()
             },
             root: std::env::var_os("UDB_10GIB_ROOT")
@@ -98,7 +98,7 @@ impl Config {
             return Err("small fixture requires 1..10240 rows, 64..1048576 bytes/row, at most 1 GiB total, and chunks 1..32".into());
         }
         c.limits.instance_bytes =
-            (c.logical_bytes() * 2 + 64 * 1024 * 1024).max(256 * 1024 * 1024) as usize;
+            Some((c.logical_bytes() * 2 + 64 * 1024 * 1024).max(256 * 1024 * 1024) as usize);
         Ok(c)
     }
     pub fn logical_bytes(&self) -> u64 {

@@ -357,7 +357,7 @@ fn impact_bytes(impacts: &imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>
     })
 }
 
-/// What admission counts against `Limits::instance_bytes`: the memory layer of records
+/// What admission counts against `Budget::admission`: the memory layer of records
 /// (memory-only tables and changes not yet in a run) and the derived entries held in memory
 /// for every record: index entries, search postings, expiry deadlines and text statistics.
 /// Records in runs on disk cost nothing else.
@@ -658,8 +658,8 @@ fn lead<'a>(
     // being written once the new log or memory layer has grown to the trigger size, so at
     // most two memory layers of that size exist: a load faster than merges is held to their
     // pace.
-    let behind = inner.wal_since_checkpoint >= HOT_LOG_BYTES
-        || inner.layer_since_checkpoint >= HOT_MEMORY_BYTES;
+    let layer = database.limits.budget().layer;
+    let behind = inner.wal_since_checkpoint >= layer || inner.layer_since_checkpoint >= layer;
     // A failure stops writes; the batch's commits then fail.
     let _ = finish_checkpoint(&mut inner, behind);
     let waiting = std::mem::take(
@@ -1071,13 +1071,10 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
-/// Log bytes since the last checkpoint that trigger the next one, bounding the changes held
-/// in memory (the memtable share of the 1 GB device budget).
-const HOT_LOG_BYTES: usize = 32 << 20;
-/// Growth of the memory layer since the last checkpoint that also triggers the next one: a
-/// log byte of an indexed row costs about twice that in memory, so the log alone let each
-/// layer reach about 120 MB of estimate.
-const HOT_MEMORY_BYTES: usize = 32 << 20;
+// Checkpoints start once the log since the last one, or the growth of the memory layer, reaches
+// `Budget::layer` (the memtable share of `Limits::memory_bytes`). A log byte of an indexed row
+// costs about twice that in memory, so the log alone let each layer reach about 120 MB of
+// estimate at a 32 MiB layer.
 
 /// What a checkpoint frees from memory: the changes since the last one and their index
 /// entries, as admission estimates them.
@@ -1265,6 +1262,7 @@ impl Database {
         Ok(db)
     }
     pub fn with_limits(mut self, limits: Limits) -> Self {
+        storage::runs::set_cache_budgets(&limits.budget());
         self.limits = limits;
         self
     }
@@ -4411,7 +4409,7 @@ impl Transaction {
             next.text_stats = build_text_stats(&next)?;
         }
         // Counted after a schema change rebuilt the derived entries.
-        if memory_bytes(&next) > self.database.limits.instance_bytes {
+        if memory_bytes(&next) > self.database.limits.budget().admission {
             return Err(Error::ResourceLimit("instance memory".into()));
         }
         let next = Arc::new(next);
@@ -4535,8 +4533,8 @@ impl Transaction {
                 inner.layer_since_checkpoint = inner.layer_since_checkpoint.saturating_add(grown);
             }
             // A run checkpoint writes the changes held in memory as a new run (merging runs
-            // only now and then), so it runs once the log has grown to `HOT_LOG_BYTES` or the
-            // memory layer by `HOT_MEMORY_BYTES`, whichever is first, or, after 64 commits,
+            // only now and then), so it runs once the log or the memory layer has grown by
+            // `Budget::layer`, whichever is first, or, after 64 commits,
             // earlier for a small database: at half its size,
             // taken as the memory layer's estimate plus 1 KiB per run entry (the estimate
             // adds 1 KiB per row, more than a small row's log record, so the full estimate
@@ -4545,9 +4543,10 @@ impl Transaction {
             // (`CheckpointJob`): here the log is only synced and sealed, and commits go on
             // into a new one meanwhile. The snapshot still rewrites the derived entries
             // whole at each checkpoint.
+            let layer = self.database.limits.budget().layer;
             if inner.checkpoint.is_none()
-                && (inner.wal_since_checkpoint >= HOT_LOG_BYTES
-                    || inner.layer_since_checkpoint >= HOT_MEMORY_BYTES
+                && (inner.wal_since_checkpoint >= layer
+                    || inner.layer_since_checkpoint >= layer
                     || inner.durable_since_checkpoint >= 64
                         && inner.wal_since_checkpoint.saturating_mul(2)
                             >= inner.state.records.hot_bytes().saturating_add(

@@ -18,11 +18,11 @@
 //!
 //! Memory: an open run holds only the top-level index, one first key per partition (about
 //! 1 MiB of entries). Partitions are read on demand into one cache shared by every run and
-//! bounded by `PARTITION_CACHE_BYTES`, so memory does not grow with the data. Runs written
+//! bounded by its share of `Limits::memory_bytes`, so memory does not grow with the data. Runs written
 //! before partitions (`UDBSST02`) keep their whole index and filter in memory, as before.
 //!
-//! Decoded blocks a point lookup reads stay in a second shared cache, bounded by
-//! `BLOCK_CACHE_BYTES`; range reads use it but never fill it.
+//! Decoded blocks a point lookup reads stay in a second shared cache, bounded by its share
+//! (`Budget::block_cache`); range reads use it but never fill it.
 
 use super::*;
 
@@ -32,11 +32,9 @@ const RUN3_MAGIC: &[u8; 8] = b"UDBSST03";
 const BLOCK_BYTES: usize = 16 * 1024;
 /// Blocks per partition: about 1 MiB of entries, and a partition of about 30 KiB.
 const PARTITION_BLOCKS: usize = 64;
-/// Decoded partitions kept in memory across every open run.
+/// Decoded partitions kept in memory across every open run, at the default budget.
+#[cfg(test)]
 const PARTITION_CACHE_BYTES: usize = 16 << 20;
-/// Decoded blocks kept in memory across every open run, filled by point lookups only.
-/// ponytail: a constant; becomes the block-cache share of one memory budget knob.
-const BLOCK_CACHE_BYTES: usize = 64 << 20;
 /// Bloom filter bits per key and probes; about 1 % false positives.
 const BLOOM_BITS_PER_KEY: usize = 10;
 const BLOOM_PROBES: u64 = 7;
@@ -133,11 +131,32 @@ static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Partitions, keyed by their index in the run.
 static PARTITIONS: std::sync::LazyLock<std::sync::Mutex<Cache<Partition>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Cache::new(PARTITION_CACHE_BYTES)));
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(Cache::new(
+            crate::Limits::default().budget().partition_cache,
+        ))
+    });
 
 /// Blocks, keyed by their offset in the run.
 static BLOCKS: std::sync::LazyLock<std::sync::Mutex<Cache<Block>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Cache::new(BLOCK_CACHE_BYTES)));
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(Cache::new(crate::Limits::default().budget().block_cache))
+    });
+
+/// Sets both caches' budgets, dropping the least recently used beyond them now. The caches
+/// serve every database in the process.
+/// ponytail: the last database to set its limits sets them for all; one process budget is
+/// the upgrade if databases with different budgets share a process.
+pub(crate) fn set_cache_budgets(budget: &crate::Budget) {
+    if let Ok(mut cache) = PARTITIONS.lock() {
+        cache.budget = budget.partition_cache;
+        cache.trim();
+    }
+    if let Ok(mut cache) = BLOCKS.lock() {
+        cache.budget = budget.block_cache;
+        cache.trim();
+    }
+}
 
 impl<V: Charged> Cache<V> {
     fn new(budget: usize) -> Self {
@@ -177,6 +196,10 @@ impl<V: Charged> Cache<V> {
             self.by_use.remove(&used);
         }
         self.by_use.insert(self.tick, at);
+        self.trim();
+    }
+    /// Drops the least recently used beyond the budget, keeping at least the newest.
+    fn trim(&mut self) {
         while self.bytes > self.budget && self.held.len() > 1 {
             let Some((_, oldest)) = self.by_use.pop_first() else {
                 break;
@@ -1240,7 +1263,7 @@ mod tests {
         let cache = PARTITIONS.lock().unwrap();
         assert!(
             cache.bytes
-                <= PARTITION_CACHE_BYTES.max(
+                <= cache.budget.max(
                     cache
                         .held
                         .values()

@@ -36,7 +36,8 @@ not establish those OS properties.
 | JSON document | 1 MiB, 64 nesting levels | Enforced, fixed | `json::parse_json` |
 | JSON Schema validation work | 100,000 steps | Enforced, fixed | `json::MAX_SCHEMA_STEPS` |
 | File field | 2 MiB | Enforced, fixed | `object_storage::MAX_FILE_BYTES` |
-| In-memory data admission | 256 MiB estimated | Enforced, configurable; counts changes not yet in a run and their index entries, memory-only rows and their index entries, and search postings (kept in memory for every record). Rows and index entries in runs on disk do not count. An estimate, not a process-RSS ceiling | `Limits::instance_bytes` |
+| Memory budget | 40 % of physical memory or the cgroup limit, whichever is less; 40 % of 1 GiB where neither can be read | Configurable; split into block cache (1/2), partition cache (1/25), checkpoint layer (1/12 each, two live) and admission (the rest). Shares of process-wide caches follow the last database to set its limits | `Limits::memory_bytes`, `Limits::budget` |
+| In-memory data admission | What the memory budget leaves after the caches (184 MiB at 400 MiB) | Enforced, configurable; counts changes not yet in a run and their index entries, memory-only rows and their index entries, and search postings (kept in memory for every record). Rows and index entries in runs on disk do not count. An estimate, not a process-RSS ceiling | `Limits::instance_bytes` (overrides the share) |
 | Checkpoint snapshot | 16 GiB | Enforced, fixed | `storage::MAX_SNAPSHOT_BYTES` |
 | Durable receipt retention | 24 hours | Enforced, configurable | `Limits::receipt_retention_seconds` |
 | Expired request-id horizon | 7 days after expiry | Enforced, configurable; forgotten at the next merge past it | `Limits::receipt_expired_horizon_seconds` |
