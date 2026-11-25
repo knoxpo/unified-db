@@ -10,8 +10,10 @@
 //! A block holds about `BLOCK_BYTES` of entries in key order; one larger than a frame spans
 //! several frames. The index names each block's first key, file offset, first frame sequence
 //! and frame count. A bloom filter over every key lets a point lookup skip runs that cannot
-//! hold the key, so a lookup reads at most one block per run. An entry is a value or a
-//! tombstone; a newer run's tombstone hides an older run's value.
+//! hold the key, so a lookup reads at most one block per run. A key with a NUL byte also
+//! files its part before the NUL, its group, so a lookup of a whole group (an index entry
+//! and every record holding it) skips runs too. An entry is a value or a tombstone; a newer
+//! run's tombstone hides an older run's value.
 //!
 //! ponytail: no block cache yet; every read decrypts its block. Add a bounded cache of
 //! decrypted blocks when reads of cold data show up in measurements.
@@ -194,6 +196,18 @@ pub(crate) fn write_run(
         }
         for bit in probes(entry_key.as_bytes(), bits) {
             bloom[(bit / 8) as usize] |= 1 << (bit % 8);
+        }
+        // Keys of one group are adjacent, so a group is filed once, at its first key.
+        if let Some(cut) = entry_key.find('\0') {
+            let group = &entry_key.as_bytes()[..cut];
+            if last
+                .as_ref()
+                .is_none_or(|last| last.as_bytes().get(..=cut) != entry_key.as_bytes().get(..=cut))
+            {
+                for bit in probes(group, bits) {
+                    bloom[(bit / 8) as usize] |= 1 << (bit % 8);
+                }
+            }
         }
         count += 1;
         last = Some(entry_key);
@@ -404,7 +418,14 @@ impl Run {
         self.entries
     }
 
-    fn may_hold(&self, key: &str) -> bool {
+    /// Keys the filter was sized for: an upper bound on the keys and groups it files, so a
+    /// merge of runs sizes its own filter from theirs.
+    pub(crate) fn filter_keys(&self) -> u64 {
+        self.bloom_bits / BLOOM_BITS_PER_KEY as u64
+    }
+
+    /// False when the run holds neither `key` nor, for a group, any key in it.
+    pub(crate) fn may_hold(&self, key: &str) -> bool {
         probes(key.as_bytes(), self.bloom_bits)
             .all(|bit| self.bloom[(bit / 8) as usize] & (1 << (bit % 8)) != 0)
     }
@@ -765,5 +786,27 @@ mod tests {
         let (_, fs, dir) = disk();
         let written = vec![("b".to_owned(), None), ("a".to_owned(), None)];
         assert!(write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok), 10_000).is_err());
+    }
+
+    #[test]
+    fn the_filter_files_every_group_and_rules_out_most_absent_ones() {
+        let (_, fs, dir) = disk();
+        // 2,000 groups of one to three keys each, plus plain keys around them.
+        let mut written: Vec<Entry> = (0..2_000)
+            .flat_map(|g| (0..=g % 3).map(move |r| (format!("e{g:05}\0r{r}"), Some(vec![]))))
+            .collect();
+        written.push(("plain".to_owned(), Some(vec![1])));
+        let groups = 2_000u64;
+        let expected = written.len() as u64 + groups;
+        let id = write_run(&*fs, &dir, &[3; 32], written.into_iter().map(Ok), expected).unwrap();
+        let run = Run::open(fs, &dir, id, [3; 32]).unwrap();
+        assert_eq!(run.filter_keys(), expected);
+        for g in 0..2_000 {
+            assert!(run.may_hold(&format!("e{g:05}")), "group {g} filed");
+        }
+        let false_positives = (2_000..12_000)
+            .filter(|g| run.may_hold(&format!("e{g:05}")))
+            .count();
+        assert!(false_positives < 300, "{false_positives} of 10,000");
     }
 }

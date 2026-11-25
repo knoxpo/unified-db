@@ -356,36 +356,60 @@ impl FromIterator<(Identity, Arc<StoredRow>)> for Records {
         )
     }
 }
-/// Derived index entries: unique claims, ordered and JSON-path index keys, graph adjacency and
-/// text terms, each naming the records that hold it. Like `Records`, every access returns
-/// owned handles (sets share structure, so a clone is cheap), so a disk-backed store can take
-/// its place.
+/// Derived index entries: unique claims, ordered and JSON-path index keys and graph
+/// adjacency, each naming the records that hold it. Stored as pairs, `entry \0 record`, so
+/// one entry's holders are adjacent and an entry range is a key range.
 ///
-/// Held in memory whole, for every record on disk or not, so admission counts it: each
-/// (entry, record) pair at `held_estimate`, summed in `bytes`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "AccessMap", into = "AccessMap")]
-pub(super) struct Access(AccessMap, usize);
-type AccessMap = imbl::OrdMap<Identity, imbl::OrdSet<Identity>>;
+/// Two layers, like `Records`: the runs hold the pairs of the durable records as of the
+/// last run checkpoint, under `ENTRY_PREFIX`; `hot` holds the changes since, where `false`
+/// hides a pair a run still holds. Memory-only records' pairs stay in `hot` and never reach
+/// a run. Every read is fallible: a failed run read is an error, never a missing entry (a
+/// unique check that saw "absent" would admit a duplicate).
+///
+/// Admission counts `hot` only: each pair at `held_estimate`, summed in `bytes`.
+#[derive(Clone, Default)]
+pub(super) struct Access {
+    hot: imbl::OrdMap<Identity, bool>,
+    cold: Arc<[Arc<crate::storage::runs::Run>]>,
+    bytes: usize,
+}
+/// The format earlier run checkpoints saved every entry in, read once at open.
+pub(super) type AccessMap = imbl::OrdMap<Identity, imbl::OrdSet<Identity>>;
+
+/// Run keys of derived entries start with this. It sorts before receipts and before the hex
+/// digits every record identity starts with, so the three share runs without mixing.
+pub(super) const ENTRY_PREFIX: &str = "!a:";
 
 /// Admission estimate of one record holding one derived entry: both keys and the map slots.
 pub(super) fn held_estimate(entry: &str, record: &str) -> usize {
     entry.len().saturating_add(record.len()).saturating_add(64)
 }
+/// `held_estimate` of a pair key, which joins the two with one NUL.
+fn pair_estimate(pair: &str) -> usize {
+    pair.len().saturating_add(63)
+}
+fn pair(entry: &str, record: &str) -> Identity {
+    format!("{entry}\0{record}").into()
+}
+/// The record identity of a pair key, which names its table in its first sixteen hex digits.
+pub(super) fn pair_record(pair: &str) -> &str {
+    pair.split_once('\0').map_or("", |(_, record)| record)
+}
 
-impl From<AccessMap> for Access {
-    fn from(map: AccessMap) -> Self {
-        let bytes = map.iter().fold(0, |sum: usize, (entry, holders)| {
-            holders.iter().fold(sum, |sum, record| {
-                sum.saturating_add(held_estimate(entry, record))
-            })
-        });
-        Self(map, bytes)
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Access")
+            .field("hot", &self.hot)
+            .field("runs", &self.cold.len())
+            .finish()
     }
 }
-impl From<Access> for AccessMap {
-    fn from(access: Access) -> Self {
-        access.0
+
+/// Equal when both read the same entries and holders, whatever layer holds them. A failed
+/// read compares unequal.
+impl PartialEq for Access {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_entries(other).unwrap_or(false)
     }
 }
 
@@ -393,58 +417,255 @@ impl Access {
     pub(super) fn new() -> Self {
         Self::default()
     }
-    /// Admission estimate of every entry held.
+    /// Whether both read the same entries and holders, whatever layer holds them.
+    pub(super) fn same_entries(&self, other: &Self) -> Result<bool> {
+        let mut a = self.pairs(String::new(), None, None);
+        let mut b = other.pairs(String::new(), None, None);
+        loop {
+            match (a.next().transpose()?, b.next().transpose()?) {
+                (None, None) => return Ok(true),
+                (Some(x), Some(y)) if x == y => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+    /// Every entry in `legacy` in memory, over `runs`, which hold no entries.
+    pub(super) fn from_legacy(legacy: AccessMap, runs: &[Arc<crate::storage::runs::Run>]) -> Self {
+        let mut access = Self {
+            cold: runs.into(),
+            ..Self::default()
+        };
+        for (entry, holders) in legacy {
+            for record in holders {
+                access.put_hot(pair(&entry, &record), Some(true));
+            }
+        }
+        access
+    }
+    pub(super) fn set_cold(&mut self, runs: &[Arc<crate::storage::runs::Run>]) {
+        self.cold = runs.into();
+    }
+    /// The one write to the memory layer, keeping `bytes` exact.
+    fn put_hot(&mut self, key: Identity, held: Option<bool>) {
+        let size = pair_estimate(&key);
+        let old = match held {
+            Some(held) => {
+                self.bytes = self.bytes.saturating_add(size);
+                self.hot.insert(key, held)
+            }
+            None => self.hot.remove(&key),
+        };
+        if old.is_some() {
+            self.bytes = self.bytes.saturating_sub(size);
+        }
+    }
+    /// Admission estimate of the memory layer, hidden pairs included.
     pub(super) fn bytes(&self) -> usize {
-        self.1
+        self.bytes
     }
-    /// The records holding `entry`.
-    pub(super) fn get(&self, entry: &str) -> Option<imbl::OrdSet<Identity>> {
-        self.0.get(entry).cloned()
+    /// `bytes` recomputed from the memory layer, for integrity checks.
+    pub(super) fn bytes_recomputed(&self) -> usize {
+        self.hot
+            .keys()
+            .fold(0, |sum: usize, k| sum.saturating_add(pair_estimate(k)))
     }
-    /// Entries in `range`, in order, with the records holding each.
-    pub(super) fn range<R: std::ops::RangeBounds<Identity>>(
+    /// Live pair keys from `low` (inclusive) to `high` (exclusive, `None` for the end), the
+    /// memory layer merged over the runs. With `group`, runs whose filter rules the entry
+    /// out are not read.
+    fn pairs(
         &self,
-        range: R,
-    ) -> impl DoubleEndedIterator<Item = (Identity, imbl::OrdSet<Identity>)> + '_ {
-        self.0.range(range).map(|(k, v)| (k.clone(), v.clone()))
+        low: String,
+        high: Option<String>,
+        group: Option<&str>,
+    ) -> impl Iterator<Item = Result<Identity>> + '_ {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let hot_high = high
+            .clone()
+            .map_or(Unbounded, |h| Excluded(Identity::from(h)));
+        let mut hot = self
+            .hot
+            .range((Included(Identity::from(low.as_str())), hot_high))
+            .peekable();
+        let filed = group.map(|g| format!("{ENTRY_PREFIX}{g}"));
+        let cold_high = match high {
+            Some(h) => Excluded(format!("{ENTRY_PREFIX}{h}")),
+            // `;` follows the prefix's `:`, so every entry key sorts below it.
+            None => Excluded("!a;".to_owned()),
+        };
+        let sources = self
+            .cold
+            .iter()
+            .filter(|run| filed.as_ref().is_none_or(|g| run.may_hold(g)))
+            .map(|run| {
+                Box::new(
+                    run.range_bounds(Included(format!("{ENTRY_PREFIX}{low}")), cold_high.clone()),
+                ) as Box<dyn Iterator<Item = _>>
+            })
+            .collect();
+        let mut cold = crate::storage::runs::merge(sources, true).peekable();
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(Err(_)) = cold.peek() {
+                    let Some(Err(error)) = cold.next() else {
+                        unreachable!("peeked an error")
+                    };
+                    return Some(Err(error.into()));
+                }
+                let cold_key = match cold.peek() {
+                    Some(Ok((key, _))) => Some(&key[ENTRY_PREFIX.len()..]),
+                    _ => None,
+                };
+                match (hot.peek(), cold_key) {
+                    (None, None) => return None,
+                    (Some((h, _)), c) if c.is_none_or(|c| h.as_ref() <= c) => {
+                        if c == Some(h.as_ref()) {
+                            cold.next();
+                        }
+                        let (key, held) = hot.next()?;
+                        if *held {
+                            return Some(Ok(key.clone()));
+                        }
+                    }
+                    _ => {
+                        let Some(Ok((key, _))) = cold.next() else {
+                            unreachable!("peeked an entry")
+                        };
+                        return Some(Ok(Identity::from(&key[ENTRY_PREFIX.len()..])));
+                    }
+                }
+            }
+        })
+    }
+    /// The records holding `entry`; empty when none does.
+    pub(super) fn get(&self, entry: &str) -> Result<imbl::OrdSet<Identity>> {
+        let mut holders = imbl::OrdSet::new();
+        for key in self.pairs(
+            format!("{entry}\0"),
+            Some(format!("{entry}\u{1}")),
+            Some(entry),
+        ) {
+            holders.insert(Identity::from(pair_record(&key?)));
+        }
+        Ok(holders)
+    }
+    pub(super) fn contains_key(&self, entry: &str) -> Result<bool> {
+        self.pairs(
+            format!("{entry}\0"),
+            Some(format!("{entry}\u{1}")),
+            Some(entry),
+        )
+        .next()
+        .transpose()
+        .map(|first| first.is_some())
+    }
+    /// Entries from `start` (inclusive) to `end` (exclusive), in order, with the records
+    /// holding each. Runs are read only as far as consumed.
+    pub(super) fn range(
+        &self,
+        start: &str,
+        end: &str,
+    ) -> impl Iterator<Item = Result<(Identity, imbl::OrdSet<Identity>)>> + '_ {
+        // An entry sorts within the bounds exactly when its pairs do: the NUL after it sorts
+        // below every character a bound can continue with.
+        let mut pairs = self
+            .pairs(start.to_owned(), Some(end.to_owned()), None)
+            .peekable();
+        std::iter::from_fn(move || {
+            let first = match pairs.next()? {
+                Ok(key) => key,
+                Err(error) => return Some(Err(error)),
+            };
+            let (entry, record) = first.split_once('\0').unwrap_or((&first, ""));
+            let mut holders = imbl::OrdSet::unit(Identity::from(record));
+            while let Some(Ok(next)) = pairs.peek() {
+                match next.split_once('\0') {
+                    Some((e, r)) if e == entry => {
+                        holders.insert(Identity::from(r));
+                        pairs.next();
+                    }
+                    _ => break,
+                }
+            }
+            Some(Ok((Identity::from(entry), holders)))
+        })
     }
     /// Records that `record` holds `entry`.
-    pub(super) fn add(&mut self, entry: Identity, record: Identity) {
-        let size = held_estimate(&entry, &record);
-        if self.0.entry(entry).or_default().insert(record).is_none() {
-            self.1 = self.1.saturating_add(size);
-        }
+    pub(super) fn add(&mut self, entry: &str, record: &str) {
+        self.put_hot(pair(entry, record), Some(true));
     }
-    /// Records that `record` no longer holds `entry`; an entry nobody holds is dropped.
-    pub(super) fn remove_reference(&mut self, entry: &str, record: &Identity) {
-        let mut removed = false;
-        let empty = self.0.get_mut(entry).is_some_and(|holders| {
-            removed = holders.remove(record).is_some();
-            holders.is_empty()
-        });
-        if removed {
-            self.1 = self.1.saturating_sub(held_estimate(entry, record));
+    /// Records that `record` no longer holds `entry`. Over runs the removal hides the pair,
+    /// unless `in_memory_only`: a memory-only record's pairs never reach a run.
+    pub(super) fn remove_reference(&mut self, entry: &str, record: &str, in_memory_only: bool) {
+        let held = (!self.cold.is_empty() && !in_memory_only).then_some(false);
+        self.put_hot(pair(entry, record), held);
+    }
+    /// The memory layer as run entries, in key order: what a run checkpoint writes out.
+    pub(super) fn hot_entries(&self) -> impl Iterator<Item = (&Identity, bool)> + '_ {
+        self.hot.iter().map(|(k, held)| (k, *held))
+    }
+    /// These entries after a run checkpoint of `from`, an earlier version of them: `runs`
+    /// hold what `from`'s memory layer did. Pairs changed since stay in memory, as do the
+    /// held pairs `keep` selects (memory-only records). A pair dropped since `from` without
+    /// being hidden (there were no runs then) is in the new run, so it is hidden now.
+    pub(super) fn rebased_since(
+        &self,
+        from: &Access,
+        runs: &[Arc<crate::storage::runs::Run>],
+        mut keep: impl FnMut(&str) -> bool,
+    ) -> Self {
+        let mut next = Self {
+            cold: runs.into(),
+            ..Self::default()
+        };
+        for (key, held) in self.hot.iter() {
+            if from.hot.get(key) != Some(held) || (*held && keep(key)) {
+                next.put_hot(key.clone(), Some(*held));
+            }
         }
-        if empty {
-            self.0.remove(entry);
+        for key in from.hot.keys() {
+            if !self.hot.contains_key(key) {
+                next.put_hot(key.clone(), Some(false));
+            }
         }
+        next
     }
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.pairs(String::new(), None, None).next().is_none()
     }
     #[cfg(test)]
     pub(super) fn ptr_eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
+        self.hot.ptr_eq(&other.hot) && Arc::ptr_eq(&self.cold, &other.cold)
     }
-    pub(super) fn contains_key(&self, entry: &str) -> bool {
-        self.0.contains_key(entry)
+}
+
+/// `access` re-derived from every record: the same runs, with a memory layer that adds the
+/// pairs they lack and hides the ones they hold that no record does any more.
+/// ponytail: holds every derived pair in memory while it runs; a schema change on a table
+/// larger than memory needs a sorted external pass instead.
+pub(super) fn rederived(
+    runs: &[Arc<crate::storage::runs::Run>],
+    derived: impl IntoIterator<Item = (String, Identity)>,
+) -> Result<Access> {
+    let mut fresh: imbl::OrdMap<Identity, bool> = derived
+        .into_iter()
+        .map(|(entry, record)| (pair(&entry, &record), true))
+        .collect();
+    let cold = Access {
+        cold: runs.into(),
+        ..Access::default()
+    };
+    for key in cold.pairs(String::new(), None, None) {
+        let key = key?;
+        if fresh.remove(&key).is_none() {
+            fresh.insert(key, false);
+        }
     }
-    /// Every entry's holders, in entry order. A full pass, for checks.
-    #[cfg(test)]
-    pub(super) fn values(&self) -> impl Iterator<Item = imbl::OrdSet<Identity>> + '_ {
-        self.0.values().cloned()
+    let mut access = cold;
+    for (key, held) in fresh {
+        access.put_hot(key, Some(held));
     }
+    Ok(access)
 }
 pub(super) type TextStats = imbl::OrdMap<Identity, u64>;
 type Schemas = BTreeMap<String, BTreeMap<u64, serde_json::Value>>;

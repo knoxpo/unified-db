@@ -6,7 +6,9 @@
 //! `... -- churn <dir> <rounds> <rows>` updates random rows and checkpoints each round,
 //! printing bytes written per checkpoint.
 //! Development evidence only; macOS and Linux (`ps` reports the resident set).
-use db_core::{Column, DataType, Database, Row, StoragePolicy, Table, Value};
+use db_core::{
+    Column, DataType, Database, IndexState, OrderedIndex, Row, StoragePolicy, Table, Value,
+};
 use std::error::Error;
 
 const KEY: [u8; 32] = [61; 32];
@@ -29,10 +31,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         "load" => {
             let rows: i64 = args[3].parse()?;
             let checkpoint = args[4] == "1";
+            // `indexed`: a unique, ordered-indexed code column beside the body.
+            let indexed = args.get(5).is_some_and(|a| a == "indexed");
             let db = Database::open(directory, KEY)?;
             let session = db.admin_session("probe");
             let mut tx = db.begin(&session)?;
-            tx.create_table(Table::new(
+            let mut table = Table::new(
                 "items",
                 vec![
                     Column {
@@ -48,7 +52,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ],
                 vec!["id".into()],
                 StoragePolicy::Durable,
-            ))?;
+            );
+            if indexed {
+                table.columns.push(Column {
+                    name: "code".into(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                });
+                table.unique.push(vec!["code".into()]);
+                table.indexes.push(OrderedIndex {
+                    name: "by_code".into(),
+                    columns: vec!["code".into()],
+                    unique: false,
+                    state: IndexState::Ready,
+                });
+            }
+            tx.create_table(table)?;
             tx.commit("schema")?;
             // Bytes of files that appear under runs/ (runs and snapshots), each at the largest
             // size a scan after a commit saw: checkpoints write them in the background, so a
@@ -63,16 +82,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             for chunk in 0..(rows + 999) / 1000 {
                 let mut tx = db.begin(&session)?;
                 for id in chunk * 1000..((chunk + 1) * 1000).min(rows) {
-                    tx.put(
-                        "items",
-                        Row::from([
-                            ("id".into(), Value::Int(id)),
-                            (
-                                "body".into(),
-                                Value::Text(format!("{id:08}-{}", "x".repeat(400))),
-                            ),
-                        ]),
-                    )?;
+                    let mut row = Row::from([
+                        ("id".into(), Value::Int(id)),
+                        (
+                            "body".into(),
+                            Value::Text(format!("{id:08}-{}", "x".repeat(400))),
+                        ),
+                    ]);
+                    if indexed {
+                        row.insert("code".into(), Value::Text(format!("c{id:010}")));
+                    }
+                    tx.put("items", row)?;
                 }
                 let committing = std::time::Instant::now();
                 tx.commit(format!("load-{chunk}"))?;
@@ -154,6 +174,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 println!(
                     "{pass} pass: 10000 random gets, {hits} found, {:.1} us each, rss_kib {}",
                     elapsed.as_secs_f64() * 1e6 / 10_000.0,
+                    rss_kib()
+                );
+            }
+            if args.get(4).is_some_and(|a| a == "indexed") {
+                let started = std::time::Instant::now();
+                let mut hits = 0;
+                for id in &keys {
+                    let code = vec![Value::Text(format!("c{id:010}"))];
+                    hits += tx.lookup_index("items", "by_code", &code)?.rows.len();
+                }
+                println!(
+                    "index pass: 10000 random index lookups, {hits} found, {:.1} us each, rss_kib {}",
+                    started.elapsed().as_secs_f64() * 1e6 / 10_000.0,
                     rss_kib()
                 );
             }

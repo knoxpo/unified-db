@@ -54,8 +54,8 @@ pub use search::{
     search_analyzers,
 };
 use shared_state::{
-    Access, Identity, ReceiptLookup, Receipts, RecentWrites, Records, Shared, TextStats,
-    held_estimate,
+    Access, AccessMap, ENTRY_PREFIX, Identity, ReceiptLookup, Receipts, RecentWrites, Records,
+    Shared, TextStats, held_estimate,
 };
 
 #[derive(Clone)]
@@ -867,10 +867,12 @@ fn encode_snapshot_bounded<T: Serialize>(value: &T, limit: u64) -> Result<Vec<u8
     Ok(buffer.bytes)
 }
 /// Derived entries saved with a run checkpoint, so open need not read every record to rebuild
-/// them. They describe the durable records only.
+/// them. They describe the durable records only. Index entries are in the runs; earlier
+/// checkpoints saved them here, and open still reads those.
 #[derive(Serialize, Deserialize)]
 struct Derivations {
-    access: Access,
+    #[serde(default, skip_serializing)]
+    access: Option<AccessMap>,
     text_stats: TextStats,
     totals: Totals,
 }
@@ -1165,16 +1167,20 @@ impl Database {
         // records and the log replayed next are the changes since, layered over it.
         let runs = store.open_runs()?;
         state.receipts.set_cold(&runs);
-        state.records.set_cold(runs);
-        // A run checkpoint saved the derived entries of its records. Replaying the log through
-        // the mutation funnel keeps them current, so no record is read to rebuild them; a
-        // schema change in the log (rare) falls back to rebuilding from every record.
+        state.access.set_cold(&runs);
+        // A run checkpoint saved the derived entries of its records, in the runs or (before
+        // entries moved there) in the snapshot. Replaying the log through the mutation funnel
+        // keeps them current, so no record is read to rebuild them; a schema change in the
+        // log (rare) falls back to rebuilding from every record.
         let mut maintained = derived.is_some();
         if let Some(derived) = derived {
-            state.access = derived.access;
+            if let Some(legacy) = derived.access {
+                state.access = Access::from_legacy(legacy, &runs);
+            }
             state.text_stats = derived.text_stats;
             state.totals = derived.totals;
         }
+        state.records.set_cold(runs);
         for bytes in recovery.batches {
             let batch: PersistentBatch =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Corruption)?;
@@ -1668,7 +1674,8 @@ impl Database {
                 })
                 .collect::<Vec<_>>()
         };
-        if i.state.access != build_access(&i.state)?
+        if !i.state.access.same_entries(&build_access(&i.state)?)?
+            || i.state.access.bytes() != i.state.access.bytes_recomputed()
             || i.state.text_stats != build_text_stats(&i.state)?
             || i.state.totals.impact_bytes != totals.impact_bytes
             || i.state.records.hot_bytes() != i.state.records.hot_bytes_recomputed()
@@ -1860,16 +1867,27 @@ fn checkpoint_files(
     }
     durable.receipts.retain_durable();
     let derived = Derivations {
-        access: durable.access.clone(),
+        access: None,
         text_stats: durable.text_stats.clone(),
         totals: durable.totals.clone(),
     };
     let mut snapshot = durable.clone();
     snapshot.records = Records::new();
+    snapshot.access = Access::new();
     // Durable receipts go to the run with the records.
     snapshot.receipts = Receipts::default();
     let receipts = durable.receipts.durable_entries()?;
-    let changes = durable.records.hot_len() + receipts.len();
+    // Taking memory-only rows out above hid their keys, and those of rows removed over a
+    // run; nothing of theirs may reach a run, not even a key.
+    let memory_only = memory_only_tables(state);
+    let durable_key =
+        |identity: &str| identity_table(identity).is_none_or(|id| !memory_only.contains(&id));
+    let pairs = durable
+        .access
+        .hot_entries()
+        .filter(|(pair, _)| durable_key(shared_state::pair_record(pair)))
+        .count();
+    let changes = durable.records.hot_len() + receipts.len() + pairs;
     let write = |writer: &mut dyn std::io::Write| {
         serde_json::to_writer(writer, &run_snapshot(&snapshot, &derived))
             .map_err(std::io::Error::other)
@@ -1884,19 +1902,28 @@ fn checkpoint_files(
         sink(None, &write)?;
         return Ok(0);
     }
-    // The memory layer becomes the newest run, merged with the runs it replaces.
-    // Receipt keys sort before every record identity, so they lead.
-    let delta = receipts
-        .into_iter()
-        .map(Ok)
-        .chain(durable.records.hot_entries().map(|(identity, slot)| {
-            let bytes = slot
-                .as_ref()
-                .map(|row| serde_json::to_vec(&**row))
-                .transpose()
-                .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
-            Ok((identity.to_string(), bytes))
-        }));
+    // The memory layer becomes the newest run, merged with the runs it replaces. Entry keys
+    // sort before receipt keys, and both before every record identity, so they lead.
+    let delta = durable
+        .access
+        .hot_entries()
+        .filter(move |(pair, _)| durable_key(shared_state::pair_record(pair)))
+        .map(|(pair, held)| Ok((format!("{ENTRY_PREFIX}{pair}"), held.then(Vec::new))))
+        .chain(receipts.into_iter().map(Ok))
+        .chain(
+            durable
+                .records
+                .hot_entries()
+                .filter(move |(identity, _)| durable_key(identity))
+                .map(|(identity, slot)| {
+                    let bytes = slot
+                        .as_ref()
+                        .map(|row| serde_json::to_vec(&**row))
+                        .transpose()
+                        .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
+                    Ok((identity.to_string(), bytes))
+                }),
+        );
     let mut sources: storage::runs::Sources<'_> = vec![Box::new(delta)];
     for run in &runs[..replaced] {
         sources.push(Box::new(run.range_bounds(
@@ -1916,22 +1943,42 @@ fn checkpoint_files(
             })
             .transpose()
     });
-    // An upper bound on the new run's entries, which sizes its filter.
-    let expected = changes as u64
+    // An upper bound on what the new run's filter files, which sizes it: each pair is a key
+    // and may start a group, and a replaced run's filter was sized the same way.
+    let expected = (changes + pairs) as u64
         + runs[..replaced]
             .iter()
-            .map(|run| run.entries())
+            .map(|run| run.filter_keys())
             .sum::<u64>();
     sink(Some((Box::new(entries), replaced, expected)), &write)?;
     Ok(replaced)
 }
 
+/// Ids of the tables whose rows never leave memory.
+fn memory_only_tables(state: &State) -> FastSet<u64> {
+    state
+        .tables
+        .values()
+        .filter(|table| table.storage != StoragePolicy::Durable)
+        .map(|table| table.id)
+        .collect()
+}
+
+/// The table a record identity names in its first sixteen hex digits.
+fn identity_table(identity: &str) -> Option<u64> {
+    u64::from_str_radix(identity.get(..16)?, 16).ok()
+}
+
 /// `state` once a run checkpoint of `from` (an earlier or the same state) is installed with
-/// `runs`: the same records and receipts, those written out now read from the runs, those
-/// changed since `from` still in memory.
+/// `runs`: the same records, entries and receipts, those written out now read from the runs,
+/// those changed since `from` still in memory.
 fn rebased_state(state: &State, from: &State, runs: Vec<Arc<storage::runs::Run>>) -> State {
     let mut next = state.clone();
     next.receipts = state.receipts.rebased_since(&from.receipts, &runs);
+    let memory_only = memory_only_tables(state);
+    next.access = state.access.rebased_since(&from.access, &runs, |pair| {
+        identity_table(shared_state::pair_record(pair)).is_some_and(|id| memory_only.contains(&id))
+    });
     next.records = state.records.rebased_since(&from.records, runs, |row| {
         state
             .tables
@@ -3861,8 +3908,9 @@ impl Transaction {
             if self
                 .working
                 .access
-                .get(entry.as_str())
-                .is_some_and(|holders| holders.iter().any(|holder| *holder != identity))
+                .get(&entry)?
+                .iter()
+                .any(|holder| *holder != identity)
             {
                 return Err(Error::Constraint);
             }
@@ -3889,7 +3937,7 @@ impl Transaction {
                     foreign.parent_columns.join(","),
                     hex(&encode_key(&key)?)
                 );
-                self.working.access.contains_key(entry.as_str())
+                self.working.access.contains_key(&entry)?
             };
             if !found {
                 return Err(Error::Constraint);
@@ -5504,18 +5552,17 @@ fn build_impacts(s: &State) -> Result<imbl::OrdMap<Identity, imbl::OrdMap<Identi
     Ok(impacts)
 }
 
+/// The index entries of every record, over the runs `s` reads.
 fn build_access(s: &State) -> Result<Access> {
-    let mut access = Access::new();
+    let mut derived = Vec::new();
     for entry in s.records.iter() {
         let (k, r) = entry?;
         let Some(t) = s.tables.get(&r.table) else {
             continue;
         };
-        visit_access_keys(t, &r, |key| {
-            access.add(key.into(), k.clone());
-        });
+        visit_access_keys(t, &r, |key| derived.push((key, k.clone())));
     }
-    Ok(access)
+    shared_state::rederived(s.records.runs(), derived)
 }
 
 /// An index entry as the recent-writes window and read footprints name it: behind `~`,
@@ -5620,7 +5667,9 @@ fn replace_record_returning(
             }
         });
         visit_access_keys(table, old, |entry| {
-            state.access.remove_reference(entry.as_str(), &key);
+            state
+                .access
+                .remove_reference(&entry, &key, table.storage != StoragePolicy::Durable);
         });
         let mut freed = 0usize;
         visit_impacts(table, old, |entry, _| {
@@ -5652,7 +5701,7 @@ fn replace_record_returning(
             *state.text_stats.entry(entry.into()).or_default() += amount;
         });
         visit_access_keys(table, &row, |entry| {
-            state.access.add(entry.into(), key.clone());
+            state.access.add(&entry, &key);
         });
         let mut held = 0usize;
         visit_impacts(table, &row, |entry, packed| {
@@ -5726,7 +5775,7 @@ impl Transaction {
             std::ops::Bound::Included(footprint.clone()),
             std::ops::Bound::Included(footprint),
         );
-        let refs = self.working.access.get(lookup.as_str()).unwrap_or_default();
+        let refs = self.working.access.get(&lookup)?;
         for k in &refs {
             self.charge(1)?;
             let Some(r) = self.working.records.get(k)? else {
@@ -6965,15 +7014,13 @@ impl Transaction {
             match filter {
                 SearchFilter::Equals { value, .. } if exact(value, false) => {
                     let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
-                    found = self.working.access.get(entry.as_str()).unwrap_or_default();
+                    found = self.working.access.get(&entry)?;
                 }
                 SearchFilter::In { values, .. } if values.iter().all(|v| exact(v, false)) => {
                     for value in values {
                         self.charge(1)?;
                         let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
-                        if let Some(references) = self.working.access.get(entry.as_str()) {
-                            found = found.union(references.clone());
-                        }
+                        found = found.union(self.working.access.get(&entry)?);
                     }
                 }
                 SearchFilter::Range { lower, upper, .. }
@@ -6988,13 +7035,9 @@ impl Transaction {
                     )?;
                     if start < end {
                         let mut entries = 0u64;
-                        for (_, references) in self
-                            .working
-                            .access
-                            .range(Identity::from(start.as_str())..Identity::from(end.as_str()))
-                        {
+                        for entry in self.working.access.range(&start, &end) {
                             entries += 1;
-                            found = found.union(references.clone());
+                            found = found.union(entry?.1);
                         }
                         self.charge(entries)?;
                     }
@@ -7055,12 +7098,8 @@ impl Transaction {
         };
         if start < end {
             let mut refs = Vec::new();
-            for (_, entries) in self
-                .working
-                .access
-                .range(Identity::from(start.as_str())..Identity::from(end.as_str()))
-            {
-                refs.extend(entries.iter().cloned());
+            for entry in self.working.access.range(&start, &end) {
+                refs.extend(entry?.1);
                 if refs.len() > self.database.limits.rows {
                     return Err(Error::ResourceLimit("index range rows".into()));
                 }

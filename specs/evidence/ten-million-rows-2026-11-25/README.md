@@ -64,7 +64,8 @@ At 1,000,000 rows (before the fix): 45 s, 250 MB peak, 700 MB on disk, 68 µs pe
    1,000,000 rows (unindexed) in 34 s, 193 MB peak, and reopened in 0.16 s at 21 MB; 84 µs
    per point get. Not re-run at 10M with default limits. An indexed table still pays about
    160 bytes of admission per row, so default limits cap indexed tables near 1.5M rows until
-   index entries move to runs.
+   index entries move to runs. (Done since: see
+   [index entries in runs](../index-entries-in-runs-2026-11-25/README.md).)
 3. **Open.** Peak resident set is still 380–435 MB during a sustained load: the in-memory
    change layer (up to 32 MiB of log, about 3–4 times that in memory), the 16 MiB
    recent-writes window and its map overhead, and merge buffers. That is at the top of the

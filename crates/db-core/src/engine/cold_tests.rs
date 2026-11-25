@@ -465,9 +465,10 @@ fn admission_counts_memory_not_rows_written_out_to_runs() {
         state: IndexState::Ready,
     });
     let mut tx = db.begin(&session).unwrap();
-    tx.create_table(indexed).unwrap();
-    tx.create_table(table("cache", StoragePolicy::MemoryOnly))
-        .unwrap();
+    tx.create_table(indexed.clone()).unwrap();
+    let mut cache = table("cache", StoragePolicy::MemoryOnly);
+    cache.indexes = indexed.indexes.clone();
+    tx.create_table(cache).unwrap();
     tx.commit("schema").unwrap();
     // Each chunk fits the budget while in memory; ten chunks are far over it.
     let load = |db: &Database, chunk: i64| {
@@ -483,13 +484,9 @@ fn admission_counts_memory_not_rows_written_out_to_runs() {
     }
     assert_eq!(stored(&db, "items").len(), 1_000);
     let resident = admitted(&db);
-    assert!(
-        resident > 0,
-        "index entries of rows on disk stay in memory and count"
-    );
-    assert!(
-        resident < limits.instance_bytes / 2,
-        "rows in runs cost nothing"
+    assert_eq!(
+        resident, 0,
+        "rows and their index entries in runs cost nothing"
     );
     // The same rows held in memory are refused: the budget is real.
     let mut tx = db.begin(&session).unwrap();
@@ -503,7 +500,8 @@ fn admission_counts_memory_not_rows_written_out_to_runs() {
         matches!(refused, Err(Error::ResourceLimit(_))),
         "{refused:?}"
     );
-    // Memory-only rows never leave memory, so a checkpoint does not free them.
+    // Memory-only rows and their index entries never leave memory, so a checkpoint does
+    // not free them.
     let mut tx = db.begin(&session).unwrap();
     for id in 0..100 {
         tx.put("cache", row(id, id)).unwrap();
@@ -520,7 +518,7 @@ fn admission_counts_memory_not_rows_written_out_to_runs() {
     db.checkpoint(&session).unwrap();
     assert_eq!(admitted(&db), with_cache);
     db.check_integrity().unwrap();
-    // Reopen rebuilds the same counts for the durable part: index entries only.
+    // Reopen holds nothing of the durable part in memory.
     drop(db);
     let db = Database::open(&path, KEY).unwrap().with_limits(limits);
     assert_eq!(admitted(&db), resident);
@@ -668,4 +666,215 @@ fn a_background_checkpoint_that_fails_to_install_leaves_both_logs_to_replay() {
     let db = Database::open(&path, KEY).unwrap();
     assert_eq!(stored(&db, "items"), model);
     db.check_integrity().unwrap();
+}
+
+/// Every index entry the records hold, derived from scratch with no run under it.
+fn entries_from_scratch(state: &State) -> Access {
+    let mut derived = Vec::new();
+    for entry in state.records.iter() {
+        let (k, r) = entry.unwrap();
+        if let Some(t) = state.tables.get(&r.table) {
+            visit_access_keys(t, &r, |key| derived.push((key, k.clone())));
+        }
+    }
+    shared_state::rederived(&[], derived).unwrap()
+}
+
+/// Fails if any run holds a key of a memory-only table: a record, a hidden record or an
+/// index entry.
+fn assert_no_memory_only_key_in_runs(db: &Database) {
+    let inner = db.inner.lock().unwrap();
+    let memory_only = memory_only_tables(&inner.state);
+    assert!(!memory_only.is_empty());
+    for run in inner.state.records.runs() {
+        for entry in run.range_bounds(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded) {
+            let (key, _) = entry.unwrap();
+            let identity = match key.strip_prefix(ENTRY_PREFIX) {
+                Some(pair) => shared_state::pair_record(pair).to_owned(),
+                None if key.starts_with(shared_state::RECEIPT_PREFIX) => continue,
+                None => key.clone(),
+            };
+            let table = identity_table(&identity).unwrap();
+            assert!(!memory_only.contains(&table), "{key} reached a run");
+        }
+    }
+}
+
+fn by_v() -> OrderedIndex {
+    OrderedIndex {
+        name: "by_v".into(),
+        columns: vec!["v".into()],
+        unique: false,
+        state: IndexState::Ready,
+    }
+}
+
+#[test]
+fn index_entries_live_in_runs_and_keep_lookups_and_constraints_exact() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    let mut items = table("items", StoragePolicy::Durable);
+    items.indexes.push(by_v());
+    items.unique.push(vec!["v".into()]);
+    let mut cache = table("cache", StoragePolicy::MemoryOnly);
+    cache.indexes.push(by_v());
+    let mut refs = table("refs", StoragePolicy::Durable);
+    refs.foreign_keys.push(ForeignKey {
+        columns: vec!["v".into()],
+        parent_table: "items".into(),
+        parent_columns: vec!["v".into()],
+        on_delete: Default::default(),
+    });
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(items).unwrap();
+    tx.create_table(cache).unwrap();
+    tx.create_table(refs).unwrap();
+    tx.commit("schema").unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..500 {
+        tx.put("items", row(id, id * 2)).unwrap();
+    }
+    tx.commit("items").unwrap();
+    let cached = |db: &Database, base: i64| {
+        let mut tx = db.begin(&session).unwrap();
+        for id in 0..50 {
+            tx.put("cache", row(id, base + id)).unwrap();
+        }
+        tx.commit(format!("cache-{base}")).unwrap();
+    };
+    cached(&db, 0);
+    db.checkpoint(&session).unwrap();
+    // Only memory-only rows' entries stay in memory.
+    {
+        let inner = db.inner.lock().unwrap();
+        let memory_only = memory_only_tables(&inner.state);
+        let hot: Vec<_> = inner.state.access.hot_entries().collect();
+        assert_eq!(hot.len(), 50);
+        for (pair, held) in hot {
+            assert!(held);
+            let table = identity_table(shared_state::pair_record(pair)).unwrap();
+            assert!(memory_only.contains(&table));
+        }
+    }
+    // Changes over the runs: a removal, a changed key, a new row, memory-only overwrites
+    // and a memory-only removal.
+    let mut tx = db.begin(&session).unwrap();
+    tx.delete("items", &vec![Value::Int(5)]).unwrap();
+    tx.put("items", row(6, 13)).unwrap();
+    tx.put("items", row(9_000, 10_001)).unwrap();
+    tx.commit("changes").unwrap();
+    cached(&db, 100);
+    let mut tx = db.begin(&session).unwrap();
+    tx.delete("cache", &vec![Value::Int(0)]).unwrap();
+    tx.commit("cache-delete").unwrap();
+    let check = |db: &Database| {
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        let count = |tx: &mut Transaction, table: &str, v: i64| {
+            tx.lookup_index(table, "by_v", &vec![Value::Int(v)])
+                .unwrap()
+                .rows
+                .len()
+        };
+        assert_eq!(
+            count(&mut tx, "items", 10),
+            0,
+            "a removed row's entry is hidden"
+        );
+        assert_eq!(
+            count(&mut tx, "items", 12),
+            0,
+            "a changed row's old entry is hidden"
+        );
+        assert_eq!(count(&mut tx, "items", 13), 1);
+        assert_eq!(count(&mut tx, "items", 14), 1, "read from the run");
+        assert_eq!(count(&mut tx, "items", 10_001), 1);
+        assert_eq!(count(&mut tx, "cache", 120), 1, "memory-only entries stay");
+        assert_eq!(count(&mut tx, "cache", 20), 0);
+        assert_eq!(count(&mut tx, "cache", 100), 0, "a removed memory-only row");
+        let ranged = tx
+            .range_index(
+                "items",
+                "by_v",
+                &vec![],
+                Some((&Value::Int(8), true)),
+                Some((&Value::Int(20), true)),
+            )
+            .unwrap()
+            .rows
+            .len();
+        // 8, 12 and 10 gone, 13 added: 8, 13, 14, 16, 18, 20.
+        assert_eq!(ranged, 6);
+        // The unique claim held in a run refuses a duplicate; a freed one admits it.
+        let duplicate = (|| {
+            tx.put("items", row(7_000, 14))?;
+            Ok::<_, Error>(())
+        })();
+        assert!(matches!(duplicate, Err(Error::Constraint)), "{duplicate:?}");
+        drop(tx);
+        let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+        tx.put("items", row(7_001, 12)).unwrap();
+        // A foreign key on a unique column finds its parent entry in the run.
+        tx.put("refs", row(1, 16)).unwrap();
+        assert!(matches!(tx.put("refs", row(2, 17)), Err(Error::Constraint)));
+        drop(tx);
+        let inner = db.inner.lock().unwrap();
+        assert_eq!(inner.state.access, entries_from_scratch(&inner.state));
+    };
+    check(&db);
+    db.check_integrity().unwrap();
+    db.checkpoint(&session).unwrap();
+    check(&db);
+    assert_no_memory_only_key_in_runs(&db);
+    drop(db);
+    let db = Database::open(&path, KEY).unwrap();
+    db.check_integrity().unwrap();
+    let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+    let hit = tx
+        .lookup_index("items", "by_v", &vec![Value::Int(14)])
+        .unwrap();
+    assert_eq!(hit.rows.len(), 1);
+}
+
+#[test]
+fn a_schema_change_over_runs_hides_entries_no_record_holds() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    let mut items = table("items", StoragePolicy::Durable);
+    items.indexes.push(by_v());
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(items).unwrap();
+    for id in 0..300 {
+        tx.put("items", row(id, id)).unwrap();
+    }
+    tx.commit("load").unwrap();
+    db.checkpoint(&session).unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    tx.drop_index("items", "by_v").unwrap();
+    tx.commit("drop").unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    let mut by_w = by_v();
+    by_w.name = "by_w".into();
+    tx.create_index("items", by_w).unwrap();
+    tx.commit("create").unwrap();
+    let same = |db: &Database| {
+        let inner = db.inner.lock().unwrap();
+        assert_eq!(inner.state.access, entries_from_scratch(&inner.state));
+    };
+    same(&db);
+    db.checkpoint(&session).unwrap();
+    same(&db);
+    assert_eq!(admitted(&db), 0, "the rebuilt entries went to the run");
+    drop(db);
+    let db = Database::open(&path, KEY).unwrap();
+    db.check_integrity().unwrap();
+    same(&db);
+    let mut tx = db.begin(&db.admin_session("tenant")).unwrap();
+    let hit = tx
+        .lookup_index("items", "by_w", &vec![Value::Int(7)])
+        .unwrap();
+    assert_eq!(hit.rows.len(), 1);
 }

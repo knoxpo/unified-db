@@ -129,9 +129,7 @@ fn related_rows(
         index.name,
         hex(&encode_key(&t.key(row)?)?)
     );
-    let Some(children) = s.access.get(entry.as_str()) else {
-        return Ok(Vec::new());
-    };
+    let children = s.access.get(&entry)?;
     if children.len() > MAX_RELATED_CHILDREN {
         return Err(Error::ResourceLimit("search relation children".into()));
     }

@@ -104,12 +104,7 @@ fn fixture() -> Database {
 fn assert_access(state: &State) {
     assert_eq!(state.access, build_access(state).unwrap());
     assert_eq!(state.text_stats, build_text_stats(state).unwrap());
-    assert!(
-        state
-            .access
-            .values()
-            .all(|references| !references.is_empty())
-    );
+    assert_eq!(state.access.bytes(), state.access.bytes_recomputed());
 }
 
 #[test]
