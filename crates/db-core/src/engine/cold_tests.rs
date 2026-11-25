@@ -541,3 +541,131 @@ fn admission_counts_memory_not_rows_written_out_to_runs() {
     tx.commit("expire").unwrap();
     assert!(admitted(&db) >= before + 100 * 128);
 }
+
+/// Commits rows until one starts a background checkpoint; returns the next free id.
+fn load_until_checkpoint_starts(
+    db: &Database,
+    session: &Session,
+    model: &mut BTreeMap<i64, i64>,
+) -> i64 {
+    let mut id = 0;
+    while db.inner.lock().unwrap().checkpoint.is_none() {
+        assert!(id < 10_000, "no background checkpoint started");
+        let mut tx = db.begin(session).unwrap();
+        tx.put("items", row(id, id)).unwrap();
+        tx.commit(format!("load-{id}")).unwrap();
+        model.insert(id, id);
+        id += 1;
+    }
+    id
+}
+
+fn wait_for_checkpoint_files(db: &Database) {
+    for _ in 0..10_000 {
+        let inner = db.inner.lock().unwrap();
+        if inner
+            .checkpoint
+            .as_ref()
+            .is_none_or(|job| job.work.is_finished())
+        {
+            return;
+        }
+        drop(inner);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("background checkpoint never finished");
+}
+
+/// Changes made while a checkpoint is in flight, over records it is writing out: an update,
+/// a delete of a record no run holds yet (so memory has no tombstone for it), an insert and
+/// a memory-only row.
+fn change_during_checkpoint(db: &Database, session: &Session, model: &mut BTreeMap<i64, i64>) {
+    let mut tx = db.begin(session).unwrap();
+    tx.put("items", row(0, -1)).unwrap();
+    tx.delete("items", &vec![Value::Int(1)]).unwrap();
+    tx.put("items", row(50_000, 7)).unwrap();
+    tx.commit("during").unwrap();
+    let mut tx = db.begin(session).unwrap();
+    tx.put("cache", row(1, 1)).unwrap();
+    tx.commit("during-cache").unwrap();
+    model.insert(0, -1);
+    model.remove(&1);
+    model.insert(50_000, 7);
+}
+
+fn items_and_cache(db: &Database, session: &Session) {
+    let mut tx = db.begin(session).unwrap();
+    tx.create_table(table("items", StoragePolicy::Durable))
+        .unwrap();
+    tx.create_table(table("cache", StoragePolicy::MemoryOnly))
+        .unwrap();
+    tx.commit("schema").unwrap();
+}
+
+#[test]
+fn commits_go_on_during_a_background_checkpoint_and_keep_their_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    items_and_cache(&db, &session);
+    let writing = db.checkpoint_gate.write().unwrap();
+    let mut model = BTreeMap::new();
+    load_until_checkpoint_starts(&db, &session, &mut model);
+    change_during_checkpoint(&db, &session, &mut model);
+    assert!(
+        db.inner.lock().unwrap().checkpoint.is_some(),
+        "commits do not wait for the checkpoint"
+    );
+    assert_eq!(stored(&db, "items"), model);
+    drop(writing);
+    wait_for_checkpoint_files(&db);
+    // The next leader installs it.
+    let mut tx = db.begin(&session).unwrap();
+    tx.put("items", row(60_000, 8)).unwrap();
+    tx.commit("after").unwrap();
+    model.insert(60_000, 8);
+    {
+        let inner = db.inner.lock().unwrap();
+        assert!(inner.checkpoint.is_none());
+        assert_eq!(inner.store.as_ref().unwrap().run_count(), 1);
+    }
+    // Only what changed after it began stays in memory: four records (one a tombstone),
+    // the memory-only row.
+    assert_eq!(hot(&db), 5);
+    assert_eq!(stored(&db, "items"), model);
+    assert_eq!(stored(&db, "cache").len(), 1);
+    db.check_integrity().unwrap();
+    drop(db);
+    let db = Database::open(&path, KEY).unwrap();
+    assert_eq!(stored(&db, "items"), model);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn a_background_checkpoint_that_fails_to_install_leaves_both_logs_to_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let db = Database::open(&path, KEY).unwrap();
+    let session = db.admin_session("tenant");
+    items_and_cache(&db, &session);
+    db.inject_storage_fault(Some(storage::FaultPoint::BeforeManifestInstall))
+        .unwrap();
+    let writing = db.checkpoint_gate.write().unwrap();
+    let mut model = BTreeMap::new();
+    let next = load_until_checkpoint_starts(&db, &session, &mut model);
+    change_during_checkpoint(&db, &session, &mut model);
+    drop(writing);
+    wait_for_checkpoint_files(&db);
+    // The leader trips the fault installing it: writes stop, nothing acknowledged is lost.
+    let mut tx = db.begin(&session).unwrap();
+    tx.put("items", row(next, 0)).unwrap();
+    assert!(matches!(
+        tx.commit("refused"),
+        Err(Error::StorageUnavailable)
+    ));
+    drop(db);
+    let db = Database::open(&path, KEY).unwrap();
+    assert_eq!(stored(&db, "items"), model);
+    db.check_integrity().unwrap();
+}

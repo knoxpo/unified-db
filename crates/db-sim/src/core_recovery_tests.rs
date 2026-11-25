@@ -417,17 +417,23 @@ fn automatic_checkpoint_fault_keeps_every_acknowledged_commit() {
         let (db, baseline) = setup(&path, 1);
         db.inject_storage_fault(Some(fault)).unwrap();
         let mut acknowledged = vec![baseline];
-        // The fault only fires inside a checkpoint, so every commit is acknowledged
-        // until the threshold commit trips it and stops the writer.
+        // The fault only fires inside a checkpoint, so every commit is acknowledged until
+        // the leader installing the background checkpoint, begun at the threshold commit
+        // and finished a few commits later, trips it and stops the writer.
         while let Ok(mut tx) = db.begin(&db.admin_session("recovery")) {
             let id = format!("auto-{}", acknowledged.len());
-            assert!(acknowledged.len() <= 64, "no automatic checkpoint ran");
+            assert!(acknowledged.len() <= 20_000, "no automatic checkpoint ran");
             tx.insert(
                 "suppliers",
                 Row::from([("id".into(), Value::Text(id.clone()))]),
             )
             .unwrap();
-            let receipt = tx.commit(&id).unwrap();
+            // The leader that trips the fault refuses its own batch: writes have stopped.
+            let receipt = match tx.commit(&id) {
+                Ok(receipt) => receipt,
+                Err(db_core::Error::StorageUnavailable) => break,
+                Err(error) => panic!("{error:?}"),
+            };
             assert!(receipt.durable);
             acknowledged.push(receipt);
         }

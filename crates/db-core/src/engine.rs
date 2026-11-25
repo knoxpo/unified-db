@@ -504,6 +504,84 @@ struct Inner {
     next_expiry: Option<u64>,
     /// Unix second of the next receipt retention pass; lookups check expiry themselves.
     receipt_prune_at: u64,
+    /// The run checkpoint being written in the background, if any.
+    checkpoint: Option<CheckpointJob>,
+}
+
+/// A run checkpoint written without the commit lock. The log was sealed when it began, so
+/// commits go on into a new one; the commit leader installs its files once they are written.
+struct CheckpointJob {
+    rotation: storage::Rotation,
+    /// The state it writes out. What changed since stays in memory over the new run.
+    from: Arc<State>,
+    work: std::thread::JoinHandle<Result<(storage::Written, usize)>>,
+}
+
+/// Closing waits for a checkpoint being written; its files are removed at the next open.
+/// ponytail: no cancellation, so closing during a large merge waits for it.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(job) = self.checkpoint.take() {
+            let _ = job.work.join();
+        }
+    }
+}
+
+/// Writes `from`'s run checkpoint through `rotation`; runs on the checkpoint's own thread.
+fn write_background(
+    from: &State,
+    rotation: &storage::Rotation,
+    horizon: u64,
+) -> Result<(storage::Written, usize)> {
+    let mut written = None;
+    let replaced = checkpoint_files(from, false, horizon, &mut |run, write| {
+        written = Some(match run {
+            None => rotation.write_snapshot(write)?,
+            Some((entries, _, expected)) => rotation.write(entries, expected, write)?,
+        });
+        Ok(())
+    })?;
+    Ok((written.ok_or(Error::StorageUnavailable)?, replaced))
+}
+
+/// Installs the background checkpoint once its files are written, or, with `wait`, after
+/// waiting for them. The records it wrote out then leave memory; what changed since stays.
+/// A failure stops writes: every record is still in the logs, and the next open replays them.
+fn finish_checkpoint(inner: &mut Inner, wait: bool) -> Result<()> {
+    if inner
+        .checkpoint
+        .as_ref()
+        .is_none_or(|job| !wait && !job.work.is_finished())
+    {
+        return Ok(());
+    }
+    let job = inner.checkpoint.take().ok_or(Error::StorageUnavailable)?;
+    let written = job
+        .work
+        .join()
+        .map_err(|_| Error::StorageUnavailable)
+        .and_then(|written| written);
+    if inner.stopped {
+        return Ok(());
+    }
+    let installed = written.and_then(|(written, replaced)| {
+        let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+        if !store.install_rotation(&job.rotation, written, replaced)? {
+            return Ok(None);
+        }
+        Ok(Some(store.open_runs()?))
+    });
+    match installed {
+        Ok(Some(runs)) => {
+            inner.state = Arc::new(rebased_state(&inner.state, &job.from, runs));
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) => {
+            inner.stopped = true;
+            Err(error)
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Database {
@@ -523,6 +601,9 @@ pub struct Database {
     /// Tests hold this to keep a batch sync in flight.
     #[cfg(test)]
     sync_gate: Arc<std::sync::RwLock<()>>,
+    /// Tests hold this to keep a background checkpoint being written.
+    #[cfg(test)]
+    checkpoint_gate: Arc<std::sync::RwLock<()>>,
 }
 
 type CommitRun = Box<dyn FnOnce(&mut Inner) -> Result<CommitReceipt> + Send>;
@@ -567,6 +648,13 @@ fn lead<'a>(
     database: &'a Database,
     mut inner: std::sync::MutexGuard<'a, Inner>,
 ) -> Result<std::sync::MutexGuard<'a, Inner>> {
+    // A finished background checkpoint is installed before the batch, so a batch that fails
+    // goes back to a state the store's generation agrees with. Commits wait for one still
+    // being written once the new log has grown to the trigger size, so at most two memory
+    // layers of that size exist: a load faster than merges is held to their pace.
+    let behind = inner.wal_since_checkpoint >= HOT_LOG_BYTES;
+    // A failure stops writes; the batch's commits then fail.
+    let _ = finish_checkpoint(&mut inner, behind);
     let waiting = std::mem::take(
         &mut *database
             .commits
@@ -999,6 +1087,7 @@ impl Database {
                 wal_since_checkpoint: 0,
                 next_expiry: None,
                 receipt_prune_at: 0,
+                checkpoint: None,
             })),
             incarnation: random_id()?,
             limits: Limits::default(),
@@ -1011,6 +1100,8 @@ impl Database {
             commit_gate: Arc::default(),
             #[cfg(test)]
             sync_gate: Arc::default(),
+            #[cfg(test)]
+            checkpoint_gate: Arc::default(),
         })
     }
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
@@ -1129,6 +1220,7 @@ impl Database {
                 wal_since_checkpoint: 0,
                 next_expiry: None,
                 receipt_prune_at: 0,
+                checkpoint: None,
             })),
             incarnation: random_id()?,
             limits: Limits::default(),
@@ -1141,6 +1233,8 @@ impl Database {
             commit_gate: Arc::default(),
             #[cfg(test)]
             sync_gate: Arc::default(),
+            #[cfg(test)]
+            checkpoint_gate: Arc::default(),
         };
         db.check_changes()?;
         Ok(db)
@@ -1192,6 +1286,14 @@ impl Database {
                 .wait(inner)
                 .map_err(|_| Error::StorageUnavailable)?;
         }
+        Ok(inner)
+    }
+
+    /// `settled`, with no background checkpoint left in flight: for what replaces the
+    /// generation (a checkpoint, a backup, a key rotation) or arms a storage fault.
+    fn quiesced(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        let mut inner = self.settled()?;
+        finish_checkpoint(&mut inner, true)?;
         Ok(inner)
     }
 
@@ -1274,7 +1376,7 @@ impl Database {
         self.require_writable()?;
         self.admin(session)?;
         let result = (|| {
-            let mut inner = self.settled()?;
+            let mut inner = self.quiesced()?;
             let Inner { store, state, .. } = &mut *inner;
             if let Some(store) = store.as_mut() {
                 let key = store.key();
@@ -1297,7 +1399,7 @@ impl Database {
         self.require_writable()?;
         self.admin(session)?;
         let result = (|| {
-            let mut inner = self.settled()?;
+            let mut inner = self.quiesced()?;
             let Inner {
                 store,
                 state,
@@ -1330,7 +1432,7 @@ impl Database {
         self.require_writable()?;
         self.admin(session)?;
         let result = (|| {
-            let mut inner = self.settled()?;
+            let mut inner = self.quiesced()?;
             // The run is rewritten under the new key with the snapshot, as one generation.
             let Inner { store, state, .. } = &mut *inner;
             let result = checkpoint_run(
@@ -1364,7 +1466,7 @@ impl Database {
     }
     #[cfg(any(test, feature = "simulation"))]
     pub fn inject_storage_fault(&self, point: Option<storage::FaultPoint>) -> Result<()> {
-        let mut inner = self.settled()?;
+        let mut inner = self.quiesced()?;
         inner
             .store
             .as_mut()
@@ -1706,6 +1808,44 @@ fn checkpoint_run(
     key: [u8; 32],
     horizon: u64,
 ) -> Result<State> {
+    if state.records.runs().len() != store.run_count() {
+        return Err(Error::Corruption);
+    }
+    let rekey = key != store.key();
+    checkpoint_files(state, rekey, horizon, &mut |run, write| match run {
+        // Nothing changed since the runs were written (and, under a new key, there are no
+        // runs to rewrite): only the snapshot is new, encrypted under `key`.
+        None => store.rotate_key_with(key, write),
+        Some((entries, replaced, expected)) => {
+            store.checkpoint_with_run(entries, replaced, expected, write, key)
+        }
+    })?;
+    let runs = store.open_runs()?;
+    Ok(rebased_state(state, state, runs))
+}
+
+/// A run's entries in key order, as a checkpoint streams them into the file.
+type RunEntries<'a> =
+    Box<dyn Iterator<Item = std::result::Result<storage::runs::Entry, storage::StorageError>> + 'a>;
+
+/// Where a run checkpoint's files go: a new run (its entries, how many of the newest runs it
+/// replaces, an upper bound on its entries) and a snapshot from the writer, or the snapshot
+/// alone when nothing durable changed.
+type CheckpointSink<'s> = dyn for<'a> FnMut(
+        Option<(RunEntries<'a>, usize, u64)>,
+        &'a dyn Fn(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> std::result::Result<(), storage::StorageError>
+    + 's;
+
+/// Writes `state`'s run checkpoint through `sink`, reading the runs `state` names, and
+/// returns how many of them the new run replaces. Touches no lock: it reads only `state`,
+/// whose roots are immutable, and the runs, which are never rewritten in place.
+fn checkpoint_files(
+    state: &State,
+    rekey: bool,
+    horizon: u64,
+    sink: &mut CheckpointSink<'_>,
+) -> Result<usize> {
     // The durable records, and derived entries that describe only them: memory-only rows,
     // always in memory and never in a run, are taken out through the mutation funnel.
     let mut durable = state.clone();
@@ -1735,69 +1875,70 @@ fn checkpoint_run(
             .map_err(std::io::Error::other)
     };
     let runs = durable.records.runs();
-    if runs.len() != store.run_count() {
-        return Err(Error::Corruption);
-    }
     let replaced = runs_to_merge(
         changes as u64,
         &runs.iter().map(|run| run.entries()).collect::<Vec<_>>(),
-        key != store.key(),
+        rekey,
     );
     if changes == 0 && replaced == 0 {
-        // Nothing changed since the runs were written (and, under a new key, there are no
-        // runs to rewrite): only the snapshot is new, encrypted under `key`.
-        store.rotate_key_with(key, write)?;
-    } else {
-        // The memory layer becomes the newest run, merged with the runs it replaces.
-        // Receipt keys sort before every record identity, so they lead.
-        let delta = receipts
-            .into_iter()
-            .map(Ok)
-            .chain(durable.records.hot_entries().map(|(identity, slot)| {
-                let bytes = slot
-                    .as_ref()
-                    .map(|row| serde_json::to_vec(&**row))
-                    .transpose()
-                    .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
-                Ok((identity.to_string(), bytes))
-            }));
-        let mut sources: storage::runs::Sources<'_> = vec![Box::new(delta)];
-        for run in &runs[..replaced] {
-            sources.push(Box::new(run.range_bounds(
-                std::ops::Bound::Unbounded,
-                std::ops::Bound::Unbounded,
-            )));
-        }
-        // A merge down to the oldest run has nothing older for a tombstone to hide.
-        // Receipts age as they pass through: expired ones shrink to markers, and markers past
-        // the horizon go.
-        let now = now();
-        let entries = storage::runs::merge(sources, replaced == runs.len()).filter_map(|entry| {
-            entry
-                .and_then(|entry| {
-                    shared_state::age_receipt(entry, now, horizon)
-                        .map_err(|error| storage::StorageError::Corruption(error.to_string()))
-                })
-                .transpose()
-        });
-        // An upper bound on the new run's entries, which sizes its filter.
-        let expected = changes as u64
-            + runs[..replaced]
-                .iter()
-                .map(|run| run.entries())
-                .sum::<u64>();
-        store.checkpoint_with_run(entries, replaced, expected, write, key)?;
+        sink(None, &write)?;
+        return Ok(0);
     }
-    let runs = store.open_runs()?;
+    // The memory layer becomes the newest run, merged with the runs it replaces.
+    // Receipt keys sort before every record identity, so they lead.
+    let delta = receipts
+        .into_iter()
+        .map(Ok)
+        .chain(durable.records.hot_entries().map(|(identity, slot)| {
+            let bytes = slot
+                .as_ref()
+                .map(|row| serde_json::to_vec(&**row))
+                .transpose()
+                .map_err(|error| storage::StorageError::Unavailable(error.to_string()))?;
+            Ok((identity.to_string(), bytes))
+        }));
+    let mut sources: storage::runs::Sources<'_> = vec![Box::new(delta)];
+    for run in &runs[..replaced] {
+        sources.push(Box::new(run.range_bounds(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        )));
+    }
+    // A merge down to the oldest run has nothing older for a tombstone to hide.
+    // Receipts age as they pass through: expired ones shrink to markers, and markers past
+    // the horizon go.
+    let now = now();
+    let entries = storage::runs::merge(sources, replaced == runs.len()).filter_map(|entry| {
+        entry
+            .and_then(|entry| {
+                shared_state::age_receipt(entry, now, horizon)
+                    .map_err(|error| storage::StorageError::Corruption(error.to_string()))
+            })
+            .transpose()
+    });
+    // An upper bound on the new run's entries, which sizes its filter.
+    let expected = changes as u64
+        + runs[..replaced]
+            .iter()
+            .map(|run| run.entries())
+            .sum::<u64>();
+    sink(Some((Box::new(entries), replaced, expected)), &write)?;
+    Ok(replaced)
+}
+
+/// `state` once a run checkpoint of `from` (an earlier or the same state) is installed with
+/// `runs`: the same records and receipts, those written out now read from the runs, those
+/// changed since `from` still in memory.
+fn rebased_state(state: &State, from: &State, runs: Vec<Arc<storage::runs::Run>>) -> State {
     let mut next = state.clone();
-    next.receipts = state.receipts.rebased(&runs);
-    next.records = state.records.rebased(runs, |row| {
+    next.receipts = state.receipts.rebased_since(&from.receipts, &runs);
+    next.records = state.records.rebased_since(&from.records, runs, |row| {
         state
             .tables
             .get(&row.table)
             .is_some_and(|table| table.storage != StoragePolicy::Durable)
     });
-    Ok(next)
+    next
 }
 
 /// How many of the newest runs (sizes in entries, newest first) a checkpoint writing
@@ -4338,10 +4479,12 @@ impl Transaction {
             // taken as the memory layer's estimate plus 1 KiB per run entry (the estimate
             // adds 1 KiB per row, more than a small row's log record, so the full estimate
             // could stay ahead of the log forever).
-            // ponytail: still synchronous under the commit lock; a background writer over
-            // the immutable state root is the upgrade if the stall matters. The snapshot
-            // still rewrites the derived entries whole at each checkpoint.
-            if inner.durable_since_checkpoint >= 64
+            // The run and snapshot are written on their own thread from the state as of now
+            // (`CheckpointJob`): here the log is only synced and sealed, and commits go on
+            // into a new one meanwhile. The snapshot still rewrites the derived entries
+            // whole at each checkpoint.
+            if inner.checkpoint.is_none()
+                && inner.durable_since_checkpoint >= 64
                 && (inner.wal_since_checkpoint >= HOT_LOG_BYTES
                     || inner.wal_since_checkpoint.saturating_mul(2)
                         >= inner.state.records.hot_bytes().saturating_add(
@@ -4355,20 +4498,34 @@ impl Transaction {
                                 .saturating_mul(1024),
                         ))
             {
-                let Inner { store, state, .. } = &mut *inner;
-                let store = store.as_mut().ok_or(Error::StorageUnavailable)?;
-                // This commit and the batch before it are made durable first: a checkpoint
-                // fault then stops service without losing them.
-                let key = store.key();
                 let horizon = self.database.limits.receipt_expired_horizon_seconds;
-                let result = store
-                    .sync()
-                    .map_err(Error::from)
-                    .and_then(|()| checkpoint_run(store, state, key, horizon));
-                match result {
-                    // The same records, the durable ones now read from the run.
-                    Ok(next) => {
-                        *state = Arc::new(next);
+                let started = (|| -> Result<CheckpointJob> {
+                    let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+                    // This commit and the batch before it are made durable first: a fault
+                    // then stops service without losing them.
+                    store.sync()?;
+                    let rotation = store.rotate_log()?;
+                    let from = inner.state.clone();
+                    let job = (rotation.clone(), from.clone());
+                    #[cfg(test)]
+                    let gate = self.database.checkpoint_gate.clone();
+                    let work = std::thread::Builder::new()
+                        .name("checkpoint".into())
+                        .spawn(move || {
+                            #[cfg(test)]
+                            drop(gate.read());
+                            write_background(&job.1, &job.0, horizon)
+                        })
+                        .map_err(|_| Error::StorageUnavailable)?;
+                    Ok(CheckpointJob {
+                        rotation,
+                        from,
+                        work,
+                    })
+                })();
+                match started {
+                    Ok(job) => {
+                        inner.checkpoint = Some(job);
                         inner.durable_since_checkpoint = 0;
                         inner.wal_since_checkpoint = 0;
                     }

@@ -70,4 +70,5 @@ At 1,000,000 rows (before the fix): 45 s, 250 MB peak, 700 MB on disk, 68 µs pe
    recent-writes window and its map overhead, and merge buffers. That is at the top of the
    400 MiB share planned for a 1 GB device.
 4. **Open.** The load is limited by merge rewrites (about 37 GB written for 6.8 GB kept)
-   and by checkpoints running under the commit lock.
+   and by checkpoints running under the commit lock (since moved to the background; see
+   `../background-checkpoints-2026-11-25`).

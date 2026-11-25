@@ -125,21 +125,37 @@ impl Records {
         &self.cold
     }
 
-    /// The same records after a run checkpoint: `runs` hold every durable one, and only the
-    /// in-memory rows `keep` selects (memory-only tables, never written out) stay in memory.
-    pub(super) fn rebased(
+    /// These records after a run checkpoint of `from`, an earlier version of them: `runs`
+    /// hold what `from`'s memory layer did. What changed since `from` stays in memory over
+    /// them, as do the rows `keep` selects. A record removed since `from` without a
+    /// tombstone (there were no runs then) is in the new run, so it gets one.
+    pub(super) fn rebased_since(
         &self,
+        from: &Records,
         runs: Vec<Arc<crate::storage::runs::Run>>,
         mut keep: impl FnMut(&StoredRow) -> bool,
     ) -> Self {
-        Self::from_hot(
-            self.hot
-                .iter()
-                .filter(|(_, slot)| slot.as_ref().is_some_and(|row| keep(row)))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            runs.into(),
-        )
+        let unchanged = |key: &Identity, slot: &Option<Arc<StoredRow>>| {
+            from.hot.get(key).is_some_and(|was| match (was, slot) {
+                (Some(was), Some(now)) => Arc::ptr_eq(was, now),
+                (None, None) => true,
+                _ => false,
+            })
+        };
+        let mut hot: Hot = self
+            .hot
+            .iter()
+            .filter(|(key, slot)| {
+                !unchanged(key, slot) || slot.as_ref().is_some_and(|row| keep(row))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for key in from.hot.keys() {
+            if !self.hot.contains_key(key) {
+                hot.insert(key.clone(), None);
+            }
+        }
+        Self::from_hot(hot, runs.into())
     }
 
     /// The memory layer, tombstones included, in identity order: what a run checkpoint
@@ -773,13 +789,20 @@ impl Receipts {
         self.cold = runs.into();
     }
 
-    /// The same receipts after a run checkpoint wrote the durable ones out.
-    pub(super) fn rebased(&self, runs: &[Arc<crate::storage::runs::Run>]) -> Self {
+    /// These receipts after a run checkpoint of `from`, an earlier version of them: the
+    /// durable receipts written since stay in memory with the memory-only ones.
+    pub(super) fn rebased_since(
+        &self,
+        from: &Receipts,
+        runs: &[Arc<crate::storage::runs::Run>],
+    ) -> Self {
         Self {
             hot: self
                 .hot
                 .iter()
-                .filter(|(_, r)| !r.durable)
+                .filter(|(k, r)| {
+                    !r.durable || !from.hot.get(*k).is_some_and(|was| Arc::ptr_eq(was, r))
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             cold: runs.into(),

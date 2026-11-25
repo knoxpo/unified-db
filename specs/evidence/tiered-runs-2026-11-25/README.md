@@ -38,4 +38,5 @@ often during the load and checkpoints no longer streaming every row through memo
   rows that did not happen in 30 rounds, and it will recur at geometric intervals.
 - The snapshot rewrites derived entries whole at each checkpoint (part of every round's
   0.8 MiB here); it grows with the indexes, not the changes.
-- Checkpoints still run under the commit lock.
+- Checkpoints ran under the commit lock (since moved to the background; see
+  `../background-checkpoints-2026-11-25`).

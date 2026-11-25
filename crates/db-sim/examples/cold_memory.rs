@@ -50,11 +50,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 StoragePolicy::Durable,
             ))?;
             tx.commit("schema")?;
-            // Bytes of files that appear under runs/ (runs and snapshots): checkpoints write
-            // them whole within a commit, so a scan after each commit sees each one complete.
+            // Bytes of files that appear under runs/ (runs and snapshots), each at the largest
+            // size a scan after a commit saw: checkpoints write them in the background, so a
+            // file removed between two scans may count short.
             let started = std::time::Instant::now();
-            let mut seen = std::collections::BTreeSet::new();
-            let (mut written, mut logged) = (0u64, 0u64);
+            let mut seen = std::collections::BTreeMap::new();
+            let mut logged = 0u64;
+            // The slowest commit, and how many took over 100 ms: a checkpoint under the
+            // commit lock shows here.
+            let (mut slowest, mut slow) = (std::time::Duration::ZERO, 0u64);
             let mut wal_before = 0u64;
             for chunk in 0..(rows + 999) / 1000 {
                 let mut tx = db.begin(&session)?;
@@ -70,13 +74,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ]),
                     )?;
                 }
+                let committing = std::time::Instant::now();
                 tx.commit(format!("load-{chunk}"))?;
+                let took = committing.elapsed();
+                slowest = slowest.max(took);
+                slow += u64::from(took.as_millis() > 100);
                 for entry in std::fs::read_dir(directory.join("runs"))? {
                     let entry = entry?;
-                    if seen.insert(entry.file_name()) {
-                        written += entry.metadata()?.len();
-                    }
+                    let len = entry.metadata()?.len();
+                    let size = seen.entry(entry.file_name()).or_insert(0);
+                    *size = len.max(*size);
                 }
+                let written: u64 = seen.values().sum();
                 let wal: u64 = std::fs::read_dir(directory.join("wal"))?
                     .map(|e| e.and_then(|e| e.metadata()).map(|m| m.len()).unwrap_or(0))
                     .sum();
@@ -86,16 +95,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 wal_before = wal;
                 if (chunk + 1) % 1_000 == 0 {
                     let runs = seen
-                        .iter()
+                        .keys()
                         .filter(|n| n.to_string_lossy().ends_with(".run"))
                         .count();
                     println!(
-                        "{} rows: {:.0}s, rss_kib {}, run+snapshot bytes written {} MiB, log about {} MiB, runs created {runs}",
+                        "{} rows: {:.0}s, rss_kib {}, run+snapshot bytes written {} MiB, log about {} MiB, runs created {runs}, slowest commit {} ms, {slow} over 100 ms",
                         (chunk + 1) * 1000,
                         started.elapsed().as_secs_f64(),
                         rss_kib(),
                         written >> 20,
                         (logged + wal) >> 20,
+                        slowest.as_millis(),
                     );
                 }
             }

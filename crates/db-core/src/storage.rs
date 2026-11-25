@@ -97,6 +97,9 @@ pub(crate) const MAX_RUNS: usize = 8;
 struct Manifest {
     snapshot: Option<FileId>,
     wal: FileId,
+    /// A log sealed when a background run checkpoint began: every record in it is synced,
+    /// and recovery replays it before `wal`. Gone once that checkpoint is installed.
+    sealed: Option<FileId>,
     /// The sorted runs holding records written out of memory, newest first. A newer run's
     /// entry, tombstone included, hides an older run's entry for the same key.
     runs: Vec<FileId>,
@@ -209,16 +212,7 @@ impl Store {
                 }
                 None => None,
             };
-            let batches = read_records(
-                fs,
-                &wal_path(&directory, manifest.wal),
-                WAL_MAGIC,
-                manifest.wal,
-                &key,
-                MAX_BATCH_BYTES as u64,
-                true,
-            )?;
-            let batches = ungroup(batches)?;
+            let batches = read_logs(fs, &directory, &manifest, &key)?;
             (
                 manifest,
                 SnapshotRecovery {
@@ -239,6 +233,7 @@ impl Store {
                 Manifest {
                     snapshot: None,
                     wal: [0; 16],
+                    sealed: None,
                     runs: Vec::new(),
                 },
                 SnapshotRecovery {
@@ -260,8 +255,10 @@ impl Store {
         let wal_len = extend_log(&mut wal, wal_end, wal_end, 1).map_err(unavailable)?;
         wal.sync_all().map_err(unavailable)?;
         sync_directory(fs, &directory.join("wal"))?;
+        // Both logs' records are now in the new one.
         let manifest = Manifest {
             wal: wal_id,
+            sealed: None,
             ..manifest
         };
         install_manifest(fs, &directory, &manifest, &key)?;
@@ -589,16 +586,7 @@ impl Store {
             }
             None => None,
         };
-        let batches = read_records(
-            &*self.fs,
-            &wal_path(&self.directory, self.manifest.wal),
-            WAL_MAGIC,
-            self.manifest.wal,
-            &self.key,
-            MAX_BATCH_BYTES as u64,
-            true,
-        )?;
-        let batches = ungroup(batches)?;
+        let batches = read_logs(&*self.fs, &self.directory, &self.manifest, &self.key)?;
         Ok(Recovery {
             checkpoint,
             batches,
@@ -626,11 +614,13 @@ impl Store {
         let marker = create_private(&*self.fs, &destination.join("INCOMPLETE"))?;
         marker.sync_all().map_err(unavailable)?;
         prepare_directories(&*self.fs, &destination)?;
-        copy_synced(
-            &*self.fs,
-            &wal_path(&self.directory, self.manifest.wal),
-            &wal_path(&destination, self.manifest.wal),
-        )?;
+        for id in self.manifest.sealed.iter().chain([&self.manifest.wal]) {
+            copy_synced(
+                &*self.fs,
+                &wal_path(&self.directory, *id),
+                &wal_path(&destination, *id),
+            )?;
+        }
         if let Some(id) = self.manifest.snapshot {
             copy_synced(
                 &*self.fs,
@@ -677,46 +667,7 @@ impl Store {
         key: [u8; 32],
         runs: Vec<FileId>,
     ) -> Result<(), StorageError> {
-        // Validate and hash before creating a generation; serialize again into bounded frames.
-        let mut measured = RecordMeasure::new(MAX_SNAPSHOT_BYTES);
-        write(&mut measured).map_err(unavailable)?;
-        let metadata = measured.metadata();
-        let (snapshot_id, mut snapshot) =
-            create_data_file(&*self.fs, &self.directory.join("runs"), "sst", RUN_MAGIC)?;
-        let mut sequence = 0;
-        write_frame(
-            &mut snapshot,
-            RUN_MAGIC,
-            snapshot_id,
-            &key,
-            &mut sequence,
-            BEGIN,
-            &metadata,
-        )?;
-        let mut output = SnapshotWriter {
-            file: &mut snapshot,
-            id: snapshot_id,
-            key: &key,
-            sequence: &mut sequence,
-            buffer: Vec::with_capacity(CHUNK_BYTES),
-            measured: RecordMeasure::new(MAX_SNAPSHOT_BYTES),
-        };
-        write(&mut output).map_err(unavailable)?;
-        output.flush().map_err(unavailable)?;
-        if output.measured.metadata() != metadata {
-            return Err(unavailable_message("snapshot changed during encoding"));
-        }
-        write_frame(
-            &mut snapshot,
-            RUN_MAGIC,
-            snapshot_id,
-            &key,
-            &mut sequence,
-            COMMIT,
-            &metadata,
-        )?;
-        snapshot.sync_all().map_err(unavailable)?;
-        sync_directory(&*self.fs, &self.directory.join("runs"))?;
+        let snapshot_id = write_snapshot(&*self.fs, &self.directory, &key, &write)?;
         let (wal_id, mut wal) =
             create_data_file(&*self.fs, &self.directory.join("wal"), "log", WAL_MAGIC)?;
         let wal_end = FILE_HEADER as u64;
@@ -726,6 +677,7 @@ impl Store {
         let manifest = Manifest {
             snapshot: Some(snapshot_id),
             wal: wal_id,
+            sealed: None,
             runs,
         };
         if self.take_fault(FaultPoint::BeforeManifestInstall) {
@@ -751,6 +703,96 @@ impl Store {
         Ok(())
     }
 
+    /// Seals the log and starts a new one, for a run checkpoint written in the background
+    /// from the state as of now. Every record written so far must be synced. The manifest
+    /// then names both logs, so recovery replays the sealed one first until `install_rotation`
+    /// replaces it with the checkpoint's generation. Costs a new log file and a manifest
+    /// install; the run and snapshot are written later, through the returned `Rotation`.
+    pub(crate) fn rotate_log(&mut self) -> Result<Rotation, StorageError> {
+        self.require_healthy()?;
+        if self.has_unsynced() || self.manifest.sealed.is_some() {
+            return Err(unavailable_message(
+                "a log is sealed only when synced and no other is sealed",
+            ));
+        }
+        let (wal_id, mut wal) =
+            create_data_file(&*self.fs, &self.directory.join("wal"), "log", WAL_MAGIC)?;
+        let wal_end = FILE_HEADER as u64;
+        let wal_len = extend_log(&mut wal, wal_end, wal_end, 1).map_err(unavailable)?;
+        wal.sync_all().map_err(unavailable)?;
+        sync_directory(&*self.fs, &self.directory.join("wal"))?;
+        let manifest = Manifest {
+            wal: wal_id,
+            sealed: Some(self.manifest.wal),
+            ..self.manifest.clone()
+        };
+        // Nothing in either log is unsynced: a failed install loses no record, but which
+        // manifest is current is unknown, so writes stop.
+        if install_manifest(&*self.fs, &self.directory, &manifest, &self.key).is_err() {
+            return self.unknown();
+        }
+        self.wal = wal;
+        self.wal_end = wal_end;
+        self.wal_len = wal_len;
+        self.sequence = 0;
+        self.manifest = manifest;
+        Ok(Rotation {
+            fs: self.fs.clone(),
+            directory: self.directory.clone(),
+            key: self.key,
+            generation: self.installs,
+            sealed: self.manifest.sealed.unwrap_or_default(),
+            runs: self.manifest.runs.len(),
+        })
+    }
+
+    /// Installs what a background checkpoint wrote through `rotation`: its snapshot, and its
+    /// run in place of the `replaced` newest runs, with the current log. False, installing
+    /// nothing, when another generation was installed since the rotation (its snapshot
+    /// already holds everything); the checkpoint's files are then removed as obsolete.
+    pub(crate) fn install_rotation(
+        &mut self,
+        rotation: &Rotation,
+        written: Written,
+        replaced: usize,
+    ) -> Result<bool, StorageError> {
+        self.require_healthy()?;
+        if self.installs != rotation.generation
+            || self.key != rotation.key
+            || self.manifest.sealed != Some(rotation.sealed)
+        {
+            self.clean_obsolete_files();
+            return Ok(false);
+        }
+        let count = self.manifest.runs.len();
+        if count != rotation.runs || replaced > count || (written.run.is_none() && replaced > 0) {
+            return Err(unavailable_message(
+                "a background checkpoint must replace runs the generation names",
+            ));
+        }
+        let mut runs: Vec<FileId> = written.run.into_iter().collect();
+        runs.extend_from_slice(&self.manifest.runs[replaced..]);
+        let manifest = Manifest {
+            snapshot: Some(written.snapshot),
+            wal: self.manifest.wal,
+            sealed: None,
+            runs,
+        };
+        if self.take_fault(FaultPoint::BeforeManifestInstall) {
+            return Err(unavailable_message("injected before manifest installation"));
+        }
+        if install_manifest(&*self.fs, &self.directory, &manifest, &self.key).is_err() {
+            return self.unknown();
+        }
+        if self.take_fault(FaultPoint::AfterManifestInstall) {
+            return self.unknown();
+        }
+        self.manifest = manifest;
+        self.installs += 1;
+        self.clean_obsolete_files();
+        Ok(true)
+    }
+
     fn clean_obsolete_files(&self) {
         let mut runs = vec![self.manifest.snapshot.map(|id| file_name(id, "sst"))];
         runs.extend(
@@ -760,7 +802,13 @@ impl Store {
                 .map(|id| Some(file_name(*id, "run"))),
         );
         for (subdir, keep) in [
-            ("wal", vec![Some(file_name(self.manifest.wal, "log"))]),
+            (
+                "wal",
+                vec![
+                    Some(file_name(self.manifest.wal, "log")),
+                    self.manifest.sealed.map(|id| file_name(id, "log")),
+                ],
+            ),
             ("runs", runs),
         ] {
             if let Ok(entries) = self.fs.list(&self.directory.join(subdir)) {
@@ -1560,11 +1608,15 @@ fn install_manifest(
     file.write_all(&file_header(CURRENT_MAGIC, id))
         .map_err(unavailable)?;
     // 33 bytes without a run, as before runs existed; then a run count and the run ids,
-    // newest first (one run is the 50-byte layout of a single-run manifest).
+    // newest first (one run is the 50-byte layout of a single-run manifest). Flag bit 1 marks
+    // a sealed log, its id right after the current log's; earlier binaries refuse that flag.
     let mut payload = vec![0; 33];
-    payload[0] = u8::from(manifest.snapshot.is_some());
+    payload[0] = u8::from(manifest.snapshot.is_some()) | u8::from(manifest.sealed.is_some()) << 1;
     payload[1..17].copy_from_slice(&manifest.snapshot.unwrap_or([0; 16]));
     payload[17..33].copy_from_slice(&manifest.wal);
+    if let Some(sealed) = &manifest.sealed {
+        payload.extend_from_slice(sealed);
+    }
     if !manifest.runs.is_empty() {
         payload.push(manifest.runs.len() as u8);
         for run in &manifest.runs {
@@ -1601,7 +1653,7 @@ fn read_manifest(
     let id = header[8..].try_into().unwrap();
     let payload = match read_frame(&mut file, CURRENT_MAGIC, id, key, 0)? {
         FrameRead::Frame(MANIFEST, payload)
-            if (33..=34 + 16 * MAX_RUNS).contains(&payload.len()) =>
+            if (33..=50 + 16 * MAX_RUNS).contains(&payload.len()) =>
         {
             payload
         }
@@ -1611,12 +1663,24 @@ fn read_manifest(
     if file.read(&mut extra).map_err(unavailable)? != 0 {
         return Err(corruption("trailing manifest bytes"));
     }
-    let snapshot = match payload[0] {
+    if payload[0] > 3 {
+        return Err(corruption("unsupported manifest flags"));
+    }
+    let snapshot = match payload[0] & 1 {
         0 if payload[1..17] == [0; 16] => None,
         1 => Some(payload[1..17].try_into().unwrap()),
         _ => return Err(corruption("invalid snapshot identity")),
     };
-    let runs = match payload.get(33..) {
+    let wal: FileId = payload[17..33].try_into().unwrap();
+    let (sealed, rest) = if payload[0] & 2 != 0 {
+        match payload.get(33..49) {
+            Some(id) if id != wal => (Some(id.try_into().unwrap()), 49),
+            _ => return Err(corruption("invalid sealed log identity")),
+        }
+    } else {
+        (None, 33)
+    };
+    let runs = match payload.get(rest..) {
         None => return Err(corruption("incomplete or invalid manifest")),
         Some([]) => Vec::new(),
         Some([count, ids @ ..])
@@ -1639,9 +1703,32 @@ fn read_manifest(
     };
     Ok(Manifest {
         snapshot,
-        wal: payload[17..33].try_into().unwrap(),
+        wal,
+        sealed,
         runs,
     })
+}
+
+/// The records of the sealed log, if any, then of the current one.
+fn read_logs(
+    fs: &dyn FileSystem,
+    directory: &Path,
+    manifest: &Manifest,
+    key: &[u8; 32],
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    let mut records = Vec::new();
+    for id in manifest.sealed.iter().chain([&manifest.wal]) {
+        records.extend(read_records(
+            fs,
+            &wal_path(directory, *id),
+            WAL_MAGIC,
+            *id,
+            key,
+            MAX_BATCH_BYTES as u64,
+            true,
+        )?);
+    }
+    ungroup(records)
 }
 
 fn copy_synced(fs: &dyn FileSystem, source: &Path, destination: &Path) -> Result<(), StorageError> {
@@ -2386,4 +2473,107 @@ mod tests {
         let (_, recovery) = Store::open_in(Arc::new(after), "/db", KEY).unwrap();
         assert_eq!(recovery.batches, [first]);
     }
+}
+
+/// A sealed log awaiting its background run checkpoint: what writing that checkpoint needs,
+/// without the store.
+#[derive(Clone)]
+pub(crate) struct Rotation {
+    fs: Arc<dyn FileSystem>,
+    directory: PathBuf,
+    key: [u8; 32],
+    /// `Store::installs` at the rotation: a later install makes this checkpoint stale.
+    generation: u64,
+    sealed: FileId,
+    runs: usize,
+}
+
+/// The files a background checkpoint wrote: a snapshot, and a run unless nothing durable
+/// changed.
+pub(crate) struct Written {
+    run: Option<FileId>,
+    snapshot: FileId,
+}
+
+impl Rotation {
+    /// Writes `entries` (in key order) as a run and a snapshot from `write`, both synced.
+    pub(crate) fn write(
+        &self,
+        entries: impl IntoIterator<Item = Result<runs::Entry, StorageError>>,
+        expected: u64,
+        write: impl Fn(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<Written, StorageError> {
+        let run = runs::write_run(
+            &*self.fs,
+            &self.directory.join("runs"),
+            &self.key,
+            entries,
+            expected,
+        )?;
+        Ok(Written {
+            run: Some(run),
+            snapshot: write_snapshot(&*self.fs, &self.directory, &self.key, &write)?,
+        })
+    }
+
+    /// Writes only a snapshot from `write`, synced.
+    pub(crate) fn write_snapshot(
+        &self,
+        write: impl Fn(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<Written, StorageError> {
+        Ok(Written {
+            run: None,
+            snapshot: write_snapshot(&*self.fs, &self.directory, &self.key, &write)?,
+        })
+    }
+}
+
+/// Writes a snapshot file from `write` under `key` and syncs it and its directory.
+fn write_snapshot(
+    fs: &dyn FileSystem,
+    directory: &Path,
+    key: &[u8; 32],
+    write: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+) -> Result<FileId, StorageError> {
+    // Validate and hash before creating the file; serialize again into bounded frames.
+    let mut measured = RecordMeasure::new(MAX_SNAPSHOT_BYTES);
+    write(&mut measured).map_err(unavailable)?;
+    let metadata = measured.metadata();
+    let (snapshot_id, mut snapshot) =
+        create_data_file(fs, &directory.join("runs"), "sst", RUN_MAGIC)?;
+    let mut sequence = 0;
+    write_frame(
+        &mut snapshot,
+        RUN_MAGIC,
+        snapshot_id,
+        key,
+        &mut sequence,
+        BEGIN,
+        &metadata,
+    )?;
+    let mut output = SnapshotWriter {
+        file: &mut snapshot,
+        id: snapshot_id,
+        key,
+        sequence: &mut sequence,
+        buffer: Vec::with_capacity(CHUNK_BYTES),
+        measured: RecordMeasure::new(MAX_SNAPSHOT_BYTES),
+    };
+    write(&mut output).map_err(unavailable)?;
+    output.flush().map_err(unavailable)?;
+    if output.measured.metadata() != metadata {
+        return Err(unavailable_message("snapshot changed during encoding"));
+    }
+    write_frame(
+        &mut snapshot,
+        RUN_MAGIC,
+        snapshot_id,
+        key,
+        &mut sequence,
+        COMMIT,
+        &metadata,
+    )?;
+    snapshot.sync_all().map_err(unavailable)?;
+    sync_directory(fs, &directory.join("runs"))?;
+    Ok(snapshot_id)
 }
