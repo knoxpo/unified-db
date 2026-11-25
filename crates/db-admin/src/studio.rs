@@ -140,6 +140,16 @@ enum Action {
     Outcome {
         id: String,
     },
+    SchemaPull,
+    SchemaDiff {
+        source: String,
+        prune: bool,
+    },
+    SchemaPush {
+        source: String,
+        prune: bool,
+        accept_data_loss: bool,
+    },
 }
 #[derive(Deserialize)]
 struct Request {
@@ -291,7 +301,26 @@ fn perform(client: &mut Client, request: &Request) -> Result<Output> {
             &request.request_id,
             Operation::Outcome { id: id.clone() },
         )?,
+        Action::SchemaPull | Action::SchemaDiff { .. } | Action::SchemaPush { .. } => {
+            return Err("Schema requests have no native output".into());
+        }
     })
+}
+
+/// Schema requests answer with their own JSON; everything else is one native output.
+fn answer(client: &mut Client, request: &Request) -> Result<Json> {
+    match &request.action {
+        Action::SchemaPull => crate::schema::pull_json(client),
+        Action::SchemaDiff { source, prune } => {
+            crate::schema::push_json(client, source, *prune, false, false)
+        }
+        Action::SchemaPush {
+            source,
+            prune,
+            accept_data_loss,
+        } => crate::schema::push_json(client, source, *prune, *accept_data_loss, true),
+        _ => response(perform(client, request)?),
+    }
 }
 
 fn cell(value: &Value) -> Json {
@@ -360,6 +389,9 @@ fn response(output: Output) -> Result<Json> {
 }
 
 fn error_response(error: &(dyn std::error::Error + 'static)) -> Json {
+    if error.is::<crate::schema::Rejected>() {
+        return json!({"ok":false,"error":error.to_string(),"error_code":"SchemaRejected","unknown_outcome":false});
+    }
     let code = error
         .downcast_ref::<db_client::ClientError>()
         .and_then(|error| {
@@ -469,11 +501,11 @@ fn bridge_context_session(
         let request = request(std::str::from_utf8(&bytes)?)?;
         let start = Instant::now();
         let result = if let Some(client) = client.as_mut() {
-            perform(client, &request)
+            answer(client, &request)
         } else {
             match connect_context(path, profile, database, namespace) {
                 Ok(mut connected) => {
-                    let result = perform(&mut connected, &request);
+                    let result = answer(&mut connected, &request);
                     client = Some(connected);
                     result
                 }
@@ -497,7 +529,7 @@ fn bridge_context_session(
                     )
                 })
         });
-        let mut envelope = match result.and_then(response) {
+        let mut envelope = match result {
             Ok(mut value) => {
                 value["ok"] = json!(true);
                 value
@@ -559,7 +591,7 @@ pub fn bridge(path: &Path) -> Result<()> {
     let result = (|| {
         let config = client_config(path)?;
         let mut client = Client::connect(&config)?;
-        response(perform(&mut client, &request)?)
+        answer(&mut client, &request)
     })();
     let envelope = match result {
         Ok(mut value) => {

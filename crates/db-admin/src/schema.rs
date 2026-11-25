@@ -73,6 +73,60 @@ fn now_micros() -> Result<i64> {
         .try_into()?)
 }
 
+/// A schema request refused before anything was sent to the database.
+#[derive(Debug)]
+pub(crate) struct Rejected(String);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
+/// Studio: the database's schema as text.
+pub(crate) fn pull_json(client: &mut Client) -> Result<serde_json::Value> {
+    let (schema, notes) = introspect(&catalog(client)?)?;
+    Ok(serde_json::json!({"kind":"Schema","source":print(&schema),"notes":notes}))
+}
+
+/// Studio: plans `source` against the live catalog and runs it in one transaction, rolled
+/// back unless `commit`. A committing plan that discards data needs `accept_data_loss`.
+pub(crate) fn push_json(
+    client: &mut Client,
+    source: &str,
+    prune: bool,
+    accept_data_loss: bool,
+    commit: bool,
+) -> Result<serde_json::Value> {
+    let schema = parse(source).map_err(|error| Rejected(format!("schema:{error}")))?;
+    let options = Options {
+        prune,
+        now_micros: now_micros()?,
+    };
+    let live = catalog(client)?;
+    let mut planned = plan(&schema, &live, options).map_err(|error| Rejected(error.to_string()))?;
+    if commit && !planned.destructive.is_empty() && !accept_data_loss {
+        return Err(
+            Rejected("This change discards data; accept the data loss to apply it".into()).into(),
+        );
+    }
+    let mut warnings = Vec::new();
+    if !planned.is_empty() {
+        if commit {
+            planned.record(&live, source, "", options.now_micros);
+        }
+        warnings = execute(client, &planned, commit)?;
+    }
+    Ok(serde_json::json!({
+        "kind":"SchemaPlan",
+        "applied":commit && !planned.is_empty(),
+        "summary":planned.summary,
+        "destructive":planned.destructive,
+        "notes":planned.notes,
+        "warnings":warnings,
+    }))
+}
+
 /// One recorded push.
 struct Entry {
     at: String,

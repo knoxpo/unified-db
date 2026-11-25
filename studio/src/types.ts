@@ -41,7 +41,15 @@ export type Action =
       transaction?: string;
     }
   | { action: "sql"; query: string; parameters: string; transaction?: string }
-  | { action: "outcome"; id: string };
+  | { action: "outcome"; id: string }
+  | { action: "schema_pull" }
+  | { action: "schema_diff"; source: string; prune: boolean }
+  | {
+      action: "schema_push";
+      source: string;
+      prune: boolean;
+      accept_data_loss: boolean;
+    };
 export const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 export const quoteTable = (name: string) =>
   name.split(".").map(quote).join(".");

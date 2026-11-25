@@ -603,6 +603,56 @@ fn schema_push_diff_and_pull_work_over_the_native_protocol() {
             .success()
     );
 
+    // Studio's bridge runs the same plan: diff is a dry run, push commits, and a push that
+    // discards data needs consent.
+    let mut session = StudioSession::new(&local);
+    let has_extra = || {
+        local
+            .command(&["sql", "SELECT extra FROM users"])
+            .status
+            .success()
+    };
+    let pulled =
+        session.exchange(serde_json::json!({"request_id":request_id(),"action":"schema_pull"}));
+    assert_eq!(pulled["kind"], "Schema", "{pulled}");
+    let live = pulled["source"].as_str().unwrap().to_string();
+    let wider = live.replacen("  mail Text\n", "  mail Text\n  extra Text?\n", 1);
+    assert_ne!(wider, live, "{live}");
+    let diff = |source: &str| serde_json::json!({"request_id":request_id(),"action":"schema_diff","source":source,"prune":false});
+    let same = session.exchange(diff(&live));
+    assert_eq!(
+        (&same["ok"], &same["summary"]),
+        (&serde_json::json!(true), &serde_json::json!([])),
+        "{same}"
+    );
+    let preview = session.exchange(diff(&wider));
+    assert_eq!(preview["applied"], false, "{preview}");
+    assert_eq!(preview["summary"].as_array().unwrap().len(), 1, "{preview}");
+    assert!(!has_extra());
+    let mut ask = |source: &str, accept: bool| {
+        session.exchange(serde_json::json!({"request_id":request_id(),"action":"schema_push","source":source,"prune":false,"accept_data_loss":accept}))
+    };
+    assert_eq!(ask(&wider, false)["applied"], true);
+    assert!(has_extra());
+    let refused = ask(&live, false);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("discards data"));
+    // Nothing was submitted, so the outcome is known.
+    assert_eq!(refused["unknown_outcome"], false);
+    assert!(has_extra());
+    assert_eq!(ask(&live, true)["applied"], true);
+    assert!(!has_extra());
+    let broken = ask("model A {\n  id Money @id\n}\n", false);
+    assert!(
+        broken["error"]
+            .as_str()
+            .unwrap()
+            .contains("schema:2:3: unknown type `Money`"),
+        "{broken}"
+    );
+    assert_eq!(broken["unknown_outcome"], false);
+    drop(session);
+
     let invalid = local.directory.path().join("invalid.udb");
     fs::write(&invalid, "model A {\n  id Money @id\n}\n").unwrap();
     let rejected = local.command(&["schema", "validate", invalid.to_str().unwrap()]);

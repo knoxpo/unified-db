@@ -512,3 +512,41 @@
 .cf-inline > .cf-body {
   flex: 1;
 }
+.schema-mode {
+  align-self: flex-start;
+  flex-shrink: 0;
+  margin: 12px 18px 0;
+}
+.raw-schema > .raw-schema-text {
+  flex: 1;
+  min-height: 160px;
+  margin: 12px 18px;
+  padding: 10px 12px;
+  resize: none;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 12px/20px var(--mono, monospace);
+  tab-size: 2;
+}
+.raw-schema-report {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 4px;
+  max-height: 40%;
+  overflow: auto;
+  padding: 0 18px 12px;
+}
+.raw-schema-report .cf-preview,
+.raw-schema-report .cf-error {
+  margin-top: 4px;
+}
+.cf-inline {
+  min-width: 0;
+}
+.raw-schema > .raw-schema-text {
+  width: auto;
+  min-width: 0;
+}

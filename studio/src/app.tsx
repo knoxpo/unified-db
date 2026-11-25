@@ -58,6 +58,12 @@ import { GraphExplorer, type GraphData } from "./GraphExplorer";
 import { ResourcePanel, type ResourceSample } from "./ResourcePanel";
 import { RecordForm } from "./RecordForm";
 import { CollectionForm, type NativeTable } from "./CollectionForm";
+import { RawSchema } from "./RawSchema";
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from "@ui-sdk/react/segmented-control";
 import { IndexManager } from "./IndexManager";
 import { Relationships } from "./RelationshipForm";
 import { HierarchyManager } from "./HierarchyManager";
@@ -347,6 +353,7 @@ function App() {
   );
   const nativeTable = nativeTables.find((t) => t.name === selected);
   const systemCatalog = connectionContext.database === "unified";
+  const [schemaMode, setSchemaMode] = useState<"table" | "raw">("table");
   const canManage = !!capabilities?.admin && !systemCatalog;
   useEffect(() => {
     if (systemCatalog && workspace !== "sql") setWorkspace("relational");
@@ -1989,19 +1996,45 @@ function App() {
                 ) : view === "schema" ? (
                   canManage && nativeTable && adminCatalog ? (
                     <div className="schema-wrap">
-                      <CollectionForm
-                        // A changed definition restarts the draft; an unchanged refresh keeps it.
-                        key={encodeNative(nativeTable)}
-                        inline
-                        table={nativeTable}
-                        tables={nativeTables}
-                        catalogEpoch={adminCatalog.catalog_epoch}
-                        securityEpoch={adminCatalog.security_epoch}
-                        busy={nativeBusy}
-                        run={runCollection}
-                        onSaved={changed}
-                        onClose={() => {}}
-                      />
+                      <SegmentedControl
+                        aria-label="Schema view"
+                        className="dt-density schema-mode"
+                        value={schemaMode}
+                        onValueChange={(value) => {
+                          if (value === "table" || value === "raw")
+                            setSchemaMode(value);
+                        }}
+                      >
+                        <SegmentedControlIndicator />
+                        <SegmentedControlItem value="table">
+                          Table
+                        </SegmentedControlItem>
+                        <SegmentedControlItem value="raw">
+                          Raw
+                        </SegmentedControlItem>
+                      </SegmentedControl>
+                      {schemaMode === "raw" ? (
+                        <RawSchema
+                          key={contextKey(connectionContext)}
+                          table={nativeTable.name}
+                          busy={nativeBusy}
+                          onApplied={changed}
+                        />
+                      ) : (
+                        <CollectionForm
+                          // A changed definition restarts the draft; an unchanged refresh keeps it.
+                          key={encodeNative(nativeTable)}
+                          inline
+                          table={nativeTable}
+                          tables={nativeTables}
+                          catalogEpoch={adminCatalog.catalog_epoch}
+                          securityEpoch={adminCatalog.security_epoch}
+                          busy={nativeBusy}
+                          run={runCollection}
+                          onSaved={changed}
+                          onClose={() => {}}
+                        />
+                      )}
                     </div>
                   ) : (
                     <div className="schema-wrap">
