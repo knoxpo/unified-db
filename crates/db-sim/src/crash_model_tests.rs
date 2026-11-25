@@ -75,13 +75,22 @@ fn workload(
     random: &mut Seeded,
     model: &mut Model,
     acknowledged: &mut Vec<String>,
+    background: bool,
 ) -> Option<Change> {
     let session = db.admin_session("crash");
     // Half the seeds checkpoint about every third step, so runs pile up and merge often.
-    let choices = if random.choose(2) == 0 { 10 } else { 3 };
-    for step in 0..80 {
+    // Background seeds never checkpoint themselves: they commit long enough for the
+    // engine to start checkpoints on its own thread while commits go on into a new log.
+    let (choices, steps) = if background {
+        (10, 400)
+    } else if random.choose(2) == 0 {
+        (10, 80)
+    } else {
+        (3, 80)
+    };
+    for step in 0..steps {
         let choice = random.choose(choices);
-        if choice == 0 {
+        if choice == 0 && !background {
             // A checkpoint writes the changes as a run (merging runs) and starts a new log.
             let _ = db.checkpoint(&session);
             continue;
@@ -126,9 +135,18 @@ fn workload(
     None
 }
 
-/// How a cycle ended: whether the disk died during the workload, and whether a commit was left
-/// of unknown outcome.
-fn cycle(seed: u64) -> (bool, bool) {
+/// How a cycle ended.
+struct Ending {
+    /// The disk died during the workload.
+    died: bool,
+    /// A commit was left of unknown outcome.
+    unknown: bool,
+    /// The disk died while a sealed log was still live beside the current one: a background
+    /// checkpoint was in flight or not yet installed (or its log not yet removed).
+    two_logs: bool,
+}
+
+fn cycle(seed: u64, background: bool) -> Ending {
     let mut random = Seeded::new(seed);
     let disk = SimFs::new();
     let path = Path::new("/data/db");
@@ -148,15 +166,25 @@ fn cycle(seed: u64) -> (bool, bool) {
     setup.commit("setup").unwrap();
     // The disk dies at a random later operation: every write, sync, rename or removal
     // from there on fails, as after a power cut.
-    let crash_at = disk.operations() + 1 + random.choose(600) as u64;
+    let span = if background { 1800 } else { 600 };
+    let crash_at = disk.operations() + 1 + random.choose(span) as u64;
     disk.fail_from(Some(crash_at));
     let mut acknowledged = Model::new();
     let mut requests = Vec::new();
-    let unknown = workload(&db, &mut random, &mut acknowledged, &mut requests);
+    let unknown = workload(
+        &db,
+        &mut random,
+        &mut acknowledged,
+        &mut requests,
+        background,
+    );
     let outcome = Outcome {
         acknowledged,
         unknown,
     };
+    // Logs live when the disk died: a removed log may come back after the crash, as its
+    // removal is not synced at once.
+    let logs = disk.list(&path.join("wal")).map_or(0, |names| names.len());
     drop(db);
     let mut tears = Seeded::new(seed ^ 0x5eed);
     let after = disk.crash(|_, _| tears.choose(3) == 0);
@@ -191,7 +219,12 @@ fn cycle(seed: u64) -> (bool, bool) {
             "seed {seed}: receipt of {request} lost: {receipt:?}"
         );
     }
-    (crash_at <= disk.operations(), outcome.unknown.is_some())
+    let died = crash_at <= disk.operations();
+    Ending {
+        died,
+        unknown: outcome.unknown.is_some(),
+        two_logs: died && logs >= 2,
+    }
 }
 
 #[test]
@@ -206,9 +239,9 @@ fn every_acknowledged_commit_survives_a_crash_at_any_io_operation() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(1);
     for seed in first..=seeds {
-        let (died, left_unknown) = cycle(seed);
-        crashed += u64::from(died);
-        unknown += u64::from(left_unknown);
+        let ending = cycle(seed, false);
+        crashed += u64::from(ending.died);
+        unknown += u64::from(ending.unknown);
     }
     eprintln!(
         "crash model: {seeds} seeds, {crashed} crashed mid-workload, {unknown} left a commit unknown"
@@ -219,6 +252,40 @@ fn every_acknowledged_commit_survives_a_crash_at_any_io_operation() {
         "only {crashed} of {seeds} seeds crashed mid-workload"
     );
     assert!(unknown > 0, "no seed exercised an unknown commit");
+}
+
+/// The same model with checkpoints the engine starts itself: the run and snapshot are written on
+/// their own thread while commits go on into a new log, so the disk dies before, during or
+/// after the background writes, the install, or the removal of the sealed log.
+#[test]
+fn every_acknowledged_commit_survives_a_crash_during_a_background_checkpoint() {
+    let seeds = std::env::var("CRASH_MODEL_SEEDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(DEFAULT_SEEDS / 4);
+    let first = std::env::var("FIRST_SEED")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    let (mut crashed, mut two_logs) = (0, 0);
+    for seed in first..=seeds {
+        let ending = cycle(seed, true);
+        crashed += u64::from(ending.died);
+        two_logs += u64::from(ending.two_logs);
+    }
+    eprintln!(
+        "background crash model: {seeds} seeds, {crashed} crashed mid-workload, \
+         {two_logs} died with a sealed log beside the current one"
+    );
+    assert!(
+        crashed * 2 >= seeds,
+        "only {crashed} of {seeds} seeds crashed mid-workload"
+    );
+    // Some crashes must find a checkpoint started and not yet installed.
+    assert!(
+        two_logs * 10 >= seeds,
+        "only {two_logs} of {seeds} seeds crashed during one"
+    );
 }
 
 /// Many threads commit at once, so commits share group-commit batches, while the disk dies

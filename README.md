@@ -15,7 +15,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The tests use temporary databases and generate temporary TLS certificates with OpenSSL. Server tests need permission to bind localhost sockets. The simulator includes 1,700 seeded histories across 17 mutation paths and wider 3-to-8-transaction histories with range reads (interleaved and on real threads), all checked against independent serial executions; 1,000 fault-injected storage crash/reopen cycles; a crash model on a simulated disk that loses unsynced bytes and directory entries and tears sectors, run single-threaded and through concurrent group commit; a lossy-relay stress test of client retry; and deterministic parser/frame/schema fuzz smoke cases. These are not substitutes for device power-loss testing or a sustained fuzzing campaign.
+The tests use temporary databases and generate temporary TLS certificates with OpenSSL. Server tests need permission to bind localhost sockets. The simulator includes 1,700 seeded histories across 17 mutation paths and wider 3-to-8-transaction histories with range reads (interleaved and on real threads), all checked against independent serial executions; 1,000 fault-injected storage crash/reopen cycles; a crash model on a simulated disk that loses unsynced bytes and directory entries and tears sectors, run single-threaded, with checkpoints the engine writes on a background thread while commits continue, and through concurrent group commit; a lossy-relay stress test of client retry; and deterministic parser/frame/schema fuzz smoke cases. These are not substitutes for device power-loss testing or a sustained fuzzing campaign.
 
 Run a complete synthetic catalog workflow without configuring a server:
 
