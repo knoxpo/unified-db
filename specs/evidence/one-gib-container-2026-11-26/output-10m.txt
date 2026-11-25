@@ -1,0 +1,55 @@
+memory.max 1073741824 swap.max 0
+== indexed load
+1000000 rows: 57s, rss_kib 63508, run+snapshot bytes written 4137 MiB, log about 1200 MiB, runs created 55, slowest commit 6596 ms, 20 over 100 ms
+2000000 rows: 114s, rss_kib 75760, run+snapshot bytes written 8772 MiB, log about 2424 MiB, runs created 110, slowest commit 8917 ms, 37 over 100 ms
+3000000 rows: 185s, rss_kib 84644, run+snapshot bytes written 14944 MiB, log about 3621 MiB, runs created 165, slowest commit 16194 ms, 51 over 100 ms
+4000000 rows: 261s, rss_kib 115820, run+snapshot bytes written 22507 MiB, log about 4833 MiB, runs created 221, slowest commit 26764 ms, 63 over 100 ms
+5000000 rows: 319s, rss_kib 74224, run+snapshot bytes written 26844 MiB, log about 6037 MiB, runs created 276, slowest commit 26764 ms, 76 over 100 ms
+6000000 rows: 371s, rss_kib 90080, run+snapshot bytes written 31707 MiB, log about 7226 MiB, runs created 331, slowest commit 26764 ms, 85 over 100 ms
+7000000 rows: 445s, rss_kib 141240, run+snapshot bytes written 41241 MiB, log about 8428 MiB, runs created 386, slowest commit 29726 ms, 95 over 100 ms
+8000000 rows: 503s, rss_kib 100248, run+snapshot bytes written 46327 MiB, log about 9620 MiB, runs created 441, slowest commit 29726 ms, 105 over 100 ms
+9000000 rows: 562s, rss_kib 80792, run+snapshot bytes written 52256 MiB, log about 10817 MiB, runs created 497, slowest commit 29726 ms, 116 over 100 ms
+10000000 rows: 614s, rss_kib 93040, run+snapshot bytes written 56522 MiB, log about 12018 MiB, runs created 552, slowest commit 29726 ms, 126 over 100 ms
+loaded 10000000 rows, checkpoint true, rss_kib 75700
+peak rss_kib 172060
+exit 0 in 615s
+== indexed open
+opened in 0.01s, rss_kib 5056, row 12345 found true
+first pass: 10000 random gets, 10000 found, 253.9 us each, rss_kib 225352
+repeat pass: 10000 random gets, 10000 found, 22.0 us each, rss_kib 225368
+hot pass: 10000 gets over 1000 keys, 10000 found, 6.1 us each, rss_kib 225364
+index pass: 10000 random index lookups, 10000 found, 284.2 us each, rss_kib 235016
+peak rss_kib 237300
+exit 0
+9.8G	/data/db
+== plain load
+1000000 rows: 24s, rss_kib 101752, run+snapshot bytes written 2416 MiB, log about 982 MiB, runs created 43, slowest commit 1350 ms, 3 over 100 ms
+2000000 rows: 62s, rss_kib 69340, run+snapshot bytes written 6475 MiB, log about 1929 MiB, runs created 86, slowest commit 7528 ms, 8 over 100 ms
+3000000 rows: 89s, rss_kib 80920, run+snapshot bytes written 9056 MiB, log about 2856 MiB, runs created 129, slowest commit 7528 ms, 12 over 100 ms
+4000000 rows: 124s, rss_kib 65228, run+snapshot bytes written 13581 MiB, log about 3806 MiB, runs created 173, slowest commit 8852 ms, 16 over 100 ms
+5000000 rows: 169s, rss_kib 111472, run+snapshot bytes written 19778 MiB, log about 4691 MiB, runs created 216, slowest commit 14946 ms, 21 over 100 ms
+6000000 rows: 197s, rss_kib 90296, run+snapshot bytes written 22365 MiB, log about 5640 MiB, runs created 259, slowest commit 14946 ms, 25 over 100 ms
+7000000 rows: 232s, rss_kib 91844, run+snapshot bytes written 26360 MiB, log about 6541 MiB, runs created 303, slowest commit 14946 ms, 29 over 100 ms
+8000000 rows: 280s, rss_kib 75420, run+snapshot bytes written 34352 MiB, log about 7423 MiB, runs created 346, slowest commit 21196 ms, 36 over 100 ms
+9000000 rows: 306s, rss_kib 77100, run+snapshot bytes written 36933 MiB, log about 8362 MiB, runs created 389, slowest commit 21196 ms, 40 over 100 ms
+10000000 rows: 340s, rss_kib 85616, run+snapshot bytes written 40948 MiB, log about 9262 MiB, runs created 432, slowest commit 21196 ms, 44 over 100 ms
+loaded 10000000 rows, checkpoint true, rss_kib 68676
+peak rss_kib 161116
+exit 0 in 341s
+== plain open
+opened in 0.01s, rss_kib 4472, row 12345 found true
+first pass: 10000 random gets, 10000 found, 210.4 us each, rss_kib 211280
+repeat pass: 10000 random gets, 10000 found, 20.9 us each, rss_kib 211296
+hot pass: 10000 gets over 1000 keys, 10000 found, 5.1 us each, rss_kib 211296
+peak rss_kib 211212
+exit 0
+6.9G	/data/db
+cgroup memory.peak 1073741824
+oom 0
+oom_kill 0
+oom_group_kill 0
+/dev/vda1       252G  214G   25G  90% /data
+container exit 0
+ 1:35  up 42 days,  4:45, 52 users, load averages: 6.31 6.16 6.96
+
+[exited with code 0]

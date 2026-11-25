@@ -1,4 +1,4 @@
-# 3M rows in a 1 GiB container (2026-11-26)
+# 3M and 10M rows in a 1 GiB container (2026-11-26)
 
 First run under a real memory limit: Docker on macOS (Linux arm64 VM, 4 CPUs), one
 container with `--memory=1g --memory-swap=1g --cpus=4`, so `memory.max` was 1 GiB and
@@ -42,10 +42,43 @@ ordered-indexed `code` column (indexed), then without (plain).
 - Slow commits are commits that waited for a background checkpoint once the next layer
   had filled (the 32 MiB pace rule).
 
+## 10M rows
+
+Same container, binary and limits, `run-1g.sh 10000000` (raw output in
+`output-10m.txt`). The machine was under other load (load average about 6).
+
+| | Indexed | Plain |
+|---|---|---|
+| Load time | 615 s | 341 s |
+| Peak resident set, load (`VmHWM`) | 172 MB | 161 MB |
+| Resident set at 1M … 10M rows | 64–141 MB, no trend | 65–111 MB, no trend |
+| Commits over 100 ms / slowest | 126 / 29.7 s | 44 / 21.2 s |
+| Run and snapshot bytes written | 55.2 GiB | 40.0 GiB |
+| On disk after load | 9.8 GB | 6.9 GB |
+| Bytes written per byte kept (runs and snapshots, plus the log) | about 6.8 | about 7.1 |
+| Reopen | 0.01 s | 0.01 s |
+| Random point get, first pass | 254 µs | 210 µs |
+| Random point get, repeat | 22.0 µs | 20.9 µs |
+| Hot set (1,000 keys, ten times) | 6.1 µs | 5.1 µs |
+| Random unique index lookup | 284 µs | – |
+| Peak resident set, reads (`VmHWM`) | 237 MB | 211 MB |
+| OOM kills | 0 | 0 |
+
+- Memory does not grow with the data: the load's peak is 172 MB at both 3M and 10M
+  rows, and reads peak at about 235 MB, the block cache filling to its share.
+- Load time grows about linearly (61 s per million indexed rows, against 50 s at 3M).
+- The slowest commit waited 29.7 s: a commit held behind a background checkpoint (a
+  merge of large runs) once the next layer filled. Stalls of that length are the main
+  cost found here; merges paced by a write budget, or smaller merge steps, are the
+  upgrade.
+- First reads (about 210–250 µs) pay disk reads: 10 GB of data does not fit the page
+  cache inside the limit. Repeat reads come from the block cache.
+- Writes are about seven times the data kept, which matters for SD-card wear.
+
 ## Limits
 
 - One run each, on a VM on a laptop; not a Pi, an SD card or a USB SSD.
-- 3M rows (3 GB) only; 10M and 100M rows not yet run under the limit.
+- 100M rows not yet run under the limit.
 - Single client thread; no search-indexed table.
 
 ## Reproduce
@@ -60,5 +93,5 @@ docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/linux \
 docker run --rm --memory=1g --memory-swap=1g --cpus=4 -v udb-1g-data:/data \
   -v "$PWD/target/linux/aarch64-unknown-linux-musl/release/examples":/probe:ro \
   -v "$PWD/specs/evidence/one-gib-container-2026-11-26":/scripts:ro \
-  debian:bookworm-slim /scripts/run-1g.sh
+  debian:bookworm-slim /scripts/run-1g.sh [rows]
 ```
