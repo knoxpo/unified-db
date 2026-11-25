@@ -1788,6 +1788,58 @@ mod tests {
 
     const KEY: [u8; 32] = [17; 32];
 
+    /// The cipher is the standard one whichever ChaCha20 backend the build selects (NEON on
+    /// aarch64 through `.cargo/config.toml`): RFC 8439 section 2.8.2, so runs, logs and
+    /// snapshots written by any build still open.
+    #[test]
+    fn chacha20_poly1305_matches_rfc_8439() {
+        use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+        let bytes = |hex: &str| -> Vec<u8> {
+            let hex: String = hex.split_whitespace().collect();
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect()
+        };
+        let key: Vec<u8> = (0x80..=0x9f).collect();
+        let nonce = bytes("07000000 40414243 44454647");
+        let aad = bytes("50515253 c0c1c2c3 c4c5c6c7");
+        let plaintext: &[u8] = b"Ladies and Gentlemen of the class of '99: If I could offer you \
+only one tip for the future, sunscreen would be it.";
+        let expected = bytes(
+            "d31a8d34648e60db7b86afbc53ef7ec2 a4aded51296e08fea9e2b5a736ee62d6
+             3dbea45e8ca9671282fafb69da92728b 1a71de0a9e060b2905d6a5b67ecd3b36
+             92ddbd7f2d778b8c9803aee328091b58 fab324e4fad675945585808b4831d7bc
+             3ff4def08e4b7a9de576d26586cec64b 6116
+             1ae10b594f09e26a7e902ecbd0600691",
+        );
+        let cipher = ChaCha20Poly1305::new(key.as_slice().into());
+        let sealed = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(sealed, expected);
+        // Past four blocks, where a vector backend works on several blocks at once: the
+        // digest was computed with the portable backend.
+        let long = vec![0u8; 64 * 16 + 5];
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&nonce), long.as_slice())
+            .unwrap();
+        let digest: String = Sha256::digest(&sealed)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "05c65451754f5b58d61b923b04b548632690cbd26d9b6d0272ba0075dbcfe478"
+        );
+    }
+
     fn open(directory: &TempDir) -> (Store, Recovery) {
         Store::open(directory.path().join("db"), KEY).unwrap()
     }

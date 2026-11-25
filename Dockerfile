@@ -4,7 +4,8 @@ RUN apk add --no-cache build-base binutils
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-ENV RUSTFLAGS="-C target-feature=+crt-static"
+# `--cfg chacha20_force_neon` as in .cargo/config.toml, which this variable replaces.
+ENV RUSTFLAGS="-C target-feature=+crt-static --cfg chacha20_force_neon"
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target,id=unified-db-target-${TARGETARCH},sharing=locked \

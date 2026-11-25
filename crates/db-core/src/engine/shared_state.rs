@@ -548,6 +548,17 @@ impl Access {
         }
         Ok(holders)
     }
+    /// The records holding `entry` in identity order, as `get` names them, without building
+    /// a set: pairs of one entry arrive ordered by record.
+    pub(super) fn holders(&self, entry: &str) -> Result<Vec<Identity>> {
+        self.pairs(
+            format!("{entry}\0"),
+            Some(format!("{entry}\u{1}")),
+            Some(entry),
+        )
+        .map(|key| Ok(Identity::from(pair_record(&key?))))
+        .collect()
+    }
     pub(super) fn contains_key(&self, entry: &str) -> Result<bool> {
         self.pairs(
             format!("{entry}\0"),

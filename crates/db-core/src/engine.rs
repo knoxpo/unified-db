@@ -5953,7 +5953,7 @@ impl Transaction {
             // Filters never change scoring statistics, which come from whole-corpus
             // postings; they only drop candidates before records are read and scored.
             if let Some(allowed) = self.search_filter_set(&t, narrow)? {
-                candidates = candidates.intersection(allowed);
+                candidates = candidates.intersection(allowed.into_iter().collect());
             }
             return Ok((
                 self.search_postings(&t, &i, &parsed, candidates, limit, rows)?,
@@ -6128,7 +6128,7 @@ impl Transaction {
                 }
             }
         }
-        let mut keep: Option<Vec<Identity>> = allowed.map(|set| set.into_iter().collect());
+        let mut keep: Option<Vec<Identity>> = allowed;
         if let Some((size, entries)) = rarest {
             self.charge(size as u64)?;
             let mut bound: Vec<Identity> = Vec::with_capacity(size);
@@ -7116,8 +7116,10 @@ impl Transaction {
         &mut self,
         t: &Table,
         filters: &[SearchFilter],
-    ) -> Result<Option<imbl::OrdSet<Identity>>> {
-        let mut allowed: Option<imbl::OrdSet<Identity>> = None;
+    ) -> Result<Option<Vec<Identity>>> {
+        // Sorted record lists: an index entry's holders arrive in identity order, so the
+        // filters intersect by walking them, with no set built per query.
+        let mut allowed: Option<Vec<Identity>> = None;
         for filter in filters {
             let field = filter.field();
             let Some(column) = t.columns.iter().find(|c| c.name == field) else {
@@ -7134,18 +7136,20 @@ impl Transaction {
                 index.name
             );
             let exact = |value: &Value, ordering| column.data_type.holds_exactly(value, ordering);
-            let mut found = imbl::OrdSet::new();
+            let mut found = Vec::new();
             match filter {
                 SearchFilter::Equals { value, .. } if exact(value, false) => {
                     let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
-                    found = self.working.access.get(&entry)?;
+                    found = self.working.access.holders(&entry)?;
                 }
                 SearchFilter::In { values, .. } if values.iter().all(|v| exact(v, false)) => {
                     for value in values {
                         self.charge(1)?;
                         let entry = format!("{base}{}", hex(&encode_key(&vec![value.clone()])?));
-                        found = found.union(self.working.access.get(&entry)?);
+                        found.extend(self.working.access.holders(&entry)?);
                     }
+                    found.sort_unstable();
+                    found.dedup();
                 }
                 SearchFilter::Range { lower, upper, .. }
                     if (lower.is_some() || upper.is_some())
@@ -7161,16 +7165,22 @@ impl Transaction {
                         let mut entries = 0u64;
                         for entry in self.working.access.range(&start, &end) {
                             entries += 1;
-                            found = found.union(entry?.1);
+                            found.extend(entry?.1);
                         }
                         self.charge(entries)?;
+                        found.sort_unstable();
+                        found.dedup();
                     }
                 }
                 _ => continue,
             }
             self.charge(1)?;
             allowed = Some(match allowed {
-                Some(allowed) => allowed.intersection(found),
+                Some(mut allowed) => {
+                    let mut holds = ascending_member(&found);
+                    allowed.retain(|key| holds(key));
+                    allowed
+                }
                 None => found,
             });
         }

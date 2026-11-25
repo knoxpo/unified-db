@@ -1246,10 +1246,13 @@ fn filter_index_sets_are_exactly_the_rows_the_filters_accept() {
     tx.delete("docs", &vec![Value::Int(7)]).unwrap();
     let table = tx.table("docs").unwrap();
     let rows = tx.scan("docs").unwrap().rows;
-    let accepted = |filters: &[SearchFilter]| -> imbl::OrdSet<Identity> {
+    // In identity order and without repeats: the narrowing walks these lists in order.
+    let accepted = |filters: &[SearchFilter]| -> Vec<Identity> {
         rows.iter()
             .filter(|row| filters.iter().all(|filter| filter.accepts(row).unwrap()))
             .map(|row| record_key(&table, "t", &table.key(&row.values()).unwrap()).unwrap())
+            .collect::<imbl::OrdSet<Identity>>()
+            .into_iter()
             .collect()
     };
     let int = |n: i64, inclusive: bool| Some((Value::Int(n), inclusive));
