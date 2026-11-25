@@ -2058,6 +2058,7 @@ function App() {
                           inline
                           settingsOpen={settingsOpen}
                           onSettingsOpenChange={setSettingsOpen}
+                          roles={adminCatalog.roles}
                           table={nativeTable}
                           tables={nativeTables}
                           catalogEpoch={adminCatalog.catalog_epoch}

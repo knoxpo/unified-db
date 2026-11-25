@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Columns3,
+  EyeOff,
   Pencil,
   Plus,
   Trash2,
@@ -28,6 +29,22 @@ import { Select } from "./Select";
 import "./collection-form.css";
 import { JsonSchemaEditor } from "./JsonSchemaEditor";
 import { typeLabel } from "./erd-layout";
+import {
+  grantingRoles,
+  hidesField,
+  roleLabel,
+  setFieldHidden,
+  type VisibilityRole,
+} from "./field-visibility";
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItemIndicator,
+  MenuTrigger,
+} from "@ui-sdk/react/menu";
 
 type ForeignKey = {
   columns: string[];
@@ -97,6 +114,8 @@ type Props = {
   inline?: boolean;
   settingsOpen?: boolean;
   onSettingsOpenChange?: (open: boolean) => void;
+  /** Roles from the admin catalog; lets a column be hidden from the ones that can read this collection. */
+  roles?: VisibilityRole[];
 };
 const types = [
   "Bool",
@@ -485,6 +504,7 @@ export function CollectionForm({
   inline,
   settingsOpen,
   onSettingsOpenChange,
+  roles,
 }: Props) {
   const [draft, setDraft] = useState(() => ({
     ...collectionDraft(table),
@@ -1391,6 +1411,20 @@ export function CollectionForm({
       )}
     </>
   );
+  const granting = grantingRoles(roles ?? [], table?.name ?? "");
+  async function changeVisibility(operation: unknown) {
+    if (locked) return;
+    setPending(true);
+    setError("");
+    try {
+      unwrap(await run(operation), "Receipt");
+      onSaved();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setPending(false);
+    }
+  }
   const editingCell = (key: string, field: "name" | "type") =>
     editing?.key === key && editing.field === field;
   const uses = (name: string) => [
@@ -1532,6 +1566,68 @@ export function CollectionForm({
           )}
         </span>
       ),
+      removed,
+    ),
+    editorColumn(
+      "hidden",
+      "Hidden from",
+      ({ column, label }) => {
+        const field = column.original;
+        if (!table || !field || column.removed) return null;
+        const everyone = table.hidden_fields?.includes(field);
+        return (
+          <span className="cf-uses">
+            {everyone && <span className="key-label">Everyone</span>}
+            {granting
+              .filter((role) => hidesField(role, table.name, field))
+              .map((role) => (
+                <span className="key-label" key={roleLabel(role)}>
+                  {roleLabel(role)}
+                </span>
+              ))}
+            <Menu
+              onCheckedChange={(checked, details) => {
+                const role = granting.find(
+                  (item) => roleLabel(item) === details.value,
+                );
+                if (role)
+                  void changeVisibility(
+                    setFieldHidden(role, table.name, field, checked),
+                  );
+              }}
+            >
+              <MenuTrigger
+                className="cf-icon cf-cell-edit"
+                aria-label={`Roles that cannot read ${label}`}
+                title="Hide from roles (applies immediately)"
+              >
+                <EyeOff size={13} aria-hidden="true" />
+              </MenuTrigger>
+              <MenuContent className="select-menu menu-popup" sideOffset={4}>
+                <MenuGroup>
+                  <MenuGroupLabel>
+                    {granting.length
+                      ? "Hide from role · applies immediately"
+                      : "No role has a grant on this collection yet. Add one under Access."}
+                  </MenuGroupLabel>
+                  {granting.map((role) => (
+                    <MenuCheckboxItem
+                      key={roleLabel(role)}
+                      value={roleLabel(role)}
+                      checked={hidesField(role, table.name, field)}
+                    >
+                      <MenuItemIndicator keepMounted>
+                        <Check size={14} aria-hidden="true" />
+                      </MenuItemIndicator>
+                      {roleLabel(role)}
+                    </MenuCheckboxItem>
+                  ))}
+                </MenuGroup>
+              </MenuContent>
+            </Menu>
+          </span>
+        );
+      },
       removed,
     ),
     schemaColumns[5],
