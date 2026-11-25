@@ -921,6 +921,9 @@ pub struct Limits {
     pub graph_expansions: usize,
     pub routine_steps: u64,
     pub routine_frames: usize,
+    /// Admission budget for what the database holds in memory: changes not yet in a run,
+    /// memory-only rows, and the index entries and search postings kept for every record.
+    /// Records in runs on disk do not count. An estimate, not a process-RSS ceiling.
     pub instance_bytes: usize,
     /// Bytes of audit trail kept on disk (or in memory for a memory database); the oldest
     /// events are dropped past it. Never a reason to refuse a commit.

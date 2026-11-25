@@ -29,11 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "load" => {
             let rows: i64 = args[3].parse()?;
             let checkpoint = args[4] == "1";
-            let db = Database::open(directory, KEY)?.with_limits(db_core::Limits {
-                // The admission estimate counts every row, on disk or not; lifted here.
-                instance_bytes: usize::MAX,
-                ..Default::default()
-            });
+            let db = Database::open(directory, KEY)?;
             let session = db.admin_session("probe");
             let mut tx = db.begin(&session)?;
             tx.create_table(Table::new(
@@ -113,11 +109,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         "open" => {
             let started = std::time::Instant::now();
-            let db = Database::open(directory, KEY)?.with_limits(db_core::Limits {
-                // The admission estimate counts every row, on disk or not; lifted here.
-                instance_bytes: usize::MAX,
-                ..Default::default()
-            });
+            let db = Database::open(directory, KEY)?;
             let opened = started.elapsed();
             let mut tx = db.begin(&db.admin_session("probe"))?;
             let found = tx.get("items", &vec![Value::Int(12_345)])?.is_some();
@@ -160,11 +152,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             // Rounds of small updates, each followed by a checkpoint: bytes written to new
             // files under `runs/` (runs and snapshots) and the checkpoint's time.
             let (rounds, per_round): (u64, i64) = (args[3].parse()?, args[4].parse()?);
-            let db = Database::open(directory, KEY)?.with_limits(db_core::Limits {
-                // The admission estimate counts every row, on disk or not; lifted here.
-                instance_bytes: usize::MAX,
-                ..Default::default()
-            });
+            let db = Database::open(directory, KEY)?;
             let session = db.admin_session("probe");
             let files = || -> std::collections::BTreeMap<std::ffi::OsString, u64> {
                 std::fs::read_dir(directory.join("runs"))

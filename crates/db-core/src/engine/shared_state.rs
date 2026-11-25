@@ -19,6 +19,24 @@ pub(super) type Identity = Arc<str>;
 pub(super) struct Records {
     hot: imbl::OrdMap<Identity, Option<Arc<StoredRow>>>,
     cold: Arc<[Arc<crate::storage::runs::Run>]>,
+    /// `hot_estimate` summed over `hot`: what admission counts for records. Records on disk
+    /// cost nothing here.
+    hot_bytes: usize,
+}
+
+type Hot = imbl::OrdMap<Identity, Option<Arc<StoredRow>>>;
+
+/// Admission estimate of one memory-layer entry. A tombstone costs its key and a map slot.
+fn hot_estimate(key: &Identity, slot: &Option<Arc<StoredRow>>) -> usize {
+    key.len().saturating_add(match slot {
+        Some(row) => resident_estimate(row),
+        None => 64,
+    })
+}
+fn hot_total(hot: &Hot) -> usize {
+    hot.iter().fold(0, |sum: usize, (k, slot)| {
+        sum.saturating_add(hot_estimate(k, slot))
+    })
 }
 
 impl std::fmt::Debug for Records {
@@ -49,10 +67,7 @@ impl Serialize for Records {
 impl<'de> Deserialize<'de> for Records {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
         // Older snapshots map identities to rows; a row reads as `Some`.
-        Ok(Self {
-            hot: imbl::OrdMap::deserialize(decoder)?,
-            cold: Arc::new([]),
-        })
+        Ok(Self::from_hot(Hot::deserialize(decoder)?, Arc::new([])))
     }
 }
 
@@ -65,6 +80,38 @@ fn decode_row(bytes: &[u8]) -> Result<Arc<StoredRow>> {
 impl Records {
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    fn from_hot(hot: Hot, cold: Arc<[Arc<crate::storage::runs::Run>]>) -> Self {
+        Self {
+            hot_bytes: hot_total(&hot),
+            hot,
+            cold,
+        }
+    }
+
+    /// The one write to the memory layer, keeping `hot_bytes` exact.
+    fn put_hot(&mut self, key: Identity, slot: Option<Option<Arc<StoredRow>>>) {
+        let old = match slot {
+            Some(slot) => {
+                self.hot_bytes = self.hot_bytes.saturating_add(hot_estimate(&key, &slot));
+                self.hot.insert(key.clone(), slot)
+            }
+            None => self.hot.remove(&key),
+        };
+        if let Some(old) = old {
+            self.hot_bytes = self.hot_bytes.saturating_sub(hot_estimate(&key, &old));
+        }
+    }
+
+    /// Admission estimate of the memory layer, tombstones included.
+    pub(super) fn hot_bytes(&self) -> usize {
+        self.hot_bytes
+    }
+
+    /// `hot_bytes` recomputed from the memory layer, for integrity checks.
+    pub(super) fn hot_bytes_recomputed(&self) -> usize {
+        hot_total(&self.hot)
     }
 
     /// Puts `runs` (newest first) under the memory layer, at open, before the log is
@@ -85,15 +132,14 @@ impl Records {
         runs: Vec<Arc<crate::storage::runs::Run>>,
         mut keep: impl FnMut(&StoredRow) -> bool,
     ) -> Self {
-        Self {
-            hot: self
-                .hot
+        Self::from_hot(
+            self.hot
                 .iter()
                 .filter(|(_, slot)| slot.as_ref().is_some_and(|row| keep(row)))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            cold: runs.into(),
-        }
+            runs.into(),
+        )
     }
 
     /// The memory layer, tombstones included, in identity order: what a run checkpoint
@@ -143,7 +189,7 @@ impl Records {
         row: Arc<StoredRow>,
     ) -> Result<Option<Arc<StoredRow>>> {
         let old = self.get(&key)?;
-        self.hot.insert(key, Some(row));
+        self.put_hot(key, Some(Some(row)));
         Ok(old)
     }
     /// Removes the record and returns it. Over a run, the removal is a tombstone.
@@ -151,10 +197,10 @@ impl Records {
         let old = self.get(key)?;
         if !self.cold.is_empty() {
             if old.is_some() {
-                self.hot.insert(key.clone(), None);
+                self.put_hot(key.clone(), Some(None));
             }
         } else {
-            self.hot.remove(key);
+            self.put_hot(key.clone(), None);
         }
         Ok(old)
     }
@@ -288,23 +334,52 @@ where
 
 impl FromIterator<(Identity, Arc<StoredRow>)> for Records {
     fn from_iter<I: IntoIterator<Item = (Identity, Arc<StoredRow>)>>(iter: I) -> Self {
-        Self {
-            hot: iter.into_iter().map(|(k, v)| (k, Some(v))).collect(),
-            cold: Arc::new([]),
-        }
+        Self::from_hot(
+            iter.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+            Arc::new([]),
+        )
     }
 }
 /// Derived index entries: unique claims, ordered and JSON-path index keys, graph adjacency and
 /// text terms, each naming the records that hold it. Like `Records`, every access returns
 /// owned handles (sets share structure, so a clone is cheap), so a disk-backed store can take
 /// its place.
+///
+/// Held in memory whole, for every record on disk or not, so admission counts it: each
+/// (entry, record) pair at `held_estimate`, summed in `bytes`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(super) struct Access(imbl::OrdMap<Identity, imbl::OrdSet<Identity>>);
+#[serde(from = "AccessMap", into = "AccessMap")]
+pub(super) struct Access(AccessMap, usize);
+type AccessMap = imbl::OrdMap<Identity, imbl::OrdSet<Identity>>;
+
+/// Admission estimate of one record holding one derived entry: both keys and the map slots.
+pub(super) fn held_estimate(entry: &str, record: &str) -> usize {
+    entry.len().saturating_add(record.len()).saturating_add(64)
+}
+
+impl From<AccessMap> for Access {
+    fn from(map: AccessMap) -> Self {
+        let bytes = map.iter().fold(0, |sum: usize, (entry, holders)| {
+            holders.iter().fold(sum, |sum, record| {
+                sum.saturating_add(held_estimate(entry, record))
+            })
+        });
+        Self(map, bytes)
+    }
+}
+impl From<Access> for AccessMap {
+    fn from(access: Access) -> Self {
+        access.0
+    }
+}
 
 impl Access {
     pub(super) fn new() -> Self {
         Self::default()
+    }
+    /// Admission estimate of every entry held.
+    pub(super) fn bytes(&self) -> usize {
+        self.1
     }
     /// The records holding `entry`.
     pub(super) fn get(&self, entry: &str) -> Option<imbl::OrdSet<Identity>> {
@@ -319,14 +394,21 @@ impl Access {
     }
     /// Records that `record` holds `entry`.
     pub(super) fn add(&mut self, entry: Identity, record: Identity) {
-        self.0.entry(entry).or_default().insert(record);
+        let size = held_estimate(&entry, &record);
+        if self.0.entry(entry).or_default().insert(record).is_none() {
+            self.1 = self.1.saturating_add(size);
+        }
     }
     /// Records that `record` no longer holds `entry`; an entry nobody holds is dropped.
     pub(super) fn remove_reference(&mut self, entry: &str, record: &Identity) {
+        let mut removed = false;
         let empty = self.0.get_mut(entry).is_some_and(|holders| {
-            holders.remove(record);
+            removed = holders.remove(record).is_some();
             holders.is_empty()
         });
+        if removed {
+            self.1 = self.1.saturating_sub(held_estimate(entry, record));
+        }
         if empty {
             self.0.remove(entry);
         }

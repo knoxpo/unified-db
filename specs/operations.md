@@ -36,7 +36,7 @@ not establish those OS properties.
 | JSON document | 1 MiB, 64 nesting levels | Enforced, fixed | `json::parse_json` |
 | JSON Schema validation work | 100,000 steps | Enforced, fixed | `json::MAX_SCHEMA_STEPS` |
 | File field | 2 MiB | Enforced, fixed | `object_storage::MAX_FILE_BYTES` |
-| Resident data admission | 256 MiB estimated | Enforced, configurable; an estimate, not a process-RSS ceiling | `Limits::instance_bytes` |
+| In-memory data admission | 256 MiB estimated | Enforced, configurable; counts changes not yet in a run, memory-only rows, and index entries and search postings (kept in memory for every record). Rows in runs on disk do not count. An estimate, not a process-RSS ceiling | `Limits::instance_bytes` |
 | Checkpoint snapshot | 16 GiB | Enforced, fixed | `storage::MAX_SNAPSHOT_BYTES` |
 | Durable receipt retention | 24 hours | Enforced, configurable | `Limits::receipt_retention_seconds` |
 | Expired request-id horizon | 7 days after expiry | Enforced, configurable; forgotten at the next merge past it | `Limits::receipt_expired_horizon_seconds` |

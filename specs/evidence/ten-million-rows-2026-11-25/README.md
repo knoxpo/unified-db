@@ -13,9 +13,9 @@ cold_memory load <dir> 10000000 1      # 10,000 commits of 1,000 rows (~420-byte
 cold_memory open <dir> 10000000        # reopen, then 10,000 random point gets, twice
 ```
 
-The probe lifts `Limits::instance_bytes`. The default (256 MiB) admission estimate counts
-every row at its size plus 1 KiB, on disk or not, so a database with default limits refuses
-commits after about 180,000 rows of this size. See "Findings".
+The 10M runs below lifted `Limits::instance_bytes`: the admission estimate then counted
+every row at its size plus 1 KiB, on disk or not, so default limits refused commits after
+about 180,000 rows of this size. Fixed since; see "Findings".
 
 "Written" counts files that appear under `runs/` (runs and snapshots). "Log" sums WAL file
 sizes at each reset, so it includes zero-filled preallocation and overstates the log.
@@ -56,9 +56,15 @@ At 1,000,000 rows (before the fix): 45 s, 250 MB peak, 700 MB on disk, 68 µs pe
    run index. Runs written before this have no such field and keep reading with the old
    rule; the 10M database from the first run opened and read correctly with the new
    binary.
-2. **Open.** The admission budget (`instance_bytes`) still counts on-disk rows, so default
-   limits cap a database at about 180k rows of this size. It should count only memory: the
-   in-memory change layer, memory-only tables and derived entries.
+2. **Fixed after these runs.** The admission budget (`instance_bytes`) counted on-disk rows,
+   so default limits capped a database at about 180k rows of this size. It now counts only
+   memory: the in-memory change layer (memory-only rows included), and the index entries
+   and search postings kept in memory for every record. Text statistics, receipts and the
+   recent-writes window are not counted. With default limits the probe then loaded
+   1,000,000 rows (unindexed) in 34 s, 193 MB peak, and reopened in 0.16 s at 21 MB; 84 µs
+   per point get. Not re-run at 10M with default limits. An indexed table still pays about
+   160 bytes of admission per row, so default limits cap indexed tables near 1.5M rows until
+   index entries move to runs.
 3. **Open.** Peak resident set is still 380–435 MB during a sustained load: the in-memory
    change layer (up to 32 MiB of log, about 3–4 times that in memory), the 16 MiB
    recent-writes window and its map overhead, and merge buffers. That is at the top of the

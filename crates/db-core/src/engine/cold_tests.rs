@@ -273,6 +273,8 @@ fn derived_entries_saved_with_a_run_and_replayed_equal_a_fresh_derivation() {
     };
     let before = search(&db);
     assert_eq!(before.0.len(), 2);
+    // The counts kept as records change equal a fresh count.
+    db.check_integrity().unwrap();
     drop(db);
     let db = Database::open(&path, KEY).unwrap();
     db.check_integrity().unwrap();
@@ -437,4 +439,90 @@ fn a_key_rotation_with_no_runs_still_moves_the_snapshot_to_the_new_key() {
         "the old key no longer opens it"
     );
     Database::open(&path, [24; 32]).unwrap();
+}
+
+fn admitted(db: &Database) -> usize {
+    memory_bytes(&db.inner.lock().unwrap().state)
+}
+
+#[test]
+fn admission_counts_memory_not_rows_written_out_to_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let limits = Limits {
+        instance_bytes: 512 << 10,
+        ..Limits::default()
+    };
+    let db = Database::open(&path, KEY)
+        .unwrap()
+        .with_limits(limits.clone());
+    let session = db.admin_session("tenant");
+    let mut indexed = table("items", StoragePolicy::Durable);
+    indexed.indexes.push(OrderedIndex {
+        name: "by_v".into(),
+        columns: vec!["v".into()],
+        unique: false,
+        state: IndexState::Ready,
+    });
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(indexed).unwrap();
+    tx.create_table(table("cache", StoragePolicy::MemoryOnly))
+        .unwrap();
+    tx.commit("schema").unwrap();
+    // Each chunk fits the budget while in memory; ten chunks are far over it.
+    let load = |db: &Database, chunk: i64| {
+        let mut tx = db.begin(&session).unwrap();
+        for id in chunk * 100..(chunk + 1) * 100 {
+            tx.put("items", row(id, id)).unwrap();
+        }
+        tx.commit(format!("load-{chunk}"))
+    };
+    for chunk in 0..10 {
+        load(&db, chunk).unwrap();
+        db.checkpoint(&session).unwrap();
+    }
+    assert_eq!(stored(&db, "items").len(), 1_000);
+    let resident = admitted(&db);
+    assert!(
+        resident > 0,
+        "index entries of rows on disk stay in memory and count"
+    );
+    assert!(
+        resident < limits.instance_bytes / 2,
+        "rows in runs cost nothing"
+    );
+    // The same rows held in memory are refused: the budget is real.
+    let mut tx = db.begin(&session).unwrap();
+    let refused = (|| {
+        for id in 10_000..11_000 {
+            tx.put("items", row(id, id))?;
+        }
+        tx.commit("too-much")
+    })();
+    assert!(
+        matches!(refused, Err(Error::ResourceLimit(_))),
+        "{refused:?}"
+    );
+    // Memory-only rows never leave memory, so a checkpoint does not free them.
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..100 {
+        tx.put("cache", row(id, id)).unwrap();
+    }
+    tx.commit("cache").unwrap();
+    let with_cache = admitted(&db);
+    // Overwriting rows in memory replaces their cost rather than adding to it.
+    let mut tx = db.begin(&session).unwrap();
+    for id in 0..100 {
+        tx.put("cache", row(id, id + 1)).unwrap();
+    }
+    tx.commit("cache-again").unwrap();
+    assert_eq!(admitted(&db), with_cache);
+    db.checkpoint(&session).unwrap();
+    assert_eq!(admitted(&db), with_cache);
+    db.check_integrity().unwrap();
+    // Reopen rebuilds the same counts for the durable part: index entries only.
+    drop(db);
+    let db = Database::open(&path, KEY).unwrap().with_limits(limits);
+    assert_eq!(admitted(&db), resident);
+    db.check_integrity().unwrap();
 }

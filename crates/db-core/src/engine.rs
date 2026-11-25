@@ -55,6 +55,7 @@ pub use search::{
 };
 use shared_state::{
     Access, Identity, ReceiptLookup, Receipts, RecentWrites, Records, Shared, TextStats,
+    held_estimate,
 };
 
 #[derive(Clone)]
@@ -197,8 +198,10 @@ struct State {
 /// Totals a commit would otherwise recompute by walking every record.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Totals {
-    /// Admission estimate: `resident_estimate` summed over all records.
-    resident_bytes: usize,
+    /// Admission estimate of `impacts`: each (posting, record) pair at `held_estimate`, and
+    /// each record they hold once. Not saved; rebuilt with `impacts`.
+    #[serde(skip)]
+    impact_bytes: usize,
     /// `(deadline, record key)` of every record that carries an expiry.
     expiring: imbl::OrdSet<(u64, Identity)>,
     /// Record count per table and tenant, for choosing between a scan and lookups.
@@ -339,13 +342,36 @@ impl Totals {
 fn resident_estimate(row: &StoredRow) -> usize {
     crate::model::estimate_row(&row.row).saturating_add(1024)
 }
+/// Admission estimate of `impacts`: what `replace_record` adds up as postings come and go.
+fn impact_bytes(impacts: &imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>) -> usize {
+    let mut rows = BTreeMap::new();
+    let mut bytes = 0usize;
+    for (entry, held) in impacts {
+        for (key, impact) in held {
+            bytes = bytes.saturating_add(held_estimate(entry, key));
+            rows.entry(key).or_insert(&impact.record);
+        }
+    }
+    rows.values().fold(bytes, |sum, row| {
+        sum.saturating_add(crate::model::estimate_row(&row.row))
+    })
+}
+
+/// What admission counts against `Limits::instance_bytes`: the memory layer of records
+/// (memory-only tables and changes not yet in a run) and the derived entries held in memory
+/// for every record. Records in runs on disk cost nothing.
+/// ponytail: text statistics, receipts and the recent-writes window are not counted; they
+/// are bounded by vocabulary, retention and their own budget.
+fn memory_bytes(s: &State) -> usize {
+    s.records
+        .hot_bytes()
+        .saturating_add(s.access.bytes())
+        .saturating_add(s.totals.impact_bytes)
+}
 fn build_totals(s: &State) -> Result<Totals> {
     let mut totals = Totals::default();
     for entry in s.records.iter() {
         let (key, row) = entry?;
-        totals.resident_bytes = totals
-            .resident_bytes
-            .saturating_add(resident_estimate(&row));
         totals.count(&row, true);
         if let Some(deadline) = row.expires_unix_ms {
             totals.expiring.insert((deadline, key.clone()));
@@ -361,6 +387,7 @@ fn build_totals(s: &State) -> Result<Totals> {
             });
         }
     }
+    totals.impact_bytes = impact_bytes(&totals.impacts);
     Ok(totals)
 }
 
@@ -1073,6 +1100,7 @@ impl Database {
         }
         if maintained {
             state.totals.impacts = build_impacts(&state)?;
+            state.totals.impact_bytes = impact_bytes(&state.totals.impacts);
         } else {
             state.access = build_access(&state)?;
             state.text_stats = build_text_stats(&state)?;
@@ -1530,7 +1558,8 @@ impl Database {
         };
         if i.state.access != build_access(&i.state)?
             || i.state.text_stats != build_text_stats(&i.state)?
-            || i.state.totals.resident_bytes != totals.resident_bytes
+            || i.state.totals.impact_bytes != totals.impact_bytes
+            || i.state.records.hot_bytes() != i.state.records.hot_bytes_recomputed()
             || i.state.totals.expiring != totals.expiring
             || i.state.totals.rows != totals.rows
             || scores(&i.state.totals) != scores(&totals)
@@ -4161,9 +4190,6 @@ impl Transaction {
             // Metadata commits bypass `replace_record` above; totals follow the final records.
             next.totals = build_totals(&next)?;
         }
-        if next.totals.resident_bytes > self.database.limits.instance_bytes {
-            return Err(Error::ResourceLimit("instance memory".into()));
-        }
         if self.metadata {
             // Schema changes can replace table identities and every row's derived entries.
             // The consumed transaction no longer needs its intermediate index roots.
@@ -4174,6 +4200,10 @@ impl Transaction {
             self.working.text_stats = TextStats::new();
             next.access = build_access(&next)?;
             next.text_stats = build_text_stats(&next)?;
+        }
+        // Counted after a schema change rebuilt the derived entries.
+        if memory_bytes(&next) > self.database.limits.instance_bytes {
+            return Err(Error::ResourceLimit("instance memory".into()));
         }
         let next = Arc::new(next);
         if self.metadata || self.routine_metadata {
@@ -4294,16 +4324,26 @@ impl Transaction {
             }
             // A run checkpoint writes the changes held in memory as a new run (merging runs
             // only now and then), so it runs once the log, and with it the memory layer, has
-            // grown to `HOT_LOG_BYTES`, or earlier for a small database: at half the resident
-            // estimate (that estimate adds 1 KiB per row, more than a small row's log record,
-            // so the full estimate could stay ahead of the log forever).
+            // grown to `HOT_LOG_BYTES`, or earlier for a small database: at half its size,
+            // taken as the memory layer's estimate plus 1 KiB per run entry (the estimate
+            // adds 1 KiB per row, more than a small row's log record, so the full estimate
+            // could stay ahead of the log forever).
             // ponytail: still synchronous under the commit lock; a background writer over
             // the immutable state root is the upgrade if the stall matters. The snapshot
             // still rewrites the derived entries whole at each checkpoint.
             if inner.durable_since_checkpoint >= 64
                 && (inner.wal_since_checkpoint >= HOT_LOG_BYTES
                     || inner.wal_since_checkpoint.saturating_mul(2)
-                        >= inner.state.totals.resident_bytes)
+                        >= inner.state.records.hot_bytes().saturating_add(
+                            inner
+                                .state
+                                .records
+                                .runs()
+                                .iter()
+                                .map(|run| run.entries() as usize)
+                                .sum::<usize>()
+                                .saturating_mul(1024),
+                        ))
             {
                 let Inner { store, state, .. } = &mut *inner;
                 let store = store.as_mut().ok_or(Error::StorageUnavailable)?;
@@ -5387,20 +5427,12 @@ fn replace_record_returning(
     };
     if let Some(old) = &old {
         state.totals.count(old, false);
-        state.totals.resident_bytes = state
-            .totals
-            .resident_bytes
-            .saturating_sub(resident_estimate(old));
         if let Some(deadline) = old.expires_unix_ms {
             state.totals.expiring.remove(&(deadline, key.clone()));
         }
     }
     if let Some(row) = &row {
         state.totals.count(row, true);
-        state.totals.resident_bytes = state
-            .totals
-            .resident_bytes
-            .saturating_add(resident_estimate(row));
         if let Some(deadline) = row.expires_unix_ms {
             state.totals.expiring.insert((deadline, key.clone()));
         }
@@ -5423,19 +5455,28 @@ fn replace_record_returning(
         visit_access_keys(table, old, |entry| {
             state.access.remove_reference(entry.as_str(), &key);
         });
+        let mut freed = 0usize;
         visit_impacts(table, old, |entry, _| {
+            let mut removed = false;
             let empty = state
                 .totals
                 .impacts
                 .get_mut(entry.as_str())
                 .is_some_and(|records| {
-                    records.remove(&key);
+                    removed = records.remove(&key).is_some();
                     records.is_empty()
                 });
+            if removed {
+                freed = freed.saturating_add(held_estimate(&entry, &key));
+            }
             if empty {
                 state.totals.impacts.remove(entry.as_str());
             }
         });
+        if freed > 0 {
+            freed = freed.saturating_add(crate::model::estimate_row(&old.row));
+        }
+        state.totals.impact_bytes = state.totals.impact_bytes.saturating_sub(freed);
     }
     if let Some(row) = row
         && let Some(table) = state.tables.get(&row.table)
@@ -5446,15 +5487,25 @@ fn replace_record_returning(
         visit_access_keys(table, &row, |entry| {
             state.access.add(entry.into(), key.clone());
         });
+        let mut held = 0usize;
         visit_impacts(table, &row, |entry, packed| {
             let record = row.clone();
-            state
+            let size = held_estimate(&entry, &key);
+            if state
                 .totals
                 .impacts
                 .entry(entry.into())
                 .or_default()
-                .insert(key.clone(), Impact { packed, record });
+                .insert(key.clone(), Impact { packed, record })
+                .is_none()
+            {
+                held = held.saturating_add(size);
+            }
         });
+        if held > 0 {
+            held = held.saturating_add(crate::model::estimate_row(&row.row));
+        }
+        state.totals.impact_bytes = state.totals.impact_bytes.saturating_add(held);
     }
     Ok(old)
 }
