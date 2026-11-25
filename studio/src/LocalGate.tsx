@@ -2,16 +2,17 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
-import { studioFetch } from "./hosted-auth";
+import { getLaunchToken, setLaunchToken, studioFetch } from "./hosted-auth";
 import "./hosted.css";
 
-// Exchanges the launch token for an HttpOnly session cookie, so the bare
+// Checks a launch token and remembers it for this origin, so the bare
 // Studio URL keeps working in this browser without the token in the address.
 async function unlock(token: string): Promise<string> {
   const response = await studioFetch("/api/unlock", {
     method: "POST",
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
+  setLaunchToken(response.ok ? token : "");
   if (response.ok) return "";
   return ((await response.json().catch(() => ({}))).error ??
     "Studio is locked.") as string;
@@ -25,10 +26,11 @@ export function LocalGate({ children }: { children: ReactNode }) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    const token = location.hash.slice(1);
+    const fromUrl = location.hash.slice(1);
+    const token = fromUrl || getLaunchToken();
     history.replaceState(null, "", location.pathname + location.search);
     void unlock(token).then((failure) => {
-      setError(token ? failure : "");
+      setError(fromUrl ? failure : "");
       setState(failure ? "locked" : "open");
     });
     const locked = () => {

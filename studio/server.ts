@@ -17,10 +17,6 @@ const headers = {
   "Content-Security-Policy":
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
-export function sessionCookie(origin: string): string {
-  // Cookies on 127.0.0.1 are shared across ports, so the name carries the port.
-  return `studio_session_${new URL(origin).port}`;
-}
 function same(supplied: string, expected: string): boolean {
   const suppliedBytes = Buffer.from(supplied);
   const expectedBytes = Buffer.from(expected);
@@ -34,18 +30,11 @@ export function authorized(
   origin: string,
   token: string,
 ): boolean {
-  const name = `${sessionCookie(origin)}=`;
-  const cookie = (request.headers.get("cookie") ?? "")
-    .split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(name))
-    ?.slice(name.length);
   return (
     request.headers.get("host") === new URL(origin).host &&
     (!request.headers.has("origin") ||
       request.headers.get("origin") === origin) &&
-    (same(request.headers.get("authorization") ?? "", `Bearer ${token}`) ||
-      (cookie !== undefined && same(cookie, token)))
+    same(request.headers.get("authorization") ?? "", `Bearer ${token}`)
   );
 }
 
@@ -147,15 +136,7 @@ export async function start(options: {
             },
             403,
           );
-        return Response.json(
-          { ok: true },
-          {
-            headers: {
-              ...responseHeaders,
-              "Set-Cookie": `${sessionCookie(origin)}=${token}; HttpOnly; SameSite=Strict; Path=/`,
-            },
-          },
-        );
+        return reply({ ok: true });
       }
       if (
         url.pathname === "/api/request" ||
