@@ -2039,10 +2039,35 @@ fn runs_to_merge(changes: u64, runs: &[u64], count: usize, bound: usize) -> usiz
     k
 }
 
-/// The runs a background merge leaves behind it at most: as many as checkpoints left before
-/// merges had their own thread, so `MAX_RUNS` has room for the runs checkpoints add while a
-/// long merge is written.
-const MERGE_RUNS: usize = 8;
+/// How many of the newest runs (sizes in entries, newest first) a background merge takes:
+/// those through the first tier, from the newest, of `fan_in` runs of like size (each within
+/// twice the largest before it in the tier), so an entry is rewritten about once a tier,
+/// log base `fan_in` of the runs written, not log base 2. With no tier full, enough to leave
+/// fewer than `bound`; under 2, none.
+fn tiers_to_merge(runs: &[u64], fan_in: usize, bound: usize) -> usize {
+    let (mut start, mut top) = (0, runs.first().copied().unwrap_or(0));
+    for k in 1..=runs.len() {
+        match runs.get(k) {
+            Some(&size) if size <= top.saturating_mul(2) => top = top.max(size),
+            next => {
+                if k - start >= fan_in {
+                    return k;
+                }
+                (start, top) = (k, next.copied().unwrap_or(0));
+            }
+        }
+    }
+    (runs.len() + 2).saturating_sub(bound)
+}
+
+/// Runs of like size a background merge waits for. Four, against merging whenever the next
+/// run is at most twice the merged size, cut the bytes written at 10M rows by about a third
+/// (modelled), for up to about 14 runs rather than 8.
+const MERGE_FAN_IN: usize = 4;
+
+/// The runs a background merge leaves behind it at most, so `MAX_RUNS` has room for the
+/// runs checkpoints add while a long merge is written.
+const MERGE_RUNS: usize = 16;
 
 /// `sources` merged, newest first, for a new run. A merge down to the oldest run (`oldest`)
 /// has nothing older for a tombstone to hide. Receipts age as they pass through: expired
@@ -2099,10 +2124,7 @@ fn start_merge(database: &Database, inner: &mut Inner) {
     }
     let runs = inner.state.records.runs();
     let sizes: Vec<u64> = runs.iter().map(|run| run.entries()).collect();
-    let Some((&newest, older)) = sizes.split_first() else {
-        return;
-    };
-    let count = 1 + runs_to_merge(newest, older, sizes.len(), MERGE_RUNS);
+    let count = tiers_to_merge(&sizes, MERGE_FAN_IN, MERGE_RUNS);
     if count < 2 {
         return;
     }

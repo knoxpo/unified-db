@@ -308,14 +308,26 @@ fn merge_policy_grows_runs_geometrically_and_stays_within_the_bound() {
     assert_eq!(tiered(1, &full), 1);
     // Only the runs it may take: none while a merge has the older ones, below the bound.
     assert_eq!(runs_to_merge(1, &[], full.len() - 1, storage::MAX_RUNS), 0);
-    // Simulated checkpoints of equal-sized changes, each writing only its changes, then a
-    // merge of the newest runs: runs stay few and sizes stay ordered.
+    // A background merge waits for a full tier of like-sized runs, and takes every newer
+    // run with it.
+    assert_eq!(tiers_to_merge(&[100, 100, 100], 4, 16), 0);
+    assert_eq!(tiers_to_merge(&[100, 90, 120, 100, 400], 4, 16), 4);
+    assert_eq!(tiers_to_merge(&[100, 400, 380, 410, 420, 9_000], 4, 16), 5);
+    assert_eq!(tiers_to_merge(&[100, 400, 380, 410, 9_000], 4, 16), 0);
+    // With no tier full, enough to leave fewer runs than the bound.
+    let spread: Vec<u64> = (0..16).map(|i| 3u64.pow(i)).collect();
+    assert_eq!(tiers_to_merge(&spread, 4, 16), 2);
+    // Simulated checkpoints of changes of varying size, each writing only its changes, then
+    // a merge of the newest runs: runs stay below the bound, and each entry is rewritten
+    // about once a tier (log4 of 1,000 is 5), where merging whenever the next run is at most
+    // twice the merged size wrote each about 6.8 times.
     let mut runs: Vec<u64> = Vec::new();
     let mut rewritten = 0;
-    for _ in 0..1_000 {
-        runs.insert(0, 100);
-        rewritten += 100;
-        let k = 1 + runs_to_merge(runs[0], &runs[1..], runs.len(), MERGE_RUNS);
+    for i in 0..1_000u64 {
+        let changes = 80 + i * 7_919 % 41;
+        runs.insert(0, changes);
+        rewritten += changes;
+        let k = tiers_to_merge(&runs, MERGE_FAN_IN, MERGE_RUNS);
         if k >= 2 {
             let merged = runs[..k].iter().sum::<u64>();
             rewritten += merged;
@@ -323,8 +335,8 @@ fn merge_policy_grows_runs_geometrically_and_stays_within_the_bound() {
         }
         assert!(runs.len() < MERGE_RUNS);
     }
-    // 100k entries written; each rewritten about log2(1000) times, not 1000/2 times.
-    assert!(rewritten <= 100_000 * 12, "rewrote {rewritten}");
+    let written: u64 = runs.iter().sum();
+    assert!(rewritten <= written * 5, "rewrote {rewritten} of {written}");
 }
 
 #[test]

@@ -91,7 +91,7 @@ pub enum FaultPoint {
 
 /// The most runs a generation names. Merging keeps the count well below this; the bound
 /// keeps the manifest and each read's fan-out small.
-pub(crate) const MAX_RUNS: usize = 12;
+pub(crate) const MAX_RUNS: usize = 20;
 
 #[derive(Clone)]
 struct Manifest {

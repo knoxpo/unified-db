@@ -72,7 +72,8 @@ Same container, binary and limits, `run-1g.sh 10000000` (raw output in
   cost found here; see "Merges on their own thread" below.
 - First reads (about 210–250 µs) pay disk reads: 10 GB of data does not fit the page
   cache inside the limit. Repeat reads come from the block cache.
-- Writes are about seven times the data kept, which matters for SD-card wear.
+- Writes are about seven times the data kept, which matters for SD-card wear; see
+  "Merges by tier" below for about 4.5 times.
 
 ## Merges on their own thread
 
@@ -97,6 +98,33 @@ go on meanwhile). Raw output: [output-10m-merge-thread.txt](output-10m-merge-thr
   takes the newest run alone, where a checkpoint used to fold its changes straight in.
 - No OOM kill; peaks within 7 MB of before. Reads unchanged within run-to-run noise (one
   run each).
+
+## Merges by tier
+
+The same 10M run after a background merge waits for four runs of like size (each within
+twice the largest before it) and merges the newest runs through that tier, rather than
+merging whenever the next run is at most twice the merged size. Runs may number up to 20
+(merges leave at most 15). Raw output: [output-10m-merge-tiers.txt](output-10m-merge-tiers.txt).
+
+| | Indexed before | Indexed after | Plain before | Plain after |
+|---|---|---|---|---|
+| Runs and snapshots written | 62.8 GiB | **44.1 GiB** | 44.9 GiB | **32.0 GiB** |
+| Written per byte kept | 6.4× | **4.5×** | 6.5× | **4.6×** |
+| Runs created | 802 | 707 | 640 | 556 |
+| Load peak RSS | 179 MB | 176 MB | 165 MB | 164 MB |
+| On disk | 9.8 GB | 9.8 GB | 6.9 GB | 6.9 GB |
+| Load (host busy, see below) | 625 s | 875 s | 358 s | 507 s |
+| Slowest commit (host busy) | 2.3 s | 3.5 s | 3.1 s | 2.1 s |
+| Random get, first / repeat / hot (host busy) | 218 / 21 / 5.8 µs | 322 / 36 / 10.1 µs | 272 / 18 / 5.7 µs | 795 / 74 / 14.8 µs |
+
+- Bytes written fell about 30 % in both modes, close to the model (6.8× to 4.5× at 800
+  checkpoints). They depend on the merge policy, not on the host's speed.
+- Timings are not comparable: the host ran at a load average near 20 from other work
+  during this run, and even the first million rows, where the policies barely differ,
+  loaded at half the earlier speed. Gets of 1,000 hot keys, served from the block cache,
+  also took about twice as long. More runs do cost each get more filter probes; how much
+  awaits a run on a quiet host.
+- No OOM kill.
 
 ## Limits
 

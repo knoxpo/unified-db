@@ -256,13 +256,15 @@ fn every_acknowledged_commit_survives_a_crash_at_any_io_operation() {
 
 /// The same model with checkpoints the engine starts itself: the run and snapshot are written on
 /// their own thread while commits go on into a new log, so the disk dies before, during or
-/// after the background writes, the install, or the removal of the sealed log.
+/// after the background writes, the install, or the removal of the sealed log. All the
+/// seeds: about one in seven dies with a checkpoint in flight, and fewer seeds left the
+/// coverage check below at chance.
 #[test]
 fn every_acknowledged_commit_survives_a_crash_during_a_background_checkpoint() {
     let seeds = std::env::var("CRASH_MODEL_SEEDS")
         .ok()
         .and_then(|n| n.parse().ok())
-        .unwrap_or(DEFAULT_SEEDS / 4);
+        .unwrap_or(DEFAULT_SEEDS);
     let first = std::env::var("FIRST_SEED")
         .ok()
         .and_then(|n| n.parse().ok())
