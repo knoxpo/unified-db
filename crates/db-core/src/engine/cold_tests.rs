@@ -295,26 +295,33 @@ fn run_sizes(db: &Database) -> Vec<u64> {
 #[test]
 fn merge_policy_grows_runs_geometrically_and_stays_within_the_bound() {
     // A small change over a large run leaves the large run alone.
-    assert_eq!(runs_to_merge(10, &[1_000], false), 0);
+    let tiered =
+        |changes, runs: &[u64]| runs_to_merge(changes, runs, runs.len(), storage::MAX_RUNS);
+    assert_eq!(tiered(10, &[1_000]), 0);
     // Comparable sizes merge, and the merged size carries on down the tiers.
-    assert_eq!(runs_to_merge(10, &[20, 40, 1_000], false), 2);
-    assert_eq!(runs_to_merge(10, &[30, 1_000], false), 0);
-    // A new key merges everything.
-    assert_eq!(runs_to_merge(0, &[1, 1_000], true), 2);
+    assert_eq!(tiered(10, &[20, 40, 1_000]), 2);
+    assert_eq!(tiered(10, &[30, 1_000]), 0);
     // At the bound, enough runs merge to keep room for the new one.
     let full: Vec<u64> = (0..storage::MAX_RUNS as u32)
         .map(|i| 1_000 * 4u64.pow(i))
         .collect();
-    assert_eq!(runs_to_merge(1, &full, false), 1);
-    // Simulated checkpoints of equal-sized changes: runs stay few and sizes stay ordered.
+    assert_eq!(tiered(1, &full), 1);
+    // Only the runs it may take: none while a merge has the older ones, below the bound.
+    assert_eq!(runs_to_merge(1, &[], full.len() - 1, storage::MAX_RUNS), 0);
+    // Simulated checkpoints of equal-sized changes, each writing only its changes, then a
+    // merge of the newest runs: runs stay few and sizes stay ordered.
     let mut runs: Vec<u64> = Vec::new();
     let mut rewritten = 0;
     for _ in 0..1_000 {
-        let k = runs_to_merge(100, &runs, false);
-        let merged = 100 + runs[..k].iter().sum::<u64>();
-        rewritten += merged;
-        runs.splice(..k, [merged]);
-        assert!(runs.len() <= storage::MAX_RUNS);
+        runs.insert(0, 100);
+        rewritten += 100;
+        let k = 1 + runs_to_merge(runs[0], &runs[1..], runs.len(), MERGE_RUNS);
+        if k >= 2 {
+            let merged = runs[..k].iter().sum::<u64>();
+            rewritten += merged;
+            runs.splice(..k, [merged]);
+        }
+        assert!(runs.len() < MERGE_RUNS);
     }
     // 100k entries written; each rewritten about log2(1000) times, not 1000/2 times.
     assert!(rewritten <= 100_000 * 12, "rewrote {rewritten}");
@@ -994,5 +1001,90 @@ fn one_memory_budget_sizes_the_checkpoint_layer_and_admission() {
     }
     tx.commit("cache").unwrap();
     // The process caches follow the last limits set; put the defaults back for other tests.
+    storage::runs::set_cache_budgets(&Limits::default().budget());
+}
+
+/// Commits rows from `*id` on, 200 a commit over 20,000 keys, until `done` holds of the store's state.
+fn load_until(
+    db: &Database,
+    session: &Session,
+    model: &mut BTreeMap<i64, i64>,
+    id: &mut i64,
+    done: impl Fn(&Inner) -> bool,
+) {
+    while !done(&db.inner.lock().unwrap()) {
+        assert!(
+            *id < 200_000,
+            "the store never reached the state waited for"
+        );
+        let mut tx = db.begin(session).unwrap();
+        // Keys cycle, so later commits update rows older runs hold, within the scan cap.
+        for _ in 0..200 {
+            tx.put("items", row(*id % 20_000, *id)).unwrap();
+            model.insert(*id % 20_000, *id);
+            *id += 1;
+        }
+        tx.commit(format!("load-{id}")).unwrap();
+    }
+}
+
+#[test]
+fn checkpoints_go_on_while_a_merge_of_older_runs_is_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    // A 1 MiB checkpoint layer: a checkpoint every few commits.
+    let limits = Limits {
+        memory_bytes: Some(12 << 20),
+        ..Limits::default()
+    };
+    let db = Database::open(&path, KEY)
+        .unwrap()
+        .with_limits(limits.clone());
+    let session = db.admin_session("tenant");
+    items_and_cache(&db, &session);
+    let merging = db.merge_gate.write().unwrap();
+    let (mut model, mut id) = (BTreeMap::new(), 0);
+    load_until(&db, &session, &mut model, &mut id, |inner| {
+        inner.merge.is_some()
+    });
+    let runs_at_start = db.inner.lock().unwrap().store.as_ref().unwrap().run_count();
+    // Changes over records the merge is rewriting, then enough load for several checkpoints.
+    change_during_checkpoint(&db, &session, &mut model);
+    load_until(&db, &session, &mut model, &mut id, |inner| {
+        inner.checkpoint.is_none() && inner.store.as_ref().unwrap().run_count() >= runs_at_start + 3
+    });
+    assert!(
+        db.inner.lock().unwrap().merge.is_some(),
+        "checkpoints were installed without waiting for the merge"
+    );
+    assert_eq!(stored(&db, "items"), model);
+    drop(merging);
+    // A leader installs the merge once it is written; the checkpoints' runs stay in front.
+    let before = db.inner.lock().unwrap().store.as_ref().unwrap().run_count();
+    load_until(&db, &session, &mut model, &mut id, |inner| {
+        inner.merge.is_none() && inner.store.as_ref().unwrap().run_count() < before
+    });
+    {
+        let inner = db.inner.lock().unwrap();
+        let store = inner.store.as_ref().unwrap();
+        assert_eq!(inner.state.records.runs().len(), store.run_count());
+        assert!(store.run_count() <= storage::MAX_RUNS);
+    }
+    assert_eq!(stored(&db, "items"), model);
+    assert_eq!(stored(&db, "cache").len(), 1);
+    assert_no_memory_only_key_in_runs(&db);
+    db.check_integrity().unwrap();
+    drop(db);
+    // The merged runs' files are gone, and the generation reads the same after a reopen.
+    let db = Database::open(&path, KEY).unwrap();
+    assert_eq!(stored(&db, "items"), model);
+    db.check_integrity().unwrap();
+    let named = db.inner.lock().unwrap().store.as_ref().unwrap().run_count();
+    let files = std::fs::read_dir(path.join("runs"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().extension() == Some("run".as_ref()))
+        .count();
+    assert_eq!(files, named);
+    assert_eq!(std::fs::read_dir(path.join("merge")).unwrap().count(), 0);
     storage::runs::set_cache_budgets(&Limits::default().budget());
 }

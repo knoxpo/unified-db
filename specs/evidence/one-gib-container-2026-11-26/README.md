@@ -68,12 +68,35 @@ Same container, binary and limits, `run-1g.sh 10000000` (raw output in
   rows, and reads peak at about 235 MB, the block cache filling to its share.
 - Load time grows about linearly (61 s per million indexed rows, against 50 s at 3M).
 - The slowest commit waited 29.7 s: a commit held behind a background checkpoint (a
-  merge of large runs) once the next layer filled. Stalls of that length are the main
-  cost found here; merges paced by a write budget, or smaller merge steps, are the
-  upgrade.
+  merge of large runs) once the next layer filled. Stalls of that length were the main
+  cost found here; see "Merges on their own thread" below.
 - First reads (about 210–250 µs) pay disk reads: 10 GB of data does not fit the page
   cache inside the limit. Repeat reads come from the block cache.
 - Writes are about seven times the data kept, which matters for SD-card wear.
+
+## Merges on their own thread
+
+The same 10M run after merges moved off the checkpoint (a checkpoint writes only the
+changes since the last; merges of older runs run on a thread of their own and checkpoints
+go on meanwhile). Raw output: [output-10m-merge-thread.txt](output-10m-merge-thread.txt).
+
+| | Indexed before | Indexed after | Plain before | Plain after |
+|---|---|---|---|---|
+| Slowest commit | 29.7 s | **2.3 s** | 21.2 s | **3.1 s** |
+| Commits over 100 ms | 126 | 279 | 44 | 150 |
+| Load | 615 s | 625 s | 341 s | 358 s |
+| Load peak RSS | 172 MB | 179 MB | 161 MB | 165 MB |
+| Runs and snapshots written | 55.2 GiB | 62.8 GiB | 40.0 GiB | 44.9 GiB |
+| Random get, first / repeat | 254 / 22 µs | 218 / 21 µs | 210 / 21 µs | 272 / 18 µs |
+| Index lookup | 284 µs | 268 µs | – | – |
+| On disk | 9.8 GB | 9.8 GB | 6.9 GB | 6.9 GB |
+
+- The worst stall is about ten times shorter. Short stalls are more frequent: merges now
+  compete with checkpoints and commits for the same disk, rather than taking turns.
+- Runs and snapshots written rose about 12 %: a merge started right after each checkpoint
+  takes the newest run alone, where a checkpoint used to fold its changes straight in.
+- No OOM kill; peaks within 7 MB of before. Reads unchanged within run-to-run noise (one
+  run each).
 
 ## Limits
 

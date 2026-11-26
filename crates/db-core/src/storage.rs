@@ -50,7 +50,7 @@ const MANIFEST: u8 = 4;
 const GROUP_MAGIC: &[u8; 8] = b"UDBGRP01";
 const GROUP_HEADER: usize = 12;
 const GROUP_ENTRY: usize = 8;
-type FileId = [u8; 16];
+pub(crate) type FileId = [u8; 16];
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -91,7 +91,7 @@ pub enum FaultPoint {
 
 /// The most runs a generation names. Merging keeps the count well below this; the bound
 /// keeps the manifest and each read's fan-out small.
-pub(crate) const MAX_RUNS: usize = 8;
+pub(crate) const MAX_RUNS: usize = 12;
 
 #[derive(Clone)]
 struct Manifest {
@@ -280,6 +280,12 @@ impl Store {
             installs: 0,
             fault: None,
         };
+        // A merged run not yet installed when the process stopped is never named.
+        if let Ok(entries) = fs.list(&store.directory.join("merge")) {
+            for (name, _) in entries {
+                let _ = fs.remove_file(&store.directory.join("merge").join(name));
+            }
+        }
         store.clean_obsolete_files();
         Ok((store, recovery))
     }
@@ -735,7 +741,7 @@ impl Store {
             key: self.key,
             generation: self.installs,
             sealed: self.manifest.sealed.unwrap_or_default(),
-            runs: self.manifest.runs.len(),
+            runs: self.manifest.runs.clone(),
         })
     }
 
@@ -757,8 +763,13 @@ impl Store {
             self.clean_obsolete_files();
             return Ok(false);
         }
+        // A merge installed since the rotation replaced only runs older than these.
         let count = self.manifest.runs.len();
-        if count != rotation.runs || replaced > count || (written.run.is_none() && replaced > 0) {
+        if replaced > rotation.runs.len()
+            || !self.manifest.runs.starts_with(&rotation.runs[..replaced])
+            || count + usize::from(written.run.is_some()) - replaced > MAX_RUNS
+            || (written.run.is_none() && replaced > 0)
+        {
             return Err(unavailable_message(
                 "a background checkpoint must replace runs the generation names",
             ));
@@ -783,6 +794,71 @@ impl Store {
         self.manifest = manifest;
         self.installs += 1;
         self.clean_obsolete_files();
+        Ok(true)
+    }
+
+    /// Starts merging the `count` newest runs into one, written in the background through
+    /// the returned `Merge` while checkpoints go on adding runs in front of them.
+    pub(crate) fn begin_merge(&self, count: usize) -> Result<Merge, StorageError> {
+        self.require_healthy()?;
+        if count < 2 || count > self.manifest.runs.len() || self.manifest.sealed.is_some() {
+            return Err(unavailable_message(
+                "a merge takes two or more runs the generation names, between checkpoints",
+            ));
+        }
+        Ok(Merge {
+            fs: self.fs.clone(),
+            directory: self.directory.clone(),
+            key: self.key,
+            ids: self.manifest.runs[..count].to_vec(),
+        })
+    }
+
+    /// Runs newer than those `merge` takes: the ones a checkpoint may fold into its own.
+    pub(crate) fn runs_before(&self, merge: &Merge) -> usize {
+        let first = merge.ids.first();
+        self.manifest
+            .runs
+            .iter()
+            .position(|id| Some(id) == first)
+            .unwrap_or(0)
+    }
+
+    /// Installs a merged run in place of the runs it merged, wherever checkpoints since have
+    /// put them. False, installing nothing, when they are no longer all named (a checkpoint
+    /// replaced one, or the key changed); the merged run is then removed. The snapshot and
+    /// the logs stay: a merge changes no record, only which runs hold them.
+    pub(crate) fn install_merge(
+        &mut self,
+        merge: &Merge,
+        run: FileId,
+    ) -> Result<bool, StorageError> {
+        self.require_healthy()?;
+        let written = merge.directory.join("merge").join(file_name(run, "run"));
+        let at = self
+            .manifest
+            .runs
+            .windows(merge.ids.len())
+            .position(|ids| ids == merge.ids);
+        let Some(at) = at.filter(|_| self.key == merge.key) else {
+            let _ = self.fs.remove_file(&written);
+            return Ok(false);
+        };
+        let runs = self.directory.join("runs");
+        self.fs
+            .rename(&written, &runs::run_file(&runs, run))
+            .map_err(unavailable)?;
+        sync_directory(&*self.fs, &runs)?;
+        let mut manifest = self.manifest.clone();
+        manifest.runs.splice(at..at + merge.ids.len(), [run]);
+        if install_manifest(&*self.fs, &self.directory, &manifest, &self.key).is_err() {
+            return self.unknown();
+        }
+        self.manifest = manifest;
+        // Only the merged runs: a checkpoint may be writing files of its own meanwhile.
+        for id in &merge.ids {
+            let _ = self.fs.remove_file(&runs::run_file(&runs, *id));
+        }
         Ok(true)
     }
 
@@ -842,7 +918,7 @@ impl Store {
 }
 
 fn prepare_directories(fs: &dyn FileSystem, directory: &Path) -> Result<(), StorageError> {
-    for name in ["wal", "runs"] {
+    for name in ["wal", "runs", "merge"] {
         fs.create_dir_all(&directory.join(name))
             .map_err(unavailable)?;
     }
@@ -2530,7 +2606,8 @@ pub(crate) struct Rotation {
     /// `Store::installs` at the rotation: a later install makes this checkpoint stale.
     generation: u64,
     sealed: FileId,
-    runs: usize,
+    /// The runs the generation named at the rotation, newest first.
+    runs: Vec<FileId>,
 }
 
 /// The files a background checkpoint wrote: a snapshot, and a run unless nothing durable
@@ -2538,6 +2615,28 @@ pub(crate) struct Rotation {
 pub(crate) struct Written {
     run: Option<FileId>,
     snapshot: FileId,
+}
+
+/// Runs being merged into one in the background: what writing the merged run needs,
+/// without the store.
+#[derive(Clone)]
+pub(crate) struct Merge {
+    fs: Arc<dyn FileSystem>,
+    directory: PathBuf,
+    key: [u8; 32],
+    /// The runs merged, newest first, consecutive in the generation.
+    ids: Vec<FileId>,
+}
+
+impl Merge {
+    /// Writes `entries` (in key order) as the merged run, synced, under `merge/`, where a
+    /// checkpoint's sweep of `runs/` never sees it, until `Store::install_merge` moves it.
+    pub(crate) fn write(
+        &self,
+        entries: impl IntoIterator<Item = Result<runs::Entry, StorageError>>,
+    ) -> Result<FileId, StorageError> {
+        runs::write_run(&*self.fs, &self.directory.join("merge"), &self.key, entries)
+    }
 }
 
 impl Rotation {

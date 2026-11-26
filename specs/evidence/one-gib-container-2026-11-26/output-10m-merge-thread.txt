@@ -1,0 +1,53 @@
+memory.max 1073741824 swap.max 0
+== indexed load
+1000000 rows: 44s, rss_kib 74048, run+snapshot bytes written 4005 MiB, log about 1038 MiB, runs created 84, slowest commit 2085 ms, 9 over 100 ms
+2000000 rows: 92s, rss_kib 104268, run+snapshot bytes written 10007 MiB, log about 2084 MiB, runs created 165, slowest commit 2085 ms, 18 over 100 ms
+3000000 rows: 149s, rss_kib 85168, run+snapshot bytes written 16953 MiB, log about 3148 MiB, runs created 244, slowest commit 2315 ms, 35 over 100 ms
+4000000 rows: 216s, rss_kib 83072, run+snapshot bytes written 22032 MiB, log about 4164 MiB, runs created 328, slowest commit 2315 ms, 71 over 100 ms
+5000000 rows: 312s, rss_kib 93420, run+snapshot bytes written 30068 MiB, log about 5217 MiB, runs created 404, slowest commit 2315 ms, 130 over 100 ms
+6000000 rows: 386s, rss_kib 89464, run+snapshot bytes written 36132 MiB, log about 6241 MiB, runs created 486, slowest commit 2315 ms, 163 over 100 ms
+7000000 rows: 458s, rss_kib 161068, run+snapshot bytes written 40320 MiB, log about 7279 MiB, runs created 564, slowest commit 2315 ms, 223 over 100 ms
+8000000 rows: 516s, rss_kib 93656, run+snapshot bytes written 51894 MiB, log about 8346 MiB, runs created 641, slowest commit 2315 ms, 243 over 100 ms
+9000000 rows: 566s, rss_kib 104652, run+snapshot bytes written 57709 MiB, log about 9382 MiB, runs created 722, slowest commit 2315 ms, 252 over 100 ms
+10000000 rows: 625s, rss_kib 93844, run+snapshot bytes written 64314 MiB, log about 10418 MiB, runs created 802, slowest commit 2315 ms, 279 over 100 ms
+loaded 10000000 rows, checkpoint true, rss_kib 82124
+peak rss_kib 179448
+exit 0 in 625s
+== indexed open
+opened in 0.02s, rss_kib 5076, row 12345 found true
+first pass: 10000 random gets, 10000 found, 217.9 us each, rss_kib 225472
+repeat pass: 10000 random gets, 10000 found, 20.8 us each, rss_kib 225492
+hot pass: 10000 gets over 1000 keys, 10000 found, 5.8 us each, rss_kib 225492
+index pass: 10000 random index lookups, 10000 found, 268.3 us each, rss_kib 235016
+peak rss_kib 237428
+exit 0
+9.8G	/data/db
+== plain load
+1000000 rows: 25s, rss_kib 64660, run+snapshot bytes written 2936 MiB, log about 871 MiB, runs created 66, slowest commit 633 ms, 4 over 100 ms
+2000000 rows: 49s, rss_kib 83840, run+snapshot bytes written 6411 MiB, log about 1725 MiB, runs created 132, slowest commit 633 ms, 8 over 100 ms
+3000000 rows: 79s, rss_kib 71508, run+snapshot bytes written 10705 MiB, log about 2583 MiB, runs created 196, slowest commit 2153 ms, 14 over 100 ms
+4000000 rows: 108s, rss_kib 89420, run+snapshot bytes written 15625 MiB, log about 3453 MiB, runs created 258, slowest commit 2153 ms, 16 over 100 ms
+5000000 rows: 135s, rss_kib 80488, run+snapshot bytes written 19361 MiB, log about 4305 MiB, runs created 326, slowest commit 2153 ms, 16 over 100 ms
+6000000 rows: 175s, rss_kib 88840, run+snapshot bytes written 25598 MiB, log about 5177 MiB, runs created 383, slowest commit 2153 ms, 33 over 100 ms
+7000000 rows: 203s, rss_kib 87792, run+snapshot bytes written 29336 MiB, log about 6039 MiB, runs created 450, slowest commit 2153 ms, 35 over 100 ms
+8000000 rows: 231s, rss_kib 95012, run+snapshot bytes written 33537 MiB, log about 6875 MiB, runs created 517, slowest commit 2153 ms, 38 over 100 ms
+9000000 rows: 272s, rss_kib 95396, run+snapshot bytes written 36297 MiB, log about 7721 MiB, runs created 576, slowest commit 2153 ms, 58 over 100 ms
+10000000 rows: 358s, rss_kib 94704, run+snapshot bytes written 45970 MiB, log about 8589 MiB, runs created 640, slowest commit 3118 ms, 150 over 100 ms
+loaded 10000000 rows, checkpoint true, rss_kib 81504
+peak rss_kib 164896
+exit 0 in 358s
+== plain open
+opened in 0.13s, rss_kib 4540, row 12345 found true
+first pass: 10000 random gets, 10000 found, 272.0 us each, rss_kib 211508
+repeat pass: 10000 random gets, 10000 found, 18.4 us each, rss_kib 211520
+hot pass: 10000 gets over 1000 keys, 10000 found, 5.7 us each, rss_kib 211520
+peak rss_kib 211472
+exit 0
+6.9G	/data/db
+cgroup memory.peak 1073741824
+oom 0
+oom_kill 0
+oom_group_kill 0
+container exit 0
+
+[exited with code 0]

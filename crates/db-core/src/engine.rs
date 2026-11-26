@@ -515,6 +515,8 @@ struct Inner {
     receipt_prune_at: u64,
     /// The run checkpoint being written in the background, if any.
     checkpoint: Option<CheckpointJob>,
+    /// The merge of older runs being written in the background, if any.
+    merge: Option<MergeJob>,
 }
 
 /// A run checkpoint written without the commit lock. The log was sealed when it began, so
@@ -533,6 +535,9 @@ impl Drop for Inner {
         if let Some(job) = self.checkpoint.take() {
             let _ = job.work.join();
         }
+        if let Some(job) = self.merge.take() {
+            let _ = job.work.join();
+        }
     }
 }
 
@@ -541,9 +546,10 @@ fn write_background(
     from: &State,
     rotation: &storage::Rotation,
     horizon: u64,
+    mergeable: usize,
 ) -> Result<(storage::Written, usize)> {
     let mut written = None;
-    let replaced = checkpoint_files(from, false, horizon, &mut |run, write| {
+    let replaced = checkpoint_files(from, false, horizon, mergeable, &mut |run, write| {
         written = Some(match run {
             None => rotation.write_snapshot(write)?,
             Some((entries, _)) => rotation.write(entries, write)?,
@@ -613,6 +619,9 @@ pub struct Database {
     /// Tests hold this to keep a background checkpoint being written.
     #[cfg(test)]
     checkpoint_gate: Arc<std::sync::RwLock<()>>,
+    /// Tests hold this to keep a background merge being written.
+    #[cfg(test)]
+    merge_gate: Arc<std::sync::RwLock<()>>,
 }
 
 type CommitRun = Box<dyn FnOnce(&mut Inner) -> Result<CommitReceipt> + Send>;
@@ -662,12 +671,18 @@ fn lead<'a>(
     // A finished background checkpoint is installed before the batch, so a batch that fails
     // goes back to a state the store's generation agrees with. Commits wait for one still
     // being written once the new log or memory layer has grown to the trigger size, so at
-    // most two memory layers of that size exist: a load faster than merges is held to their
-    // pace.
+    // most two memory layers of that size exist: a load is held to the pace of writing out
+    // its own changes. Merges of older runs have their own thread (`MergeJob`).
     let layer = database.limits.budget().layer;
     let behind = inner.wal_since_checkpoint >= layer || inner.layer_since_checkpoint >= layer;
     // A failure stops writes; the batch's commits then fail.
     let _ = finish_checkpoint(&mut inner, behind);
+    // A merge is never waited for here: it changes only which runs hold the records.
+    // A checkpoint that could not keep the run count within its bound waits for the merge;
+    // with `MERGE_RUNS` well below it, that takes a merge slower than several checkpoints.
+    let crowd = crowded(&inner);
+    let _ = finish_merge(&mut inner, crowd);
+    start_merge(database, &mut inner);
     let waiting = std::mem::take(
         &mut *database
             .commits
@@ -1111,6 +1126,7 @@ impl Database {
                 next_expiry: None,
                 receipt_prune_at: 0,
                 checkpoint: None,
+                merge: None,
             })),
             incarnation: random_id()?,
             limits: Limits::default(),
@@ -1125,6 +1141,8 @@ impl Database {
             sync_gate: Arc::default(),
             #[cfg(test)]
             checkpoint_gate: Arc::default(),
+            #[cfg(test)]
+            merge_gate: Arc::default(),
         })
     }
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
@@ -1249,6 +1267,7 @@ impl Database {
                 next_expiry: None,
                 receipt_prune_at: 0,
                 checkpoint: None,
+                merge: None,
             })),
             incarnation: random_id()?,
             limits: Limits::default(),
@@ -1263,6 +1282,8 @@ impl Database {
             sync_gate: Arc::default(),
             #[cfg(test)]
             checkpoint_gate: Arc::default(),
+            #[cfg(test)]
+            merge_gate: Arc::default(),
         };
         db.check_changes()?;
         Ok(db)
@@ -1323,6 +1344,7 @@ impl Database {
     fn quiesced(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
         let mut inner = self.settled()?;
         finish_checkpoint(&mut inner, true)?;
+        finish_merge(&mut inner, true)?;
         Ok(inner)
     }
 
@@ -1842,12 +1864,19 @@ fn checkpoint_run(
         return Err(Error::Corruption);
     }
     let rekey = key != store.key();
-    checkpoint_files(state, rekey, horizon, &mut |run, write| match run {
-        // Nothing changed since the runs were written (and, under a new key, there are no
-        // runs to rewrite): only the snapshot is new, encrypted under `key`.
-        None => store.rotate_key_with(key, write),
-        Some((entries, replaced)) => store.checkpoint_with_run(entries, replaced, write, key),
-    })?;
+    let mergeable = state.records.runs().len();
+    checkpoint_files(
+        state,
+        rekey,
+        horizon,
+        mergeable,
+        &mut |run, write| match run {
+            // Nothing changed since the runs were written (and, under a new key, there are no
+            // runs to rewrite): only the snapshot is new, encrypted under `key`.
+            None => store.rotate_key_with(key, write),
+            Some((entries, replaced)) => store.checkpoint_with_run(entries, replaced, write, key),
+        },
+    )?;
     let runs = store.open_runs()?;
     Ok(rebased_state(state, state, runs))
 }
@@ -1872,6 +1901,7 @@ fn checkpoint_files(
     state: &State,
     rekey: bool,
     horizon: u64,
+    mergeable: usize,
     sink: &mut CheckpointSink<'_>,
 ) -> Result<usize> {
     // The durable records, and derived entries that describe only them: memory-only rows,
@@ -1914,11 +1944,17 @@ fn checkpoint_files(
             .map_err(std::io::Error::other)
     };
     let runs = durable.records.runs();
-    let replaced = runs_to_merge(
-        changes as u64,
-        &runs.iter().map(|run| run.entries()).collect::<Vec<_>>(),
-        rekey,
-    );
+    let sizes: Vec<u64> = runs.iter().map(|run| run.entries()).collect();
+    let replaced = if rekey {
+        runs.len()
+    } else {
+        runs_to_merge(
+            changes as u64,
+            &sizes[..mergeable.min(runs.len())],
+            runs.len(),
+            storage::MAX_RUNS,
+        )
+    };
     if changes == 0 && replaced == 0 {
         sink(None, &write)?;
         return Ok(0);
@@ -1952,18 +1988,7 @@ fn checkpoint_files(
             std::ops::Bound::Unbounded,
         )));
     }
-    // A merge down to the oldest run has nothing older for a tombstone to hide.
-    // Receipts age as they pass through: expired ones shrink to markers, and markers past
-    // the horizon go.
-    let now = now();
-    let entries = storage::runs::merge(sources, replaced == runs.len()).filter_map(|entry| {
-        entry
-            .and_then(|entry| {
-                shared_state::age_receipt(entry, now, horizon)
-                    .map_err(|error| storage::StorageError::Corruption(error.to_string()))
-            })
-            .transpose()
-    });
+    let entries = merged(sources, replaced == runs.len(), horizon);
     sink(Some((Box::new(entries), replaced)), &write)?;
     Ok(replaced)
 }
@@ -2002,22 +2027,163 @@ fn rebased_state(state: &State, from: &State, runs: Vec<Arc<storage::runs::Run>>
     next
 }
 
-/// How many of the newest runs (sizes in entries, newest first) a checkpoint writing
-/// `changes` entries merges into its new run: each next run while it is at most twice the
-/// merged size so far, and as many more as keep the count within `MAX_RUNS`. `all` merges
-/// every run (a new key).
-fn runs_to_merge(changes: u64, runs: &[u64], all: bool) -> usize {
-    if all {
-        return runs.len();
-    }
+/// How many of `runs` (the newest it may take, sizes in entries, newest first) are merged
+/// into `changes` entries: each next run while it is at most twice the merged size so far,
+/// and as many more as keep `count` (all runs) less those taken below `bound`.
+fn runs_to_merge(changes: u64, runs: &[u64], count: usize, bound: usize) -> usize {
     let (mut merged, mut k) = (changes, 0);
-    while k < runs.len()
-        && (merged.saturating_mul(2) >= runs[k] || runs.len() - k >= storage::MAX_RUNS)
-    {
+    while k < runs.len() && (merged.saturating_mul(2) >= runs[k] || count - k >= bound) {
         merged = merged.saturating_add(runs[k]);
         k += 1;
     }
     k
+}
+
+/// The runs a background merge leaves behind it at most: as many as checkpoints left before
+/// merges had their own thread, so `MAX_RUNS` has room for the runs checkpoints add while a
+/// long merge is written.
+const MERGE_RUNS: usize = 8;
+
+/// `sources` merged, newest first, for a new run. A merge down to the oldest run (`oldest`)
+/// has nothing older for a tombstone to hide. Receipts age as they pass through: expired
+/// ones shrink to markers, and markers past the horizon go.
+fn merged<'a>(
+    sources: storage::runs::Sources<'a>,
+    oldest: bool,
+    horizon: u64,
+) -> impl Iterator<Item = std::result::Result<storage::runs::Entry, storage::StorageError>> + 'a {
+    let now = now();
+    storage::runs::merge(sources, oldest).filter_map(move |entry| {
+        entry
+            .and_then(|entry| {
+                shared_state::age_receipt(entry, now, horizon)
+                    .map_err(|error| storage::StorageError::Corruption(error.to_string()))
+            })
+            .transpose()
+    })
+}
+
+/// Older runs merged into one without the commit lock. Checkpoints go on meanwhile, each
+/// writing only the changes since the last (and the runs it put in front of these), so a
+/// commit never waits for a large merge: a load is held back only to the pace of writing
+/// out its own changes.
+struct MergeJob {
+    merge: storage::Merge,
+    work: std::thread::JoinHandle<Result<storage::FileId>>,
+}
+
+/// Runs a checkpoint started now may fold into its own: those newer than the merge in
+/// flight, or with none, none, unless the run count is at its bound.
+fn mergeable(inner: &Inner) -> usize {
+    let count = inner.state.records.runs().len();
+    match (&inner.merge, &inner.store) {
+        (Some(job), Some(store)) => store.runs_before(&job.merge),
+        _ if count >= storage::MAX_RUNS => count,
+        _ => 0,
+    }
+}
+
+/// Whether a checkpoint started now could not stay within `MAX_RUNS` without the runs
+/// being merged.
+fn crowded(inner: &Inner) -> bool {
+    inner.merge.is_some()
+        && inner.state.records.runs().len() + 1 > storage::MAX_RUNS + mergeable(inner)
+}
+
+/// Starts merging the newest runs when tiering asks for it and nothing else is written in
+/// the background: right after a checkpoint is installed, so the merge's runs are the
+/// newest and checkpoints in flight add only in front of them.
+fn start_merge(database: &Database, inner: &mut Inner) {
+    if inner.stopped || inner.checkpoint.is_some() || inner.merge.is_some() {
+        return;
+    }
+    let runs = inner.state.records.runs();
+    let sizes: Vec<u64> = runs.iter().map(|run| run.entries()).collect();
+    let Some((&newest, older)) = sizes.split_first() else {
+        return;
+    };
+    let count = 1 + runs_to_merge(newest, older, sizes.len(), MERGE_RUNS);
+    if count < 2 {
+        return;
+    }
+    let Some(store) = inner.store.as_ref() else {
+        return;
+    };
+    let started = (|| -> Result<MergeJob> {
+        let merge = store.begin_merge(count)?;
+        let job = (merge.clone(), runs[..count].to_vec());
+        let oldest = count == runs.len();
+        let horizon = database.limits.receipt_expired_horizon_seconds;
+        #[cfg(test)]
+        let gate = database.merge_gate.clone();
+        let work = std::thread::Builder::new()
+            .name("merge".into())
+            .spawn(move || {
+                #[cfg(test)]
+                drop(gate.read());
+                let (merge, runs) = job;
+                let sources: storage::runs::Sources<'_> =
+                    runs.iter()
+                        .map(|run| {
+                            Box::new(run.range_bounds(
+                                std::ops::Bound::Unbounded,
+                                std::ops::Bound::Unbounded,
+                            )) as _
+                        })
+                        .collect();
+                Ok(merge.write(merged(sources, oldest, horizon))?)
+            })
+            .map_err(|_| Error::StorageUnavailable)?;
+        Ok(MergeJob { merge, work })
+    })();
+    match started {
+        Ok(job) => inner.merge = Some(job),
+        Err(_) => inner.stopped = true,
+    }
+}
+
+/// Installs the background merge once its run is written, or, with `wait`, after waiting
+/// for it. Records stay where they are; only the runs that hold them change. A failure
+/// stops writes: the runs it merged are still named, and the next open reads them.
+fn finish_merge(inner: &mut Inner, wait: bool) -> Result<()> {
+    if inner
+        .merge
+        .as_ref()
+        .is_none_or(|job| !wait && !job.work.is_finished())
+    {
+        return Ok(());
+    }
+    let job = inner.merge.take().ok_or(Error::StorageUnavailable)?;
+    let written = job
+        .work
+        .join()
+        .map_err(|_| Error::StorageUnavailable)
+        .and_then(|written| written);
+    if inner.stopped {
+        return Ok(());
+    }
+    let installed = written.and_then(|run| {
+        let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
+        if !store.install_merge(&job.merge, run)? {
+            return Ok(None);
+        }
+        Ok(Some(store.open_runs()?))
+    });
+    match installed {
+        Ok(Some(runs)) => {
+            let mut next = (*inner.state).clone();
+            next.access.set_cold(&runs);
+            next.receipts.set_cold(&runs);
+            next.records.set_cold(runs);
+            inner.state = Arc::new(next);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) => {
+            inner.stopped = true;
+            Err(error)
+        }
+    }
 }
 
 /// Applies one logged batch. With `maintain`, writes go through the mutation funnel so the
@@ -4551,6 +4717,7 @@ impl Transaction {
             // whole at each checkpoint.
             let layer = self.database.limits.budget().layer;
             if inner.checkpoint.is_none()
+                && !crowded(inner)
                 && (inner.wal_since_checkpoint >= layer
                     || inner.layer_since_checkpoint >= layer
                     || inner.durable_since_checkpoint >= 64
@@ -4567,6 +4734,7 @@ impl Transaction {
                             ))
             {
                 let horizon = self.database.limits.receipt_expired_horizon_seconds;
+                let mergeable = mergeable(inner);
                 let started = (|| -> Result<CheckpointJob> {
                     let store = inner.store.as_mut().ok_or(Error::StorageUnavailable)?;
                     // This commit and the batch before it are made durable first: a fault
@@ -4582,7 +4750,7 @@ impl Transaction {
                         .spawn(move || {
                             #[cfg(test)]
                             drop(gate.read());
-                            write_background(&job.1, &job.0, horizon)
+                            write_background(&job.1, &job.0, horizon, mergeable)
                         })
                         .map_err(|_| Error::StorageUnavailable)?;
                     Ok(CheckpointJob {
