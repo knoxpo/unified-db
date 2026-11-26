@@ -1,0 +1,87 @@
+// Twitter-like demo. The demo_seed example pushes this into the `social` database.
+
+model User {
+  id        Int       @id
+  handle    Text      @unique
+  name      Text
+  bio       Text
+  verified  Bool
+  createdAt Timestamp @map("created_at")
+  posts     Post[]
+  likes     Like[]
+
+  @@map("users")
+  @@index([handle], name: "users_handle")
+}
+
+model Post {
+  id        Int           @id
+  authorId  Int           @map("author_id")
+  replyToId Int?          @map("reply_to")
+  body      Text
+  createdAt Timestamp     @map("created_at")
+  author    User          @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  replyTo   Post?         @relation("thread", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies   Post[]        @relation("thread")
+  likes     Like[]
+  hashtags  PostHashtag[]
+
+  @@map("posts")
+  @@index([authorId], name: "posts_author")
+  @@index([createdAt], name: "posts_created")
+  @@index([replyToId], name: "posts_reply")
+  @@search(name: "post_text", fields: [body], analyzer: "english_v1")
+}
+
+// Graph edge: follower -> followee, both users.
+model Follows {
+  followerId Int @map("follower")
+  followeeId Int @map("followee")
+
+  @@id([followerId, followeeId])
+  @@map("follows")
+  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
+}
+
+// Join of User and Post.
+model Like {
+  userId    Int       @map("user_id")
+  postId    Int       @map("post_id")
+  createdAt Timestamp @map("created_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post      Post      @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@id([userId, postId])
+  @@map("likes")
+  @@index([postId], name: "likes_post")
+}
+
+model Hashtag {
+  id    Int           @id
+  tag   Text          @unique
+  posts PostHashtag[]
+
+  @@map("hashtags")
+}
+
+// Join of Post and Hashtag.
+model PostHashtag {
+  postId    Int     @map("post_id")
+  hashtagId Int     @map("hashtag_id")
+  post      Post    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  hashtag   Hashtag @relation(fields: [hashtagId], references: [id], onDelete: Cascade)
+
+  @@id([postId, hashtagId])
+  @@map("post_hashtags")
+  @@index([hashtagId], name: "post_hashtags_tag")
+}
+
+// Cache-aside: a user's home timeline as post ids, newest first. Memory-only with a time
+// to live per row, so it holds no foreign key: userId is a User id by convention.
+model TimelineCache {
+  userId  Int   @id @map("user_id")
+  postIds Int[] @map("post_ids")
+
+  @@map("timeline_cache")
+  @@storage(MemoryOnly)
+}

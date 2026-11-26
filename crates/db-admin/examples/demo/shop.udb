@@ -1,0 +1,154 @@
+// E-commerce demo. The demo_seed example pushes this into the `shop` database.
+
+enum OrderStatus {
+  pending
+  paid
+  shipped
+  delivered
+  cancelled
+}
+
+enum Color {
+  black
+  white
+  navy
+  olive
+  sand
+  red
+  teal
+}
+
+// Shape of Product.attributes.
+type ProductAttributes {
+  weight_g Int   @min(1)
+  color    Color
+  material Text
+}
+
+// One line of Cart.items.
+type CartLine {
+  product_id Int @min(1)
+  qty        Int @min(1) @max(99)
+}
+
+// One entry of TopSellersCache.entries.
+type SellerRank {
+  product_id Int
+  product    Text
+  sold       Int @min(0)
+}
+
+model Customer {
+  id        Int       @id
+  email     Text      @unique
+  name      Text
+  country   Text
+  createdAt Timestamp @map("created_at")
+  orders    Order[]
+  reviews   Review[]
+
+  @@map("customers")
+  @@index([email], name: "customers_email")
+}
+
+// A tree: six root categories, each product sits in one of their children.
+model Category {
+  id       Int        @id
+  parentId Int?       @map("parent_id")
+  name     Text
+  parent   Category?  @relation("subcategories", fields: [parentId], references: [id], onDelete: Restrict)
+  children Category[] @relation("subcategories")
+  products Product[]
+
+  @@map("categories")
+  @@index([parentId], name: "categories_parent")
+}
+
+model Product {
+  id          Int               @id
+  categoryId  Int               @map("category_id")
+  sku         Text              @unique
+  name        Text
+  description Text
+  brand       Text
+  price       Decimal(10, 2)
+  stock       Int
+  attributes  ProductAttributes
+  createdAt   Timestamp         @map("created_at")
+  category    Category          @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  orderItems  OrderItem[]
+  reviews     Review[]
+
+  @@map("products")
+  @@check("price >= 0")
+  @@check("stock >= 0")
+  @@index([categoryId], name: "products_category")
+  @@index([brand], name: "products_brand")
+  @@jsonIndex(attributes, "$.weight_g", type: Int, name: "products_weight")
+  @@search(name: "product_text", fields: [name: 2.0, description], analyzer: "english_v1", facets: [brand])
+}
+
+model Order {
+  id         Int            @id
+  customerId Int            @map("customer_id")
+  status     OrderStatus
+  total      Decimal(12, 2)
+  placedAt   Timestamp      @map("placed_at")
+  customer   Customer       @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  items      OrderItem[]
+
+  @@map("orders")
+  @@index([customerId], name: "orders_customer")
+  @@index([status], name: "orders_status")
+}
+
+// Join of Order and Product: one row per product in an order.
+model OrderItem {
+  orderId   Int            @map("order_id")
+  productId Int            @map("product_id")
+  qty       Int
+  unitPrice Decimal(10, 2) @map("unit_price")
+  order     Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product   Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@id([orderId, productId])
+  @@map("order_items")
+  @@check("qty > 0")
+  @@index([productId], name: "order_items_product")
+}
+
+model Review {
+  id         Int       @id
+  productId  Int       @map("product_id")
+  customerId Int       @map("customer_id")
+  rating     Int
+  body       Text
+  createdAt  Timestamp @map("created_at")
+  product    Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  customer   Customer  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  @@map("reviews")
+  @@check("rating >= 1 AND rating <= 5")
+  @@index([productId], name: "reviews_product")
+  @@search(name: "review_text", fields: [body], analyzer: "english_v1")
+}
+
+// Memory-only with a time to live per row, so it holds no foreign key: customerId is a
+// Customer id by convention.
+model Cart {
+  customerId Int        @id @map("customer_id")
+  items      CartLine[]
+  updatedAt  Timestamp  @map("updated_at")
+
+  @@map("carts")
+  @@storage(MemoryOnly)
+}
+
+// Cache-aside: the answer to the top-sellers aggregate, kept until its time to live ends.
+model TopSellersCache {
+  cacheKey Text         @id @map("cache_key")
+  entries  SellerRank[]
+
+  @@map("top_sellers_cache")
+  @@storage(MemoryOnly)
+}

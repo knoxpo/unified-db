@@ -1,0 +1,107 @@
+// Authentication-server demo. The demo_seed example pushes this into the `auth` database.
+
+enum AccountStatus {
+  active
+  locked
+  pending
+}
+
+enum RoleName {
+  user
+  support
+  billing
+  moderator
+  admin
+}
+
+enum AuditKind {
+  login_ok
+  login_failed
+  logout
+  password_changed
+  token_refreshed
+  mfa_challenge
+}
+
+// What a session carries so a request is authorized without reading the durable tables.
+type SessionClaims {
+  email Text
+  roles RoleName[] @minItems(1)
+  ip    Text
+}
+
+model User {
+  id            Uuid           @id
+  email         Text           @unique
+  passwordHash  Text           @map("password_hash")
+  status        AccountStatus
+  createdAt     Timestamp      @map("created_at")
+  roles         UserRole[]
+  refreshTokens RefreshToken[]
+  auditEvents   AuditEvent[]
+
+  @@map("users")
+  @@index([email], name: "users_email")
+}
+
+model Role {
+  id    Int        @id
+  name  RoleName   @unique
+  users UserRole[]
+
+  @@map("roles")
+}
+
+// Join of User and Role.
+model UserRole {
+  userId Uuid @map("user_id")
+  roleId Int  @map("role_id")
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+model RefreshToken {
+  id        Text      @id
+  userId    Uuid      @map("user_id")
+  expiresAt Timestamp @map("expires_at")
+  revoked   Bool
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_tokens")
+  @@index([userId], name: "refresh_tokens_user")
+}
+
+model AuditEvent {
+  id     Int       @id
+  userId Uuid      @map("user_id")
+  event  AuditKind
+  ip     Text
+  at     Timestamp
+  user   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("audit_log")
+  @@index([userId], name: "audit_log_user")
+  @@index([at], name: "audit_log_at")
+}
+
+// Memory-only with a time to live per row, so it holds no foreign key: userId is a User
+// id by convention. A session ends when its row expires or the server restarts.
+model Session {
+  token  Text          @id
+  userId Uuid          @map("user_id")
+  claims SessionClaims
+
+  @@map("sessions")
+  @@storage(MemoryOnly)
+}
+
+model RateLimit {
+  bucket Text @id
+  hits   Int
+
+  @@map("rate_limits")
+  @@storage(MemoryOnly)
+}

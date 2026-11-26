@@ -4,17 +4,19 @@
 //! demo_seed CLIENT_JSON seed     create shop, social and auth; load rows; verify them
 //! demo_seed CLIENT_JSON bench    time the demo queries: plan, p50 and p95 per query
 //! demo_seed CLIENT_JSON all      both
+//! demo_seed CLIENT_JSON reset    delete the three databases
 //! demo_seed CLIENT_JSON sql DATABASE STATEMENT    one statement in one of the databases
 //! ```
 //!
 //! `shop` is an e-commerce catalogue with orders, `social` a Twitter-like feed with a follow
 //! graph, `auth` an authentication server whose sessions and rate limits live in memory-only
-//! tables with a time to live. The data is generated from a fixed seed, so every run loads
+//! tables with a time to live. Each schema is a file in `examples/demo`: models with their
+//! relations, typed JSON fields, enums, checks and indexes. The data is generated from a fixed seed, so every run loads
 //! the same rows. `seed` refuses to run when one of the databases already exists.
 //! Development evidence only; no performance promise.
 use db_client::{Client, ClientConfig, request_id};
 use db_core::{
-    Row, SearchFacet, SearchFilter, SearchRequest, Value,
+    HierarchyAction, Row, SearchFacet, SearchFilter, SearchRequest, Value,
     wire::{Operation, Output},
 };
 use serde_json::json;
@@ -332,6 +334,7 @@ fn tag(index: usize) -> String {
 }
 
 struct Db {
+    config: ClientConfig,
     client: Client,
     name: &'static str,
 }
@@ -357,13 +360,20 @@ impl Db {
             Err(error) => Err(format!("{sql}: {error:?}").into()),
         }
     }
-    fn run(&mut self, statements: &[&str]) -> Outcome<()> {
-        for sql in statements {
-            self.client
-                .sql(None, *sql, vec![])
-                .map_err(|error| format!("{sql}: {error:?}"))?;
-        }
-        Ok(())
+    /// Creates the database and makes it match its schema file, `examples/demo/NAME.udb`.
+    fn push(&mut self, name: &'static str) -> Outcome<()> {
+        self.open(name, true)?;
+        let file = format!("{}/examples/demo/{name}.udb", env!("CARGO_MANIFEST_DIR"));
+        let config = &self.config;
+        db_admin::schema::run(&["push".into(), file], &|| {
+            let mut client = Client::connect(config)?;
+            client.execute(
+                None,
+                request_id(),
+                Operation::DatabaseSelect { name: name.into() },
+            )?;
+            Ok(client)
+        })
     }
     fn load(&mut self, table: &str, rows: &[Row]) -> Outcome<()> {
         let started = Instant::now();
@@ -507,49 +517,47 @@ fn brand_search() -> SearchRequest {
 
 /// Stores the answer to an expensive query under a key that expires: the cache-aside pattern.
 fn cache_top_sellers(db: &mut Db) -> Outcome<()> {
-    let answer: Vec<_> = db
+    let entries = db
         .rows(TOP_SELLERS, vec![])?
         .into_iter()
-        .map(|row| format!("{row:?}"))
-        .collect();
+        .map(|row| match row.as_slice() {
+            [Value::Int(id), Value::Text(product), Value::Int(sold)] => {
+                Ok(json!({"product_id": id, "product": product, "sold": sold}))
+            }
+            other => Err(format!("top sellers row: {other:?}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     db.put(
-        "query_cache",
+        "top_sellers_cache",
         text("top_sellers"),
         row([
             ("cache_key", text("top_sellers")),
-            ("value", Value::Json(json!(answer))),
+            ("entries", Value::Json(json!(entries))),
         ]),
         HOUR_MS,
     )
 }
 fn cache_timeline(db: &mut Db, user: usize) -> Outcome<()> {
-    let ids: Vec<_> = db
+    let ids = db
         .rows(TIMELINE, vec![int(user)])?
         .into_iter()
-        .filter_map(|row| match row.first() {
-            Some(Value::Int(id)) => Some(*id),
-            _ => None,
-        })
+        .filter_map(|row| row.into_iter().next())
         .collect();
     db.put(
         "timeline_cache",
         int(user),
-        row([
-            ("user_id", int(user)),
-            ("post_ids", Value::Json(json!(ids))),
-        ]),
+        row([("user_id", int(user)), ("post_ids", Value::Array(ids))]),
         HOUR_MS,
     )
 }
 fn session(index: usize) -> Row {
     let (id, email) = account(index % ACCOUNTS);
-    let Value::Uuid(id) = id else { unreachable!() };
     row([
         ("token", text(token("sess", index))),
+        ("user_id", id),
         (
-            "value",
+            "claims",
             Value::Json(json!({
-                "user_id": id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                 "email": email,
                 "roles": [ROLES[0]],
                 "ip": format!("10.0.{}.{}", index % 250, index % 199 + 1),
@@ -559,29 +567,7 @@ fn session(index: usize) -> Row {
 }
 
 fn seed_shop(db: &mut Db) -> Outcome<()> {
-    db.open("shop", true)?;
-    db.run(&[
-        "CREATE TYPE order_status AS ENUM ('pending', 'paid', 'shipped', 'delivered', 'cancelled')",
-        "CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, country TEXT NOT NULL, created_at TIMESTAMP NOT NULL)",
-        "CREATE INDEX customers_email ON customers (email)",
-        "CREATE TABLE categories (id INTEGER PRIMARY KEY, parent_id INTEGER, name TEXT NOT NULL)",
-        "CREATE TABLE products (id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL REFERENCES categories(id), sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL, brand TEXT NOT NULL, price DECIMAL(10, 2) NOT NULL CHECK (price >= 0), stock INTEGER NOT NULL CHECK (stock >= 0), attributes JSON, created_at TIMESTAMP NOT NULL)",
-        "CREATE INDEX categories_parent ON categories (parent_id)",
-        "CREATE INDEX products_category ON products (category_id)",
-        "CREATE INDEX products_brand ON products (brand)",
-        "CREATE INDEX products_weight ON products (JSON_VALUE(attributes, '$.weight_g' RETURNING INTEGER))",
-        "CREATE FULLTEXT INDEX product_text ON products (name WEIGHT 2, description) WITH (analyzer='english_v1')",
-        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), status order_status NOT NULL, total DECIMAL(12, 2) NOT NULL, placed_at TIMESTAMP NOT NULL)",
-        "CREATE INDEX orders_customer ON orders (customer_id)",
-        "CREATE INDEX orders_status ON orders (status)",
-        "CREATE TABLE order_items (order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, product_id INTEGER NOT NULL REFERENCES products(id), qty INTEGER NOT NULL CHECK (qty > 0), unit_price DECIMAL(10, 2) NOT NULL, PRIMARY KEY (order_id, product_id))",
-        "CREATE INDEX order_items_product ON order_items (product_id)",
-        "CREATE TABLE reviews (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE, customer_id INTEGER NOT NULL REFERENCES customers(id), rating INTEGER NOT NULL CHECK (rating >= 1 AND rating <= 5), body TEXT NOT NULL, created_at TIMESTAMP NOT NULL)",
-        "CREATE INDEX reviews_product ON reviews (product_id)",
-        "CREATE FULLTEXT INDEX review_text ON reviews (body) WITH (analyzer='english_v1')",
-        "CREATE TABLE carts (customer_id INTEGER PRIMARY KEY, items JSON NOT NULL, updated_at TIMESTAMP NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
-        "CREATE TABLE query_cache (cache_key TEXT PRIMARY KEY, value JSON NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
-    ])?;
+    db.push("shop")?;
     let mut random = Random(11);
 
     let customers: Vec<Row> = (1..=CUSTOMERS)
@@ -751,6 +737,30 @@ fn seed_shop(db: &mut Db) -> Outcome<()> {
         "INSERT INTO reviews VALUES (999999, 1, 1, 6, 'too good', TIMESTAMP '2026-01-01 00:00:00')",
         vec![],
     )?;
+    for (what, sql) in [
+        (
+            "a product weight that is text",
+            r#"UPDATE products SET attributes = JSON '{"weight_g": "heavy", "color": "black", "material": "steel"}' WHERE id = 1"#,
+        ),
+        (
+            "a product attribute the type does not declare",
+            r#"UPDATE products SET attributes = JSON '{"weight_g": 100, "color": "black", "material": "steel", "size": "L"}' WHERE id = 1"#,
+        ),
+        (
+            "a product colour outside the enum",
+            r#"UPDATE products SET attributes = JSON '{"weight_g": 100, "color": "pink", "material": "steel"}' WHERE id = 1"#,
+        ),
+        (
+            "a cart line with quantity 0",
+            r#"INSERT INTO carts VALUES (999999, JSON '[{"product_id": 1, "qty": 0}]', TIMESTAMP '2026-01-01 00:00:00')"#,
+        ),
+        (
+            "deleting a category that has subcategories",
+            "DELETE FROM categories WHERE id = 1",
+        ),
+    ] {
+        db.rejects(what, sql, vec![])?;
+    }
     for (what, sql, word) in [
         ("product search", PRODUCT_SEARCH, "waterproof"),
         (
@@ -767,23 +777,7 @@ fn seed_shop(db: &mut Db) -> Outcome<()> {
 }
 
 fn seed_social(db: &mut Db) -> Outcome<()> {
-    db.open("social", true)?;
-    db.run(&[
-        "CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT NOT NULL UNIQUE, name TEXT NOT NULL, bio TEXT NOT NULL, verified BOOLEAN NOT NULL, created_at TIMESTAMP NOT NULL)",
-        "CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, reply_to INTEGER, body TEXT NOT NULL, created_at TIMESTAMP NOT NULL)",
-        "CREATE INDEX users_handle ON users (handle)",
-        "CREATE INDEX posts_author ON posts (author_id)",
-        "CREATE INDEX posts_created ON posts (created_at)",
-        "CREATE INDEX posts_reply ON posts (reply_to)",
-        "CREATE FULLTEXT INDEX post_text ON posts (body) WITH (analyzer='english_v1')",
-        "CREATE EDGE TYPE follows (id INTEGER PRIMARY KEY, follower INTEGER NOT NULL, followee INTEGER NOT NULL) FROM users(follower) TO users(followee) ON DELETE CASCADE",
-        "CREATE TABLE likes (user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE, created_at TIMESTAMP NOT NULL, PRIMARY KEY (user_id, post_id))",
-        "CREATE INDEX likes_post ON likes (post_id)",
-        "CREATE TABLE hashtags (id INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE)",
-        "CREATE TABLE post_hashtags (post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE, hashtag_id INTEGER NOT NULL REFERENCES hashtags(id) ON DELETE CASCADE, PRIMARY KEY (post_id, hashtag_id))",
-        "CREATE INDEX post_hashtags_tag ON post_hashtags (hashtag_id)",
-        "CREATE TABLE timeline_cache (user_id INTEGER PRIMARY KEY, post_ids JSON NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
-    ])?;
+    db.push("social")?;
     let mut random = Random(23);
     let tags = TOPICS.len() * SUFFIXES.len();
 
@@ -854,13 +848,8 @@ fn seed_social(db: &mut Db) -> Outcome<()> {
     }
     let follows: Vec<Row> = pairs
         .iter()
-        .enumerate()
-        .map(|(index, (follower, followee))| {
-            row([
-                ("id", int(index + 1)),
-                ("follower", int(*follower)),
-                ("followee", int(*followee)),
-            ])
+        .map(|(follower, followee)| {
+            row([("follower", int(*follower)), ("followee", int(*followee))])
         })
         .collect();
     db.load("follows", &follows)?;
@@ -914,6 +903,11 @@ fn seed_social(db: &mut Db) -> Outcome<()> {
         "INSERT INTO posts VALUES (999999, 999999, NULL, 'orphan', TIMESTAMP '2026-01-01 00:00:00')",
         vec![],
     )?;
+    db.rejects(
+        "a reply to a missing post",
+        "INSERT INTO posts VALUES (999999, 1, 888888, 'orphan reply', TIMESTAMP '2026-01-01 00:00:00')",
+        vec![],
+    )?;
     if db.rows(POST_SEARCH, vec![text("coffee")])?.is_empty() {
         return Err("social: post search for `coffee` found nothing".into());
     }
@@ -921,21 +915,7 @@ fn seed_social(db: &mut Db) -> Outcome<()> {
 }
 
 fn seed_auth(db: &mut Db) -> Outcome<()> {
-    db.open("auth", true)?;
-    db.run(&[
-        "CREATE TYPE account_status AS ENUM ('active', 'locked', 'pending')",
-        "CREATE TABLE users (id UUID PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, status account_status NOT NULL, created_at TIMESTAMP NOT NULL)",
-        "CREATE INDEX users_email ON users (email)",
-        "CREATE TABLE roles (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
-        "CREATE TABLE user_roles (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE, PRIMARY KEY (user_id, role_id))",
-        "CREATE TABLE refresh_tokens (id TEXT PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TIMESTAMP NOT NULL, revoked BOOLEAN NOT NULL)",
-        "CREATE INDEX refresh_tokens_user ON refresh_tokens (user_id)",
-        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, event TEXT NOT NULL, ip TEXT NOT NULL, at TIMESTAMP NOT NULL)",
-        "CREATE INDEX audit_log_user ON audit_log (user_id)",
-        "CREATE INDEX audit_log_at ON audit_log (at)",
-        "CREATE TABLE sessions (token TEXT PRIMARY KEY, value JSON NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
-        "CREATE TABLE rate_limits (bucket TEXT PRIMARY KEY, hits INTEGER NOT NULL) WITH (STORAGE = MEMORY_ONLY)",
-    ])?;
+    db.push("auth")?;
     let mut random = Random(37);
 
     let users: Vec<Row> = (0..ACCOUNTS)
@@ -1058,6 +1038,22 @@ fn seed_auth(db: &mut Db) -> Outcome<()> {
         "INSERT INTO refresh_tokens SELECT token, $1, TIMESTAMP '2027-01-01 00:00:00', false FROM sessions",
         vec![account(0).0],
     )?;
+    for (what, sql) in [
+        (
+            "a session with a role outside the enum",
+            r#"INSERT INTO sessions VALUES ('bad', $1, JSON '{"email": "a@example.com", "roles": ["root"], "ip": "10.0.0.1"}')"#,
+        ),
+        (
+            "a session with no role",
+            r#"INSERT INTO sessions VALUES ('bad', $1, JSON '{"email": "a@example.com", "roles": [], "ip": "10.0.0.1"}')"#,
+        ),
+        (
+            "an audit event outside the enum",
+            "INSERT INTO audit_log VALUES (999999, $1, 'bribed', '10.0.0.1', TIMESTAMP '2026-01-01 00:00:00')",
+        ),
+    ] {
+        db.rejects(what, sql, vec![account(0).0])?;
+    }
     match db.op(Operation::Ttl {
         table: "sessions".into(),
         key: vec![text(token("sess", 0))],
@@ -1086,9 +1082,11 @@ fn bench_shop(db: &mut Db) -> Outcome<()> {
     )?;
     db.query("top 10 sellers, computed", TOP_SELLERS, vec![])?;
     cache_top_sellers(db)?;
-    db.time("top 10 sellers, from query_cache", "Get by key", |db| {
-        db.get("query_cache", text("top_sellers"))
-    })?;
+    db.time(
+        "top 10 sellers, from top_sellers_cache",
+        "Get by key",
+        |db| db.get("top_sellers_cache", text("top_sellers")),
+    )?;
     db.query(
         "products of one brand",
         "SELECT id, name, price FROM products WHERE brand = $1 ORDER BY id LIMIT 50",
@@ -1225,17 +1223,21 @@ fn bench_auth(db: &mut Db) -> Outcome<()> {
 fn main() -> Outcome<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (path, mode) = match args.as_slice() {
-        [path, mode] if ["seed", "bench", "all"].contains(&mode.as_str()) => (path, mode.as_str()),
+        [path, mode] if ["seed", "bench", "all", "reset"].contains(&mode.as_str()) => {
+            (path, mode.as_str())
+        }
         [path, mode, _, _] if mode == "sql" => (path, "sql"),
         _ => {
             return Err(
-                "usage: demo_seed CLIENT_JSON seed|bench|all, or sql DATABASE STATEMENT".into(),
+                "usage: demo_seed CLIENT_JSON seed|bench|all|reset, or sql DATABASE STATEMENT"
+                    .into(),
             );
         }
     };
     let config: ClientConfig = serde_json::from_slice(&std::fs::read(path)?)?;
     let mut db = Db {
         client: Client::connect(&config)?,
+        config,
         name: "default",
     };
     if mode == "sql" {
@@ -1251,6 +1253,31 @@ fn main() -> Outcome<()> {
         eprintln!("{} rows in {elapsed:.2?}", rows.len());
         return Ok(());
     }
+    if mode == "reset" {
+        let action = HierarchyAction::Delete { cascade: true };
+        let Output::Databases(existing) = db.op(Operation::DatabaseList)? else {
+            return Err("expected the database list".into());
+        };
+        for name in DATABASES {
+            if !existing.iter().any(|database| database.name == name) {
+                continue;
+            }
+            let Output::HierarchyPreview(preview) = db.op(Operation::PreviewDatabaseChange {
+                name: name.into(),
+                action: action.clone(),
+            })?
+            else {
+                return Err("expected a deletion preview".into());
+            };
+            db.op(Operation::ApplyDatabaseChange {
+                name: name.into(),
+                action: action.clone(),
+                expected_token: preview.token,
+            })?;
+            eprintln!("deleted {name}: {} records", preview.records);
+        }
+        return Ok(());
+    }
     if mode != "bench" {
         let Output::Databases(existing) = db.op(Operation::DatabaseList)? else {
             return Err("expected the database list".into());
@@ -1260,7 +1287,7 @@ fn main() -> Outcome<()> {
             .find(|database| DATABASES.contains(&database.name.as_str()))
         {
             return Err(format!(
-                "database `{}` already exists; delete it in Studio to seed again",
+                "database `{}` already exists; run `reset` to delete the demo databases first",
                 found.name
             )
             .into());
