@@ -617,3 +617,36 @@ postings stored as compressed blocks with per-block score bounds that let a quer
 documents that cannot reach the page, positions inside the postings, and per-column
 arrays for filtering and counting. Getting there means a new index layout, not further
 work on this one.
+
+### Search after facet codes (2026-11-26)
+
+Term facets are now counted inside the merge from a small value code each record carries
+per column ([facet-counts.md](facet-counts.md)). Same VM, 2 CPUs and 6 GiB per container,
+same 100,000 documents and 2,700 queries, Unified DB at e349c25 with a 4 GiB memory
+budget, two Unified DB runs, one each for Elasticsearch and Meilisearch, all on the same
+day. Both Unified DB runs returned the same total and first ten as the reference for every
+query. Other sessions shared the host, so single numbers are noisy: Elasticsearch ran about
+20% slower than on 2026-11-25. Output:
+[compare.txt](evidence/search-probe-2026-11-26/compare.txt).
+
+Median latency in µs:
+
+| Query shape | Unified DB 2026-11-25 | Unified DB now | Elasticsearch | Meilisearch |
+|---|---|---|---|---|
+| Load (s) | 11.9 to 14.4 | 12.2 to 14.5 | 2.6 | 9.0 |
+| Common term | 1,281 to 1,456 | 1,555 to 1,591 | 1,253 | 295 |
+| Rare term | 164 to 173 | 164 to 171 | 1,016 | 253 |
+| Two terms, both required | 1,483 to 1,633 | 1,607 to 1,632 | 1,188 | 445 |
+| Two terms, either | 1,277 to 1,312 | 1,291 to 1,335 | 1,289 | not supported |
+| Prefix | 203 to 213 | 207 to 217 | 1,085 | 238 |
+| One typo | 1,453 to 1,528 | 1,435 to 1,644 | 1,273 | 229 |
+| Phrase | 1,431 to 1,484 | 1,543 to 1,560 | 1,315 | 224 |
+| Term with a category filter | 2,821 to 2,962 | 2,988 to 3,058 | 1,242 | 274 |
+| Term with category counts | 5,268 to 5,704 | 2,560 to 2,674 | 1,697 | 659 |
+
+Category counts are about twice as fast as before and now 1.5 to 1.6 times Elasticsearch,
+down from 3.5. The other shapes did not change beyond run-to-run noise. Unified DB is
+faster than Elasticsearch on rare terms and prefixes, level with it on OR, and within 1.2
+to 1.3 times on broad terms, AND, typos and phrases; a phrase's p95 is still about 46 ms.
+The category filter is 2.4 times Elasticsearch. Meilisearch is faster than both on every
+shape except rare terms and prefixes, where Unified DB leads.

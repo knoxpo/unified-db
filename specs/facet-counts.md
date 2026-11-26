@@ -140,7 +140,10 @@ memory budget was 4 GiB, and other sessions shared the machine, so single number
   alone; it is attributed to machine load during the HEAD runs.
 - The filter shape is unchanged.
 - Computing codes did not slow the load.
-- The Docker comparison has not been re-run with this change.
+- In the Docker comparison of 2026-11-26 (2 CPUs, 6 GiB per container) category counts
+  ran at 2.56–2.67 ms, down from 5.27–5.70 ms the day before, against 1.70 ms for
+  Elasticsearch and 0.66 ms for Meilisearch (`specs/benchmarks.md`, "Search after facet
+  codes").
 
 ## Limits and non-goals
 
