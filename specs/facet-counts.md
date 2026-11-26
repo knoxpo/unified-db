@@ -160,3 +160,43 @@ memory budget was 4 GiB, and other sessions shared the machine, so single number
 `Derived`, `derive` and `search_merged` are transaction internals in `engine.rs`, which
 the lead owns. The change touches `engine.rs`, `engine/search.rs` and
 `engine/search_tests.rs` only. Nothing changes in storage or runs.
+
+## Equality filters (2026-11-26)
+
+"Term with a category filter" ran at about 1.9 ms natively against 0.75 ms for the same term
+without the filter. Profile: 54% reading the 5,000 holders of `category = X` from the
+ordered index, of which 38% was decrypting the same run blocks again on every query (range
+reads never filled the block cache), and 29% walking the term's 30,000 postings against
+the holder list by comparing long text keys.
+
+Two changes:
+
+- **Group reads fill the block cache.** `Run::group_range` reads one group (an index entry
+  and the records holding it) like `range_bounds`, and keeps its first `PARTITION_BLOCKS`
+  blocks (about 1 MiB) in the block cache. Scans and merges still fill nothing, and a larger
+  group fills no more than that, so one read does not push out the blocks lookups use. A
+  cached block is now walked in place instead of copied.
+- **Common values are checked by code.** An `Equals` or `In` filter whose values all have a
+  facet code, on a table with a search index, reads its index only while it holds at most a
+  sixteenth of the largest one-word term's postings: the size below which a stream looks
+  each allowed record up. Past that, the filter is a `CodeFilter`, answered on each posting:
+  a record coded for the table's columns passes when its code is one of the filter's, and
+  any other record is checked on its row. A rare value still uses index lookups.
+
+Test: `filters_checked_by_facet_code_equal_filters_checked_on_every_row` checks that a common
+value and an `In` go to codes while a rare value and a value without a code use the index.
+It checks that every filtered request (five query shapes, seven filter sets including
+combinations with an unanswered filter, three pages, uncommitted writes) equals the
+unfiltered matches filtered on their rows, and that a record without codes is judged on its
+row. `group_reads_keep_only_their_first_blocks_and_equal_plain_reads` covers the cache.
+
+Native, interleaved, two runs each, p50 / p95 in µs; every query returned the same total and
+hits as HEAD:
+
+| Shape | HEAD | Cache fill only | Both |
+|---|---|---|---|
+| 8 term with a category filter | 1692 / 2255, 1914 / 2538 | 1176 / 1718, 1126 / 1662 | 843 / 1509, 760 / 1302 |
+| 1 common term | 725 / 1224, 953 / 1684 | 736 / 1247, 785 / 1301 | 731 / 1237, 722 / 1211 |
+| 9 term with category counts | 1431 / 2520, 1556 / 2595 | 1431 / 2356, 1512 / 2471 | 1373 / 2480, 1425 / 2327 |
+
+The Docker comparison has not been re-run with these changes.

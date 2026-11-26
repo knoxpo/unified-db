@@ -503,6 +503,12 @@ impl Access {
                             Some(Box::new(std::iter::once(Err(error)))
                                 as Box<dyn Iterator<Item = _>>)
                         }
+                        // One entry's holders are read again by every query naming it.
+                        _ if filed.is_some() => Some(Box::new(run.group_range(
+                            Included(format!("{ENTRY_PREFIX}{low}")),
+                            cold_high.clone(),
+                        ))
+                            as Box<dyn Iterator<Item = _>>),
                         _ => Some(Box::new(run.range_bounds(
                             Included(format!("{ENTRY_PREFIX}{low}")),
                             cold_high.clone(),
@@ -557,15 +563,21 @@ impl Access {
         Ok(holders)
     }
     /// The records holding `entry` in identity order, as `get` names them, without building
-    /// a set: pairs of one entry arrive ordered by record.
-    pub(super) fn holders(&self, entry: &str) -> Result<Vec<Identity>> {
-        self.pairs(
+    /// a set (pairs of one entry arrive ordered by record); `None` once `entry` is found to
+    /// hold more than `most`, where reading stops.
+    pub(super) fn holders_upto(&self, entry: &str, most: usize) -> Result<Option<Vec<Identity>>> {
+        let mut found = Vec::new();
+        for key in self.pairs(
             format!("{entry}\0"),
             Some(format!("{entry}\u{1}")),
             Some(entry),
-        )
-        .map(|key| Ok(Identity::from(pair_record(&key?))))
-        .collect()
+        ) {
+            if found.len() == most {
+                return Ok(None);
+            }
+            found.push(Identity::from(pair_record(&key?)));
+        }
+        Ok(Some(found))
     }
     pub(super) fn contains_key(&self, entry: &str) -> Result<bool> {
         self.pairs(

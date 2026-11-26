@@ -22,7 +22,8 @@
 //! before partitions (`UDBSST02`) keep their whole index and filter in memory, as before.
 //!
 //! Decoded blocks a point lookup reads stay in a second shared cache, bounded by its share
-//! (`Budget::block_cache`); range reads use it but never fill it.
+//! (`Budget::block_cache`); range reads use it but never fill it, except the first blocks of
+//! one group (`Run::group_range`), which queries read repeatedly.
 
 use super::*;
 
@@ -900,6 +901,29 @@ impl Run {
         low: std::ops::Bound<String>,
         high: std::ops::Bound<String>,
     ) -> impl Iterator<Item = Result<Entry, StorageError>> + '_ {
+        self.range_filling(low, high, 0)
+    }
+
+    /// `range_bounds` for the keys of one group (an index entry and the records holding it),
+    /// which queries read again and again: its first `PARTITION_BLOCKS` blocks, about 1 MiB,
+    /// stay in the block cache as a point lookup's do. A larger group fills no more, so one
+    /// read of it does not push out the blocks lookups keep using.
+    pub(crate) fn group_range(
+        &self,
+        low: std::ops::Bound<String>,
+        high: std::ops::Bound<String>,
+    ) -> impl Iterator<Item = Result<Entry, StorageError>> + '_ {
+        self.range_filling(low, high, PARTITION_BLOCKS)
+    }
+
+    /// Entries within the bounds; the first `fill` blocks read from the file are kept in the
+    /// block cache.
+    fn range_filling(
+        &self,
+        low: std::ops::Bound<String>,
+        high: std::ops::Bound<String>,
+        mut fill: usize,
+    ) -> impl Iterator<Item = Result<Entry, StorageError>> + '_ {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let below_high = move |key: &str, high: &std::ops::Bound<String>| match high {
             Included(h) => key <= h.as_str(),
@@ -921,22 +945,25 @@ impl Run {
             .unwrap_or(0);
         let mut current: Option<(Arc<Partition>, usize)> = None;
         let mut first_block = true;
-        let mut buffer = Vec::<Entry>::new().into_iter();
+        // The block being read and the position in it: a cached block is shared, not copied,
+        // and only the entries returned are cloned.
+        let mut buffer: (Arc<Block>, usize) = (Arc::new(Vec::new()), 0);
         let mut done = false;
         std::iter::from_fn(move || {
             loop {
                 if done {
                     return None;
                 }
-                for (key, value) in buffer.by_ref() {
-                    if !above_low(&key, &low) {
+                while let Some((key, value)) = buffer.0.get(buffer.1) {
+                    buffer.1 += 1;
+                    if !above_low(key, &low) {
                         continue;
                     }
-                    if !below_high(&key, &high) {
+                    if !below_high(key, &high) {
                         done = true;
                         return None;
                     }
-                    return Some(Ok((key, value)));
+                    return Some(Ok((key.clone(), value.clone())));
                 }
                 if current.is_none() {
                     let section = self.partitions.get(part_at)?;
@@ -973,14 +1000,19 @@ impl Run {
                 first_block = false;
                 *at += 1;
                 // Scans and merges read the cache but never fill it, so one pass over a
-                // run does not push out the blocks lookups keep using.
+                // run does not push out the blocks lookups keep using; a group read fills
+                // its first blocks (`group_range`).
                 let read = match self.cached_block(block) {
-                    Ok(Some(held)) => Ok(held.to_vec()),
-                    Ok(None) => self.block(block),
+                    Ok(Some(held)) => Ok(held),
+                    Ok(None) if fill > 0 => {
+                        fill -= 1;
+                        self.kept_block(block)
+                    }
+                    Ok(None) => self.block(block).map(Arc::new),
                     Err(error) => Err(error),
                 };
                 match read {
-                    Ok(entries) => buffer = entries.into_iter(),
+                    Ok(entries) => buffer = (entries, 0),
                     Err(error) => {
                         done = true;
                         return Some(Err(error));
@@ -1392,6 +1424,54 @@ mod tests {
         let instance = run.instance;
         drop(run);
         assert_eq!(cached_blocks(instance), 0, "a closed run's blocks leave");
+    }
+
+    #[test]
+    fn group_reads_keep_only_their_first_blocks_and_equal_plain_reads() {
+        use std::ops::Bound::{Excluded, Included};
+        let (_, fs, dir) = disk();
+        let value = vec![9u8; 512];
+        // A small group, then one spanning more than `PARTITION_BLOCKS` blocks.
+        let mut written: Vec<Entry> = (0..40)
+            .map(|i| (format!("a\0r{i:05}"), Some(value.clone())))
+            .collect();
+        written.extend(
+            (0..PARTITION_BLOCKS * 40).map(|i| (format!("b\0r{i:06}"), Some(value.clone()))),
+        );
+        let id = write_run(&*fs, &dir, &[3; 32], written.clone().into_iter().map(Ok)).unwrap();
+        let run = Run::open(fs, &dir, id, [3; 32]).unwrap();
+        let bounds = |g: &str| (Included(format!("{g}\0")), Excluded(format!("{g}\u{1}")));
+        let group = |run: &Run, g: &str| {
+            let (low, high) = bounds(g);
+            run.group_range(low, high)
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let plain = |run: &Run, g: &str| {
+            let (low, high) = bounds(g);
+            run.range_bounds(low, high)
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let (small, large) = written.split_at(40);
+        assert_eq!(plain(&run, "a"), small);
+        assert_eq!(cached_blocks(run.instance), 0, "a plain read fills nothing");
+        assert_eq!(group(&run, "a"), small);
+        let kept = cached_blocks(run.instance);
+        assert!(
+            (1..=2).contains(&kept),
+            "the small group's blocks stay: {kept}"
+        );
+        // Served from the cache, the same entries; nothing more is kept.
+        assert_eq!(group(&run, "a"), small);
+        assert_eq!(plain(&run, "a"), small);
+        assert_eq!(cached_blocks(run.instance), kept);
+        // A large group keeps at most its first `PARTITION_BLOCKS` blocks.
+        assert_eq!(group(&run, "b"), large);
+        let more = cached_blocks(run.instance) - kept;
+        assert!((1..=PARTITION_BLOCKS).contains(&more), "{more}");
+        assert_eq!(group(&run, "b"), large);
+        assert_eq!(plain(&run, "b"), large);
     }
 
     #[test]

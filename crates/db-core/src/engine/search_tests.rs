@@ -3492,3 +3492,124 @@ fn facets_counted_while_merging_equal_counts_over_every_match() {
     assert!(results.hits.len() <= 10);
     assert!(results.matched > 10);
 }
+
+#[test]
+fn filters_checked_by_facet_code_equal_filters_checked_on_every_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = tagged(directory.path());
+    let session = db.admin_session("t");
+    let mut tx = db.begin(&session).unwrap();
+    // Uncommitted writes, and one value only two records hold.
+    tx.put("docs", tagged_row(3, 4)).unwrap();
+    tx.delete("docs", &vec![Value::Int(8)]).unwrap();
+    for id in [11, 13] {
+        let mut row = tagged_row(id, 0);
+        row.insert("tag".into(), text_value("rare"));
+        tx.put("docs", row).unwrap();
+    }
+    let table = tx.working.tables["docs"].clone();
+    let common = equals("tag", text_value("t1"));
+    let long = equals("tag", text_value("a tag longer than fifteen bytes 2"));
+    let both = SearchFilter::In {
+        field: "tag".into(),
+        values: vec![text_value("t1"), text_value("t2")],
+    };
+    // A value held by more records than the bound is left to codes; a rare one, or one
+    // without a code, is read from the index.
+    let coded = |tx: &mut Transaction, filter: &SearchFilter| {
+        let (_, answered, coded) = tx
+            .search_filter_answer(&table, std::slice::from_ref(filter), 5)
+            .unwrap();
+        assert_eq!(answered, 1, "{filter:?}");
+        !coded.is_empty()
+    };
+    assert!(coded(&mut tx, &common));
+    assert!(coded(&mut tx, &both));
+    assert!(!coded(&mut tx, &equals("tag", text_value("rare"))));
+    assert!(!coded(&mut tx, &long));
+    let filters = [
+        vec![common.clone()],
+        vec![both.clone()],
+        vec![equals("tag", text_value("rare"))],
+        vec![equals("tag", text_value("absent"))],
+        vec![long],
+        vec![common.clone(), equals("flag", Value::Bool(true))],
+        vec![both, range("n", Some((Value::Int(0), true)), None)],
+    ];
+    for query in [
+        "cotton",
+        "cotton OR linen",
+        "cotton linen",
+        "\"cotton linen\"",
+        "cot*",
+    ] {
+        // Every match, unfiltered, in score order: the reference each filter is checked on.
+        let mut all = request(query);
+        all.limit = Some(1_000);
+        let all = tx.search_request(&all).unwrap();
+        assert_eq!(all.total as usize, all.hits.len(), "{query}");
+        assert!(query != "cotton" || all.total > 20);
+        for narrow in &filters {
+            for (offset, limit) in [(0, 10), (3, 2), (0, 1_000)] {
+                let mut filtered = request(query);
+                filtered.filters = narrow.clone();
+                filtered.offset = offset;
+                filtered.limit = Some(limit);
+                let got = tx.search_request(&filtered).unwrap();
+                let expected: Vec<_> = all
+                    .hits
+                    .iter()
+                    .filter(|h| {
+                        narrow.iter().all(|f| {
+                            f.accepts_value(
+                                h.hit
+                                    .row
+                                    .fields
+                                    .get(f.field())
+                                    .map_or(&Value::Null, |d| d.value()),
+                            )
+                            .unwrap()
+                        })
+                    })
+                    .map(|h| (h.hit.key.clone(), h.hit.score.to_bits()))
+                    .collect();
+                let label = format!("{query} {narrow:?} {offset} {limit}");
+                assert_eq!(got.total, expected.len() as u64, "{label}");
+                assert_eq!(
+                    got.hits
+                        .iter()
+                        .map(|h| (h.hit.key.clone(), h.hit.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    expected
+                        .into_iter()
+                        .skip(offset)
+                        .take(limit)
+                        .collect::<Vec<_>>(),
+                    "{label}"
+                );
+            }
+        }
+    }
+    // A record whose codes do not cover the columns is checked on its row.
+    let filters = [CodeFilter {
+        column: 2,
+        codes: vec![facet_code(&text_value("t1"))],
+        filter: &common,
+    }];
+    let mut seen = [0; 2];
+    for (_, records) in tx.working.totals.impacts.iter() {
+        for (_, impact) in records.iter() {
+            let record = &impact.record;
+            let expected = common
+                .accepts_value(record.row.get("tag").unwrap_or(&Value::Null))
+                .unwrap();
+            let width = table.columns.len();
+            assert_eq!(passes_codes(width, &filters, record).unwrap(), expected);
+            let mut uncoded = (**record).clone();
+            uncoded.derived.codes.clear();
+            assert_eq!(passes_codes(width, &filters, &uncoded).unwrap(), expected);
+            seen[expected as usize] += 1;
+        }
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
