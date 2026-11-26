@@ -199,4 +199,4 @@ hits as HEAD:
 | 1 common term | 725 / 1224, 953 / 1684 | 736 / 1247, 785 / 1301 | 731 / 1237, 722 / 1211 |
 | 9 term with category counts | 1431 / 2520, 1556 / 2595 | 1431 / 2356, 1512 / 2471 | 1373 / 2480, 1425 / 2327 |
 
-The Docker comparison has not been re-run with these changes.
+In Docker the filtered query went from 2,988–3,058 µs to 1,142–1,144 µs, slightly ahead of Elasticsearch ([benchmarks.md](benchmarks.md)); category counts went from 2,560–2,674 µs to 2,007–2,054 µs.

@@ -650,3 +650,33 @@ faster than Elasticsearch on rare terms and prefixes, level with it on OR, and w
 to 1.3 times on broad terms, AND, typos and phrases; a phrase's p95 is still about 46 ms.
 The category filter is 2.4 times Elasticsearch. Meilisearch is faster than both on every
 shape except rare terms and prefixes, where Unified DB leads.
+
+### Search after equality filters (2026-11-26)
+
+Index groups now stay in the block cache, and common equality filters are checked by facet
+code ([facet-counts.md](facet-counts.md)). Same VM, limits, documents and queries as above,
+Unified DB at 4889ea0, two runs. Elasticsearch and Meilisearch were not re-run: the table
+reuses their numbers from the run above. Both Unified DB runs returned the same total and
+first ten as the reference for every query. Output:
+[compare.txt](evidence/search-probe-2026-11-26b/compare.txt).
+
+Median latency in µs:
+
+| Query shape | Unified DB before | Unified DB now | Elasticsearch | Meilisearch |
+|---|---|---|---|---|
+| Load (s) | 12.2 to 14.5 | 12.6 to 19.9 | 2.6 | 9.0 |
+| Common term | 1,555 to 1,591 | 1,500 to 1,591 | 1,253 | 295 |
+| Rare term | 164 to 171 | 170 to 171 | 1,016 | 253 |
+| Two terms, both required | 1,607 to 1,632 | 1,623 to 1,673 | 1,188 | 445 |
+| Two terms, either | 1,291 to 1,335 | 1,345 to 1,362 | 1,289 | not supported |
+| Prefix | 207 to 217 | 219 | 1,085 | 238 |
+| One typo | 1,435 to 1,644 | 1,394 to 1,533 | 1,273 | 229 |
+| Phrase | 1,543 to 1,560 | 1,561 to 1,707 | 1,315 | 224 |
+| Term with a category filter | 2,988 to 3,058 | 1,142 to 1,144 | 1,242 | 274 |
+| Term with category counts | 2,560 to 2,674 | 2,007 to 2,054 | 1,697 | 659 |
+
+The category filter is 2.6 times faster and now slightly faster than Elasticsearch, down
+from 2.4 times slower. Category counts gained about 20% from the cached index groups and are
+1.2 times Elasticsearch. The other shapes did not change beyond run-to-run noise; the first
+run's 19.9 s load is an outlier against 12.6 s in the second. A phrase's p95 is still about
+46 ms. Meilisearch remains faster on every shape except rare terms and prefixes.
