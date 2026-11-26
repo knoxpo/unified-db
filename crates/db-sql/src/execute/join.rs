@@ -80,13 +80,12 @@ struct HashLookup<'a> {
 // ponytail: one fixed lookup-to-scan cost ratio; measure per-type costs if plans go wrong.
 pub(super) const INDEX_JOIN_KEYS: usize = 256;
 
-/// For `outer.column = inner.column` on an INNER or LEFT join whose inner column is the
-/// whole primary key or a ready single-column ordered index: the outer field, the inner
-/// column, and the index name (`None` = primary key).
-pub(super) fn probe_path<'a>(
+/// For `outer.column = inner.column` on an INNER or LEFT join of a table: the outer field
+/// and the inner column.
+pub(super) fn equality_path<'a>(
     source: &'a Source,
     left_fields: &[String],
-) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+) -> Option<(&'a str, &'a str)> {
     let SourceKind::Table(table) = &source.kind else {
         return None;
     };
@@ -115,16 +114,28 @@ pub(super) fn probe_path<'a>(
     };
     let column = inner.strip_prefix(&source.alias)?.strip_prefix('.')?;
     let column = &table.columns.iter().find(|c| c.name == column)?.name;
-    if table.primary_key.len() == 1 && &table.primary_key[0] == column {
+    Some((outer, column))
+}
+
+/// An `equality_path` whose inner column is the whole primary key or a ready single-column
+/// ordered index: the outer field, the inner column, and the index name (`None` = primary
+/// key).
+pub(super) fn probe_path<'a>(
+    source: &'a Source,
+    left_fields: &[String],
+) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+    let (outer, column) = equality_path(source, left_fields)?;
+    let table = source.table().ok()?;
+    if table.primary_key.len() == 1 && table.primary_key[0] == column {
         return Some((outer, column, None));
     }
     table
         .indexes
         .iter()
         .filter(|index| index.state == IndexState::Ready && index.columns.len() == 1)
-        .filter(|index| &index.columns[0] == column)
+        .filter(|index| index.columns[0] == column)
         .max_by_key(|index| index.unique)
-        .map(|index| (outer.as_str(), column.as_str(), Some(index.name.as_str())))
+        .map(|index| (outer, column, Some(index.name.as_str())))
 }
 
 /// Inner-side rows of an equality join fetched by one index lookup per distinct outer key

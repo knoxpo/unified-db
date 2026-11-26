@@ -1212,9 +1212,108 @@ fn distinct_keys(keys: Vec<Key>) -> Option<Vec<Key>> {
     Some(encoded.into_iter().map(|(_, key)| key).collect())
 }
 
-/// Whether every table after the first joins by one equality the index probe accepts on
-/// columns of one non-float type. Such a join condition cannot fail, so narrowing the first
-/// table by its own comparisons hides no error the unnarrowed join would report.
+/// The source whose column `part` compares with constants in a way that cannot raise an
+/// error on any row: a comparison with a constant of the column's exact type, an OR of such
+/// equalities on one table, or a NULL test.
+fn constant_filter(part: &Expr, sources: &[Source], params: &[Datum]) -> Option<usize> {
+    let column = |expression: &Expr| -> Option<(usize, &Table, &str)> {
+        let Expr::Column(name) = expression else {
+            return None;
+        };
+        sources.iter().enumerate().find_map(|(position, source)| {
+            let table = source.table().ok()?;
+            let column = name.strip_prefix(&source.alias)?.strip_prefix('.')?;
+            let column = &table.columns.iter().find(|c| c.name == column)?.name;
+            Some((position, table, column.as_str()))
+        })
+    };
+    match part {
+        Expr::Binary { left, op, right } => {
+            let ordering = match op {
+                BinaryOp::Eq | BinaryOp::Ne => false,
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => true,
+                BinaryOp::Or => {
+                    let mut leaves = Vec::new();
+                    disjuncts(part, &mut leaves);
+                    let mut owners = leaves.into_iter().map(|leaf| {
+                        matches!(
+                            leaf,
+                            Expr::Binary {
+                                op: BinaryOp::Eq,
+                                ..
+                            }
+                        )
+                        .then(|| constant_filter(leaf, sources, params))
+                        .flatten()
+                    });
+                    let owner = owners.next()??;
+                    return owners.all(|other| other == Some(owner)).then_some(owner);
+                }
+                _ => return None,
+            };
+            let ((position, table, name), value) = match (column(left), column(right)) {
+                (Some(found), None) => (found, right),
+                (None, Some(found)) => (found, left),
+                _ => return None,
+            };
+            exact_constant(table, name, value, params, ordering)?;
+            Some(position)
+        }
+        Expr::IsNull(inner) => column(inner).map(|found| found.0),
+        Expr::Not(inner) => match inner.as_ref() {
+            Expr::IsNull(inner) => column(inner).map(|found| found.0),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Per source, the WHERE conjuncts that read only that table and can be applied to its rows
+/// before it is joined.
+///
+/// Nothing is pushed unless no join condition and no conjunct can raise an error, because
+/// dropping a row early also drops every evaluation the reference plan runs on its joined
+/// rows. A filter moves below an inner join, or onto the first table, whose rows every
+/// later join preserves or drops whole. It never moves onto the padded side of an outer
+/// join, where `IS NULL` would then accept rows the join only padded. The complete
+/// predicate is still rechecked after the joins.
+fn pushed_filters(
+    sources: &[Source],
+    predicate: Option<&Expr>,
+    params: &[Datum],
+) -> Vec<Option<Expr>> {
+    let mut pushed = vec![None; sources.len()];
+    let Some(predicate) = predicate.filter(|_| sources.len() > 1 && joins_cannot_fail(sources))
+    else {
+        return pushed;
+    };
+    let mut parts = Vec::new();
+    conjuncts(predicate, &mut parts);
+    let Some(owners) = parts
+        .iter()
+        .map(|part| constant_filter(part, sources, params))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return pushed;
+    };
+    for (part, owner) in parts.into_iter().zip(owners) {
+        if owner == 0 || matches!(sources[owner].join, Some((JoinKind::Inner, _))) {
+            pushed[owner] = Some(match pushed[owner].take() {
+                None => part.clone(),
+                Some(earlier) => Expr::Binary {
+                    left: Box::new(earlier),
+                    op: BinaryOp::And,
+                    right: Box::new(part.clone()),
+                },
+            });
+        }
+    }
+    pushed
+}
+
+/// Whether every table after the first joins by one equality on columns of one non-float
+/// type. Such a join condition cannot fail, so narrowing a table by its own comparisons
+/// hides no error the unnarrowed join would report.
 fn joins_cannot_fail(sources: &[Source]) -> bool {
     let Some((first, rest)) = sources.split_first() else {
         return false;
@@ -1224,7 +1323,7 @@ fn joins_cannot_fail(sources: &[Source]) -> bool {
     }
     let mut left_fields = first.scope.fields.clone();
     rest.iter().all(|source| {
-        let Some((outer, inner, _)) = join::probe_path(source, &left_fields) else {
+        let Some((outer, inner)) = join::equality_path(source, &left_fields) else {
             return false;
         };
         let column_type = |source: &Source, name: &str| {
@@ -1280,6 +1379,7 @@ fn load_sources(
     params: &[Datum],
     access: Option<&Access>,
     fields: Option<&BTreeSet<String>>,
+    pushed: &[Option<Expr>],
 ) -> Result<Relation> {
     let mut result = singleton([], Provenance::Durable);
     let mut left_fields = Vec::new();
@@ -1385,6 +1485,29 @@ fn load_sources(
                 .into_iter()
                 .map(|(name, value)| (format!("{}.{}", source.alias, name), value))
                 .collect();
+        }
+        // ponytail: a pushed filter narrows the rows already read; a later table is still
+        // probed or scanned. Choose an index by the filter if those scans start to matter.
+        if let Some(filter) = pushed.get(position).and_then(Option::as_ref) {
+            let table = &source.table()?.name;
+            let mut named = BTreeSet::new();
+            columns(filter, &mut named);
+            let prefix = format!("{}.", source.alias);
+            // A field the caller may not read is left to the recheck, which reports it.
+            if named.iter().all(|name| {
+                name.strip_prefix(&prefix)
+                    .is_some_and(|column| tx.check_field(table, column).is_ok())
+            }) {
+                let mut retained = Vec::new();
+                for row in std::mem::take(&mut right.rows) {
+                    let allowed = tx.evaluate(filter, &row, params)?;
+                    right.provenance = right.provenance.union(allowed.provenance());
+                    if allowed.value().as_bool()? {
+                        retained.push(row);
+                    }
+                }
+                right.rows = retained;
+            }
         }
         if position == 0 && source.join.is_none() {
             // Joining the first table to the empty seed row only relabels its rows.
@@ -2396,6 +2519,7 @@ fn select_body(
     } else {
         None
     };
+    let pushed = pushed_filters(&sources, predicate.as_ref(), params);
     if explain {
         for source in &sources {
             if let SourceKind::Table(table) = &source.kind {
@@ -2460,6 +2584,14 @@ fn select_body(
                     ));
                 }
                 left_fields.extend(source.scope.fields.iter().cloned());
+            }
+            for (source, filter) in sources.iter().zip(&pushed) {
+                if filter.is_some() {
+                    operators.push(format!(
+                        "Filter {} before its join (its own comparisons with constants; rechecked after)",
+                        source.alias
+                    ));
+                }
             }
             operators.push("Bounded join: scalar equality hash lookup with nested-loop fallback; outer NULL padding".into());
         }
@@ -2574,7 +2706,14 @@ fn select_body(
     let rows_are_lookup_rows = streamed.is_none() && before.is_empty();
     let mut relation = match streamed {
         Some(relation) => relation,
-        None => load_sources(tx, &sources, params, point.as_ref(), fields.as_ref())?,
+        None => load_sources(
+            tx,
+            &sources,
+            params,
+            point.as_ref(),
+            fields.as_ref(),
+            &pushed,
+        )?,
     };
     correlate(tx, &mut relation.rows, &before, &scope, params, ctes)?;
     if covered && rows_are_lookup_rows && predicate.is_some() && !already_aggregated {
@@ -3726,6 +3865,7 @@ fn update_rows(
         params,
         access.as_ref(),
         None,
+        &[],
     )?;
     // Every correlated subquery is answered for every row before the first row changes,
     // so none of them observes this statement's own writes.
@@ -3831,6 +3971,7 @@ fn delete_rows(
         params,
         access.as_ref(),
         None,
+        &[],
     )?;
     // Every correlated subquery is answered for every row before the first row changes,
     // so none of them observes this statement's own writes.

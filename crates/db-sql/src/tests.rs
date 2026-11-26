@@ -8458,3 +8458,160 @@ fn limited_ordering_holds_its_rows_within_the_byte_budget() {
         Err(Error::ResourceLimit(message)) if message == "SQL ordered limit memory"
     ));
 }
+
+#[test]
+fn constant_filters_run_before_joins_and_agree_with_filtering_after() {
+    let (_directory, db) = database();
+    run(
+        &db,
+        "CREATE TABLE owners (id INTEGER PRIMARY KEY, region TEXT NOT NULL, grade INTEGER)",
+        &[],
+    );
+    // A composite key: no single-column index, so joining on `owner_id` is never a probe.
+    run(
+        &db,
+        "CREATE TABLE items (owner_id INTEGER, n INTEGER, tag TEXT, PRIMARY KEY (owner_id, n))",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner_id INTEGER, body TEXT NOT NULL)",
+        &[],
+    );
+    let values = |rows: Vec<String>| rows.join(", ");
+    let owners = (0..30)
+        .map(|i| {
+            let grade = if i % 5 == 0 {
+                "NULL".to_string()
+            } else {
+                (i % 4).to_string()
+            };
+            format!("({i}, 'r{}', {grade})", i % 3)
+        })
+        .collect();
+    // Owners 25..30 have no items; owner 100 does not exist.
+    let items = (0..25)
+        .chain([100])
+        .flat_map(|owner| {
+            (0..owner % 4 + 1).map(move |n| {
+                let tag = if (owner + n) % 3 == 0 {
+                    "NULL".to_string()
+                } else {
+                    format!("'t{n}'")
+                };
+                format!("({owner}, {n}, {tag})")
+            })
+        })
+        .collect();
+    let notes = (0..20)
+        .map(|i| {
+            let owner = if i % 7 == 0 {
+                "NULL".to_string()
+            } else {
+                (i % 10).to_string()
+            };
+            format!("({i}, {owner}, 'b{}')", i % 4)
+        })
+        .collect();
+    for (table, rows) in [("owners", owners), ("items", items), ("notes", notes)] {
+        run(
+            &db,
+            &format!("INSERT INTO {table} VALUES {}", values(rows)),
+            &[],
+        );
+    }
+
+    const TWO: &str =
+        "SELECT o.id AS owner, i.n AS n FROM owners o JOIN items i ON i.owner_id = o.id";
+    const LEFT: &str =
+        "SELECT o.id AS owner, i.n AS n FROM owners o LEFT JOIN items i ON i.owner_id = o.id";
+    const THREE: &str = "SELECT o.id AS owner, i.n AS n, t.id AS note FROM owners o JOIN items i ON i.owner_id = o.id JOIN notes t ON t.owner_id = o.id";
+    for (from, predicate, pushed) in [
+        (TWO, "o.region = 'r1'", "o"),
+        (TWO, "i.tag = 't1'", "i"),
+        (
+            TWO,
+            "o.grade IS NULL AND i.n > 0 AND i.tag IS NOT NULL",
+            "oi",
+        ),
+        (TWO, "3 >= o.grade AND (i.n = 0 OR i.n = 2)", "oi"),
+        (THREE, "t.body = 'b3' AND (i.n = 0 OR i.n = 2)", "it"),
+        (THREE, "o.id < 9 AND t.id <> 4", "ot"),
+        // The padded side of an outer join: filtering it first would turn dropped rows
+        // into padded ones that `IS NULL` accepts.
+        (LEFT, "i.tag IS NULL", ""),
+        (LEFT, "o.region = 'r2' AND i.n = 1", "o"),
+        // One conjunct that is not a comparison with a constant keeps every filter above.
+        (TWO, "i.tag = 't1' AND o.grade + 1 > 1", ""),
+        (TWO, "i.tag = 't1' AND i.n = o.grade", ""),
+        // A constant of another type could raise, and a RIGHT join keeps unmatched rows.
+        (TWO, "i.n = 1.5", ""),
+        (
+            "SELECT o.id AS owner, i.n AS n FROM owners o RIGHT JOIN items i ON i.owner_id = o.id",
+            "i.n = 1",
+            "",
+        ),
+    ] {
+        let query = format!("{from} WHERE {predicate}");
+        // `1 = 1` is no column comparison, so the reference filters only after its joins.
+        let reference = format!("{query} AND 1 = 1");
+        let chosen = plan(&db, &query, &[]);
+        for alias in ["o", "i", "t"] {
+            assert_eq!(
+                chosen.contains(&format!("Filter {alias} before its join")),
+                pushed.contains(alias),
+                "{query}: {chosen}"
+            );
+        }
+        assert!(
+            !plan(&db, &reference, &[]).contains("before its join"),
+            "{query}"
+        );
+        let rows = run(&db, &query, &[]).rows;
+        assert_eq!(rows, run(&db, &reference, &[]).rows, "{query}");
+        if !pushed.is_empty() {
+            assert!(!rows.is_empty(), "{query} tests nothing");
+        }
+    }
+
+    // Filtering `i` first would leave no joined row to divide on and hide the error.
+    let failing = format!("{TWO} WHERE i.n = 99 AND 1 / (o.id - o.id) = 1");
+    let mut tx = db.begin(&db.admin_session("catalog")).unwrap();
+    assert!(execute(&mut tx, &failing, &[]).is_err());
+    drop(tx);
+
+    // 100 x 100 rows share one join key; one right row passes the filter.
+    run(
+        &db,
+        "CREATE TABLE lefts (id INTEGER PRIMARY KEY, k INTEGER NOT NULL)",
+        &[],
+    );
+    run(
+        &db,
+        "CREATE TABLE rights (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, tag TEXT NOT NULL)",
+        &[],
+    );
+    let lefts = (0..100).map(|i| format!("({i}, 0)")).collect();
+    let rights = (0..100)
+        .map(|i| format!("({i}, 0, '{}')", if i == 7 { "x" } else { "y" }))
+        .collect();
+    for (table, rows) in [("lefts", lefts), ("rights", rights)] {
+        run(
+            &db,
+            &format!("INSERT INTO {table} VALUES {}", values(rows)),
+            &[],
+        );
+    }
+    let bounded = db.clone().with_limits(db_core::Limits {
+        rows: 1000,
+        ..db_core::Limits::default()
+    });
+    let query =
+        "SELECT l.id AS l, r.id AS r FROM lefts l JOIN rights r ON r.k = l.k WHERE r.tag = 'x'";
+    assert_eq!(run(&bounded, query, &[]).rows.len(), 100);
+    let mut tx = bounded.begin(&bounded.admin_session("catalog")).unwrap();
+    assert!(matches!(
+        execute(&mut tx, &format!("{query} AND 1 = 1"), &[]),
+        Err(Error::ResourceLimit(_))
+    ));
+}
