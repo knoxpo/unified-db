@@ -31,8 +31,9 @@ fn create_table(name: &Name, table: &Table) -> String {
     if !table.primary_key.is_empty() {
         lines.push(format!("PRIMARY KEY {}", idents(&table.primary_key)));
     }
+    let unlogged = if table.unlogged { "UNLOGGED " } else { "" };
     format!(
-        "CREATE TABLE {} (\n  {}\n)",
+        "CREATE {unlogged}TABLE {} (\n  {}\n)",
         qualified(name),
         lines.join(",\n  ")
     )
@@ -253,6 +254,10 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
                     .push(format!("drop column {}.{}", name.1, old.name));
                 sql.push(format!("ALTER TABLE {on} DROP COLUMN {}", ident(&old.name)));
             }
+        }
+        if current.unlogged != table.unlogged {
+            let to = if table.unlogged { "UNLOGGED" } else { "LOGGED" };
+            sql.push(format!("ALTER TABLE {on} SET {to}"));
         }
         if current.primary_key != table.primary_key {
             if let Some(pk) = &current.pk_name {

@@ -80,7 +80,7 @@ pub fn state(client: &mut Client) -> Result<State> {
            CASE WHEN et.typtype = 'e' \
                 THEN '\"' || et.typname || '\"' || CASE WHEN t.typcategory = 'A' THEN '[]' ELSE '' END \
                 ELSE format_type(a.atttypid, a.atttypmod) END, \
-           a.attnotnull, pg_get_expr(d.adbin, d.adrelid) \
+           a.attnotnull, pg_get_expr(d.adbin, d.adrelid), c.relpersistence = 'u' \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
          LEFT JOIN pg_type t ON t.oid = a.atttypid \
@@ -90,6 +90,7 @@ pub fn state(client: &mut Client) -> Result<State> {
     );
     for row in sql(client.query(&columns, &[]))? {
         let table = state.tables.entry((row.get(0), row.get(1))).or_default();
+        table.unlogged = row.get(6);
         if let Some(name) = row.get::<_, Option<String>>(2) {
             table.columns.push(Column {
                 name,

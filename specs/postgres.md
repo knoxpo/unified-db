@@ -42,13 +42,17 @@ both targets.
 | `@@jsonIndex` | index on `JSON_VALUE(column, path RETURNING type)` |
 | `@@search` | GIN index on a weighted `tsvector` expression |
 | `@@namespace` | schema |
+| `@@storage(MemoryOnly)` | `UNLOGGED` table |
 | `@was`, `@@was` | `RENAME COLUMN`, `RENAME TO` |
 
 ## Differences from the native engine
 
-- Rejected, not approximated: `File` columns, `@@storage(MemoryOnly)`, `Unsupported(...)`
-  types, and `@@search` with `k1`, `b`, stop words, typo tolerance, prefix, ranking, distinct,
+- Rejected, not approximated: `File` columns, `Unsupported(...)` types, and `@@search` with `k1`, `b`, stop words, typo tolerance, prefix, ranking, distinct,
   snippets or sort settings. Facets are accepted; they need nothing from the index.
+- `@@storage(MemoryOnly)` is an `UNLOGGED` table, a weaker promise than the native engine's:
+  rows skip the write-ahead log, are emptied after a crash and are not replicated, but they
+  are written to data files on disk. Chosen by the owner on 2026-12-08. A logged table cannot
+  hold a foreign key to an unlogged one; PostgreSQL refuses such a push.
 - Search ranks with `ts_rank`, not BM25. Field weights become classes A to D, so at most four
   distinct weights. The analyzer `x_vN` is the text search configuration `x`; `unicode_v1`
   is `simple`. The query text is PostgreSQL's web search syntax.
@@ -70,8 +74,8 @@ both targets.
 
 Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
 
-- `UDB_PG_URL=... cargo test -p udb-pg`: the three demo schemas (without their memory-only
-  models) push and then plan nothing; renames keep rows; data loss is reported; a statement
+- `UDB_PG_URL=... cargo test -p udb-pg`: the three demo schemas push and then plan nothing, their memory-only
+  models as unlogged tables; renames keep rows; data loss is reported; a statement
   carrying a second command is refused; twelve wrongly shaped JSON documents are refused.
   Without `UDB_PG_URL` these tests print a notice and do nothing.
 - `UDB_PG_URL=... node --test test/client.test.ts` in `clients/typescript`, on a database

@@ -39,6 +39,9 @@ pub struct Table {
     pub indexes: BTreeMap<String, Index>,
     /// Desired only: an earlier table name in the same schema.
     pub was: Option<String>,
+    /// `UNLOGGED`: what `@@storage(MemoryOnly)` becomes. Contents skip the write-ahead log
+    /// and are emptied after a crash, but unlike the native engine they do reach disk files.
+    pub unlogged: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
@@ -343,17 +346,13 @@ fn search_def(model: &Model, search: &Search) -> Result<String> {
 
 fn table(schema: &Schema, model: &Model) -> Result<Table> {
     let what = &model.name;
-    if model.storage == StoragePolicy::MemoryOnly {
-        return Err(format!(
-            "{what}: @@storage(MemoryOnly) is not supported on PostgreSQL"
-        ));
-    }
     let missing = || format!("{what}: refers to an undeclared field");
     let columns = |m: &Model, fields: &[String]| m.columns(fields).ok_or_else(missing);
     let target = |name: &str| schema.model(name).ok_or_else(missing);
     let name = &model.table;
     let mut table = Table {
         primary_key: columns(model, &model.primary_key)?,
+        unlogged: model.storage == StoragePolicy::MemoryOnly,
         was: model.was.clone(),
         ..Table::default()
     };
@@ -521,12 +520,8 @@ mod tests {
     #[test]
     fn shop_demo_lowers_to_postgres_types_keys_and_expression_indexes() {
         let shop = include_str!("../../db-admin/examples/demo/shop.udb");
-        // The demo's memory-only caches are rejected; see the next test.
-        let durable: Vec<&str> = shop
-            .split("\n}\n")
-            .filter(|m| !m.contains("MemoryOnly"))
-            .collect();
-        let state = state(&durable.join("\n}\n")).unwrap();
+        let state = state(shop).unwrap();
+        assert!(state.tables[&("public".to_string(), "carts".to_string())].unlogged);
         let products = &state.tables[&("public".to_string(), "products".to_string())];
         let column = |name: &str| products.columns.iter().find(|c| c.name == name).unwrap();
         assert_eq!(column("price").ty, "numeric(10,2)");
@@ -551,8 +546,6 @@ mod tests {
 
     #[test]
     fn constructs_postgres_cannot_honor_are_rejected() {
-        let memory = "model Cache {\n  id Int @id\n  @@storage(MemoryOnly)\n}";
-        assert!(state(memory).unwrap_err().contains("MemoryOnly"));
         let file = "model Doc {\n  id Int @id\n  body File\n}";
         assert!(state(file).unwrap_err().contains("File"));
         let bm25 = "model Doc {\n  id Int @id\n  body Text\n  @@search(name: \"doc_text\", fields: [body], analyzer: \"english_v1\", k1: 2.0)\n}";

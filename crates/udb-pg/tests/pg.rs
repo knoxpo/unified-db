@@ -61,17 +61,17 @@ fn demo_schemas_push_and_then_plan_nothing() {
             include_str!("../../db-admin/examples/demo/social.udb"),
         ),
     ] {
-        // The demos' memory-only caches are left out: PostgreSQL cannot honor them.
-        let durable: Vec<&str> = source
-            .split("\n}\n")
-            .filter(|m| !m.contains("MemoryOnly"))
-            .collect();
-        let source = &durable.join("\n}\n");
         let Some((mut client, drop)) = database(name) else {
             return;
         };
         let plan = push(&mut client, &state(source));
         assert!(!plan.statements.is_empty() && plan.destructive.is_empty());
+        // Every demo keeps a memory-only cache; it must arrive as an UNLOGGED table.
+        let unlogged = "SELECT count(*) FROM pg_class WHERE relkind = 'r' AND relpersistence = 'u'";
+        assert!(
+            client.query_one(unlogged, &[]).unwrap().get::<_, i64>(0) > 0,
+            "{name}"
+        );
         std::mem::drop(client);
         drop();
     }
