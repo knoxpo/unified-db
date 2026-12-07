@@ -32,7 +32,7 @@ fn state(source: &str) -> State {
 fn push(client: &mut Client, desired: &State) -> diff::Plan {
     let plan = diff::plan(desired, &introspect::state(client).unwrap(), true).unwrap();
     let mut transaction = client.transaction().unwrap();
-    if let Err(error) = transaction.batch_execute(&plan.statements.join(";\n")) {
+    if let Err(error) = introspect::apply(&mut transaction, &plan) {
         panic!("{error:?}\n{}", plan.statements.join(";\n"));
     }
     transaction.commit().unwrap();
@@ -133,6 +133,30 @@ model Product {
         .replace(" AND stock >= 0", "");
     let plan = push(&mut client, &state(&third));
     assert_eq!(plan.destructive, ["drop column products.stock"]);
+    std::mem::drop(client);
+    drop();
+}
+
+#[test]
+fn a_planned_statement_cannot_carry_a_second_command() {
+    let Some((mut client, drop)) = database("smuggle") else {
+        return;
+    };
+    client
+        .batch_execute("CREATE TABLE victim (id bigint)")
+        .unwrap();
+    let plan = diff::Plan {
+        statements: vec![
+            "ALTER TABLE victim ADD CONSTRAINT c CHECK (id > 0); DROP TABLE victim; --)".into(),
+        ],
+        ..diff::Plan::default()
+    };
+    let mut transaction = client.transaction().unwrap();
+    assert!(introspect::apply(&mut transaction, &plan).is_err());
+    std::mem::drop(transaction);
+    client
+        .query_one("SELECT count(*) FROM victim", &[])
+        .unwrap();
     std::mem::drop(client);
     drop();
 }

@@ -103,7 +103,7 @@ fn run(args: &[String]) -> Result<()> {
             }
             let applied = plan.statements.join(";\n");
             let mut transaction = client.transaction()?;
-            transaction.batch_execute(&applied)?;
+            introspect::apply(&mut transaction, &plan)?;
             transaction.batch_execute(&format!(
                 "CREATE TABLE IF NOT EXISTS public.{LEDGER} (id bigserial PRIMARY KEY, \
                  applied_at timestamptz NOT NULL DEFAULT now(), sql text NOT NULL, schema text NOT NULL)"

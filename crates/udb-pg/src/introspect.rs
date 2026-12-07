@@ -169,3 +169,17 @@ pub fn state(client: &mut Client) -> Result<State> {
     }
     Ok(state)
 }
+
+/// Runs a plan's statements one at a time inside `transaction`. Each goes through the
+/// extended protocol, which refuses a string holding more than one command, so text from
+/// a schema file (a `@@check` expression) cannot carry a second statement past the plan's
+/// data-loss report.
+pub fn apply(
+    transaction: &mut postgres::Transaction<'_>,
+    plan: &crate::diff::Plan,
+) -> std::result::Result<(), postgres::Error> {
+    for statement in &plan.statements {
+        transaction.execute(statement.as_str(), &[])?;
+    }
+    Ok(())
+}
