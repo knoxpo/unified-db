@@ -1,0 +1,406 @@
+//! Plans the SQL that takes a live database to a schema file's state.
+//!
+//! Order: schemas, enum types, renames, drops of stale keys, indexes and checks, table
+//! changes, pruning, then new indexes, checks and foreign keys. The plan is meant to run
+//! inside one transaction.
+use crate::{
+    LEDGER, Name, Result, State, Table, ident, idents, literal, normal_default, qualified,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub statements: Vec<String>,
+    /// Changes that can discard stored data. A caller must have explicit consent to run them.
+    pub destructive: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+fn column_sql(column: &crate::Column) -> String {
+    let mut sql = format!("{} {}", ident(&column.name), column.ty);
+    if !column.nullable {
+        sql.push_str(" NOT NULL");
+    }
+    if let Some(default) = &column.default {
+        sql.push_str(&format!(" DEFAULT {default}"));
+    }
+    sql
+}
+
+fn create_table(name: &Name, table: &Table) -> String {
+    let mut lines: Vec<String> = table.columns.iter().map(column_sql).collect();
+    if !table.primary_key.is_empty() {
+        lines.push(format!("PRIMARY KEY {}", idents(&table.primary_key)));
+    }
+    format!(
+        "CREATE TABLE {} (\n  {}\n)",
+        qualified(name),
+        lines.join(",\n  ")
+    )
+}
+
+fn rename_in(names: &mut [String], old: &str, new: &str) {
+    for name in names.iter_mut().filter(|n| *n == old) {
+        *name = new.to_string();
+    }
+}
+
+/// Labels added to an enum, each with the SQL placing it. Removing or reordering labels
+/// would rewrite stored values, so it is refused.
+fn enum_changes(name: &str, live: &[String], desired: &[String]) -> Result<Vec<String>> {
+    let mut kept = desired.iter().filter(|v| live.contains(v));
+    if !live.iter().all(|v| kept.next() == Some(v)) {
+        return Err(format!(
+            "enum {name}: removing or reordering values is not supported on PostgreSQL"
+        ));
+    }
+    let mut known: Vec<&String> = live.iter().collect();
+    let mut statements = Vec::new();
+    for (at, value) in desired.iter().enumerate() {
+        if known.contains(&value) {
+            continue;
+        }
+        let place = match desired[at + 1..].iter().find(|v| known.contains(v)) {
+            Some(next) => format!(" BEFORE {}", literal(next)),
+            None => String::new(),
+        };
+        statements.push(format!(
+            "ALTER TYPE {} ADD VALUE {}{place}",
+            ident(name),
+            literal(value)
+        ));
+        known.push(value);
+    }
+    Ok(statements)
+}
+
+/// The plan that makes `live` match `desired`. Empty when they already agree. With `prune`
+/// it also drops tables and enum types the schema does not declare.
+pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
+    let mut plan = Plan::default();
+    let mut live = live.clone();
+    live.tables
+        .remove(&("public".to_string(), LEDGER.to_string()));
+    let sql = &mut plan.statements;
+
+    for schema in desired.schemas.difference(&live.schemas) {
+        sql.push(format!("CREATE SCHEMA {}", ident(schema)));
+    }
+    for (name, values) in &desired.enums {
+        match live.enums.get(name) {
+            None => {
+                let values: Vec<String> = values.iter().map(|v| literal(v)).collect();
+                sql.push(format!(
+                    "CREATE TYPE {} AS ENUM ({})",
+                    ident(name),
+                    values.join(", ")
+                ));
+            }
+            Some(old) => sql.extend(enum_changes(name, old, values)?),
+        }
+    }
+
+    // Renames, applied to the live picture so everything after sees the new names.
+    for (name, table) in &desired.tables {
+        let Some(old) = table.was.as_ref().map(|was| (name.0.clone(), was.clone())) else {
+            continue;
+        };
+        if live.tables.contains_key(name) {
+            continue;
+        }
+        if let Some(table) = live.tables.remove(&old) {
+            sql.push(format!(
+                "ALTER TABLE {} RENAME TO {}",
+                qualified(&old),
+                ident(&name.1)
+            ));
+            live.tables.insert(name.clone(), table);
+            for key in live.tables.values_mut().flat_map(|t| &mut t.foreign_keys) {
+                if key.parent == old {
+                    key.parent = name.clone();
+                }
+            }
+        }
+    }
+    for (name, table) in &desired.tables {
+        for column in &table.columns {
+            let Some(was) = &column.was else { continue };
+            let Some(current) = live.tables.get_mut(name) else {
+                continue;
+            };
+            let has = |c: &str| current.columns.iter().any(|x| x.name == c);
+            if has(&column.name) || !has(was) {
+                continue;
+            }
+            sql.push(format!(
+                "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                qualified(name),
+                ident(was),
+                ident(&column.name)
+            ));
+            for c in current.columns.iter_mut().filter(|c| &c.name == was) {
+                c.name = column.name.clone();
+            }
+            rename_in(&mut current.primary_key, was, &column.name);
+            for key in &mut current.foreign_keys {
+                rename_in(&mut key.columns, was, &column.name);
+            }
+            // PostgreSQL follows the rename inside plain indexes. An expression index keeps
+            // working too, but its recorded definition is stale, so it is rebuilt below.
+            for index in current.indexes.values_mut().filter(|i| !i.is_expression()) {
+                index.def = index.def.replace(&ident(was), &ident(&column.name));
+            }
+            for key in live.tables.values_mut().flat_map(|t| &mut t.foreign_keys) {
+                if &key.parent == name {
+                    rename_in(&mut key.parent_columns, was, &column.name);
+                }
+            }
+        }
+    }
+
+    // Stale keys, indexes and checks on tables that stay.
+    for (name, table) in &desired.tables {
+        let Some(current) = live.tables.get_mut(name) else {
+            continue;
+        };
+        let on = qualified(name);
+        current.foreign_keys.retain(|key| {
+            let keep = table.foreign_keys.contains(key);
+            if !keep {
+                sql.push(format!(
+                    "ALTER TABLE {on} DROP CONSTRAINT {}",
+                    ident(&key.name)
+                ));
+            }
+            keep
+        });
+        current.checks.retain(|check| {
+            let keep = table.checks.iter().any(|c| c.name == check.name);
+            if !keep {
+                sql.push(format!(
+                    "ALTER TABLE {on} DROP CONSTRAINT {}",
+                    ident(&check.name)
+                ));
+            }
+            keep
+        });
+        current.indexes.retain(|index_name, index| {
+            let keep = table
+                .indexes
+                .get(index_name)
+                .is_some_and(|d| (d.unique, &d.def) == (index.unique, &index.def));
+            if !keep && index.constraint {
+                sql.push(format!(
+                    "ALTER TABLE {on} DROP CONSTRAINT {}",
+                    ident(index_name)
+                ));
+            } else if !keep {
+                sql.push(format!(
+                    "DROP INDEX {}.{}",
+                    ident(&name.0),
+                    ident(index_name)
+                ));
+            }
+            keep
+        });
+    }
+
+    for (name, table) in &desired.tables {
+        let on = qualified(name);
+        let Some(current) = live.tables.get(name) else {
+            sql.push(create_table(name, table));
+            continue;
+        };
+        for column in &table.columns {
+            let quoted = ident(&column.name);
+            let Some(old) = current.columns.iter().find(|c| c.name == column.name) else {
+                sql.push(format!(
+                    "ALTER TABLE {on} ADD COLUMN {}",
+                    column_sql(column)
+                ));
+                continue;
+            };
+            if old.ty != column.ty {
+                // ponytail: every type change needs consent, even a widening one; tell
+                // widening casts apart when that gets in the way.
+                plan.destructive.push(format!(
+                    "change {}.{} from {} to {}",
+                    name.1, column.name, old.ty, column.ty
+                ));
+                sql.push(format!(
+                    "ALTER TABLE {on} ALTER COLUMN {quoted} TYPE {} USING {quoted}::{}",
+                    column.ty, column.ty
+                ));
+            }
+            if old.nullable != column.nullable {
+                let action = if column.nullable { "DROP" } else { "SET" };
+                sql.push(format!(
+                    "ALTER TABLE {on} ALTER COLUMN {quoted} {action} NOT NULL"
+                ));
+            }
+            let normal = |d: &Option<String>| d.as_deref().map(normal_default);
+            if normal(&old.default) != normal(&column.default) {
+                sql.push(match &column.default {
+                    Some(default) => {
+                        format!("ALTER TABLE {on} ALTER COLUMN {quoted} SET DEFAULT {default}")
+                    }
+                    None => format!("ALTER TABLE {on} ALTER COLUMN {quoted} DROP DEFAULT"),
+                });
+            }
+        }
+        for old in &current.columns {
+            if !table.columns.iter().any(|c| c.name == old.name) {
+                plan.destructive
+                    .push(format!("drop column {}.{}", name.1, old.name));
+                sql.push(format!("ALTER TABLE {on} DROP COLUMN {}", ident(&old.name)));
+            }
+        }
+        if current.primary_key != table.primary_key {
+            if let Some(pk) = &current.pk_name {
+                sql.push(format!("ALTER TABLE {on} DROP CONSTRAINT {}", ident(pk)));
+            }
+            if !table.primary_key.is_empty() {
+                sql.push(format!(
+                    "ALTER TABLE {on} ADD PRIMARY KEY {}",
+                    idents(&table.primary_key)
+                ));
+            }
+        }
+    }
+
+    for name in live
+        .tables
+        .keys()
+        .filter(|n| !desired.tables.contains_key(*n))
+    {
+        if prune {
+            plan.destructive
+                .push(format!("drop table {}", qualified(name)));
+            sql.push(format!("DROP TABLE {} CASCADE", qualified(name)));
+        } else {
+            plan.notes.push(format!(
+                "table {} is not in the schema file; --prune drops it",
+                qualified(name)
+            ));
+        }
+    }
+
+    let empty = Table::default();
+    for (name, table) in &desired.tables {
+        let on = qualified(name);
+        let current = live.tables.get(name).unwrap_or(&empty);
+        for (index_name, index) in &table.indexes {
+            if current.indexes.contains_key(index_name) {
+                continue;
+            }
+            let unique = if index.unique { "UNIQUE " } else { "" };
+            sql.push(format!(
+                "CREATE {unique}INDEX {} ON {on} {}",
+                ident(index_name),
+                index.def
+            ));
+            if index.is_expression() {
+                sql.push(format!(
+                    "COMMENT ON INDEX {}.{} IS {}",
+                    ident(&name.0),
+                    ident(index_name),
+                    literal(&index.def)
+                ));
+            }
+        }
+        for check in &table.checks {
+            if !current.checks.iter().any(|c| c.name == check.name) {
+                sql.push(format!(
+                    "ALTER TABLE {on} ADD CONSTRAINT {} CHECK ({})",
+                    ident(&check.name),
+                    check.expr
+                ));
+            }
+        }
+    }
+    // Last, so every parent table and the unique index a key points at exist.
+    for (name, table) in &desired.tables {
+        let current = live.tables.get(name).unwrap_or(&empty);
+        for key in table
+            .foreign_keys
+            .iter()
+            .filter(|k| !current.foreign_keys.contains(k))
+        {
+            let action = match key.on_delete {
+                'c' => "CASCADE",
+                'n' => "SET NULL",
+                _ => "RESTRICT",
+            };
+            sql.push(format!(
+                "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY {} REFERENCES {} {} ON DELETE {action}",
+                qualified(name),
+                ident(&key.name),
+                idents(&key.columns),
+                qualified(&key.parent),
+                idents(&key.parent_columns),
+            ));
+        }
+    }
+
+    for name in live
+        .enums
+        .keys()
+        .filter(|n| !desired.enums.contains_key(*n))
+    {
+        if prune {
+            sql.push(format!("DROP TYPE {}", ident(name)));
+        } else {
+            plan.notes.push(format!(
+                "enum {name} is not in the schema file; --prune drops it"
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desired;
+
+    fn state(source: &str) -> State {
+        desired(&db_schema::parse(source).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_state_planned_against_itself_is_empty_and_renames_do_not_drop() {
+        let old = state(
+            "model User {\n  id Int @id\n  name Text\n  @@map(\"users\")\n  @@index([name], name: \"users_name\")\n}",
+        );
+        assert!(plan(&old, &old, true).unwrap().statements.is_empty());
+
+        let new = state(
+            "model Person {\n  id Int @id\n  fullName Text @map(\"full_name\") @was(\"name\")\n  @@map(\"people\")\n  @@was(\"users\")\n  @@index([fullName], name: \"users_name\")\n}",
+        );
+        let renamed = plan(&new, &old, true).unwrap();
+        assert_eq!(
+            renamed.statements,
+            [
+                "ALTER TABLE \"public\".\"users\" RENAME TO \"people\"",
+                "ALTER TABLE \"public\".\"people\" RENAME COLUMN \"name\" TO \"full_name\"",
+            ]
+        );
+        assert!(renamed.destructive.is_empty());
+    }
+
+    #[test]
+    fn dropping_data_is_reported_and_enum_values_only_grow() {
+        let old = state("enum Kind { a c }\nmodel T {\n  id Int @id\n  kind Kind\n  extra Text\n}");
+        let new = state("enum Kind { a b c }\nmodel T {\n  id Int @id\n  kind Kind\n}");
+        let grown = plan(&new, &old, false).unwrap();
+        assert_eq!(
+            grown.statements[0],
+            "ALTER TYPE \"Kind\" ADD VALUE 'b' BEFORE 'c'"
+        );
+        assert_eq!(grown.destructive, ["drop column T.extra"]);
+        assert!(
+            plan(&old, &new, false)
+                .unwrap_err()
+                .contains("removing or reordering")
+        );
+    }
+}

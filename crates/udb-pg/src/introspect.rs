@@ -1,0 +1,171 @@
+//! Reads a live PostgreSQL database into a [`State`].
+use crate::{Check, Column, ForeignKey, Index, Result, State, idents};
+use postgres::Client;
+use std::sync::Arc;
+
+/// Tables in user schemas that no extension owns.
+const USER_TABLE: &str = "c.relkind = 'r' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
+     AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass \
+                     AND x.objid = c.oid AND x.deptype = 'e')";
+
+pub struct Caps {
+    /// `server_version_num`, such as 170004.
+    pub version: i32,
+    /// Whether the `vector` extension can be created.
+    pub vector: bool,
+}
+
+fn sql<T>(result: std::result::Result<T, postgres::Error>) -> Result<T> {
+    result.map_err(|e| match e.as_db_error() {
+        Some(db) => format!("PostgreSQL: {}", db.message()),
+        None => format!("PostgreSQL: {e}"),
+    })
+}
+
+/// Connects with TLS when the server offers it, verified against the system's root
+/// certificates. `sslmode=require` in the URL refuses a plaintext connection.
+pub fn connect(url: &str) -> Result<Client> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    sql(Client::connect(
+        url,
+        tokio_postgres_rustls::MakeRustlsConnect::new(config),
+    ))
+}
+
+/// Refuses servers older than PostgreSQL 17.
+pub fn caps(client: &mut Client) -> Result<Caps> {
+    let row = sql(client.query_one(
+        "SELECT current_setting('server_version_num')::int4, \
+         EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')",
+        &[],
+    ))?;
+    let caps = Caps {
+        version: row.get(0),
+        vector: row.get(1),
+    };
+    if caps.version < 170_000 {
+        return Err(format!(
+            "PostgreSQL 17 or later is required; the server is {}",
+            caps.version / 10_000
+        ));
+    }
+    Ok(caps)
+}
+
+pub fn state(client: &mut Client) -> Result<State> {
+    let mut state = State::default();
+    for row in sql(client.query("SELECT nspname::text FROM pg_namespace", &[]))? {
+        state.schemas.insert(row.get(0));
+    }
+    let enums = "SELECT t.typname::text, ARRAY(SELECT e.enumlabel::text FROM pg_enum e \
+                 WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) \
+                 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+                 WHERE t.typtype = 'e' AND n.nspname = 'public'";
+    for row in sql(client.query(enums, &[]))? {
+        state.enums.insert(row.get(0), row.get(1));
+    }
+    // An enum is spelled "Name" whatever the search path; everything else as format_type.
+    let columns = format!(
+        "SELECT n.nspname::text, c.relname::text, a.attname::text, \
+           CASE WHEN et.typtype = 'e' \
+                THEN '\"' || et.typname || '\"' || CASE WHEN t.typcategory = 'A' THEN '[]' ELSE '' END \
+                ELSE format_type(a.atttypid, a.atttypmod) END, \
+           a.attnotnull, pg_get_expr(d.adbin, d.adrelid) \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+         LEFT JOIN pg_type t ON t.oid = a.atttypid \
+         LEFT JOIN pg_type et ON et.oid = CASE WHEN t.typcategory = 'A' THEN t.typelem ELSE t.oid END \
+         LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
+         WHERE {USER_TABLE} ORDER BY 1, 2, a.attnum"
+    );
+    for row in sql(client.query(&columns, &[]))? {
+        let table = state.tables.entry((row.get(0), row.get(1))).or_default();
+        if let Some(name) = row.get::<_, Option<String>>(2) {
+            table.columns.push(Column {
+                name,
+                ty: row.get(3),
+                nullable: !row.get::<_, bool>(4),
+                default: row.get(5),
+                was: None,
+            });
+        }
+    }
+    let names = |relation: &str, keys: &str| {
+        format!(
+            "ARRAY(SELECT a.attname::text FROM unnest({keys}) WITH ORDINALITY k(num, ord) \
+             JOIN pg_attribute a ON a.attrelid = {relation} AND a.attnum = k.num ORDER BY k.ord)"
+        )
+    };
+    let constraints = format!(
+        "SELECT n.nspname::text, c.relname::text, con.conname::text, con.contype::text, {}, \
+           fn.nspname::text, fc.relname::text, {}, con.confdeltype::text \
+         FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_class fc ON fc.oid = con.confrelid \
+         LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
+         WHERE con.contype IN ('p', 'f', 'c') AND {USER_TABLE} ORDER BY 1, 2, 3",
+        names("con.conrelid", "con.conkey"),
+        names("con.confrelid", "con.confkey"),
+    );
+    for row in sql(client.query(&constraints, &[]))? {
+        let Some(table) = state.tables.get_mut(&(row.get(0), row.get(1))) else {
+            continue;
+        };
+        let (name, kind): (String, String) = (row.get(2), row.get(3));
+        match kind.as_str() {
+            "p" => (table.primary_key, table.pk_name) = (row.get(4), Some(name)),
+            "c" => table.checks.push(Check {
+                name,
+                expr: String::new(),
+            }),
+            _ => table.foreign_keys.push(ForeignKey {
+                name,
+                columns: row.get(4),
+                parent: (row.get(5), row.get(6)),
+                parent_columns: row.get(7),
+                on_delete: row.get::<_, String>(8).chars().next().unwrap_or('a'),
+            }),
+        }
+    }
+    let indexes = format!(
+        "SELECT n.nspname::text, c.relname::text, ic.relname::text, i.indisunique, {}, \
+           0 = ANY(i.indkey::int2[]) OR i.indpred IS NOT NULL OR am.amname <> 'btree', \
+           obj_description(ic.oid, 'pg_class'), pg_get_indexdef(ic.oid), \
+           EXISTS (SELECT 1 FROM pg_constraint x WHERE x.conindid = ic.oid AND x.contype IN ('u', 'x')) \
+         FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam \
+         JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE NOT i.indisprimary AND {USER_TABLE}",
+        names("i.indrelid", "i.indkey::int2[]"),
+    );
+    for row in sql(client.query(&indexes, &[]))? {
+        let Some(table) = state.tables.get_mut(&(row.get(0), row.get(1))) else {
+            continue;
+        };
+        let def = if row.get(5) {
+            // Without this crate's comment the index is foreign and never matches a schema file.
+            row.get::<_, Option<String>>(6)
+                .unwrap_or_else(|| row.get(7))
+        } else {
+            idents(&row.get::<_, Vec<String>>(4))
+        };
+        table.indexes.insert(
+            row.get(2),
+            Index {
+                unique: row.get(3),
+                def,
+                constraint: row.get(8),
+            },
+        );
+    }
+    Ok(state)
+}

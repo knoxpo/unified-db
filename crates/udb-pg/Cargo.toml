@@ -1,0 +1,23 @@
+[package]
+name = "udb-pg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Schema migrations from .udb files onto PostgreSQL 17 and later"
+
+[[bin]]
+name = "udb"
+path = "src/main.rs"
+
+[dependencies]
+db-core = { path = "../db-core" }
+db-schema = { path = "../db-schema" }
+postgres = "0.19"
+tokio-postgres-rustls = "0.13"
+rustls.workspace = true
+rustls-native-certs = "0.8"
+sha2.workspace = true
+
+[lints]
+workspace = true

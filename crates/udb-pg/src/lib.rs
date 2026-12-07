@@ -1,0 +1,480 @@
+//! Schema migrations from `.udb` files onto PostgreSQL 17 and later.
+//!
+//! A schema file lowers to a [`State`]; the live database introspects into the same shape;
+//! [`diff::plan`] turns the difference into SQL that runs in one transaction. Constructs
+//! PostgreSQL cannot honor exactly are rejected, never approximated.
+pub mod diff;
+pub mod introspect;
+
+use db_core::{ReferentialAction, SearchSettings, StoragePolicy, Value};
+use db_schema::{DefaultValue, Model, Schema, Search, Type};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Result<T> = std::result::Result<T, String>;
+/// Schema (namespace) and object name.
+pub type Name = (String, String);
+
+/// The table that records every applied push. A schema file cannot declare or drop it.
+pub const LEDGER: &str = "_udb_migrations";
+/// PostgreSQL silently truncates longer identifiers, which would never match again.
+const MAX_IDENT: usize = 63;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct State {
+    pub schemas: BTreeSet<String>,
+    /// Enum types in `public`, by name, with their labels in order.
+    pub enums: BTreeMap<String, Vec<String>>,
+    pub tables: BTreeMap<Name, Table>,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Table {
+    pub columns: Vec<Column>,
+    pub primary_key: Vec<String>,
+    /// Live only: the primary key constraint's name.
+    pub pk_name: Option<String>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub checks: Vec<Check>,
+    /// Every index but the primary key's, by name.
+    pub indexes: BTreeMap<String, Index>,
+    /// Desired only: an earlier table name in the same schema.
+    pub was: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column {
+    pub name: String,
+    /// As `format_type` spells it, except enums, which are always `"Name"`.
+    pub ty: String,
+    pub nullable: bool,
+    pub default: Option<String>,
+    /// Desired only: an earlier column name.
+    pub was: Option<String>,
+}
+#[derive(Debug, Clone)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub parent: Name,
+    pub parent_columns: Vec<String>,
+    /// `pg_constraint.confdeltype`: `r` restrict, `c` cascade, `n` set null.
+    pub on_delete: char,
+}
+/// Names are generated and change with a table rename, so equality ignores them.
+impl PartialEq for ForeignKey {
+    fn eq(&self, other: &Self) -> bool {
+        (
+            &self.columns,
+            &self.parent,
+            &self.parent_columns,
+            self.on_delete,
+        ) == (
+            &other.columns,
+            &other.parent,
+            &other.parent_columns,
+            other.on_delete,
+        )
+    }
+}
+/// The name ends in a hash of the expression, so a changed expression is a new name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub name: String,
+    /// Desired only.
+    pub expr: String,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Index {
+    pub unique: bool,
+    /// What follows `ON table`: `("a", "b")`, or `USING method ((expression))`. PostgreSQL
+    /// rewrites expressions, so an expression index carries this text as its comment.
+    pub def: String,
+    /// Live only: backed by a unique constraint, so it is dropped as one.
+    pub constraint: bool,
+}
+impl Index {
+    pub fn is_expression(&self) -> bool {
+        self.def.starts_with("USING")
+    }
+}
+
+pub fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+pub fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+pub fn qualified(name: &Name) -> String {
+    format!("{}.{}", ident(&name.0), ident(&name.1))
+}
+pub fn idents(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|n| ident(n)).collect();
+    format!("({})", names.join(", "))
+}
+
+fn pg_type(ty: &Type) -> Result<String> {
+    Ok(match ty {
+        Type::Bool => "boolean".into(),
+        Type::Int => "bigint".into(),
+        Type::Decimal { precision, scale } => format!("numeric({precision},{scale})"),
+        Type::Float => "double precision".into(),
+        Type::Text => "text".into(),
+        Type::Varchar(n) => format!("character varying({n})"),
+        Type::Bytes => "bytea".into(),
+        Type::Uuid => "uuid".into(),
+        Type::Timestamp => "timestamp with time zone".into(),
+        Type::TimestampP(p) => format!("timestamp({p}) with time zone"),
+        Type::Date => "date".into(),
+        Type::Time => "time without time zone".into(),
+        Type::TimeP(p) => format!("time({p}) without time zone"),
+        Type::Interval => "interval".into(),
+        Type::Json | Type::Composite(_) => "jsonb".into(),
+        Type::Enum(name) => ident(name),
+        // PostgreSQL arrays have no fixed depth: `T[][]` is the same type as `T[]`.
+        Type::Array(inner) => match &**inner {
+            Type::Array(_) => pg_type(inner)?,
+            Type::Composite(_) => "jsonb".into(),
+            inner => format!("{}[]", pg_type(inner)?),
+        },
+        Type::File => return Err("File columns are not supported on PostgreSQL".into()),
+        Type::Unsupported(_) => {
+            return Err("Unsupported(...) column types are not supported on PostgreSQL".into());
+        }
+    })
+}
+
+fn default_sql(default: &DefaultValue) -> Result<String> {
+    Ok(match default {
+        DefaultValue::Uuid => "gen_random_uuid()".into(),
+        DefaultValue::Now => "now()".into(),
+        DefaultValue::Literal(value) => match value {
+            Value::Bool(v) => v.to_string(),
+            Value::Int(v) => v.to_string(),
+            Value::Float(v) if v.is_finite() => v.to_string(),
+            Value::Decimal { coefficient, scale } => {
+                let digits = format!(
+                    "{:0>width$}",
+                    coefficient.unsigned_abs(),
+                    width = *scale as usize + 1
+                );
+                let (whole, fraction) = digits.split_at(digits.len() - *scale as usize);
+                let sign = if *coefficient < 0 { "-" } else { "" };
+                if fraction.is_empty() {
+                    format!("{sign}{whole}")
+                } else {
+                    format!("{sign}{whole}.{fraction}")
+                }
+            }
+            Value::Text(v) => literal(v),
+            Value::Json(v) => literal(&v.to_string()),
+            other => return Err(format!("default {other:?} is not supported on PostgreSQL")),
+        },
+    })
+}
+
+/// A default as PostgreSQL reports it and as this crate writes it, made comparable: the
+/// trailing cast PostgreSQL adds to a string literal and the quotes around it are dropped.
+pub fn normal_default(default: &str) -> String {
+    let uncast = match default.rfind("'::") {
+        Some(at) if default.starts_with('\'') => &default[..=at],
+        _ => default,
+    };
+    uncast
+        .strip_prefix('\'')
+        .and_then(|d| d.strip_suffix('\''))
+        .unwrap_or(uncast)
+        .to_string()
+}
+
+fn hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn on_delete(action: ReferentialAction) -> char {
+    match action {
+        ReferentialAction::Restrict => 'r',
+        ReferentialAction::Cascade => 'c',
+        ReferentialAction::SetNull => 'n',
+    }
+}
+
+/// `@@search` as a GIN expression index. Field weights become the classes A to D in
+/// descending order; a query passes the real weights to `ts_rank`.
+fn search_def(model: &Model, search: &Search) -> Result<String> {
+    let what = format!("@@search {} on {}", search.name, model.name);
+    if (search.k1, search.b) != (1.2, 0.75) {
+        return Err(format!(
+            "{what}: PostgreSQL has no BM25 ranking; remove k1 and b"
+        ));
+    }
+    if !search.stop_words.is_empty() {
+        return Err(format!(
+            "{what}: stop words belong to the PostgreSQL text search configuration; remove them"
+        ));
+    }
+    // A facet is a GROUP BY at query time, so declaring one needs nothing from the index.
+    let mut settings = search.settings.clone();
+    settings.facets.clear();
+    if settings != SearchSettings::default() {
+        return Err(format!(
+            "{what}: typo tolerance, prefix, ranking, distinct, snippets and sort settings \
+             are not supported on PostgreSQL"
+        ));
+    }
+    // `english_v1` names the PostgreSQL configuration `english`.
+    let config = search
+        .analyzer
+        .rsplit_once("_v")
+        .filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(search.analyzer.as_str(), |(name, _)| name);
+    let mut weights: Vec<f64> = search.fields.iter().map(|(_, w)| *w).collect();
+    weights.sort_by(|a, b| b.total_cmp(a));
+    weights.dedup();
+    if weights.len() > 4 {
+        return Err(format!(
+            "{what}: PostgreSQL has four weight classes; use at most four distinct weights"
+        ));
+    }
+    let parts = search
+        .fields
+        .iter()
+        .map(|(field, weight)| {
+            let column = &model
+                .scalar(field)
+                .ok_or_else(|| format!("{what}: unknown field {field}"))?
+                .column;
+            let class = ["A", "B", "C", "D"][weights.iter().position(|w| w == weight).unwrap_or(0)];
+            Ok(format!(
+                "setweight(to_tsvector({}, coalesce({}, '')), '{class}')",
+                literal(config),
+                ident(column)
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("USING gin (({}))", parts.join(" || ")))
+}
+
+fn table(schema: &Schema, model: &Model) -> Result<Table> {
+    let what = &model.name;
+    if model.storage == StoragePolicy::MemoryOnly {
+        return Err(format!(
+            "{what}: @@storage(MemoryOnly) is not supported on PostgreSQL"
+        ));
+    }
+    let missing = || format!("{what}: refers to an undeclared field");
+    let columns = |m: &Model, fields: &[String]| m.columns(fields).ok_or_else(missing);
+    let target = |name: &str| schema.model(name).ok_or_else(missing);
+    let name = &model.table;
+    let mut table = Table {
+        primary_key: columns(model, &model.primary_key)?,
+        was: model.was.clone(),
+        ..Table::default()
+    };
+    for (field, scalar) in model.scalars() {
+        let context = |e: String| format!("{what}.{field}: {e}");
+        table.columns.push(Column {
+            name: scalar.column.clone(),
+            ty: pg_type(&scalar.ty).map_err(context)?,
+            nullable: scalar.nullable,
+            default: scalar
+                .default
+                .as_ref()
+                .map(default_sql)
+                .transpose()
+                .map_err(context)?,
+            was: scalar.was.clone(),
+        });
+    }
+    let mut foreign_key = |own: Vec<String>, parent: &Model, parent_columns, action| {
+        let key = ForeignKey {
+            name: format!("{name}_{}_fkey", own.join("_")),
+            columns: own,
+            parent: (parent.namespace.clone(), parent.table.clone()),
+            parent_columns,
+            on_delete: on_delete(action),
+        };
+        if !table.foreign_keys.contains(&key) {
+            table.foreign_keys.push(key);
+        }
+    };
+    for (_, r) in model.relations().filter(|(_, r)| r.owns_key()) {
+        let parent = target(&r.model)?;
+        foreign_key(
+            columns(model, &r.fields)?,
+            parent,
+            columns(parent, &r.references)?,
+            r.on_delete,
+        );
+    }
+    if let Some(edge) = &model.edge {
+        for (model_name, fields) in [
+            (&edge.from_model, &edge.from_fields),
+            (&edge.to_model, &edge.to_fields),
+        ] {
+            let parent = target(model_name)?;
+            foreign_key(
+                columns(model, fields)?,
+                parent,
+                columns(parent, &parent.primary_key)?,
+                edge.on_delete,
+            );
+        }
+    }
+    for check in &model.checks {
+        table.checks.push(Check {
+            name: format!("{name}_chk_{}", hash(check)),
+            expr: check.clone(),
+        });
+    }
+    let mut index = |index_name: String, unique, def| {
+        let index = Index {
+            unique,
+            def,
+            constraint: false,
+        };
+        match table.indexes.insert(index_name.clone(), index) {
+            Some(_) => Err(format!("{what}: index name {index_name} is used twice")),
+            None => Ok(()),
+        }
+    };
+    for unique in &model.unique {
+        let unique = columns(model, unique)?;
+        index(
+            format!("{name}_{}_key", unique.join("_")),
+            true,
+            idents(&unique),
+        )?;
+    }
+    for i in &model.indexes {
+        index(
+            i.name.clone(),
+            i.unique,
+            idents(&columns(model, &i.fields)?),
+        )?;
+    }
+    for i in &model.json_indexes {
+        let column = &model.scalar(&i.field).ok_or_else(missing)?.column;
+        let def = format!(
+            "USING btree ((JSON_VALUE({}, {} RETURNING {})))",
+            ident(column),
+            literal(&i.path),
+            pg_type(&i.ty)?
+        );
+        index(i.name.clone(), false, def)?;
+    }
+    for search in &model.search {
+        index(search.name.clone(), false, search_def(model, search)?)?;
+    }
+    Ok(table)
+}
+
+/// The PostgreSQL objects a schema file describes.
+pub fn desired(schema: &Schema) -> Result<State> {
+    schema.validate().map_err(|e| e.to_string())?;
+    let mut state = State::default();
+    for e in &schema.enums {
+        state.enums.insert(e.name.clone(), e.values.clone());
+    }
+    for model in &schema.models {
+        state.schemas.insert(model.namespace.clone());
+        let name = (model.namespace.clone(), model.table.clone());
+        if name.1 == LEDGER {
+            return Err(format!("{LEDGER} is reserved for the migration history"));
+        }
+        state.tables.insert(name, table(schema, model)?);
+    }
+    // Index names share one namespace per schema.
+    let mut seen = BTreeSet::new();
+    for ((namespace, table_name), table) in &state.tables {
+        let names = [table_name]
+            .into_iter()
+            .chain(table.columns.iter().map(|c| &c.name))
+            .chain(table.foreign_keys.iter().map(|f| &f.name))
+            .chain(table.checks.iter().map(|c| &c.name))
+            .chain(table.indexes.keys());
+        for name in names {
+            if name.len() > MAX_IDENT {
+                return Err(format!(
+                    "name {name} is longer than PostgreSQL's {MAX_IDENT} bytes"
+                ));
+            }
+        }
+        for index in table.indexes.keys() {
+            if !seen.insert((namespace, index)) {
+                return Err(format!(
+                    "index name {index} is used twice in schema {namespace}"
+                ));
+            }
+        }
+    }
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(source: &str) -> Result<State> {
+        desired(&db_schema::parse(source).map_err(|e| e.to_string())?)
+    }
+
+    #[test]
+    fn shop_demo_lowers_to_postgres_types_keys_and_expression_indexes() {
+        let shop = include_str!("../../db-admin/examples/demo/shop.udb");
+        // The demo's memory-only caches are rejected; see the next test.
+        let durable: Vec<&str> = shop
+            .split("\n}\n")
+            .filter(|m| !m.contains("MemoryOnly"))
+            .collect();
+        let state = state(&durable.join("\n}\n")).unwrap();
+        let products = &state.tables[&("public".to_string(), "products".to_string())];
+        let column = |name: &str| products.columns.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(column("price").ty, "numeric(10,2)");
+        assert_eq!(column("attributes").ty, "jsonb");
+        assert_eq!(products.primary_key, ["id"]);
+        let key = &products.foreign_keys[0];
+        assert_eq!(
+            (key.columns.as_slice(), key.on_delete),
+            (&["category_id".to_string()][..], 'r')
+        );
+        assert_eq!(
+            products.indexes["products_category"].def,
+            "(\"category_id\")"
+        );
+        assert_eq!(
+            products.indexes["products_weight"].def,
+            "USING btree ((JSON_VALUE(\"attributes\", '$.weight_g' RETURNING bigint)))"
+        );
+        assert!(products.checks.iter().any(|c| c.expr == "price >= 0"));
+        assert!(state.enums.contains_key("OrderStatus"));
+    }
+
+    #[test]
+    fn constructs_postgres_cannot_honor_are_rejected() {
+        let memory = "model Cache {\n  id Int @id\n  @@storage(MemoryOnly)\n}";
+        assert!(state(memory).unwrap_err().contains("MemoryOnly"));
+        let file = "model Doc {\n  id Int @id\n  body File\n}";
+        assert!(state(file).unwrap_err().contains("File"));
+        let bm25 = "model Doc {\n  id Int @id\n  body Text\n  @@search(name: \"doc_text\", fields: [body], analyzer: \"english_v1\", k1: 2.0)\n}";
+        assert!(state(bm25).unwrap_err().contains("BM25"));
+    }
+
+    #[test]
+    fn search_weights_become_classes_and_defaults_compare_after_normalizing() {
+        let source = "model Doc {\n  id Int @id\n  title Text\n  body Text\n  @@search(name: \"doc_text\", fields: [title: 2.0, body], analyzer: \"english_v1\")\n}";
+        let state = state(source).unwrap();
+        let def = &state.tables.values().next().unwrap().indexes["doc_text"].def;
+        assert_eq!(
+            def,
+            "USING gin ((setweight(to_tsvector('english', coalesce(\"body\", '')), 'B') || \
+             setweight(to_tsvector('english', coalesce(\"title\", '')), 'A')))"
+        );
+        assert_eq!(normal_default("'pending'::\"OrderStatus\""), "pending");
+        assert_eq!(normal_default("'pending'"), "pending");
+        assert_eq!(normal_default("now()"), "now()");
+        assert_eq!(normal_default("0"), "0");
+    }
+}
