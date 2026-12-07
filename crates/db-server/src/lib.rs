@@ -266,9 +266,8 @@ impl Server {
             .map_err(|_| configuration("invalid server TLS certificate or key"))?;
         let max_request_bytes = config.limits.request_bytes.min(wire::MAX_FRAME);
         let admission_limit = config.limits.budget().admission;
-        let database = Database::open(&data_dir, key.0)
+        let database = Database::open_with_limits(&data_dir, key.0, config.limits.clone())
             .map_err(io::Error::other)?
-            .with_limits(config.limits.clone())
             .with_object_storage(Arc::new(object_storage::S3Storage::new()?));
         let databases = databases::DatabaseHosts::open(
             database.clone(),

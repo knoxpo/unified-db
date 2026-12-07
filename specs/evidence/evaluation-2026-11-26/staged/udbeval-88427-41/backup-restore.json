@@ -1,0 +1,7 @@
+{
+  "backup_seconds": 0.521016125,
+  "physical_power_loss_test": false,
+  "restore_seconds": 3.8134177080000002,
+  "status": "passed",
+  "verification": "isolated restore and core integrity check; full byte/digest restore verification is separately covered by db-sim fixtures"
+}

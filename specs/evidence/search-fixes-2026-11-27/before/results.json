@@ -1,0 +1,305 @@
+[
+  {
+    "case": "phrase",
+    "clients": 8,
+    "comparison_class": "search",
+    "engine": "unified",
+    "evidence": "udbeval-81832-1/phrase-c8",
+    "family": "search",
+    "profile": "service",
+    "repeat": 0,
+    "rows": 100000,
+    "status": "measured",
+    "summary": {
+      "attempted": 12316,
+      "elapsed_seconds": 60.067245959,
+      "eligible_for_comparison": true,
+      "outcomes": {
+        "ok": 12316
+      },
+      "response_all_attempts": {
+        "max_ns": 1074157041,
+        "p50_ns": 5881042,
+        "p95_ns": 191140041,
+        "p99_ns": 409535917,
+        "samples": 12316
+      },
+      "response_successful": {
+        "max_ns": 1074157041,
+        "p50_ns": 5881042,
+        "p95_ns": 191140041,
+        "p99_ns": 409535917,
+        "samples": 12316
+      },
+      "retry_count": null,
+      "service_all_attempts": {
+        "max_ns": 1074156958,
+        "p50_ns": 5880917,
+        "p95_ns": 191139875,
+        "p99_ns": 409535833,
+        "samples": 12316
+      },
+      "successful": 12316,
+      "successful_ops_per_second": 205.03686831932518
+    },
+    "transport": "tls"
+  },
+  {
+    "case": "facet",
+    "clients": 8,
+    "comparison_class": "search",
+    "engine": "unified",
+    "evidence": "udbeval-81832-1/facet-c8",
+    "family": "search",
+    "profile": "service",
+    "repeat": 0,
+    "rows": 100000,
+    "status": "measured",
+    "summary": {
+      "attempted": 48347,
+      "elapsed_seconds": 60.021813542,
+      "eligible_for_comparison": true,
+      "outcomes": {
+        "ok": 48347
+      },
+      "response_all_attempts": {
+        "max_ns": 64780500,
+        "p50_ns": 5564750,
+        "p95_ns": 48560625,
+        "p99_ns": 54723667,
+        "samples": 48347
+      },
+      "response_successful": {
+        "max_ns": 64780500,
+        "p50_ns": 5564750,
+        "p95_ns": 48560625,
+        "p99_ns": 54723667,
+        "samples": 48347
+      },
+      "retry_count": null,
+      "service_all_attempts": {
+        "max_ns": 64780459,
+        "p50_ns": 5564625,
+        "p95_ns": 48560500,
+        "p99_ns": 54723583,
+        "samples": 48347
+      },
+      "successful": 48347,
+      "successful_ops_per_second": 805.4904899894336
+    },
+    "transport": "tls"
+  },
+  {
+    "case": "phrase",
+    "clients": 8,
+    "comparison_class": "search",
+    "engine": "unified",
+    "evidence": "udbeval-81832-2/phrase-c8",
+    "family": "search",
+    "profile": "service",
+    "repeat": 1,
+    "rows": 100000,
+    "status": "measured",
+    "summary": {
+      "attempted": 12122,
+      "elapsed_seconds": 60.025257959,
+      "eligible_for_comparison": true,
+      "outcomes": {
+        "ok": 12122
+      },
+      "response_all_attempts": {
+        "max_ns": 687155625,
+        "p50_ns": 5961750,
+        "p95_ns": 196070667,
+        "p99_ns": 416234083,
+        "samples": 12122
+      },
+      "response_successful": {
+        "max_ns": 687155625,
+        "p50_ns": 5961750,
+        "p95_ns": 196070667,
+        "p99_ns": 416234083,
+        "samples": 12122
+      },
+      "retry_count": null,
+      "service_all_attempts": {
+        "max_ns": 687155375,
+        "p50_ns": 5961542,
+        "p95_ns": 196070583,
+        "p99_ns": 416234000,
+        "samples": 12122
+      },
+      "successful": 12122,
+      "successful_ops_per_second": 201.94831996023876
+    },
+    "transport": "tls"
+  },
+  {
+    "case": "facet",
+    "clients": 8,
+    "comparison_class": "search",
+    "engine": "unified",
+    "evidence": "udbeval-81832-2/facet-c8",
+    "family": "search",
+    "profile": "service",
+    "repeat": 1,
+    "rows": 100000,
+    "status": "measured",
+    "summary": {
+      "attempted": 41754,
+      "elapsed_seconds": 60.049811208,
+      "eligible_for_comparison": true,
+      "outcomes": {
+        "ok": 41754
+      },
+      "response_all_attempts": {
+        "max_ns": 73909291,
+        "p50_ns": 6331875,
+        "p95_ns": 51354250,
+        "p99_ns": 60628083,
+        "samples": 41754
+      },
+      "response_successful": {
+        "max_ns": 73909291,
+        "p50_ns": 6331875,
+        "p95_ns": 51354250,
+        "p99_ns": 60628083,
+        "samples": 41754
+      },
+      "retry_count": null,
+      "service_all_attempts": {
+        "max_ns": 73909166,
+        "p50_ns": 6331750,
+        "p95_ns": 51354083,
+        "p99_ns": 60627958,
+        "samples": 41754
+      },
+      "successful": 41754,
+      "successful_ops_per_second": 695.3227522293595
+    },
+    "transport": "tls"
+  },
+  {
+    "case": "phrase",
+    "clients": 8,
+    "comparison_class": "search",
+    "engine": "unified",
+    "evidence": "udbeval-81832-3/phrase-c8",
+    "family": "search",
+    "profile": "service",
+    "repeat": 2,
+    "rows": 100000,
+    "status": "measured",
+    "summary": {
+      "attempted": 12137,
+      "elapsed_seconds": 60.074705667,
+      "eligible_for_comparison": true,
+      "outcomes": {
+        "ok": 12137
+      },
+      "response_all_attempts": {
+        "max_ns": 688124792,
+        "p50_ns": 5995917,
+        "p95_ns": 194034250,
+        "p99_ns": 405226292,
+        "samples": 12137
+      },
+      "response_successful": {
+        "max_ns": 688124792,
+        "p50_ns": 5995917,
+        "p95_ns": 194034250,
+        "p99_ns": 405226292,
+        "samples": 12137
+      },
+      "retry_count": null,
+      "service_all_attempts": {
+        "max_ns": 688124584,
+        "p50_ns": 5995708,
+        "p95_ns": 194034167,
+        "p99_ns": 405226083,
+        "samples": 12137
+      },
+      "successful": 12137,
+      "successful_ops_per_second": 202.03178467950528
+    },
+    "transport": "tls"
+  },
+  {
+    "case": "facet",
+    "clients": 8,
+    "comparison_class": "search",
+    "engine": "unified",
+    "evidence": "udbeval-81832-3/facet-c8",
+    "family": "search",
+    "profile": "service",
+    "repeat": 2,
+    "rows": 100000,
+    "status": "measured",
+    "summary": {
+      "attempted": 43735,
+      "elapsed_seconds": 60.028038208,
+      "eligible_for_comparison": true,
+      "outcomes": {
+        "ok": 43735
+      },
+      "response_all_attempts": {
+        "max_ns": 83355250,
+        "p50_ns": 6044042,
+        "p95_ns": 50521917,
+        "p99_ns": 59081375,
+        "samples": 43735
+      },
+      "response_successful": {
+        "max_ns": 83355250,
+        "p50_ns": 6044042,
+        "p95_ns": 50521917,
+        "p99_ns": 59081375,
+        "samples": 43735
+      },
+      "retry_count": null,
+      "service_all_attempts": {
+        "max_ns": 83355167,
+        "p50_ns": 6043958,
+        "p95_ns": 50521792,
+        "p99_ns": 59081250,
+        "samples": 43735
+      },
+      "successful": 43735,
+      "successful_ops_per_second": 728.5762004824504
+    },
+    "transport": "tls"
+  },
+  {
+    "case": "search",
+    "clients": null,
+    "engine": "unified",
+    "outcome": "resource_limit",
+    "profile": "constrained",
+    "reason": "Unified DB resource_limit: instance memory",
+    "repeat": 0,
+    "rows": 100000,
+    "status": "failed"
+  },
+  {
+    "case": "search",
+    "clients": null,
+    "engine": "unified",
+    "outcome": "resource_limit",
+    "profile": "constrained",
+    "reason": "Unified DB resource_limit: instance memory",
+    "repeat": 1,
+    "rows": 100000,
+    "status": "failed"
+  },
+  {
+    "case": "search",
+    "clients": null,
+    "engine": "unified",
+    "outcome": "resource_limit",
+    "profile": "constrained",
+    "reason": "Unified DB resource_limit: instance memory",
+    "repeat": 2,
+    "rows": 100000,
+    "status": "failed"
+  }
+]

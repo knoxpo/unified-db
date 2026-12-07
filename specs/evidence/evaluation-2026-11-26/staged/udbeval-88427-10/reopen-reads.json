@@ -1,0 +1,20 @@
+{
+  "cache": "first random-key pass after process recovery, then identical key stream; OS page cache is retained; acknowledged marker read precedes these probes",
+  "passes": [
+    {
+      "max_ns": 1069458,
+      "p50_ns": 259500,
+      "p95_ns": 399375,
+      "p99_ns": 728500,
+      "samples": 1000
+    },
+    {
+      "max_ns": 2798667,
+      "p50_ns": 229250,
+      "p95_ns": 317083,
+      "p99_ns": 633792,
+      "samples": 1000
+    }
+  ],
+  "samples_per_pass": 1000
+}

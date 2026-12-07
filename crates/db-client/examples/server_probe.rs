@@ -267,10 +267,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             0,
         ),
         (
-            "select_range_100_rows",
+            "select_range_31_rows",
             2000,
-            "SELECT id, grp FROM plain WHERE id >= $1 AND id < $1 + 100 ORDER BY id",
-            1,
+            "SELECT id, grp FROM plain WHERE id >= $1 AND id < $2 ORDER BY id",
+            2,
         ),
         (
             "sort_100k_rows_limit_20",

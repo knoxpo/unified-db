@@ -1,0 +1,22 @@
+   Compiling db-core v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.13s
+     Running unittests src/lib.rs (target/debug/deps/db_core-567d66a291ec9370)
+
+running 1 test
+test engine::transaction_state_tests::disjoint_payload_updates_preserving_unique_keys_both_commit ... FAILED
+
+failures:
+
+---- engine::transaction_state_tests::disjoint_payload_updates_preserving_unique_keys_both_commit stdout ----
+
+thread 'engine::transaction_state_tests::disjoint_payload_updates_preserving_unique_keys_both_commit' (1591930) panicked at crates/db-core/src/engine/transaction_state_tests.rs:309:37:
+called `Result::unwrap()` on an `Err` value: Conflict
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    engine::transaction_state_tests::disjoint_payload_updates_preserving_unique_keys_both_commit
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p db-core --lib`

@@ -94,3 +94,15 @@ The generator's own locked installation warned that its build dependency `xml-rs
 - Verify final binary provenance, resolve license and tooling findings, and sign release binaries plus their matching SBOMs through the chosen release process. Artifact signing and release publication have not been performed here.
 
 The dependency-advisory subgate passes for the patched inputs above. The complete runtime security gate remains pending independent review and release evidence.
+
+## User-authorized evaluation follow-up (26 November 2026)
+
+The new evaluation explicitly authorized fresh dependency/security checks. Its
+recorded before/after audit removes eight vulnerability advisories by dropping
+the S3 SDK's legacy TLS feature and updating the compatible URL parser. The
+post-fix graph still has **two denied warnings** and audit exit **1**; this is
+not a full security pass. SBOM inventory validation now uses actual Cargo
+workspace membership rather than a fixed count of six. Nine inventories and
+fresh reports are retained under `evidence/evaluation-2026-11-26/`. Exact inputs,
+remaining warnings and toolchain compatibility limits are recorded in
+[evaluation findings](evaluation-findings.md).

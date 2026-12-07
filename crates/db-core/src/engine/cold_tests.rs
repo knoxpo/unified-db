@@ -693,7 +693,9 @@ fn entries_from_scratch(state: &State) -> Access {
     for entry in state.records.iter() {
         let (k, r) = entry.unwrap();
         if let Some(t) = state.tables.get(&r.table) {
-            visit_access_keys(t, &r, |key| derived.push((key, k.clone())));
+            visit_access_keys(t, &r, state.text_postings, |key| {
+                derived.push((key, k.clone()))
+            });
         }
     }
     shared_state::rederived(&[], derived).unwrap()

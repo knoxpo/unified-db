@@ -1,0 +1,17 @@
+{
+  "cluster_name": "docker-cluster",
+  "cluster_uuid": "ajt-agckTCiWIgEqhHsc9w",
+  "name": "96ed594e1f45",
+  "tagline": "You Know, for Search",
+  "version": {
+    "build_date": "2024-12-11T12:08:05.663969764Z",
+    "build_flavor": "default",
+    "build_hash": "2b6a7fed44faa321997703718f07ee0420804b41",
+    "build_snapshot": false,
+    "build_type": "docker",
+    "lucene_version": "9.12.0",
+    "minimum_index_compatibility_version": "7.0.0",
+    "minimum_wire_compatibility_version": "7.17.0",
+    "number": "8.17.0"
+  }
+}

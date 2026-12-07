@@ -1,0 +1,12 @@
+{
+  "acknowledged_marker_verified": true,
+  "ambiguous_io_simulation": "separate db-sim/core fault tests, not this process-kill exercise",
+  "clean_start_seconds": 0.206994292,
+  "kill_recovery_seconds": 0.221639875,
+  "physical_power_loss_test": false,
+  "postgres_unlogged_survives_clean_shutdown": false,
+  "row_count_verified": true,
+  "status": "passed",
+  "stop_seconds": 0.204759708,
+  "volatile": false
+}

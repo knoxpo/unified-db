@@ -1,0 +1,38 @@
+{
+  "workspace_tests": {"command": "cargo test --workspace", "passed": 671, "failed": 0, "ignored": 4, "exit_code": 0, "log": "workspace-tests-delivery.log"},
+  "current_driver_tests": {"command": "cargo test -p db-eval --all-targets", "passed": 11, "report_generator_example_passed": 1, "failed": 0, "exit_code": 0, "log": "driver-tests-delivery.log"},
+  "format_check": "passed",
+  "strict_workspace_clippy": "passed",
+  "initial_sandbox_test_attempt": "failed because localhost socket creation was denied; full workspace rerun with authorized local-service access passed",
+  "security_audit": {"before_vulnerability_advisories": 8, "after_vulnerability_advisories": 0, "remaining_denied_warnings": 2, "exit_code": 1},
+  "ignored_gates": [
+    "database container-image integration test (requires explicit built-image opt-in)",
+    "hosted HTTP integration test (requires explicit Bun/localhost opt-in)",
+    "TypeScript client integration test (requires explicit Node opt-in)",
+    "full 10 GiB Linux x86_64 restore reference profile"
+  ],
+  "benchmark_stage": {
+    "status": "completed representative stage; full matrix pending",
+    "exit_code": 1,
+    "timing_cells": 60,
+    "seconds_per_cell": 60,
+    "repeats": 3,
+    "rows": 100000,
+    "clients": 8,
+    "profiles": ["service: 2 CPUs/6 GiB", "constrained: 2 CPUs/1 GiB/no swap"],
+    "transport": "authenticated TLS",
+    "native_service_admission_bytes": 1073741824,
+    "native_constrained_admission_override": null,
+    "search_family_load_refusals": 3,
+    "ineligible_postgres_durable_cells": 6,
+    "postgres_serialization_conflicts": 43,
+    "engine_specific_meilisearch_cells": 12,
+    "native_measured_operation_errors": 0,
+    "relational_recovery_exercises_passed": 24,
+    "native_backup_restore_exercises_passed": 6,
+    "original_raw_sha256_verification": "passed",
+    "evaluation_owned_containers_and_volumes_remaining": 0,
+    "raw_directory": "target/evaluation-final-stage-2026-11-26",
+    "interpretation": "nonzero exit preserves refusals/ineligible cells; not a full-matrix or production pass"
+  }
+}

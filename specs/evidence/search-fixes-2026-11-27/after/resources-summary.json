@@ -1,0 +1,317 @@
+{
+  "cells": [
+    {
+      "case": "phrase",
+      "cpu_cores": 2.000494521623229,
+      "driver_rss_kib": [
+        8112.0,
+        178336.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-1/phrase-c8",
+      "lifetime_peak_bytes": [
+        2538045440.0,
+        2632224768.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1276708.0,
+        1363732.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        2513481728.0,
+        2609500160.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9971588906569335,
+      "driver_rss_kib": [
+        157104.0,
+        159376.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-1/facet-c8",
+      "lifetime_peak_bytes": [
+        2666229760.0,
+        2666229760.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1286800.0,
+        1412792.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        2522923008.0,
+        2655961088.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9991434066238678,
+      "driver_rss_kib": [
+        176896.0,
+        179712.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-2/phrase-c8",
+      "lifetime_peak_bytes": [
+        2514411520.0,
+        2556747776.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1309404.0,
+        1389372.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        2467123200.0,
+        2552381440.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9976459170443956,
+      "driver_rss_kib": [
+        8512.0,
+        190224.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-2/facet-c8",
+      "lifetime_peak_bytes": [
+        2603728896.0,
+        2659905536.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1288080.0,
+        1469136.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        2436214784.0,
+        2624319488.0
+      ],
+      "samples": 52
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9995169715729342,
+      "driver_rss_kib": [
+        18864.0,
+        181200.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-3/phrase-c8",
+      "lifetime_peak_bytes": [
+        2504536064.0,
+        2586513408.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1294856.0,
+        1371260.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        2499112960.0,
+        2581762048.0
+      ],
+      "samples": 53
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9974214077732089,
+      "driver_rss_kib": [
+        150848.0,
+        159392.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-3/facet-c8",
+      "lifetime_peak_bytes": [
+        2678558720.0,
+        2678558720.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1340852.0,
+        1428052.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        2532339712.0,
+        2619289600.0
+      ],
+      "samples": 52
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9991898719673393,
+      "driver_rss_kib": [
+        7376.0,
+        36048.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-4/phrase-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        432664.0,
+        567372.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        960589824.0,
+        1070727168.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9987432961096099,
+      "driver_rss_kib": [
+        7056.0,
+        154144.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-4/facet-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        424188.0,
+        464216.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        898904064.0,
+        949923840.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.999506663525014,
+      "driver_rss_kib": [
+        7056.0,
+        8336.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-5/phrase-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        425160.0,
+        573600.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        959741952.0,
+        1070575616.0
+      ],
+      "samples": 52
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.999130383212597,
+      "driver_rss_kib": [
+        7024.0,
+        7600.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-5/facet-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        427992.0,
+        482540.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        887934976.0,
+        949551104.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 2.000210454257008,
+      "driver_rss_kib": [
+        8048.0,
+        168128.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-6/phrase-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        443712.0,
+        549816.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        962117632.0,
+        1070686208.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.998657750458105,
+      "driver_rss_kib": [
+        6672.0,
+        7264.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-77228-6/facet-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        423900.0,
+        480164.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        881315840.0,
+        946712576.0
+      ],
+      "samples": 55
+    }
+  ],
+  "scope": "samples during each measured phase; peak is cgroup lifetime, including preparation; PID1 RSS may be an init wrapper, not database RSS; driver RSS includes retained samples; CPU is cgroup usage delta / observed interval; no device-write amplification inferred"
+}

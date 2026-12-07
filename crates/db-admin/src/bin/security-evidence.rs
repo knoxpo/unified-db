@@ -87,6 +87,7 @@ fn summary(
     commit: &str,
     audit_exit: u8,
     checked_at: &str,
+    expected_components: &BTreeSet<String>,
 ) -> Result<Value> {
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Cannot establish the advisory database commit".into());
@@ -116,8 +117,12 @@ fn summary(
         boms.push(json!({"file":path.file_name().ok_or("Invalid SBOM filename")?.to_str().ok_or("Non-UTF-8 SBOM filename")?,
                          "component":component,"sha256":sha256(&bytes)}));
     }
-    if boms.len() != 6 {
-        return Err(format!("Expected six workspace SBOMs, found {}", boms.len()).into());
+    let components: BTreeSet<_> = boms
+        .iter()
+        .filter_map(|bom| bom["component"].as_str().map(str::to_owned))
+        .collect();
+    if components != *expected_components || components.len() != boms.len() {
+        return Err(format!("SBOM components do not match workspace: expected {expected_components:?}, found {components:?} ({} files)", boms.len()).into());
     }
     let warning_count = match report.get("warnings") {
         None => 0,
@@ -178,12 +183,47 @@ fn run() -> Result<()> {
         .parse()?;
     let checked_at = timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     let output = Path::new(&arguments[1]);
+    let metadata = Command::new("cargo")
+        .args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(Path::new(&arguments[0]).with_file_name("Cargo.toml"))
+        .output()?;
+    if !metadata.status.success() {
+        return Err("Cannot establish the workspace SBOM inventory".into());
+    }
+    let metadata: Value = serde_json::from_slice(&metadata.stdout)?;
+    let members = metadata["workspace_members"]
+        .as_array()
+        .ok_or("Missing workspace members")?;
+    let expected_components: BTreeSet<String> = metadata["packages"]
+        .as_array()
+        .ok_or("Missing workspace packages")?
+        .iter()
+        .filter(|package| members.contains(&package["id"]))
+        .map(|package| {
+            package["name"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("Missing workspace package name")
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    if expected_components.is_empty() || expected_components.len() != members.len() {
+        return Err("Invalid workspace SBOM inventory".into());
+    }
     let mut summary = summary(
         Path::new(&arguments[0]),
         output,
         commit.trim(),
         exit,
         &checked_at,
+        &expected_components,
     )?;
     let mut file = File::create(output.join("summary.json"))?;
     serde_json::to_writer_pretty(&mut file, &summary)?;
@@ -207,6 +247,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn expected() -> BTreeSet<String> {
+        (0..6).map(|index| format!("crate-{index}")).collect()
+    }
 
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
         let directory = tempfile::tempdir().unwrap();
@@ -228,7 +271,15 @@ mod tests {
     #[test]
     fn evidence_preserves_failures_hashes_counts_and_six_boms() {
         let (directory, lock) = fixture();
-        let report = summary(&lock, directory.path(), &"a".repeat(40), 7, "UTC").unwrap();
+        let report = summary(
+            &lock,
+            directory.path(),
+            &"a".repeat(40),
+            7,
+            "UTC",
+            &expected(),
+        )
+        .unwrap();
         assert_eq!(report["audit_exit"], 7);
         assert_eq!(report["vulnerability_count"], 2);
         assert_eq!(report["warning_count"], 2);
@@ -244,13 +295,77 @@ mod tests {
     #[test]
     fn incomplete_or_invalid_evidence_never_becomes_a_valid_summary() {
         let (directory, lock) = fixture();
-        assert!(summary(&lock, directory.path(), "unknown", 0, "UTC").is_err());
+        assert!(summary(&lock, directory.path(), "unknown", 0, "UTC", &expected()).is_err());
         let path = directory.path().join("crate-0.cdx.json");
         fs::write(&path, r#"{"bomFormat":"CycloneDX","specVersion":"1.5"}"#).unwrap();
-        assert!(summary(&lock, directory.path(), &"a".repeat(40), 0, "UTC").is_err());
+        assert!(
+            summary(
+                &lock,
+                directory.path(),
+                &"a".repeat(40),
+                0,
+                "UTC",
+                &expected()
+            )
+            .is_err()
+        );
         fs::remove_file(path).unwrap();
-        assert!(summary(&lock, directory.path(), &"a".repeat(40), 0, "UTC").is_err());
+        assert!(
+            summary(
+                &lock,
+                directory.path(),
+                &"a".repeat(40),
+                0,
+                "UTC",
+                &expected()
+            )
+            .is_err()
+        );
         assert!(!directory.path().join("summary.json").exists());
+    }
+
+    #[test]
+    fn inventory_tracks_workspace_growth_and_rejects_duplicates_and_substitutions() {
+        let (directory, lock) = fixture();
+        let mut expected = expected();
+        expected.insert("new-member".into());
+        assert!(
+            summary(
+                &lock,
+                directory.path(),
+                &"a".repeat(40),
+                0,
+                "UTC",
+                &expected
+            )
+            .is_err()
+        );
+        let extra = directory.path().join("new-member.cdx.json");
+        fs::write(&extra, serde_json::to_vec(&json!({"bomFormat":"CycloneDX", "specVersion":"1.6", "metadata":{"component":{"name":"new-member"}}})).unwrap()).unwrap();
+        assert!(
+            summary(
+                &lock,
+                directory.path(),
+                &"a".repeat(40),
+                0,
+                "UTC",
+                &expected
+            )
+            .is_ok()
+        );
+        fs::copy(&extra, directory.path().join("duplicate.cdx.json")).unwrap();
+        fs::remove_file(directory.path().join("crate-0.cdx.json")).unwrap();
+        assert!(
+            summary(
+                &lock,
+                directory.path(),
+                &"a".repeat(40),
+                0,
+                "UTC",
+                &expected
+            )
+            .is_err()
+        );
     }
 
     #[test]

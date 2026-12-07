@@ -1,0 +1,13 @@
+{
+  "family": "volatile",
+  "id": "sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99",
+  "metadata": {
+    "exit": 0,
+    "stderr": "",
+    "stdout": "[\n    {\n        \"Id\": \"sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99\",\n        \"RepoTags\": [\n            \"redis:7-alpine\"\n        ],\n        \"RepoDigests\": [\n            \"redis@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99\"\n        ],\n        \"Comment\": \"buildkit.dockerfile.v0\",\n        \"Created\": \"2026-05-07T17:39:54.062865523Z\",\n        \"Config\": {\n            \"ExposedPorts\": {\n                \"6379/tcp\": {}\n            },\n            \"Env\": [\n                \"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\n                \"REDIS_VERSION=7.4.9\"\n            ],\n            \"Entrypoint\": [\n                \"docker-entrypoint.sh\"\n            ],\n            \"Cmd\": [\n                \"redis-server\"\n            ],\n            \"Volumes\": {\n                \"/data\": {}\n            },\n            \"WorkingDir\": \"/data\"\n        },\n        \"Architecture\": \"arm64\",\n        \"Variant\": \"v8\",\n        \"Os\": \"linux\",\n        \"Size\": 58252599,\n        \"RootFS\": {\n            \"Type\": \"layers\",\n            \"Layers\": [\n                \"sha256:e553266e9961960d0d998d56a5d13d3f8b9555c7ec6acfe10f3d53796905d8ee\",\n                \"sha256:ac2dffe5d7e4bd0f3fefd4cee0923afdcdbdb498f5e38be5be9564e767d96ec0\",\n                \"sha256:0f685dbfeec6f1865856719efee347a7f394d1e815778849a31b5940730e17c7\",\n                \"sha256:178f906f09b9759c58d79a22aea82102e4fc9f1895b20dfa512250e5f2b13409\",\n                \"sha256:b4361404010bb62f7d9c6dfc9ff1c1025141e8024f3c8353704f835f028657bb\",\n                \"sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef\",\n                \"sha256:ae3faf9e1a603e622dfd9e7b8b912dd44e0fa704a8d383668f62f77ae53874bc\"\n            ]\n        },\n        \"Metadata\": {\n            \"LastTagTime\": \"2026-06-15T12:30:07.888730466Z\"\n        },\n        \"Descriptor\": {\n            \"mediaType\": \"application/vnd.oci.image.index.v1+json\",\n            \"digest\": \"sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99\",\n            \"size\": 10205\n        },\n        \"Identity\": {\n            \"Pull\": [\n                {\n                    \"Repository\": \"docker.io/library/redis\"\n                }\n            ]\n        }\n    }\n]\n"
+  },
+  "plaintext": false,
+  "profile": "constrained",
+  "repeat": 2,
+  "rows": 100000
+}

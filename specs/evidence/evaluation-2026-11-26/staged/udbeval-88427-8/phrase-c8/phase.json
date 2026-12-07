@@ -1,0 +1,5 @@
+{
+  "clock": "shared process monotonic clock; correlate with resources.jsonl process_elapsed_ns; setup and warmup excluded",
+  "measurement_end_process_ns": 790549886584,
+  "measurement_start_process_ns": 730510663667
+}

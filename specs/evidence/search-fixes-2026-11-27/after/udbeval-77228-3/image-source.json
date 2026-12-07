@@ -1,0 +1,6 @@
+{
+  "binary_hashes": "d43ea5da180827b69b233a587abaac52fd52294048a225150579b0886c545b5f  /usr/local/bin/db-server\ne6452a0242cb6a0e3edcd3c9487a123261df82fcedc21aa90d258c41718b27cd  /usr/local/bin/db-admin\nf567ee48f12157a4d5056a5bd88b10aae471b228fca16e55ab9db42251f15c95  /usr/local/bin/cold_memory",
+  "files": 129,
+  "host_driver": "separately hashed in source-files.json; its image copy is not executed",
+  "status": "verified"
+}

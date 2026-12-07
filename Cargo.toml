@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/db-core", "crates/db-sim", "crates/db-sql", "crates/db-client", "crates/db-server", "crates/db-admin", "crates/db-schema", "crates/db-orm"]
+members = ["crates/db-core", "crates/db-sim", "crates/db-sql", "crates/db-client", "crates/db-server", "crates/db-admin", "crates/db-schema", "crates/db-orm", "crates/db-eval"]
 resolver = "2"
 
 [workspace.package]

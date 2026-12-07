@@ -1,0 +1,1565 @@
+{
+  "cells": [
+    {
+      "case": "get",
+      "cpu_cores": 0.31703396553974394,
+      "driver_rss_kib": [
+        9680.0,
+        72528.0
+      ],
+      "engine": "redis",
+      "evidence": "udbeval-88427-1/get-c8",
+      "lifetime_peak_bytes": [
+        70152192.0,
+        70946816.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        65268.0,
+        65304.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        61763584.0,
+        62484480.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.906103941548174,
+      "driver_rss_kib": [
+        8672.0,
+        41040.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-2/phrase-c8",
+      "lifetime_peak_bytes": [
+        1263652864.0,
+        1265192960.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        572.0,
+        572.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1209184256.0,
+        1256943616.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9754778701604647,
+      "driver_rss_kib": [
+        5600.0,
+        17680.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-2/facet-c8",
+      "lifetime_peak_bytes": [
+        1265192960.0,
+        1268576256.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        572.0,
+        572.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1255612416.0,
+        1262231552.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.5441920333512271,
+      "driver_rss_kib": [
+        26128.0,
+        58128.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-3/durable_put-c8",
+      "lifetime_peak_bytes": [
+        389402624.0,
+        1070592000.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        177076.0,
+        334856.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        384892928.0,
+        1024135168.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.950984359351153,
+      "driver_rss_kib": [
+        51536.0,
+        89424.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-4/get-c8",
+      "lifetime_peak_bytes": [
+        276189184.0,
+        276189184.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        249436.0,
+        261240.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        261279744.0,
+        270503936.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 2.0010691921348687,
+      "driver_rss_kib": [
+        227312.0,
+        227536.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-5/phrase-c8",
+      "lifetime_peak_bytes": [
+        1468792832.0,
+        1618886656.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1240048.0,
+        1327564.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1461870592.0,
+        1602760704.0
+      ],
+      "samples": 53
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9965648287454978,
+      "driver_rss_kib": [
+        226816.0,
+        236416.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-5/facet-c8",
+      "lifetime_peak_bytes": [
+        1618886656.0,
+        1618886656.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1194624.0,
+        1221336.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1428729856.0,
+        1461092352.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.1240893576220485,
+      "driver_rss_kib": [
+        209728.0,
+        241632.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-6/durable_put-c8",
+      "lifetime_peak_bytes": [
+        297820160.0,
+        626737152.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28608.0,
+        28608.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        290779136.0,
+        618143744.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "get",
+      "cpu_cores": 1.1218709968248344,
+      "driver_rss_kib": [
+        227152.0,
+        352496.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-7/get-c8",
+      "lifetime_peak_bytes": [
+        195227648.0,
+        207355904.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28588.0,
+        28588.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        188055552.0,
+        191610880.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9922516310204492,
+      "driver_rss_kib": [
+        322144.0,
+        412480.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-8/phrase-c8",
+      "lifetime_peak_bytes": [
+        2823598080.0,
+        2843693056.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        900.0,
+        900.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        2819985408.0,
+        2837536768.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9913857911280075,
+      "driver_rss_kib": [
+        219872.0,
+        228816.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-8/facet-c8",
+      "lifetime_peak_bytes": [
+        2850328576.0,
+        2853687296.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        900.0,
+        900.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        2846846976.0,
+        2848661504.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9952430585728145,
+      "driver_rss_kib": [
+        187920.0,
+        221344.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-9/phrase-c8",
+      "lifetime_peak_bytes": [
+        2735673344.0,
+        2745933824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1024.0,
+        1024.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        2731937792.0,
+        2742390784.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9908309150107484,
+      "driver_rss_kib": [
+        214224.0,
+        217456.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-9/facet-c8",
+      "lifetime_peak_bytes": [
+        2753675264.0,
+        2757771264.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1024.0,
+        1024.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        2750193664.0,
+        2752008192.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.5441359763801483,
+      "driver_rss_kib": [
+        33904.0,
+        199520.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-10/durable_put-c8",
+      "lifetime_peak_bytes": [
+        365318144.0,
+        1013620736.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        154968.0,
+        350528.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        347766784.0,
+        985186304.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.9800808027004977,
+      "driver_rss_kib": [
+        45856.0,
+        80256.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-11/get-c8",
+      "lifetime_peak_bytes": [
+        270921728.0,
+        270921728.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        249376.0,
+        255656.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        255840256.0,
+        258924544.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9990934416594421,
+      "driver_rss_kib": [
+        177520.0,
+        266848.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-12/phrase-c8",
+      "lifetime_peak_bytes": [
+        1456074752.0,
+        1640022016.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1244168.0,
+        1354228.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        1452670976.0,
+        1621196800.0
+      ],
+      "samples": 53
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9993351161172135,
+      "driver_rss_kib": [
+        157152.0,
+        188384.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-12/facet-c8",
+      "lifetime_peak_bytes": [
+        1640022016.0,
+        1640022016.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1207184.0,
+        1221792.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        1449005056.0,
+        1468985344.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.31966190260670174,
+      "driver_rss_kib": [
+        12496.0,
+        213120.0
+      ],
+      "engine": "redis",
+      "evidence": "udbeval-88427-13/get-c8",
+      "lifetime_peak_bytes": [
+        86736896.0,
+        87154688.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        65348.0,
+        65380.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        78004224.0,
+        78807040.0
+      ],
+      "samples": 58
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.1040690581346713,
+      "driver_rss_kib": [
+        28384.0,
+        154368.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-14/durable_put-c8",
+      "lifetime_peak_bytes": [
+        297119744.0,
+        606941184.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28760.0,
+        28760.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        290291712.0,
+        600862720.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "get",
+      "cpu_cores": 1.1624916234596103,
+      "driver_rss_kib": [
+        8192.0,
+        42576.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-15/get-c8",
+      "lifetime_peak_bytes": [
+        195411968.0,
+        213430272.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28760.0,
+        28760.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        188153856.0,
+        206315520.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.848127062367709,
+      "driver_rss_kib": [
+        6928.0,
+        37664.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-16/phrase-c8",
+      "lifetime_peak_bytes": [
+        1262940160.0,
+        1262940160.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        1194684416.0,
+        1233776640.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9854209059949965,
+      "driver_rss_kib": [
+        9984.0,
+        20560.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-16/facet-c8",
+      "lifetime_peak_bytes": [
+        1262940160.0,
+        1262940160.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "service",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        1231433728.0,
+        1245417472.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.33210178638791654,
+      "driver_rss_kib": [
+        6720.0,
+        36304.0
+      ],
+      "engine": "redis",
+      "evidence": "udbeval-88427-17/get-c8",
+      "lifetime_peak_bytes": [
+        69963776.0,
+        70844416.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        65196.0,
+        65220.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        61718528.0,
+        62345216.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.1004981058393162,
+      "driver_rss_kib": [
+        11792.0,
+        133824.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-18/durable_put-c8",
+      "lifetime_peak_bytes": [
+        296644608.0,
+        608849920.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28728.0,
+        28728.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        289722368.0,
+        601055232.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "get",
+      "cpu_cores": 1.144452454148169,
+      "driver_rss_kib": [
+        7776.0,
+        145248.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-19/get-c8",
+      "lifetime_peak_bytes": [
+        195678208.0,
+        206741504.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28620.0,
+        28620.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        188317696.0,
+        197062656.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.8437961659485347,
+      "driver_rss_kib": [
+        12384.0,
+        34672.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-20/phrase-c8",
+      "lifetime_peak_bytes": [
+        1249177600.0,
+        1255325696.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        1203879936.0,
+        1247006720.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9816199119186497,
+      "driver_rss_kib": [
+        32688.0,
+        84928.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-20/facet-c8",
+      "lifetime_peak_bytes": [
+        1255325696.0,
+        1255325696.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        1243062272.0,
+        1245855744.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9949265644118135,
+      "driver_rss_kib": [
+        7696.0,
+        188816.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-21/phrase-c8",
+      "lifetime_peak_bytes": [
+        2731708416.0,
+        2747351040.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        932.0,
+        932.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        2727206912.0,
+        2743889920.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9947568926591421,
+      "driver_rss_kib": [
+        165584.0,
+        174624.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-21/facet-c8",
+      "lifetime_peak_bytes": [
+        2757705728.0,
+        2760007680.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        932.0,
+        932.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        2754564096.0,
+        2756689920.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.5259713672423154,
+      "driver_rss_kib": [
+        178736.0,
+        216176.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-22/durable_put-c8",
+      "lifetime_peak_bytes": [
+        375291904.0,
+        1090490368.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        180236.0,
+        349204.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        368787456.0,
+        1025159168.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.9531786532949781,
+      "driver_rss_kib": [
+        77360.0,
+        106592.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-23/get-c8",
+      "lifetime_peak_bytes": [
+        280387584.0,
+        280387584.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        252308.0,
+        258724.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        260784128.0,
+        266838016.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9996937663173409,
+      "driver_rss_kib": [
+        243184.0,
+        266272.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-24/phrase-c8",
+      "lifetime_peak_bytes": [
+        1478463488.0,
+        1625886720.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1243464.0,
+        1344568.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        1474306048.0,
+        1612111872.0
+      ],
+      "samples": 52
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9974019279076798,
+      "driver_rss_kib": [
+        138592.0,
+        252896.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-24/facet-c8",
+      "lifetime_peak_bytes": [
+        1625886720.0,
+        1625886720.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1200120.0,
+        1218848.0
+      ],
+      "profile": "service",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        1425276928.0,
+        1446301696.0
+      ],
+      "samples": 53
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9964341828560532,
+      "driver_rss_kib": [
+        183360.0,
+        191760.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-25/phrase-c8",
+      "lifetime_peak_bytes": [
+        952950784.0,
+        965079040.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1044.0,
+        1044.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        946372608.0,
+        956841984.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9947245885736,
+      "driver_rss_kib": [
+        28752.0,
+        206528.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-25/facet-c8",
+      "lifetime_peak_bytes": [
+        972775424.0,
+        975556608.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1044.0,
+        1044.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        965062656.0,
+        967434240.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.1049181010389046,
+      "driver_rss_kib": [
+        22176.0,
+        203200.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-26/durable_put-c8",
+      "lifetime_peak_bytes": [
+        295677952.0,
+        624713728.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28712.0,
+        28712.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        290865152.0,
+        617820160.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "get",
+      "cpu_cores": 1.119313105365059,
+      "driver_rss_kib": [
+        25328.0,
+        59184.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-27/get-c8",
+      "lifetime_peak_bytes": [
+        197218304.0,
+        207679488.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28504.0,
+        28504.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        188076032.0,
+        191569920.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.5367124771839324,
+      "driver_rss_kib": [
+        13568.0,
+        38768.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-28/durable_put-c8",
+      "lifetime_peak_bytes": [
+        379248640.0,
+        1067642880.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        155124.0,
+        334024.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        350527488.0,
+        1059323904.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.9531653831141688,
+      "driver_rss_kib": [
+        17376.0,
+        54560.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-29/get-c8",
+      "lifetime_peak_bytes": [
+        276885504.0,
+        276885504.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        250536.0,
+        253324.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        262443008.0,
+        266280960.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.31813891217305224,
+      "driver_rss_kib": [
+        23360.0,
+        69744.0
+      ],
+      "engine": "redis",
+      "evidence": "udbeval-88427-31/get-c8",
+      "lifetime_peak_bytes": [
+        70475776.0,
+        70799360.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        65260.0,
+        65296.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        61812736.0,
+        62672896.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9165972530027102,
+      "driver_rss_kib": [
+        17168.0,
+        45504.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-32/phrase-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1066614784.0,
+        1070829568.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9877334276698984,
+      "driver_rss_kib": [
+        20240.0,
+        31632.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-32/facet-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1064800256.0,
+        1070432256.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.3183608377407449,
+      "driver_rss_kib": [
+        26736.0,
+        63648.0
+      ],
+      "engine": "redis",
+      "evidence": "udbeval-88427-33/get-c8",
+      "lifetime_peak_bytes": [
+        68603904.0,
+        70897664.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        65292.0,
+        65316.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        61796352.0,
+        62611456.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.1221441911689616,
+      "driver_rss_kib": [
+        17024.0,
+        48544.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-34/durable_put-c8",
+      "lifetime_peak_bytes": [
+        295546880.0,
+        624435200.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28764.0,
+        28764.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        291053568.0,
+        617746432.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "get",
+      "cpu_cores": 1.1193322291207681,
+      "driver_rss_kib": [
+        21488.0,
+        52768.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-35/get-c8",
+      "lifetime_peak_bytes": [
+        195198976.0,
+        207421440.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28608.0,
+        28608.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        188133376.0,
+        191311872.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.5440058855143488,
+      "driver_rss_kib": [
+        16288.0,
+        41600.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-36/durable_put-c8",
+      "lifetime_peak_bytes": [
+        403521536.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        182060.0,
+        336420.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        399044608.0,
+        1045204992.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.9570425623782239,
+      "driver_rss_kib": [
+        21504.0,
+        65504.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-37/get-c8",
+      "lifetime_peak_bytes": [
+        274456576.0,
+        274456576.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        248024.0,
+        256568.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        259592192.0,
+        264794112.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9967896059665051,
+      "driver_rss_kib": [
+        177392.0,
+        186992.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-39/phrase-c8",
+      "lifetime_peak_bytes": [
+        955482112.0,
+        964710400.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        976.0,
+        976.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        947212288.0,
+        957710336.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9939143234485606,
+      "driver_rss_kib": [
+        165248.0,
+        204992.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-39/facet-c8",
+      "lifetime_peak_bytes": [
+        972001280.0,
+        976814080.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        976.0,
+        976.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        965570560.0,
+        968355840.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9169250837594005,
+      "driver_rss_kib": [
+        14272.0,
+        40240.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-40/phrase-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        572.0,
+        572.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        1066631168.0,
+        1070747648.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9876358840789465,
+      "driver_rss_kib": [
+        18208.0,
+        27568.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-40/facet-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        572.0,
+        572.0
+      ],
+      "profile": "constrained",
+      "repeat": 1,
+      "sampled_current_bytes": [
+        1065947136.0,
+        1070436352.0
+      ],
+      "samples": 55
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.5420595501615668,
+      "driver_rss_kib": [
+        27072.0,
+        51376.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-41/durable_put-c8",
+      "lifetime_peak_bytes": [
+        389742592.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        160644.0,
+        334592.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        349589504.0,
+        1003212800.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.9547065063273377,
+      "driver_rss_kib": [
+        28928.0,
+        68832.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-88427-42/get-c8",
+      "lifetime_peak_bytes": [
+        277155840.0,
+        277155840.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        250804.0,
+        258724.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        262189056.0,
+        268812288.0
+      ],
+      "samples": 58
+    },
+    {
+      "case": "get",
+      "cpu_cores": 0.31567865199918405,
+      "driver_rss_kib": [
+        16304.0,
+        70368.0
+      ],
+      "engine": "redis",
+      "evidence": "udbeval-88427-44/get-c8",
+      "lifetime_peak_bytes": [
+        68591616.0,
+        70737920.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        65276.0,
+        65300.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        61763584.0,
+        62574592.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9962074764990019,
+      "driver_rss_kib": [
+        183200.0,
+        189664.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-45/phrase-c8",
+      "lifetime_peak_bytes": [
+        929243136.0,
+        944205824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1048.0,
+        1048.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        922767360.0,
+        937484288.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9942442027616565,
+      "driver_rss_kib": [
+        20176.0,
+        198944.0
+      ],
+      "engine": "elasticsearch",
+      "evidence": "udbeval-88427-45/facet-c8",
+      "lifetime_peak_bytes": [
+        949751808.0,
+        953704448.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        1048.0,
+        1048.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        943038464.0,
+        945360896.0
+      ],
+      "samples": 54
+    },
+    {
+      "case": "durable_put",
+      "cpu_cores": 1.1153746676413026,
+      "driver_rss_kib": [
+        24384.0,
+        180784.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-46/durable_put-c8",
+      "lifetime_peak_bytes": [
+        297119744.0,
+        624226304.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28528.0,
+        28528.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        290492416.0,
+        617558016.0
+      ],
+      "samples": 57
+    },
+    {
+      "case": "get",
+      "cpu_cores": 1.1162488944754247,
+      "driver_rss_kib": [
+        26672.0,
+        50416.0
+      ],
+      "engine": "postgres",
+      "evidence": "udbeval-88427-47/get-c8",
+      "lifetime_peak_bytes": [
+        193261568.0,
+        206929920.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        28620.0,
+        28620.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        188375040.0,
+        191746048.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": 1.9088808764953233,
+      "driver_rss_kib": [
+        11504.0,
+        39920.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-48/phrase-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        1065062400.0,
+        1070784512.0
+      ],
+      "samples": 56
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.9870751810090939,
+      "driver_rss_kib": [
+        13504.0,
+        22640.0
+      ],
+      "engine": "meilisearch",
+      "evidence": "udbeval-88427-48/facet-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        576.0,
+        576.0
+      ],
+      "profile": "constrained",
+      "repeat": 2,
+      "sampled_current_bytes": [
+        1065582592.0,
+        1070923776.0
+      ],
+      "samples": 55
+    }
+  ],
+  "scope": "samples during each measured phase; peak is cgroup lifetime, including preparation; PID1 RSS may be an init wrapper, not database RSS; driver RSS includes retained samples; CPU is cgroup usage delta / observed interval; no device-write amplification inferred"
+}

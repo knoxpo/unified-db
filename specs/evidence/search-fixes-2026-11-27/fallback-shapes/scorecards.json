@@ -1,0 +1,254 @@
+[
+  {
+    "group": "service/unified/and",
+    "max_ms": [
+      3.282916,
+      3.282916
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.373,
+      0.373
+    ],
+    "p95_ms": [
+      0.647375,
+      0.647375
+    ],
+    "p99_ms": [
+      1.068291,
+      1.068291
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      19379.39216617251,
+      19379.39216617251
+    ]
+  },
+  {
+    "group": "service/unified/common",
+    "max_ms": [
+      22.153542,
+      22.153542
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.732375,
+      0.732375
+    ],
+    "p95_ms": [
+      1.375417,
+      1.375417
+    ],
+    "p99_ms": [
+      2.636458,
+      2.636458
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      8907.39022695552,
+      8907.39022695552
+    ]
+  },
+  {
+    "group": "service/unified/facet",
+    "max_ms": [
+      21.866791,
+      21.866791
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.812,
+      0.812
+    ],
+    "p95_ms": [
+      1.470875,
+      1.470875
+    ],
+    "p99_ms": [
+      2.53175,
+      2.53175
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      7949.417792748303,
+      7949.417792748303
+    ]
+  },
+  {
+    "group": "service/unified/filter",
+    "max_ms": [
+      13.065042,
+      13.065042
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.532333,
+      0.532333
+    ],
+    "p95_ms": [
+      0.9075,
+      0.9075
+    ],
+    "p99_ms": [
+      1.389917,
+      1.389917
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      13170.291744639077,
+      13170.291744639077
+    ]
+  },
+  {
+    "group": "service/unified/or",
+    "max_ms": [
+      2.808916,
+      2.808916
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.65475,
+      0.65475
+    ],
+    "p95_ms": [
+      1.133708,
+      1.133708
+    ],
+    "p99_ms": [
+      1.593291,
+      1.593291
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      11128.559578832708,
+      11128.559578832708
+    ]
+  },
+  {
+    "group": "service/unified/phrase",
+    "max_ms": [
+      29.600542,
+      29.600542
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.921333,
+      0.921333
+    ],
+    "p95_ms": [
+      2.759209,
+      2.759209
+    ],
+    "p99_ms": [
+      12.568708,
+      12.568708
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      5739.876828944032,
+      5739.876828944032
+    ]
+  },
+  {
+    "group": "service/unified/prefix",
+    "max_ms": [
+      2.4995,
+      2.4995
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.370042,
+      0.370042
+    ],
+    "p95_ms": [
+      0.601709,
+      0.601709
+    ],
+    "p99_ms": [
+      0.928667,
+      0.928667
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      19870.3327355066,
+      19870.3327355066
+    ]
+  },
+  {
+    "group": "service/unified/rare",
+    "max_ms": [
+      2.528125,
+      2.528125
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      0.3235,
+      0.3235
+    ],
+    "p95_ms": [
+      0.480083,
+      0.480083
+    ],
+    "p99_ms": [
+      0.658416,
+      0.658416
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      23269.686924971662,
+      23269.686924971662
+    ]
+  },
+  {
+    "group": "service/unified/typo",
+    "max_ms": [
+      89.483334,
+      89.483334
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      25.023041,
+      25.023041
+    ],
+    "p95_ms": [
+      77.83275,
+      77.83275
+    ],
+    "p99_ms": [
+      83.9885,
+      83.9885
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      204.4825140143582,
+      204.4825140143582
+    ]
+  }
+]

@@ -6,6 +6,327 @@ const WORDS: [&str; 12] = [
     "fabric", "twill",
 ];
 
+#[test]
+#[ignore = "manual synthetic phase probe: requires UDB_PROFILE_CORPUS and UDB_PROFILE_SEARCH"]
+#[cfg(target_pointer_width = "64")]
+fn profile_synthetic_phrase_phases() {
+    use std::io::BufRead;
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(directory.path(), [93; 32])
+        .unwrap()
+        .with_limits(Limits {
+            memory_bytes: Some(4 << 30),
+            instance_bytes: Some(2 << 30),
+            transaction_ms: 600_000,
+            statement_ms: 600_000,
+            ..Limits::default()
+        });
+    let session = db.admin_session("benchmark");
+    let mut tx = db.begin(&session).unwrap();
+    let col = |name: &str, data_type| Column {
+        name: name.into(),
+        data_type,
+        nullable: false,
+    };
+    tx.create_table(Table::new(
+        "docs",
+        vec![
+            col("id", DataType::Int),
+            col("title", DataType::Text),
+            col("body", DataType::Text),
+            col("category", DataType::Text),
+            col("price", DataType::Int),
+        ],
+        vec!["id".into()],
+        StoragePolicy::Durable,
+    ))
+    .unwrap();
+    tx.create_search_index(
+        "docs",
+        SearchIndex::new("text", [("title".into(), 2.0), ("body".into(), 1.0)]),
+    )
+    .unwrap();
+    tx.commit("profile-schema").unwrap();
+    let mut lines = std::io::BufReader::new(
+        std::fs::File::open(std::env::var("UDB_PROFILE_CORPUS").unwrap()).unwrap(),
+    )
+    .lines();
+    let header: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    for (n, line) in lines.enumerate() {
+        let doc: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let row = doc
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    match v {
+                        serde_json::Value::String(s) => Value::Text(s.clone()),
+                        serde_json::Value::Number(n) => Value::Int(n.as_i64().unwrap()),
+                        _ => panic!("synthetic scalar fixture"),
+                    },
+                )
+            })
+            .collect();
+        tx.insert("docs", row).unwrap();
+        if n % 1000 == 999 {
+            tx.commit(format!("profile-load-{n}")).unwrap();
+            tx = db.begin(&session).unwrap();
+        }
+    }
+    drop(tx);
+    db.checkpoint(&session).unwrap();
+    let limits = db.limits.clone();
+    drop(db);
+    let db = Database::open_with_limits(directory.path(), [93; 32], limits).unwrap();
+    let session = db.admin_session("benchmark");
+    assert!(!db.inner.lock().unwrap().state.totals.impacts_disabled);
+    eprintln!(
+        "profile_accelerator_bytes {}",
+        db.inner.lock().unwrap().state.totals.impact_bytes
+    );
+    for (n, q) in header["queries"].as_array().unwrap().iter().enumerate() {
+        eprintln!("profile_query {n} {}", q.as_str().unwrap());
+        let mut r = request(q.as_str().unwrap());
+        r.limit = Some(20);
+        db.begin(&session).unwrap().search_request(&r).unwrap();
+    }
+}
+
+#[test]
+fn shed_acceleration_never_spills_memory_only_text_entries_into_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let session = db.admin_session("t");
+    let mut tx = db.begin(&session).unwrap();
+    tx.create_table(Table::new(
+        "scratch",
+        vec![
+            Column {
+                name: "id".into(),
+                data_type: DataType::Int,
+                nullable: false,
+            },
+            Column {
+                name: "body".into(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ],
+        vec!["id".into()],
+        StoragePolicy::MemoryOnly,
+    ))
+    .unwrap();
+    tx.create_search_index("scratch", SearchIndex::new("text", [("body".into(), 1.0)]))
+        .unwrap();
+    tx.commit("volatile-search-schema").unwrap();
+    let mut tx = db.begin(&session).unwrap();
+    tx.insert(
+        "scratch",
+        Row::from([
+            ("id".into(), Value::Int(1)),
+            ("body".into(), Value::Text("volatilecanary".into())),
+        ]),
+    )
+    .unwrap();
+    tx.commit("volatile-search").unwrap();
+    let db = db.with_limits(Limits {
+        memory_bytes: Some(24 << 20),
+        instance_bytes: Some(1 << 20),
+        ..Limits::default()
+    });
+    db.checkpoint(&session).unwrap();
+    assert_eq!(
+        db.begin(&session)
+            .unwrap()
+            .search("scratch", "text", "volatilecanary", 20)
+            .unwrap()
+            .matched,
+        1
+    );
+    {
+        let inner = db.inner.lock().unwrap();
+        let entry = format!(
+            "{}text:body:volatilecanary",
+            access_prefix(&inner.state.tables["scratch"], "t", "text")
+        );
+        for run in inner.state.records.runs() {
+            // Inspect each decrypted run separately: a later tombstone must not hide a
+            // volatile term that was written to an older file.
+            assert!(
+                run.range_bounds(
+                    std::ops::Bound::Included(format!("{ENTRY_PREFIX}{entry}\0")),
+                    std::ops::Bound::Excluded(format!("{ENTRY_PREFIX}{entry}\u{1}")),
+                )
+                .next()
+                .is_none()
+            );
+        }
+    }
+    db.check_integrity().unwrap();
+    drop(db);
+    let db = Database::open(directory.path(), [31; 32]).unwrap();
+    assert_eq!(
+        db.begin(&db.admin_session("t"))
+            .unwrap()
+            .search("scratch", "text", "volatilecanary", 20)
+            .unwrap()
+            .matched,
+        0
+    );
+    assert_paths_agree(&mut db.begin(&db.admin_session("t")).unwrap(), true);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn constrained_search_does_not_pin_checkpointed_rows_in_its_accelerator() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path()).with_limits(Limits {
+        memory_bytes: Some(24 << 20),
+        instance_bytes: Some(1 << 20),
+        ..Limits::default()
+    });
+    let session = db.admin_session("t");
+    let held = {
+        let inner = db.inner.lock().unwrap();
+        let table = &inner.state.tables["docs"];
+        let key = record_key(table, "t", &vec![Value::Int(1)]).unwrap();
+        Arc::downgrade(&inner.state.records.get(&key).unwrap().unwrap())
+    };
+    db.checkpoint(&session).unwrap();
+    assert!(
+        held.upgrade().is_none(),
+        "search must not pin decoded durable rows beyond its budget"
+    );
+    let mut tx = db.begin(&session).unwrap();
+    assert_paths_agree(&mut tx, true);
+    for field in [None, Some("body")] {
+        let fast = tx
+            .search_suggest_inner("docs", "text", field, "w", 20, false)
+            .unwrap();
+        let reference = tx
+            .search_suggest_inner("docs", "text", field, "w", 20, true)
+            .unwrap();
+        assert_eq!(fast, reference);
+    }
+    drop(tx);
+    db.check_integrity().unwrap();
+    drop(db);
+    let db = Database::open_with_limits(
+        directory.path(),
+        [31; 32],
+        Limits {
+            memory_bytes: Some(24 << 20),
+            instance_bytes: Some(1 << 20),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert!(db.inner.lock().unwrap().state.totals.impacts_disabled);
+    assert_paths_agree(&mut db.begin(&db.admin_session("t")).unwrap(), true);
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn shedding_search_acceleration_preserves_pages_facets_filters_and_snapshots() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    let session = db.admin_session("t");
+    let mut requests = Vec::new();
+    for query in ["cotton", "\"cotton linen\"", "body:wo*", "cotton OR wool"] {
+        for filtered in [false, true] {
+            for offset in [0, 3] {
+                let mut r = request(query);
+                r.limit = Some(2);
+                r.offset = offset;
+                r.facets = vec![SearchFacet::Terms {
+                    field: "kind".into(),
+                    size: 3,
+                }];
+                if filtered {
+                    // No ordered index answers this filter: it must be checked before
+                    // counting and cutting the page on the disk-postings path.
+                    r.filters = vec![SearchFilter::Equals {
+                        field: "kind".into(),
+                        value: Value::Text("k1".into()),
+                    }];
+                }
+                requests.push(r);
+            }
+        }
+    }
+    let mut old = db.begin(&session).unwrap();
+    let expected: Vec<_> = requests
+        .iter()
+        .map(|r| old.search_request(r).unwrap())
+        .collect();
+    let db = db.with_limits(Limits {
+        memory_bytes: Some(24 << 20),
+        instance_bytes: Some(1 << 20),
+        ..Limits::default()
+    });
+    assert!(db.inner.lock().unwrap().state.totals.impacts_disabled);
+    let mut tx = db.begin(&session).unwrap();
+    for (r, expected) in requests.iter().zip(&expected) {
+        let actual = tx.search_request(r).unwrap();
+        assert_eq!(actual.total, expected.total);
+        assert_eq!(actual.facets, expected.facets);
+        assert_eq!(actual.provenance, expected.provenance);
+        let page = |r: &SearchResponse| {
+            r.hits
+                .iter()
+                .map(|h| (h.hit.key.clone(), h.hit.score.to_bits(), h.hit.row.values()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page(&actual), page(expected), "{} at {}", r.query, r.offset);
+    }
+    drop(tx);
+    let mut writer = db.begin(&session).unwrap();
+    writer.delete("docs", &vec![Value::Int(1)]).unwrap();
+    writer.put("docs", document(151)).unwrap();
+    writer.commit("bounded-search-change").unwrap();
+    assert_paths_agree(&mut db.begin(&session).unwrap(), true);
+    // The pre-shed snapshot keeps its own complete accelerator and canonical records.
+    assert_paths_agree(&mut old, true);
+    drop(old);
+    db.checkpoint(&session).unwrap();
+    db.check_integrity().unwrap();
+}
+
+#[test]
+fn snapshots_without_disk_text_postings_keep_exact_search_when_acceleration_is_shed() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    {
+        let mut inner = db.inner.lock().unwrap();
+        // Model an existing snapshot, whose canonical rows contain positions but whose
+        // persisted derived entries predate text postings and their completeness marker.
+        let mut value = serde_json::to_value(&*inner.state).unwrap();
+        value.as_object_mut().unwrap().remove("text_postings");
+        let mut legacy: State = serde_json::from_value(value).unwrap();
+        assert!(!legacy.text_postings);
+        legacy.access = build_access(&legacy).unwrap();
+        legacy.text_stats = build_text_stats(&legacy).unwrap();
+        legacy.totals = build_totals(&legacy).unwrap();
+        inner.state = Arc::new(legacy);
+    }
+    let session = db.admin_session("t");
+    db.checkpoint(&session).unwrap();
+    drop(db);
+    let db = Database::open(directory.path(), [31; 32])
+        .unwrap()
+        .with_limits(Limits {
+            memory_bytes: Some(24 << 20),
+            instance_bytes: Some(1 << 20),
+            ..Limits::default()
+        });
+    assert!(!db.inner.lock().unwrap().state.text_postings);
+    assert_paths_agree(&mut db.begin(&db.admin_session("t")).unwrap(), true);
+    db.check_integrity().unwrap();
+}
+
 /// Deterministic text: a few words chosen by a small generator, so documents share terms,
 /// repeat terms, differ in length and sometimes hold phrases.
 fn text(seed: u64, words: u64) -> String {
@@ -3612,4 +3933,161 @@ fn filters_checked_by_facet_code_equal_filters_checked_on_every_row() {
         }
     }
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
+
+/// Whether `text` holds the phrase's significant words in order, each at least as far after
+/// the previous one as the phrase puts it, all within the phrase's span plus `slop`: every
+/// choice of positions is tried.
+fn phrase_by_every_choice(text: &[&str], words: &[&str], stop: &str, slop: usize) -> bool {
+    fn from(text: &[&str], rest: &[(usize, &str)], prev: (usize, usize), span: usize) -> bool {
+        let Some(&(i, w)) = rest.first() else {
+            return true;
+        };
+        (prev.0 + i - prev.1..text.len())
+            .filter(|&p| text[p] == w)
+            .any(|p| p <= span && from(text, &rest[1..], (p, i), span))
+    }
+    let significant: Vec<(usize, &str)> = words
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, w)| *w != stop)
+        .collect();
+    let Some(&(first, word)) = significant.first() else {
+        return false;
+    };
+    let last = significant.last().map_or(first, |(i, _)| *i);
+    (0..text.len())
+        .filter(|&s| text[s] == word)
+        .any(|s| from(text, &significant[1..], (s, first), s + last - first + slop))
+}
+
+#[test]
+fn compact_phrase_positions_equal_independent_positional_choices() {
+    let alphabet = ["cotton", "linen", "the", "wool"];
+    let mut state = 93u64;
+    let mut choose = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        alphabet[(state >> 32) as usize % alphabet.len()]
+    };
+    for n in 0..2000 {
+        let text: Vec<_> = (0..1 + n % 16).map(|_| choose()).collect();
+        let words: Vec<_> = (0..1 + n % 4).map(|_| choose()).collect();
+        let masks: Vec<_> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w != "the")
+            .map(|(offset, word)| {
+                let mask = text
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| *w == word)
+                    .fold(0, |m, (p, _)| m | (1u128 << p));
+                (offset, mask)
+            })
+            .collect();
+        for slop in [0, 1, 2, 4] {
+            assert_eq!(
+                phrase_masks_match(&masks, slop),
+                phrase_by_every_choice(&text, &words, "the", slop),
+                "{text:?} {words:?} ~{slop}"
+            );
+        }
+    }
+    assert!(phrase_masks_match(
+        &[(0, 1u128 << 126), (1, 1u128 << 127)],
+        0
+    ));
+    assert!(!phrase_masks_match(&[(0, 1u128 << 127), (1, 1)], 16));
+    assert!(!phrase_masks_match(&[(0, 1), (128, 1u128 << 127)], 0));
+}
+
+#[test]
+fn long_phrase_fields_never_use_truncated_position_masks() {
+    let a = format!("{} cotton linen", vec!["wool"; 128].join(" "));
+    let b = format!("{} cotton wool linen", vec!["wool"; 127].join(" "));
+    let c = format!("{} cotton linen", vec!["wool"; 126].join(" "));
+    let d = format!("{} cotton", vec!["wool"; 128].join(" "));
+    let db = corpus("unicode_v1", &[&a, &b, &c, &d], |_| {});
+    assert_eq!(ids(&db, "\"cotton linen\""), vec![0, 2]);
+    assert_eq!(ids(&db, "\"cotton linen\"~1"), vec![0, 1, 2]);
+    assert!(ids(&db, "\"cotton cotton\"").is_empty());
+}
+
+#[test]
+fn integrity_rejects_a_stale_accelerated_position_mask() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = fixture(directory.path());
+    {
+        let mut inner = db.inner.lock().unwrap();
+        let totals = &mut Arc::make_mut(&mut inner.state).totals;
+        let entry = totals.impacts.keys().next().unwrap().clone();
+        let postings = totals.impacts.get_mut(&entry).unwrap();
+        let key = postings.keys().next().unwrap().clone();
+        postings.get_mut(&key).unwrap().positions ^= 1;
+    }
+    assert_eq!(db.check_integrity(), Err(Error::Corruption));
+}
+
+#[test]
+fn phrase_positions_match_every_choice_of_positions() {
+    let vocabulary = ["a", "b", "c", "the"];
+    let index = SearchIndex {
+        name: "s".into(),
+        fields: [("title".to_string(), 1.0), ("body".to_string(), 1.0)].into(),
+        stop_words: ["the".to_string()].into(),
+        k1: 1.2,
+        b: 0.75,
+        analyzer: "unicode_v1".into(),
+        synonyms: BTreeMap::new(),
+        settings: SearchSettings::default(),
+        related: BTreeMap::new(),
+    };
+    let mut state = 7u64;
+    let mut next = |below: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % below
+    };
+    let (mut matched, mut missed) = (0, 0);
+    for _ in 0..4_000 {
+        let fields: Vec<Vec<&str>> = (0..2)
+            .map(|_| (0..next(10)).map(|_| vocabulary[next(4)]).collect())
+            .collect();
+        let mut d = Derived::default();
+        for (name, words) in ["title", "body"].iter().zip(&fields) {
+            let mut posting = BTreeMap::<String, Vec<usize>>::new();
+            for (position, word) in words.iter().enumerate() {
+                if *word != "the" {
+                    posting.entry(word.to_string()).or_default().push(position);
+                }
+            }
+            d.terms.insert(format!("s:{name}"), posting);
+        }
+        let words: Vec<&str> = (0..1 + next(4)).map(|_| vocabulary[next(4)]).collect();
+        let slop = next(3);
+        let field = [None, Some("title"), Some("body")][next(3)];
+        let query = SearchQuery::Phrase {
+            field: field.map(str::to_string),
+            words: words.iter().map(|w| w.to_string()).collect(),
+            slot: 0,
+            slop,
+        };
+        let expected = ["title", "body"]
+            .iter()
+            .zip(&fields)
+            .filter(|(name, _)| field.is_none_or(|f| f == **name))
+            .any(|(_, text)| phrase_by_every_choice(text, &words, "the", slop));
+        assert_eq!(
+            query.matches(&index, &d),
+            expected,
+            "{words:?}~{slop} in {field:?} of {fields:?}"
+        );
+        if expected { matched += 1 } else { missed += 1 }
+    }
+    assert!(
+        matched > 500 && missed > 500,
+        "{matched} matched, {missed} missed"
+    );
 }

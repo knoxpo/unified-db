@@ -1,0 +1,239 @@
+{
+  "cells": [
+    {
+      "case": "common",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        13968.0,
+        13968.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/common-c8",
+      "lifetime_peak_bytes": [
+        81584128.0,
+        81584128.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        70696.0,
+        70696.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        74985472.0,
+        74985472.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "rare",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        15104.0,
+        15104.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/rare-c8",
+      "lifetime_peak_bytes": [
+        96837632.0,
+        96837632.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        82668.0,
+        82668.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        90304512.0,
+        90304512.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "and",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        16512.0,
+        16512.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/and-c8",
+      "lifetime_peak_bytes": [
+        96882688.0,
+        96882688.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        73196.0,
+        73196.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        90329088.0,
+        90329088.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "or",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        16672.0,
+        16672.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/or-c8",
+      "lifetime_peak_bytes": [
+        107769856.0,
+        107769856.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        78760.0,
+        78760.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        101298176.0,
+        101298176.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "prefix",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        17008.0,
+        17008.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/prefix-c8",
+      "lifetime_peak_bytes": [
+        110845952.0,
+        110845952.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        77592.0,
+        77592.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        104497152.0,
+        104497152.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "typo",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        17200.0,
+        17200.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/typo-c8",
+      "lifetime_peak_bytes": [
+        113037312.0,
+        113037312.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        69464.0,
+        69464.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        101289984.0,
+        101289984.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "phrase",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        17248.0,
+        17248.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/phrase-c8",
+      "lifetime_peak_bytes": [
+        116858880.0,
+        116858880.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        77828.0,
+        77828.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        110272512.0,
+        110272512.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "filter",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        17424.0,
+        17424.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/filter-c8",
+      "lifetime_peak_bytes": [
+        116858880.0,
+        116858880.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        76092.0,
+        76092.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        106905600.0,
+        106905600.0
+      ],
+      "samples": 1
+    },
+    {
+      "case": "facet",
+      "cpu_cores": null,
+      "driver_rss_kib": [
+        26720.0,
+        26720.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-14976-1/facet-c8",
+      "lifetime_peak_bytes": [
+        116858880.0,
+        116858880.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        74656.0,
+        74656.0
+      ],
+      "profile": "service",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        104595456.0,
+        104595456.0
+      ],
+      "samples": 1
+    }
+  ],
+  "scope": "samples during each measured phase; peak is cgroup lifetime, including preparation; PID1 RSS may be an init wrapper, not database RSS; driver RSS includes retained samples; CPU is cgroup usage delta / observed interval; no device-write amplification inferred"
+}

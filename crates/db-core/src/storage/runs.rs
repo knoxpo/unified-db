@@ -190,6 +190,11 @@ impl<V: Charged> Cache<V> {
         Some(value.clone())
     }
     fn put(&mut self, at: (u64, u64), value: Arc<V>) {
+        // A decoded part may exceed the entire cache budget. Serve it to the caller
+        // without retaining it or evicting the useful working set.
+        if value.charge() > self.budget {
+            return;
+        }
         self.tick += 1;
         self.bytes += value.charge();
         if let Some((old, used)) = self.held.insert(at, (value, self.tick)) {
@@ -199,9 +204,9 @@ impl<V: Charged> Cache<V> {
         self.by_use.insert(self.tick, at);
         self.trim();
     }
-    /// Drops the least recently used beyond the budget, keeping at least the newest.
+    /// Drops the least recently used beyond the budget.
     fn trim(&mut self) {
-        while self.bytes > self.budget && self.held.len() > 1 {
+        while self.bytes > self.budget {
             let Some((_, oldest)) = self.by_use.pop_first() else {
                 break;
             };
@@ -1337,6 +1342,30 @@ mod tests {
             cache.bytes,
             cache.held.values().map(|(p, _)| p.size()).sum::<usize>()
         );
+    }
+
+    #[test]
+    fn oversized_parts_do_not_exceed_the_cache_budget_or_evict_hot_parts() {
+        let part = |bytes| {
+            Arc::new(Partition {
+                blocks: Vec::new(),
+                bloom: vec![0; bytes],
+                bloom_bits: 8,
+            })
+        };
+        let small = part(8);
+        let mut cache = Cache::new(small.charge());
+        cache.put((1, 0), small.clone());
+        cache.put((2, 0), part(4096));
+        assert!(cache.get((1, 0)).is_some());
+        assert!(cache.get((2, 0)).is_none());
+        assert!(cache.bytes <= cache.budget);
+        cache.budget = 0;
+        cache.trim();
+        cache.put((3, 0), small);
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.held.is_empty());
+        assert!(cache.by_use.is_empty());
     }
 
     #[test]

@@ -613,7 +613,7 @@ impl DatabaseHosts {
         drop(keyfile);
         let receipt = {
             let database =
-                Database::open(stage.join("store"), key)?.with_limits(self.limits.clone());
+                Database::open_with_limits(stage.join("store"), key, self.limits.clone())?;
             let session = database.administrative_session(principal, tenant);
             let mut transaction = database.begin(&session)?;
             transaction.bind_request_digest(digest);
@@ -901,9 +901,7 @@ fn load_database(wrapper: &Path, limits: &Limits) -> io::Result<Database> {
         return Err(invalid("invalid hosted database key length"));
     }
     file.read_exact(&mut key)?;
-    Database::open(wrapper.join("store"), key)
-        .map(|database| database.with_limits(limits.clone()))
-        .map_err(io::Error::other)
+    Database::open_with_limits(wrapper.join("store"), key, limits.clone()).map_err(io::Error::other)
 }
 
 #[cfg(test)]

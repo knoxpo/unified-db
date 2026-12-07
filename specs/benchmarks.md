@@ -680,3 +680,12 @@ from 2.4 times slower. Category counts gained about 20% from the cached index gr
 1.2 times Elasticsearch. The other shapes did not change beyond run-to-run noise; the first
 run's 19.9 s load is an outlier against 12.6 s in the second. A phrase's p95 is still about
 46 ms. Meilisearch remains faster on every shape except rare terms and prefixes.
+
+## Secure concurrent evaluation runner (2026-11-26)
+
+The Rust `db-eval` runner adds disposable Docker resource profiles, authenticated
+TLS adapters for all five engines, 1/8/32-client matrices, raw scheduled/service
+latencies, correctness checks and operational recovery exercises. Historical
+probes above retain their original configurations and are not relabeled as
+fresh secure comparisons. See [methodology](evaluation.md) and
+[findings and execution limits](evaluation-findings.md).

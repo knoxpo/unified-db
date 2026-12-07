@@ -1,0 +1,58 @@
+[
+  {
+    "group": "constrained/unified/facet",
+    "max_ms": [
+      1000.504459,
+      1000.504459
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      806.33775,
+      806.33775
+    ],
+    "p95_ms": [
+      997.80425,
+      997.80425
+    ],
+    "p99_ms": [
+      1000.504459,
+      1000.504459
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      9.417660784761166,
+      9.417660784761166
+    ]
+  },
+  {
+    "group": "constrained/unified/phrase",
+    "max_ms": [
+      2107.981834,
+      2107.981834
+    ],
+    "non_success_attempts": 0,
+    "p50_ms": [
+      68.997375,
+      68.997375
+    ],
+    "p95_ms": [
+      2008.165917,
+      2008.165917
+    ],
+    "p99_ms": [
+      2107.981834,
+      2107.981834
+    ],
+    "runs": 1,
+    "statuses": [
+      "smoke"
+    ],
+    "successful_ops_per_second": [
+      24.192548795853806,
+      24.192548795853806
+    ]
+  }
+]

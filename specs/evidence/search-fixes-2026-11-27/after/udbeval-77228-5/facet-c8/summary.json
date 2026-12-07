@@ -1,0 +1,32 @@
+{
+  "attempted": 916,
+  "successful": 916,
+  "outcomes": {
+    "ok": 916
+  },
+  "elapsed_seconds": 60.252784125,
+  "successful_ops_per_second": 15.202616996082254,
+  "service_all_attempts": {
+    "samples": 916,
+    "p50_ns": 485631292,
+    "p95_ns": 899926833,
+    "p99_ns": 1013871791,
+    "max_ns": 1088556833
+  },
+  "response_all_attempts": {
+    "samples": 916,
+    "p50_ns": 485631625,
+    "p95_ns": 899927125,
+    "p99_ns": 1013872166,
+    "max_ns": 1088557000
+  },
+  "response_successful": {
+    "samples": 916,
+    "p50_ns": 485631625,
+    "p95_ns": 899927125,
+    "p99_ns": 1013872166,
+    "max_ns": 1088557000
+  },
+  "eligible_for_comparison": true,
+  "retry_count": null
+}

@@ -1,0 +1,19 @@
+   Compiling db-eval v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-eval)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.83s
+     Running unittests src/main.rs (target/debug/deps/db_eval-705c585dd67e3a23)
+
+running 11 tests
+test engine::tests::capabilities_do_not_approximate_unsupported_operations ... ok
+test stats::tests::nearest_rank_empty_and_small_samples ... ok
+test engine::tests::resource_errors_and_unknown_outcomes_are_typed_without_logging_payloads ... ok
+test transport::tests::protocol_lengths_and_eof_fail_closed ... ok
+test stats::tests::failures_and_queueing_cannot_disappear_from_report ... ok
+test tests::acknowledged_state_ignores_failed_updates_and_mixed_reads ... ok
+test transport::tests::resp_frames_count_utf8_bytes_and_preserve_embedded_delimiters ... ok
+test evidence::tests::inventories_never_include_private_keys_or_follow_links ... ok
+test engine::tests::oracle_handles_boolean_phrase_and_scope ... ok
+test fixture::tests::worker_keys_cover_non_divisible_fixtures_without_overlapping_owners ... ok
+test fixture::tests::fixtures_and_query_stream_are_deterministic_and_bounded ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

@@ -1,0 +1,76 @@
+{
+  "advisory_count": 1568,
+  "advisory_database_commit": "c9f6c91a44dbad9d71742329e9df061279f9c4be",
+  "audit_exit": 1,
+  "audit_tool": "cargo-audit 0.23.0",
+  "audited_dependency_count": 307,
+  "cargo_lock_sha256": "8d1b8b620608b83accc815b0ad31c34fc226c2be7094f9815eb678f908e6bf68",
+  "checked_at_utc": "2026-11-26T14:51:02+00:00",
+  "sbom_license_warnings": [
+    "asn1-rs-impl",
+    "bytes-utils",
+    "ctrlc",
+    "fnv",
+    "fs2",
+    "minimal-lexical",
+    "rust-stemmers",
+    "rusticata-macros",
+    "signal-hook",
+    "version_check",
+    "winapi",
+    "winapi-i686-pc-windows-gnu",
+    "winapi-x86_64-pc-windows-gnu",
+    "xmlparser"
+  ],
+  "sbom_scope": "workspace crates; all Cargo targets and all features; generator excludes development dependency edges",
+  "sbom_tool": "cargo-cyclonedx-cyclonedx 0.5.10",
+  "sboms": [
+    {
+      "component": "db-admin",
+      "file": "db-admin.cdx.json",
+      "sha256": "ac13a95eb5fa6b225644df11214610bd8d09f0bbe94769ec7baecd62dbe8d36d"
+    },
+    {
+      "component": "db-client",
+      "file": "db-client.cdx.json",
+      "sha256": "748e7fb5f1e001417f7ade338369fb9edadc93cc922bf1964e7f9d033756beaf"
+    },
+    {
+      "component": "db-core",
+      "file": "db-core.cdx.json",
+      "sha256": "856af29a9a108a53a78f5a3167347651d14bc9a53ab273312b7b70fbb0c2002a"
+    },
+    {
+      "component": "db-eval",
+      "file": "db-eval.cdx.json",
+      "sha256": "c6e333ca98b4934871f08ef8c637cb5bebdb74596a51427d2fa5b6e0e8a636b2"
+    },
+    {
+      "component": "db-orm",
+      "file": "db-orm.cdx.json",
+      "sha256": "eb0c9bf19e935064feb68d5174d85a4bb8d56ea43f90958078b0c164d1e9dee2"
+    },
+    {
+      "component": "db-schema",
+      "file": "db-schema.cdx.json",
+      "sha256": "f537d4ef92530cef847cae654b8e0eacc6387f4488e1bf329b215bc5ad09ac28"
+    },
+    {
+      "component": "db-server",
+      "file": "db-server.cdx.json",
+      "sha256": "b75203acb98f8d711c5523d68ecab1ddb33a99be9c5d867276db82011a05a044"
+    },
+    {
+      "component": "db-sim",
+      "file": "db-sim.cdx.json",
+      "sha256": "3a45d3e2efb0607e098fc1fe46be13b8ef03531ca186131f11a3bc5358ff6a8c"
+    },
+    {
+      "component": "db-sql",
+      "file": "db-sql.cdx.json",
+      "sha256": "2d9c149d55bd1acdca36018ab245e0c0239de0dfb09b3bad0504c65f93049562"
+    }
+  ],
+  "vulnerability_count": 0,
+  "warning_count": 2
+}

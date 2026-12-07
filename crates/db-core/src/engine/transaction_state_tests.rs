@@ -292,3 +292,60 @@ fn disjoint_commits_patch_the_current_root_and_keep_older_indexes_pinned() {
     assert_access(&current.working);
     assert_access(&old.working);
 }
+
+#[test]
+fn disjoint_payload_updates_preserving_unique_keys_both_commit() {
+    let db = fixture();
+    let session = db.admin_session("t");
+    let mut first = db.begin(&session).unwrap();
+    let mut second = db.begin(&session).unwrap();
+    let mut a = document(1, 1);
+    a.insert("title".into(), Value::Text("new first title".into()));
+    let mut b = document(2, 2);
+    b.insert("title".into(), Value::Text("new second title".into()));
+    first.put("a", a.clone()).unwrap();
+    second.put("a", b.clone()).unwrap();
+    first.commit("payload-first").unwrap();
+    second.commit("payload-second").unwrap();
+    let mut current = db.begin(&session).unwrap();
+    assert_eq!(
+        current
+            .get("a", &vec![Value::Int(1)])
+            .unwrap()
+            .unwrap()
+            .values(),
+        a
+    );
+    assert_eq!(
+        current
+            .get("a", &vec![Value::Int(2)])
+            .unwrap()
+            .unwrap()
+            .values(),
+        b
+    );
+    assert_access(&current.working);
+}
+
+#[test]
+fn changed_unique_claims_and_stale_own_rows_still_conflict() {
+    let db = fixture();
+    let session = db.admin_session("t");
+    let mut first = db.begin(&session).unwrap();
+    let mut second = db.begin(&session).unwrap();
+    first.put("a", document(1, 50)).unwrap();
+    second.put("a", document(2, 50)).unwrap();
+    first.commit("claim-first").unwrap();
+    assert_eq!(second.commit("claim-second"), Err(Error::Conflict));
+    let mut stale = db.begin(&session).unwrap();
+    let mut changed = db.begin(&session).unwrap();
+    let mut unchanged_key = document(1, 50);
+    unchanged_key.insert("title".into(), Value::Text("stale payload".into()));
+    stale.put("a", unchanged_key).unwrap();
+    changed.put("a", document(1, 60)).unwrap();
+    changed.commit("change-own-key").unwrap();
+    assert_eq!(stale.commit("stale-payload"), Err(Error::Conflict));
+    let mut current = db.begin(&session).unwrap();
+    assert_eq!(current.put("a", document(3, 60)), Err(Error::Constraint));
+    assert_access(&current.working);
+}

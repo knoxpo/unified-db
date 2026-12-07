@@ -1030,7 +1030,10 @@ impl Transaction {
             }
             Ok(())
         };
-        if sees_whole_corpus(&t, &policy) && !force_reference {
+        if sees_whole_corpus(&t, &policy)
+            && !force_reference
+            && !self.working.totals.impacts_disabled
+        {
             self.charge(1)?;
             self.read_tables.insert(t.name.clone());
             // A row holding the term in several fields counts once: union the postings.

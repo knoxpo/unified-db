@@ -1,0 +1,57 @@
+{
+  "cells": [
+    {
+      "case": "phrase",
+      "cpu_cores": 2.021763957197597,
+      "driver_rss_kib": [
+        180128.0,
+        180160.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-8456-1/phrase-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        446204.0,
+        528228.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1044291584.0,
+        1070710784.0
+      ],
+      "samples": 3
+    },
+    {
+      "case": "facet",
+      "cpu_cores": 1.984197454852677,
+      "driver_rss_kib": [
+        189152.0,
+        189280.0
+      ],
+      "engine": "unified",
+      "evidence": "udbeval-8456-1/facet-c8",
+      "lifetime_peak_bytes": [
+        1073741824.0,
+        1073741824.0
+      ],
+      "oom_kill_max": 0,
+      "pid1_rss_kib": [
+        421004.0,
+        426940.0
+      ],
+      "profile": "constrained",
+      "repeat": 0,
+      "sampled_current_bytes": [
+        1049894912.0,
+        1058308096.0
+      ],
+      "samples": 3
+    }
+  ],
+  "scope": "samples during each measured phase; peak is cgroup lifetime, including preparation; PID1 RSS may be an init wrapper, not database RSS; driver RSS includes retained samples; CPU is cgroup usage delta / observed interval; no device-write amplification inferred"
+}

@@ -1,0 +1,7 @@
+
+running 2 tests
+test object_storage::tests::a_lost_put_response_is_unknown_and_not_retried ... ok
+test object_storage::tests::s3_requests_are_signed_conditional_bounded_and_do_not_publish_credentials ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.04s
+

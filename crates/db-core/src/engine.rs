@@ -150,6 +150,10 @@ struct StoredRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
     sequence: u64,
+    /// Older snapshots have no text entries in `access`; never treat that absence as an
+    /// empty posting. They retain the exact canonical-record fallback without a migration.
+    #[serde(default)]
+    text_postings: bool,
     catalog_epoch: u64,
     security_epoch: u64,
     next_id: u64,
@@ -201,12 +205,17 @@ struct State {
 }
 
 /// Totals a commit would otherwise recompute by walking every record.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Totals {
     /// Admission estimate of `impacts`: each (posting, record) pair at `held_estimate`, and
     /// each record they hold once. Not saved; rebuilt with `impacts`.
     #[serde(skip)]
     impact_bytes: usize,
+    /// Optional acceleration only: mandatory text entries remain in `access` on disk.
+    #[serde(skip, default = "default_impact_limit")]
+    impact_limit: usize,
+    #[serde(skip)]
+    impacts_disabled: bool,
     /// `(deadline, record key)` of every record that carries an expiry.
     expiring: imbl::OrdSet<(u64, Identity)>,
     /// Record count per table and tenant, for choosing between a scan and lookups.
@@ -220,18 +229,48 @@ struct Totals {
     impacts: imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>,
 }
 
+fn impact_limit(limits: &Limits) -> usize {
+    let budget = limits.budget();
+    // Leave room for two checkpoint layers and bound the decoded-row accelerator by the
+    // device budget too. Exhaustion sheds acceleration, never mandatory index entries.
+    budget
+        .admission
+        .saturating_sub(budget.layer.saturating_mul(2))
+        .min(limits.memory() / 4)
+}
+fn default_impact_limit() -> usize {
+    impact_limit(&Limits::default())
+}
+impl Default for Totals {
+    fn default() -> Self {
+        Self {
+            impact_bytes: 0,
+            impact_limit: default_impact_limit(),
+            impacts_disabled: false,
+            expiring: Default::default(),
+            rows: Default::default(),
+            impacts: Default::default(),
+        }
+    }
+}
+
 /// What one text posting says about one record.
 #[derive(Debug, Clone)]
 struct Impact {
     /// Occurrences and field length, packed by `impact`.
     packed: u64,
+    /// Exact positions for fields of at most 128 tokens. Longer fields must use the
+    /// canonical matcher; a truncated mask is never accepted as their complete positions.
+    positions: u128,
     /// The record as stored when the posting was written; every write of a record
     /// rewrites its postings, so this is always the current one.
     record: Arc<StoredRow>,
 }
 impl PartialEq for Impact {
     fn eq(&self, other: &Self) -> bool {
-        self.packed == other.packed && Arc::ptr_eq(&self.record, &other.record)
+        self.packed == other.packed
+            && self.positions == other.positions
+            && Arc::ptr_eq(&self.record, &other.record)
     }
 }
 
@@ -295,7 +334,7 @@ fn impact(occurrences: usize, length: usize) -> u64 {
 }
 /// The text postings of one record with their `impact`, under the same entry names
 /// `visit_access_keys` gives them.
-fn visit_impacts(t: &Table, r: &StoredRow, mut visit: impl FnMut(String, u64)) {
+fn visit_impacts(t: &Table, r: &StoredRow, mut visit: impl FnMut(String, u64, u128)) {
     if r.derived.terms.is_empty() {
         return;
     }
@@ -306,11 +345,54 @@ fn visit_impacts(t: &Table, r: &StoredRow, mut visit: impl FnMut(String, u64)) {
             visit(
                 format!("{prefix}{scope}:{term}"),
                 impact(positions.len(), length),
+                positions
+                    .iter()
+                    .filter(|p| **p < 128)
+                    .fold(0, |mask, p| mask | (1u128 << p)),
             );
         }
     }
 }
 impl Totals {
+    fn shed_impacts(&mut self) {
+        self.impacts = Default::default();
+        self.impact_bytes = 0;
+        self.impacts_disabled = true;
+    }
+    fn add_impacts(&mut self, table: &Table, row: &Arc<StoredRow>, key: &Identity) {
+        if self.impacts_disabled || row.derived.terms.is_empty() {
+            return;
+        }
+        let mut held = 0usize;
+        visit_impacts(table, row, |entry, packed, positions| {
+            let size = impact_entry_bytes(&entry, key);
+            if self
+                .impacts
+                .entry(entry.into())
+                .or_default()
+                .insert(
+                    key.clone(),
+                    Impact {
+                        packed,
+                        positions,
+                        record: row.clone(),
+                    },
+                )
+                .is_none()
+            {
+                held = held.saturating_add(size);
+            }
+        });
+        if held > 0 {
+            self.impact_bytes = self
+                .impact_bytes
+                .saturating_add(held)
+                .saturating_add(crate::model::estimate_row(&row.row));
+        }
+        if self.impact_bytes > self.impact_limit {
+            self.shed_impacts();
+        }
+    }
     fn count(&mut self, row: &StoredRow, added: bool) {
         // Looked up by borrowed names: this runs for every written row and must not allocate
         // once the table and tenant are known.
@@ -353,13 +435,17 @@ fn impact_bytes(impacts: &imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>
     let mut bytes = 0usize;
     for (entry, held) in impacts {
         for (key, impact) in held {
-            bytes = bytes.saturating_add(held_estimate(entry, key));
+            bytes = bytes.saturating_add(impact_entry_bytes(entry, key));
             rows.entry(key).or_insert(&impact.record);
         }
     }
     rows.values().fold(bytes, |sum, row| {
         sum.saturating_add(crate::model::estimate_row(&row.row))
     })
+}
+
+fn impact_entry_bytes(entry: &str, key: &str) -> usize {
+    held_estimate(entry, key).saturating_add(std::mem::size_of::<u128>())
 }
 
 /// What admission counts against `Budget::admission`: the memory layer of records
@@ -384,23 +470,21 @@ fn memory_bytes(s: &State) -> usize {
         )
 }
 fn build_totals(s: &State) -> Result<Totals> {
-    let mut totals = Totals::default();
+    let mut totals = Totals {
+        impact_limit: s.totals.impact_limit,
+        ..Totals::default()
+    };
     for entry in s.records.iter() {
         let (key, row) = entry?;
         totals.count(&row, true);
         if let Some(deadline) = row.expires_unix_ms {
             totals.expiring.insert((deadline, key.clone()));
         }
-        if let Some(table) = s.tables.get(&row.table) {
+        if let Some(table) = s.tables.get(&row.table)
+            && !totals.impacts_disabled
+        {
             let row = coded(table, row);
-            visit_impacts(table, &row, |entry, packed| {
-                let record = row.clone();
-                totals
-                    .impacts
-                    .entry(entry.into())
-                    .or_default()
-                    .insert(key.clone(), Impact { packed, record });
-            });
+            totals.add_impacts(table, &row, &key);
         }
     }
     totals.impact_bytes = impact_bytes(&totals.impacts);
@@ -426,6 +510,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             sequence: 0,
+            text_postings: true,
             catalog_epoch: 0,
             security_epoch: 0,
             next_id: 0,
@@ -1148,12 +1233,25 @@ impl Database {
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         Self::open_in(storage::real(), path, key)
     }
+    /// Applies memory limits before decoding recovery data or rebuilding acceleration.
+    pub fn open_with_limits(path: impl AsRef<Path>, key: [u8; 32], limits: Limits) -> Result<Self> {
+        Self::open_configured(storage::real(), path, key, limits)
+    }
     /// Opens the database on `filesystem`: the operating system's, or a simulated disk in tests.
     pub fn open_in(
         filesystem: Arc<dyn storage::FileSystem>,
         path: impl AsRef<Path>,
         key: [u8; 32],
     ) -> Result<Self> {
+        Self::open_configured(filesystem, path, key, Limits::default())
+    }
+    fn open_configured(
+        filesystem: Arc<dyn storage::FileSystem>,
+        path: impl AsRef<Path>,
+        key: [u8; 32],
+        limits: Limits,
+    ) -> Result<Self> {
+        storage::runs::set_cache_budgets(&limits.budget());
         let path = path.as_ref();
         let (mut store, recovery) =
             storage::Store::open_with_checkpoint_in(filesystem.clone(), path, key, |reader, _| {
@@ -1219,6 +1317,7 @@ impl Database {
             state.text_stats = derived.text_stats;
             state.totals = derived.totals;
         }
+        state.totals.impact_limit = impact_limit(&limits);
         state.records.set_cold(runs);
         for bytes in recovery.batches {
             let batch: PersistentBatch =
@@ -1245,8 +1344,10 @@ impl Database {
             }
         }
         if maintained {
-            state.totals.impacts = build_impacts(&state)?;
-            state.totals.impact_bytes = impact_bytes(&state.totals.impacts);
+            let rebuilt = build_impacts(&state)?;
+            state.totals.impacts = rebuilt.impacts;
+            state.totals.impact_bytes = rebuilt.impact_bytes;
+            state.totals.impacts_disabled = rebuilt.impacts_disabled;
         } else {
             state.access = build_access(&state)?;
             state.text_stats = build_text_stats(&state)?;
@@ -1270,7 +1371,7 @@ impl Database {
                 merge: None,
             })),
             incarnation: random_id()?,
-            limits: Limits::default(),
+            limits,
             read_only: false,
             object_storage: None,
             file_gate: Arc::new(Mutex::new(())),
@@ -1290,6 +1391,13 @@ impl Database {
     }
     pub fn with_limits(mut self, limits: Limits) -> Self {
         storage::runs::set_cache_budgets(&limits.budget());
+        if let Ok(mut inner) = self.inner.lock() {
+            let totals = &mut Arc::make_mut(&mut inner.state).totals;
+            totals.impact_limit = impact_limit(&limits);
+            if totals.impact_bytes > totals.impact_limit {
+                totals.shed_impacts();
+            }
+        }
         self.limits = limits;
         self
     }
@@ -1714,7 +1822,10 @@ impl Database {
             t.impacts
                 .iter()
                 .map(|(entry, held)| {
-                    let held: Vec<_> = held.iter().map(|(k, v)| (k.clone(), v.packed)).collect();
+                    let held: Vec<_> = held
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.packed, v.positions))
+                        .collect();
                     (entry.clone(), held)
                 })
                 .collect::<Vec<_>>()
@@ -1722,11 +1833,16 @@ impl Database {
         if !i.state.access.same_entries(&build_access(&i.state)?)?
             || i.state.access.bytes() != i.state.access.bytes_recomputed()
             || i.state.text_stats != build_text_stats(&i.state)?
-            || i.state.totals.impact_bytes != totals.impact_bytes
+            || i.state.totals.impact_bytes != impact_bytes(&i.state.totals.impacts)
+            || i.state.totals.impact_bytes > i.state.totals.impact_limit
             || i.state.records.hot_bytes() != i.state.records.hot_bytes_recomputed()
             || i.state.totals.expiring != totals.expiring
             || i.state.totals.rows != totals.rows
-            || scores(&i.state.totals) != scores(&totals)
+            || if i.state.totals.impacts_disabled {
+                !i.state.totals.impacts.is_empty()
+            } else {
+                totals.impacts_disabled || scores(&i.state.totals) != scores(&totals)
+            }
         {
             return Err(Error::Corruption);
         }
@@ -3862,7 +3978,7 @@ impl Transaction {
         replace_record(&mut self.working, k.clone(), Some(candidate.clone()))?;
         self.writes.insert(k);
         self.write_tables.insert(table.into());
-        if !self.validate_insert_constraints(&t, &candidate)? {
+        if !self.validate_insert_constraints(&t, &candidate, old.as_deref())? {
             self.validate_constraints_for(table)?;
         }
         if let Some(old) = &old {
@@ -4070,7 +4186,12 @@ impl Transaction {
             Ok(true)
         })
     }
-    fn validate_insert_constraints(&mut self, table: &Table, row: &StoredRow) -> Result<bool> {
+    fn validate_insert_constraints(
+        &mut self,
+        table: &Table,
+        row: &StoredRow,
+        previous: Option<&StoredRow>,
+    ) -> Result<bool> {
         if self.deferred_constraints {
             return Ok(true);
         }
@@ -4095,15 +4216,24 @@ impl Transaction {
             return Ok(false);
         }
         // The table held its constraints before this write, and a write keeps its primary
-        // key, so only this row's alternate keys and references can newly fail. Fences stay
-        // table-wide: a concurrent writer of the same key or parent must still conflict.
-        if !table.unique.is_empty() || table.edge.is_some() {
+        // key, so only this row's changed alternate keys and references can newly fail.
+        // Changed claims and references retain their conservative table fences.
+        if table.edge.is_some() {
             self.read_tables.insert(table.name.clone());
         }
         let identity = record_key(table, &row.tenant, &row.key)?;
         for columns in &table.unique {
             self.charge(1)?;
-            let Some(entry) = unique_entry(columns, &row.row)? else {
+            let entry = unique_entry(columns, &row.row)?;
+            // An unchanged claim was valid before this write. Its canonical row is
+            // already in read_records, so a concurrent change to its owner conflicts.
+            if let Some(previous) = previous
+                && unique_entry(columns, &previous.row)? == entry
+            {
+                continue;
+            }
+            self.read_tables.insert(table.name.clone());
+            let Some(entry) = entry else {
                 continue;
             };
             let entry = format!("{}{entry}", access_prefix(table, &row.tenant, "unique"));
@@ -4603,6 +4733,9 @@ impl Transaction {
             next.text_stats = build_text_stats(&next)?;
         }
         // Counted after a schema change rebuilt the derived entries.
+        if memory_bytes(&next) > self.database.limits.budget().admission {
+            next.totals.shed_impacts();
+        }
         if memory_bytes(&next) > self.database.limits.budget().admission {
             return Err(Error::ResourceLimit("instance memory".into()));
         }
@@ -5781,25 +5914,23 @@ fn unique_entry(columns: &[String], row: &Row) -> Result<Option<String>> {
 /// not saved with a run, since each posting holds its record.
 /// ponytail: this reads every row of search-indexed tables at open; postings that name their
 /// record instead of holding it (the search-segment rework) remove that.
-fn build_impacts(s: &State) -> Result<imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>>> {
-    let mut impacts: imbl::OrdMap<Identity, imbl::OrdMap<Identity, Impact>> = imbl::OrdMap::new();
-    for table in s.tables.values().filter(|t| !t.search.is_empty()) {
+fn build_impacts(s: &State) -> Result<Totals> {
+    let mut totals = Totals {
+        impact_limit: s.totals.impact_limit,
+        ..Totals::default()
+    };
+    'tables: for table in s.tables.values().filter(|t| !t.search.is_empty()) {
         for row in table_rows(&s.records, table) {
             let row = row?;
             let row = coded(table, row);
             let key = record_key(table, &row.tenant, &row.key)?;
-            visit_impacts(table, &row, |entry, packed| {
-                impacts.entry(entry.into()).or_default().insert(
-                    key.clone(),
-                    Impact {
-                        packed,
-                        record: row.clone(),
-                    },
-                );
-            });
+            totals.add_impacts(table, &row, &key);
+            if totals.impacts_disabled {
+                break 'tables;
+            }
         }
     }
-    Ok(impacts)
+    Ok(totals)
 }
 
 /// The index entries of every record, over the runs `s` reads.
@@ -5810,7 +5941,7 @@ fn build_access(s: &State) -> Result<Access> {
         let Some(t) = s.tables.get(&r.table) else {
             continue;
         };
-        visit_access_keys(t, &r, |key| derived.push((key, k.clone())));
+        visit_access_keys(t, &r, s.text_postings, |key| derived.push((key, k.clone())));
     }
     shared_state::rederived(s.records.runs(), derived)
 }
@@ -5825,11 +5956,13 @@ fn entry_footprint(entry: &str) -> Identity {
 /// Adds the index entries `row` holds (unique, ordered and adjacency) to `out`, as footprints.
 fn changed_entries(state: &State, row: &StoredRow, out: &mut Vec<Identity>) {
     if let Some(table) = state.tables.get(&row.table) {
-        visit_access_keys(table, row, |entry| out.push(entry_footprint(&entry)));
+        visit_access_keys(table, row, state.text_postings, |entry| {
+            out.push(entry_footprint(&entry))
+        });
     }
 }
 
-fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
+fn visit_access_keys(t: &Table, r: &StoredRow, text_postings: bool, mut visit: impl FnMut(String)) {
     for columns in &t.unique {
         // A key that cannot be encoded was already refused by the write's own probe.
         if let Ok(Some(key)) = unique_entry(columns, &r.row) {
@@ -5842,7 +5975,9 @@ fn visit_access_keys(t: &Table, r: &StoredRow, mut visit: impl FnMut(String)) {
     for key in &r.derived.adjacency {
         visit(format!("{}{key}", access_prefix(t, &r.tenant, "adjacency")));
     }
-    // Text postings live in `Totals::impacts`, with what scoring reads beside each record.
+    if text_postings {
+        visit_impacts(t, r, |entry, _, _| visit(entry));
+    }
 }
 
 /// Search statistics one row contributes: one document for its table and tenant, and its
@@ -5916,13 +6051,13 @@ fn replace_record_returning(
                 state.text_stats.remove(entry.as_str());
             }
         });
-        visit_access_keys(table, old, |entry| {
+        visit_access_keys(table, old, state.text_postings, |entry| {
             state
                 .access
                 .remove_reference(&entry, &key, table.storage != StoragePolicy::Durable);
         });
         let mut freed = 0usize;
-        visit_impacts(table, old, |entry, _| {
+        visit_impacts(table, old, |entry, _, _| {
             let mut removed = false;
             let empty = state
                 .totals
@@ -5933,7 +6068,7 @@ fn replace_record_returning(
                     records.is_empty()
                 });
             if removed {
-                freed = freed.saturating_add(held_estimate(&entry, &key));
+                freed = freed.saturating_add(impact_entry_bytes(&entry, &key));
             }
             if empty {
                 state.totals.impacts.remove(entry.as_str());
@@ -5950,28 +6085,10 @@ fn replace_record_returning(
         visit_text_stats(table, &row, |entry, amount| {
             *state.text_stats.entry(entry.into()).or_default() += amount;
         });
-        visit_access_keys(table, &row, |entry| {
+        visit_access_keys(table, &row, state.text_postings, |entry| {
             state.access.add(&entry, &key);
         });
-        let mut held = 0usize;
-        visit_impacts(table, &row, |entry, packed| {
-            let record = row.clone();
-            let size = held_estimate(&entry, &key);
-            if state
-                .totals
-                .impacts
-                .entry(entry.into())
-                .or_default()
-                .insert(key.clone(), Impact { packed, record })
-                .is_none()
-            {
-                held = held.saturating_add(size);
-            }
-        });
-        if held > 0 {
-            held = held.saturating_add(crate::model::estimate_row(&row.row));
-        }
-        state.totals.impact_bytes = state.totals.impact_bytes.saturating_add(held);
+        state.totals.add_impacts(table, &row, &key);
     }
     Ok(old)
 }
@@ -6259,7 +6376,7 @@ impl Transaction {
                 candidates = candidates.intersection(allowed.into_iter().collect());
             }
             return Ok((
-                self.search_postings(&t, &i, &parsed, candidates, limit, rows)?,
+                self.search_postings(&t, &i, &parsed, candidates, limit, rows, narrow, count)?,
                 true,
             ));
         }
@@ -6281,6 +6398,50 @@ impl Transaction {
         );
         let start = format!("{base}{}", term.literal_prefix());
         self.charge(1)?;
+        if self.working.totals.impacts_disabled {
+            if !self.working.text_postings {
+                // Legacy snapshots did not persist text entries. Read one canonical row
+                // at a time rather than inventing missing postings or pinning the corpus.
+                let records = self.working.records.clone();
+                let scope = format!("{}:{field}", i.name);
+                let mut found = imbl::OrdSet::new();
+                for row in table_rows(&records, t) {
+                    let row = row?;
+                    self.charge(1)?;
+                    if row.tenant == self.session.tenant
+                        && row
+                            .derived
+                            .terms
+                            .get(&scope)
+                            .is_some_and(|words| term.occurrences(words) > 0)
+                    {
+                        found.insert(record_key(t, &row.tenant, &row.key)?);
+                    }
+                }
+                return Ok(found);
+            }
+            let access = self.working.access.clone();
+            if term.one_word() {
+                let found = access.get(&start)?;
+                self.charge(found.len() as u64)?;
+                return Ok(found);
+            }
+            // `base` ends in ':': ';' bounds its whole field dictionary, including Unicode.
+            let end = format!("{};", &base[..base.len() - 1]);
+            let mut found = imbl::OrdSet::new();
+            for entry in access.range(&start, &end) {
+                let (entry, records) = entry?;
+                if !entry.starts_with(&start) {
+                    break;
+                }
+                self.charge(1)?;
+                if term.matches(&entry[base.len()..]) {
+                    self.charge(records.len() as u64)?;
+                    found.extend(records);
+                }
+            }
+            return Ok(found);
+        }
         if term.one_word() {
             return Ok(self
                 .working
@@ -6336,13 +6497,22 @@ impl Transaction {
                 Some(found)
             }
             SearchQuery::Phrase { field, words, .. } => {
-                // Every phrase match holds its first significant word; positions are
-                // verified on the candidates.
+                // All significant words must occur within the same field. Intersect their
+                // postings first; positions (including stop-word gaps/slop) are still checked.
                 let mut found = imbl::OrdSet::new();
-                if let Some(word) = words.iter().find(|w| !i.stop_words.contains(*w)) {
-                    let term = SearchTerm::exact(field.clone(), word.clone());
-                    for field in fields(field) {
-                        found = found.union(self.search_postings_for(t, i, &field, &term)?);
+                for scope in fields(field) {
+                    let mut all = Vec::new();
+                    for word in words.iter().filter(|w| !i.stop_words.contains(*w)) {
+                        let term = SearchTerm::exact(field.clone(), word.clone());
+                        all.push(self.search_postings_for(t, i, &scope, &term)?);
+                    }
+                    all.sort_by_key(|set| set.len());
+                    let mut all = all.into_iter();
+                    if let Some(mut held) = all.next() {
+                        for next in all {
+                            held = held.intersection(next);
+                        }
+                        found = found.union(held);
                     }
                 }
                 Some(found)
@@ -6389,13 +6559,24 @@ impl Transaction {
         ordered: usize,
         count: Option<(&[usize], usize)>,
     ) -> Result<Option<SearchResults>> {
+        #[cfg(test)]
+        let profile = std::env::var_os("UDB_PROFILE_SEARCH").map(|_| Instant::now());
+        #[cfg(test)]
+        let profile_step = |stage: &str, count: usize| {
+            if let Some(start) = profile {
+                eprintln!(
+                    "search_phase {stage} {} {count}",
+                    start.elapsed().as_nanos()
+                );
+            }
+        };
         let terms = parsed.terms();
-        if !parsed.mergeable() || terms.len() > 64 {
+        if self.working.totals.impacts_disabled || !parsed.mergeable() || terms.len() > 64 {
             return Ok(None);
         }
         // Postings say which words a record holds, not where: a phrase is confirmed against
         // the record's word positions, which the posting already points to.
-        let confirm = !parsed.postings_are_exact();
+        let mut confirm = !parsed.postings_are_exact();
         self.charge(1)?;
         self.read_tables.insert(t.name.clone());
         // Filters an ordered index answers narrow the matches without touching their rows;
@@ -6427,6 +6608,8 @@ impl Transaction {
             .max()
             .map_or(usize::MAX, |largest| largest / 16);
         let (allowed, answered, coded) = self.search_filter_answer(t, narrow, most)?;
+        #[cfg(test)]
+        profile_step("filters", allowed.as_ref().map_or(0, Vec::len));
         let width = t.columns.len();
         let passes = |record: &StoredRow| -> Result<bool> {
             if coded.is_empty() {
@@ -6455,9 +6638,10 @@ impl Transaction {
         // bound the matches. With the filters' set, they are the only records a stream keeps:
         // a phrase or AND with a word in most documents no longer copies that word's postings.
         // Scoring statistics still count every posting.
+        let phrase = self.search_phrase_candidates(t, i, parsed)?;
         let required = parsed.required(i, &mut 0);
         let mut rarest: Option<(usize, Vec<String>)> = None;
-        if terms.len() > 1 {
+        if phrase.is_none() && terms.len() > 1 {
             for (position, term) in terms.iter().enumerate() {
                 if required >> position & 1 == 0 || !term.one_word() {
                     continue;
@@ -6480,7 +6664,14 @@ impl Transaction {
             }
         }
         let mut keep: Option<Vec<Identity>> = allowed;
-        if let Some((size, entries)) = rarest {
+        if let Some(mut bound) = phrase {
+            if let Some(allowed) = &keep {
+                let mut allows = ascending_member(allowed);
+                bound.retain(|key| allows(key));
+            }
+            keep = Some(bound);
+            confirm = false;
+        } else if let Some((size, entries)) = rarest {
             self.charge(size as u64)?;
             let mut bound: Vec<Identity> = Vec::with_capacity(size);
             for entry in &entries {
@@ -6488,14 +6679,22 @@ impl Transaction {
                     bound.extend(records.keys().cloned());
                 }
             }
+            #[cfg(test)]
+            profile_step("bound_copied", bound.len());
             bound.sort_unstable();
             bound.dedup();
+            #[cfg(test)]
+            profile_step("bound_ordered", bound.len());
+            #[cfg(test)]
+            profile_step("bound_words", bound.len());
             if let Some(allowed) = &keep {
                 let mut allows = ascending_member(allowed);
                 bound.retain(|key| allows(key));
             }
             keep = Some(bound);
         }
+        #[cfg(test)]
+        profile_step("candidates", keep.as_ref().map_or(0, Vec::len));
         let stats = format!("{}:{}:", t.id, hex(self.session.tenant.as_bytes()));
         let n = self
             .working
@@ -6529,10 +6728,10 @@ impl Transaction {
                 let df;
                 if term.one_word() {
                     if let Some(records) = impacts.get(start.as_str()) {
-                        self.charge(records.len() as u64)?;
                         match keep.as_deref() {
                             // Far fewer kept records than postings: each is looked up.
                             Some(keep) if keep.len() < records.len() / 16 => {
+                                self.charge(keep.len() as u64)?;
                                 for key in keep {
                                     if let Some(found) = records.get(key)
                                         && passes(&found.record)?
@@ -6542,6 +6741,7 @@ impl Transaction {
                                 }
                             }
                             keep => {
+                                self.charge(records.len() as u64)?;
                                 let mut allows = keep.map(ascending_member);
                                 for (key, found) in records.iter() {
                                     if allows.as_mut().is_none_or(|allows| allows(key))
@@ -6624,6 +6824,8 @@ impl Transaction {
         }
         // Record by record across the streams: which terms it holds decides the match, and
         // the shares it holds add up to its score.
+        #[cfg(test)]
+        profile_step("streams", streams.iter().map(|(_, _, s)| s.len()).sum());
         let mut cursors = vec![0usize; streams.len()];
         // The terms each field holds: a phrase matches within one field only.
         let mut per_field = vec![0u64; i.fields.len()];
@@ -6700,6 +6902,8 @@ impl Transaction {
                 });
             }
         }
+        #[cfg(test)]
+        profile_step("merged", matched);
         // Ascending by `Kept`'s order is best first. A stable sort by score alone keeps
         // equal scores in arrival order, which is the same order.
         let scored = if every {
@@ -6741,6 +6945,8 @@ impl Transaction {
                 stored: None,
             });
         }
+        #[cfg(test)]
+        profile_step("page", hits.len());
         Ok(Some(SearchResults {
             hits,
             provenance: provenance.union(self.control),
@@ -6749,9 +6955,98 @@ impl Transaction {
         }))
     }
 
+    /// Exact phrase matches from short-field position masks. Long fields retain the full
+    /// canonical matcher; no truncated mask can rule a row out.
+    fn search_phrase_candidates(
+        &mut self,
+        t: &Table,
+        i: &SearchIndex,
+        parsed: &SearchQuery,
+    ) -> Result<Option<Vec<Identity>>> {
+        let SearchQuery::Phrase {
+            field, words, slop, ..
+        } = parsed
+        else {
+            return Ok(None);
+        };
+        let words: Vec<_> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !i.stop_words.contains(*w))
+            .collect();
+        let impacts = self.working.totals.impacts.clone();
+        let mut found = Vec::new();
+        let prefix = access_prefix(t, &self.session.tenant, "text");
+        for scope in i
+            .fields
+            .keys()
+            .filter(|f| field.as_ref().is_none_or(|field| field == *f))
+        {
+            let postings: Option<Vec<_>> = words
+                .iter()
+                .map(|(offset, word)| {
+                    impacts
+                        .get(format!("{prefix}{}:{scope}:{word}", i.name).as_str())
+                        .map(|p| (*offset, p))
+                })
+                .collect();
+            let Some(postings) = postings else { continue };
+            let Some((_, base)) = postings.iter().min_by_key(|(_, p)| p.len()) else {
+                continue;
+            };
+            let work = postings
+                .iter()
+                .filter(|(_, p)| base.len() >= p.len() / 16)
+                .map(|(_, p)| p.len())
+                .sum::<usize>();
+            self.charge(work as u64)?;
+            let mut cursors: Vec<_> = postings.iter().map(|(_, p)| p.iter().peekable()).collect();
+            let mut masks = vec![(0usize, 0u128); postings.len()];
+            for (key, owner) in base.iter() {
+                self.charge(postings.len() as u64)?;
+                let mut complete = true;
+                for (((offset, posting), cursor), slot) in
+                    postings.iter().zip(&mut cursors).zip(&mut masks)
+                {
+                    let held = if std::ptr::eq(*base, *posting) {
+                        Some(owner)
+                    } else if base.len() < posting.len() / 16 {
+                        posting.get(key)
+                    } else {
+                        while cursor.peek().is_some_and(|(held, _)| *held < key) {
+                            cursor.next();
+                        }
+                        cursor
+                            .peek()
+                            .and_then(|(held, impact)| (*held == key).then_some(*impact))
+                    };
+                    let Some(held) = held else {
+                        complete = false;
+                        break;
+                    };
+                    *slot = (*offset, held.positions);
+                }
+                if complete
+                    && if owner.packed as u32 <= 128 {
+                        phrase_masks_match(&masks, *slop)
+                    } else {
+                        parsed.matches(i, &owner.record.derived)
+                    }
+                {
+                    found.push(key.clone());
+                }
+            }
+        }
+        self.charge(found.len() as u64)?;
+        found.sort();
+        found.dedup();
+        Ok(Some(found))
+    }
+
     /// Search over postings for a caller who sees the whole tenant corpus. Candidates are
     /// confirmed with the same matcher and scored with the same formula as the reference
     /// scan; document frequencies come from posting sizes and lengths from `text_stats`.
+    #[allow(clippy::too_many_arguments)]
     fn search_postings(
         &mut self,
         t: &Table,
@@ -6760,22 +7055,14 @@ impl Transaction {
         candidates: imbl::OrdSet<Identity>,
         limit: usize,
         rows: bool,
+        narrow: &[SearchFilter],
+        count: Option<(&[usize], usize)>,
     ) -> Result<SearchResults> {
         self.charge(1)?;
         self.read_tables.insert(t.name.clone());
         // Terms joined by AND and OR are answered exactly by posting-set algebra; only a
         // phrase or a negation leaves candidates that the matcher still has to confirm.
         let confirm = !parsed.postings_are_exact();
-        let mut matching = Vec::new();
-        for key in &candidates {
-            self.charge(1)?;
-            if let Some(stored) = self.working.records.get(key)?
-                && (!confirm || parsed.matches(i, &stored.derived))
-            {
-                matching.push((key.clone(), stored.clone()));
-            }
-        }
-        let matched = matching.len();
         let stats = format!("{}:{}:", t.id, hex(self.session.tenant.as_bytes()));
         let n = self
             .working
@@ -6785,7 +7072,7 @@ impl Transaction {
             .unwrap_or(0) as f64;
         let terms = parsed.terms();
         let mut statistics = Vec::new();
-        if !matching.is_empty() {
+        if !candidates.is_empty() {
             for (field, weight) in &i.fields {
                 let scope = format!("{}:{field}", i.name);
                 let total_length = self
@@ -6805,9 +7092,42 @@ impl Transaction {
                 statistics.push((scope, *weight, total_length / n.max(1.0), idfs));
             }
         }
-        let mut scored = Vec::with_capacity(matching.len());
-        for (identity, stored) in matching {
+        let (limit, mut tallies) = match count {
+            Some((columns, page)) => (page, Some(vec![CodeTally::default(); columns.len()])),
+            None => (limit, None),
+        };
+        let mut best = std::collections::BinaryHeap::<Kept>::new();
+        let mut all = Vec::new();
+        let mut matched = 0;
+        for identity in &candidates {
             self.charge(1)?;
+            let stored = self
+                .working
+                .records
+                .get(identity)?
+                .ok_or(Error::Corruption)?;
+            if confirm && !parsed.matches(i, &stored.derived) {
+                continue;
+            }
+            let mut passes = true;
+            for filter in narrow {
+                passes &=
+                    filter.accepts_value(stored.row.get(filter.field()).unwrap_or(&Value::Null))?;
+            }
+            if !passes {
+                continue;
+            }
+            matched += 1;
+            let stored = if count.is_some() {
+                coded(t, stored)
+            } else {
+                stored
+            };
+            if let (Some(tallies), Some((columns, _))) = (&mut tallies, count) {
+                for (tally, column) in tallies.iter_mut().zip(columns) {
+                    tally.add(stored.derived.codes[*column], &stored);
+                }
+            }
             let derived = &stored.derived;
             let mut score = 0.0;
             for (scope, weight, avg, terms) in &statistics {
@@ -6826,23 +7146,38 @@ impl Transaction {
                             / (frequency + i.k1 * (1.0 - i.b + i.b * length / avg.max(1.0))));
                 }
             }
-            // Identities of one tenant's rows order as their encoded primary keys do.
-            scored.push((score, identity, stored));
-        }
-        let order = |a: &(f64, Identity, Arc<StoredRow>), b: &(f64, Identity, Arc<StoredRow>)| {
-            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-        };
-        // Only the requested page is ordered and materialized.
-        if limit < scored.len() {
-            if limit > 0 {
-                scored.select_nth_unstable_by(limit - 1, order);
+            // Identity-order traversal gives the same tie order as the merged path. Keep
+            // only the page unless the caller explicitly needs all matches (sort/distinct).
+            if limit == usize::MAX {
+                all.push(Kept {
+                    score,
+                    arrival: matched,
+                    stored,
+                });
+            } else if best.len() < limit {
+                best.push(Kept {
+                    score,
+                    arrival: matched,
+                    stored,
+                });
+            } else if best.peek().is_some_and(|worst| score > worst.score) {
+                best.pop();
+                best.push(Kept {
+                    score,
+                    arrival: matched,
+                    stored,
+                });
             }
-            scored.truncate(limit);
         }
-        scored.sort_by(order);
+        let scored = if limit == usize::MAX {
+            all.sort();
+            all
+        } else {
+            best.into_sorted_vec()
+        };
         let mut provenance = t.storage.provenance();
         let mut hits = Vec::with_capacity(scored.len());
-        for (score, _, stored) in scored {
+        for Kept { score, stored, .. } in scored {
             self.charge(1)?;
             if !rows {
                 // This caller sees every row unmodified, so a column it may read has the
@@ -6870,7 +7205,7 @@ impl Transaction {
             hits,
             provenance: provenance.union(self.control),
             matched,
-            counted: None,
+            counted: tallies,
         })
     }
 
@@ -7231,6 +7566,44 @@ fn ascending_member(keys: &[Identity]) -> impl FnMut(&Identity) -> bool + '_ {
     }
 }
 
+/// Exact short-field phrase positions, with original word offsets retaining stop-word gaps.
+fn phrase_masks_match(words: &[(usize, u128)], slop: usize) -> bool {
+    let Some(&(first, mut starts)) = words.first() else {
+        return false;
+    };
+    if slop == 0 {
+        for &(offset, mask) in &words[1..] {
+            let gap = offset - first;
+            if gap >= 128 {
+                return false;
+            }
+            starts &= mask >> gap;
+        }
+        return starts != 0;
+    }
+    while starts != 0 {
+        let start = starts.trailing_zeros() as usize;
+        starts &= starts - 1;
+        let (mut at, mut previous) = (start, first);
+        if words[1..].iter().all(|&(offset, mask)| {
+            let minimum = at + offset - previous;
+            if minimum >= 128 {
+                return false;
+            }
+            let available = mask >> minimum;
+            if available == 0 {
+                return false;
+            }
+            at = minimum + available.trailing_zeros() as usize;
+            previous = offset;
+            at - start <= offset - first + slop
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 impl SearchQuery {
     /// Whether a record holding the terms set in `held` matches. Bit `n` is the query's
     /// `n`th term in the order `terms` lists them; `next` walks that order.
@@ -7377,27 +7750,27 @@ impl SearchQuery {
             Self::Phrase {
                 field, words, slop, ..
             } => {
-                let significant = words
+                let mut significant = words
                     .iter()
                     .enumerate()
-                    .filter(|(_, w)| !index.stop_words.contains(*w))
-                    .collect::<Vec<_>>();
-                let Some((first, word)) = significant.first() else {
+                    .filter(|(_, w)| !index.stop_words.contains(*w));
+                let Some((first, word)) = significant.next() else {
                     return false;
                 };
                 field_postings(index, d, field.as_deref()).any(|p| {
-                    p.get(*word).is_some_and(|positions| {
+                    p.get(word).is_some_and(|positions| {
                         // From each start, every later word takes its earliest position no
                         // nearer than the phrase puts it, which spreads the match least; slop
                         // bounds that spread.
                         positions.iter().any(|start| {
-                            let (mut at, mut offset) = (*start, *first);
-                            significant.iter().skip(1).all(|(i, w)| {
-                                let next = p.get(*w).and_then(|ps| {
-                                    ps.iter().copied().filter(|x| *x >= at + i - offset).min()
+                            let (mut at, mut offset) = (*start, first);
+                            significant.clone().all(|(i, w)| {
+                                let next = p.get(w).and_then(|ps| {
+                                    ps.get(ps.partition_point(|x| *x < at + i - offset))
+                                        .copied()
                                 });
                                 next.is_some_and(|next| {
-                                    (at, offset) = (next, *i);
+                                    (at, offset) = (next, i);
                                     at - start <= i - first + slop
                                 })
                             })

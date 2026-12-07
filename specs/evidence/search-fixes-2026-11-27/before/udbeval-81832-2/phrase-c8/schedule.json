@@ -1,0 +1,10 @@
+{
+  "aggregate_target_ops_per_second": 0,
+  "issued": 12122,
+  "queue_policy": "each worker executes its scheduled stream until the measurement deadline; outstanding scheduled slots are unissued, not fabricated latency samples",
+  "retries": "SDK retries are included in latency but not separately observable; retry_count is null",
+  "sample_cap_hit": false,
+  "scheduled_slots": null,
+  "unissued_slots": null,
+  "wall_elapsed_ns": 60025257959
+}

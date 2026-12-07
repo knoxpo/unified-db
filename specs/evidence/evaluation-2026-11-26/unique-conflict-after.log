@@ -1,0 +1,39 @@
+   Compiling db-core v0.1.0 (/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/crates/db-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.27s
+     Running unittests src/lib.rs (target/debug/deps/db_core-567d66a291ec9370)
+
+running 7 tests
+test engine::transaction_state_tests::row_writes_share_metadata_receipts_and_unaffected_posting_roots ... ok
+test engine::transaction_state_tests::disjoint_payload_updates_preserving_unique_keys_both_commit ... ok
+test engine::transaction_state_tests::disjoint_commits_patch_the_current_root_and_keep_older_indexes_pinned ... ok
+test engine::transaction_state_tests::mutation_detaches_and_failed_statement_or_savepoint_restores_exact_root ... ok
+test engine::transaction_state_tests::changed_unique_claims_and_stale_own_rows_still_conflict ... ok
+test engine::transaction_state_tests::incremental_updates_preserve_shared_postings_tenants_and_edge_buckets ... ok
+test engine::transaction_state_tests::reads_statements_and_savepoints_pin_one_root_without_copying_state ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.01s
+
+     Running tests/contracts.rs (target/debug/deps/contracts-a908a0729c61bc92)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+     Running tests/query_execution.rs (target/debug/deps/query_execution-7411702bc28e1419)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests/referential_actions.rs (target/debug/deps/referential_actions-a7ce1a1404bd54ef)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests/studio_management.rs (target/debug/deps/studio_management-017161441c193b51)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
