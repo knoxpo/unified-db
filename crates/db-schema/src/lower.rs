@@ -169,6 +169,11 @@ pub fn data_type(schema: &Schema, ty: &Type) -> Result<DataType> {
         Type::Varchar(n) => varchar(*n),
         Type::Bytes => DataType::Bytes,
         Type::File => DataType::ObjectStorage { connection: None },
+        Type::Vector(_) => {
+            return Err(SchemaError::new(
+                "Vector fields need PostgreSQL; the native engine has no vector type",
+            ));
+        }
         Type::Uuid => DataType::Uuid,
         Type::Timestamp => DataType::Timestamp,
         Type::TimestampP(p) => rounded(DataType::Timestamp, *p),
@@ -587,6 +592,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
                     unique: i.unique,
                 })
                 .collect(),
+            vector_indexes: Vec::new(),
             json_indexes: t
                 .json_indexes
                 .iter()

@@ -82,6 +82,7 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `Bool`, `Int`, `Float`, `Text`, `Bytes`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval` | the same core type |
 | `Decimal(p, s)` | decimal, `1 <= p <= 38`, `s <= p` |
 | `Varchar(n)` | the `varchar_n` domain SQL's `VARCHAR(n)` produces |
+| `Vector(n)` | `n` numbers for nearest-neighbor queries; PostgreSQL only (see `specs/postgres.md`), the native engine refuses it |
 | `Timestamp(p)`, `Time(p)` | the `timestamp_p` / `time_p` domain SQL's `TIMESTAMP(p)` / `TIME(p)` produces, `0 <= p <= 5`: the database rounds every assigned value to p fractional-second digits |
 | `Json` | JSON without a bound schema |
 | `File` | object-storage file field without a named connection |
@@ -106,6 +107,7 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `@@unique([a, b])` | unique constraint |
 | `@@index([a, b], name: "…", unique: true)` | ordered index; the default name is `<collection>_<columns>_idx` |
 | `@@jsonIndex(field, "$.path", type: Int \| Text \| Bool, name: "…")` | JSON path index |
+| `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | nearest-neighbor index over a `Vector` field; PostgreSQL only |
 | `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […], …)` | full-text index over `Text` fields; query-time arguments below |
 | `@@edge(from: M, fromFields: […], to: M, toFields: […], onDelete: Restrict \| Cascade)` | makes the model a graph edge collection |
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
 
 /// Scalar type names the schema language reserves.
-pub const SCALARS: [&str; 15] = [
+pub const SCALARS: [&str; 16] = [
     "Bool",
     "Int",
     "Decimal",
@@ -21,6 +21,7 @@ pub const SCALARS: [&str; 15] = [
     "Interval",
     "Json",
     "Unsupported",
+    "Vector",
 ];
 const MAX_ARRAY_DEPTH: usize = 8;
 const MAX_TYPE_DEPTH: usize = 8;
@@ -118,6 +119,9 @@ pub struct Model {
     pub unique: Vec<Vec<String>>,
     pub indexes: Vec<Index>,
     pub json_indexes: Vec<JsonIndex>,
+    /// Nearest-neighbor indexes over `Vector` fields. PostgreSQL only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vector_indexes: Vec<VectorIndex>,
     pub search: Vec<Search>,
     pub edge: Option<Edge>,
     /// Conditions every row satisfies, as SQL over the collection's column names.
@@ -173,6 +177,8 @@ pub enum Type {
     Array(Box<Type>),
     /// A catalog type the language cannot spell; carried verbatim.
     Unsupported(DataType),
+    /// `Vector(n)`: n floating point numbers, for nearest-neighbor queries. PostgreSQL only.
+    Vector(u32),
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DefaultValue {
@@ -214,6 +220,13 @@ pub struct JsonIndex {
     pub path: String,
     /// `Int`, `Text` or `Bool`.
     pub ty: Type,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorIndex {
+    pub name: String,
+    pub field: String,
+    /// `cosine`, `l2` or `ip` (inner product).
+    pub metric: String,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Search {
@@ -464,6 +477,21 @@ impl Schema {
                 )));
             }
         }
+        for i in &m.vector_indexes {
+            let vector = m
+                .scalar(&i.field)
+                .is_some_and(|s| matches!(s.ty, Type::Vector(_)));
+            if !valid_name(&i.name)
+                || !index_names.insert(&i.name)
+                || !vector
+                || !["cosine", "l2", "ip"].contains(&i.metric.as_str())
+            {
+                return Err(at(&format!(
+                    "vector index `{}` needs a unique name, a Vector field and metric cosine, l2 or ip",
+                    i.name
+                )));
+            }
+        }
         for s in &m.search {
             let text = |f: &str| m.scalar(f).is_some_and(|s| s.ty == Type::Text);
             let mut seen = BTreeSet::new();
@@ -649,6 +677,7 @@ impl Schema {
                 err("Decimal(precision, scale) needs 1 <= precision <= 38 and scale <= precision")
             }
             Type::Varchar(n) if *n < 1 => err("Varchar(n) needs n >= 1"),
+            Type::Vector(n) if *n < 1 || *n > 16_000 => err("Vector(n) needs 1 <= n <= 16000"),
             Type::TimestampP(p) | Type::TimeP(p) if *p > 5 => err(
                 "fractional-second precision is 0 to 5; plain Timestamp and Time keep all six digits",
             ),

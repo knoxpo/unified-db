@@ -67,6 +67,9 @@ pub fn state(client: &mut Client) -> Result<State> {
     for row in sql(client.query("SELECT nspname::text FROM pg_namespace", &[]))? {
         state.schemas.insert(row.get(0));
     }
+    for row in sql(client.query("SELECT extname::text FROM pg_extension", &[]))? {
+        state.extensions.insert(row.get(0));
+    }
     let enums = "SELECT t.typname::text, ARRAY(SELECT e.enumlabel::text FROM pg_enum e \
                  WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) \
                  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \

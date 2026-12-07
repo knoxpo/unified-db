@@ -993,3 +993,27 @@ model Person {
     assert!(push(&silent).is_empty());
     assert!(insert(5, 250, Value::Null).is_err());
 }
+
+#[test]
+fn vector_fields_round_trip_and_are_refused_by_the_native_engine() {
+    let source = "model Doc {\n  id Int @id\n  embedding Vector(3)?\n  @@vectorIndex(embedding, metric: l2, name: \"doc_embedding\")\n}\n";
+    let schema = parse(source).unwrap();
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    let index = &schema.models[0].vector_indexes[0];
+    assert_eq!(
+        (index.field.as_str(), index.metric.as_str()),
+        ("embedding", "l2")
+    );
+    assert!(lower(&schema).unwrap_err().message.contains("PostgreSQL"));
+
+    for wrong in [
+        source.replace("Vector(3)", "Vector(0)"),
+        source.replace("metric: l2", "metric: manhattan"),
+        source.replace("@@vectorIndex(embedding", "@@vectorIndex(id"),
+    ] {
+        assert!(parse(&wrong).is_err(), "{wrong}");
+    }
+    // A schema without vector indexes serializes as before, so embedded schemas do not change.
+    let plain = parse("model T {\n  id Int @id\n}\n").unwrap();
+    assert!(!serde_json::to_string(&plain).unwrap().contains("vector"));
+}

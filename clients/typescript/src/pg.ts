@@ -118,6 +118,9 @@ function value(kind: string, text: string): Value {
     }
     case "Json":
       return { Json: parse(text) };
+    case "Vector":
+      // pgvector writes `[1,2.5,3]`, which is also JSON.
+      return { Array: (JSON.parse(text) as number[]).map((n) => ({ Float: n })) };
     default:
       return { Text: text };
   }
@@ -179,7 +182,7 @@ export class PgExecutor implements Executor {
     const unknown = [...new Set(oids.filter((oid) => !this.kinds.has(oid)))];
     if (unknown.length > 0) {
       const found = await this.client.query({
-        text: "SELECT oid, typelem, typcategory FROM pg_type WHERE oid = ANY($1::oid[])",
+        text: "SELECT oid, typelem, typcategory, typname FROM pg_type WHERE oid = ANY($1::oid[])",
         values: [unknown],
         rowMode: "array",
       });
@@ -188,7 +191,8 @@ export class PgExecutor implements Executor {
       // An array of enums or another text-like type reads as text elements.
       for (const oid of missing) this.kinds.set(oid, "Text");
       for (const row of found.rows) {
-        this.kinds.set(Number(row[0]), row[2] === "A" ? `${this.kinds.get(Number(row[1]))}[]` : "Text");
+        const kind = row[2] === "A" ? `${this.kinds.get(Number(row[1]))}[]` : row[3] === "vector" ? "Vector" : "Text";
+        this.kinds.set(Number(row[0]), kind);
       }
     }
     const kinds = oids.map((oid) => this.kinds.get(oid) ?? "Text");

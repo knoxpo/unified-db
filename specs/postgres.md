@@ -41,6 +41,8 @@ both targets.
 | `@@check` | `CHECK`, text passed as written |
 | `@@jsonIndex` | index on `JSON_VALUE(column, path RETURNING type)` |
 | `@@search` | GIN index on a weighted `tsvector` expression |
+| `Vector(n)` | `vector(n)` of the pgvector extension, which the push creates |
+| `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | HNSW index with the metric's operator class |
 | `@@namespace` | schema |
 | `@@storage(MemoryOnly)` | `UNLOGGED` table |
 | `@was`, `@@was` | `RENAME COLUMN`, `RENAME TO` |
@@ -66,9 +68,25 @@ both targets.
 ## Not built
 
 - `udb pull` (database to schema file) and migration files with a shadow database.
-- Vector columns and PostgreSQL 19 property graphs; nothing here has run against 19.
+- Property graphs. PostgreSQL 19.0 answers `CREATE PROPERTY GRAPH` and `GRAPH_TABLE` with a
+  syntax error, so traversal stays a recursive query on every version.
+- Vector fields in the Rust client, in the editor grammars and `@@vectorIndex` completion, and in `unified-db` for the
+  native engine, which refuses them.
 - Go and Rust clients on PostgreSQL. MySQL. CockroachDB is untested.
 - The TypeScript package is still private and unpublished.
+
+## Vectors
+
+PostgreSQL has no built-in vector type, in 17 or in 19.0; `Vector(n)` needs the pgvector
+extension on the server. A push runs `CREATE EXTENSION IF NOT EXISTS "vector"` first; on a
+server without it PostgreSQL refuses (`extension "vector" is not available`) and nothing is
+applied. `udb info` says whether it is available. `n` is 1 to 16000; pgvector's HNSW index
+takes at most 2000 dimensions and refuses more itself.
+
+The TypeScript client reads and writes a vector as `number[]` and adds
+`db.model.nearest(field, vector, { limit, metric?, where? })`, which returns records nearest
+first with their distance (`cosine` by default, `l2`, or `ip` as negative inner product).
+Records without a vector are never returned.
 
 ## Evidence
 
@@ -81,3 +99,15 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
 - `UDB_PG_URL=... node --test test/client.test.ts` in `clients/typescript`, on a database
   that `udb push crates/db-orm/src/shop.udb` created: the generated client's end-to-end test
   passes. CI does not start PostgreSQL, so neither runs there.
+
+Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:pg17` and
+`pgvector/pgvector:pg19` (pgvector 0.8.7):
+
+- The `udb-pg` tests and the generated client's end-to-end test pass on 19.0.
+- `UDB_PGVECTOR_URL=... cargo test -p udb-pg` on pgvector 19: a vector schema pushes, plans
+  nothing afterwards, answers a nearest-neighbor query, refuses a wrong dimension, and a
+  metric change rebuilds only the index. On plain 19.0 the same push is refused and leaves
+  no table.
+- `UDB_PGVECTOR_URL=... node --test test/vector.test.ts` passes on pgvector 17 and 19.
+- Not run: PostgreSQL 18, a remote server over TLS, CockroachDB, an index over real data
+  sizes.

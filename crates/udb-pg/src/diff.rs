@@ -86,6 +86,13 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     for schema in desired.schemas.difference(&live.schemas) {
         sql.push(format!("CREATE SCHEMA {}", ident(schema)));
     }
+    // Fails with PostgreSQL's own message when the server does not have the extension.
+    for extension in desired.extensions.difference(&live.extensions) {
+        sql.push(format!(
+            "CREATE EXTENSION IF NOT EXISTS {}",
+            ident(extension)
+        ));
+    }
     for (name, values) in &desired.enums {
         match live.enums.get(name) {
             None => {

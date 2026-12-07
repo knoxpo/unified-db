@@ -152,6 +152,7 @@ fn rust_type(ty: &Type) -> String {
         Type::Array(_) if ty.is_composite() => format!("{t}::JsonOf<{}>", rust_json_type(ty)),
         Type::Enum(name) => type_ident(name),
         Type::Array(inner) => format!("Vec<{}>", rust_type(inner)),
+        Type::Vector(_) => "Vec<f64>".into(),
         Type::Unsupported(_) => "::db_orm::Value".into(),
     }
 }
@@ -664,6 +665,7 @@ fn ts_type(ty: &Type, input: bool) -> String {
         Type::Composite(name) => type_ident(name),
         Type::Enum(name) => type_ident(name),
         Type::Array(inner) => format!("{}[]", ts_type(inner, input)),
+        Type::Vector(_) => "number[]".into(),
         Type::File | Type::Unsupported(_) => "rt.Value".into(),
     }
 }

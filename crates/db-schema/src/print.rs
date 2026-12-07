@@ -24,6 +24,7 @@ pub(crate) fn type_name(ty: &Type) -> String {
         Type::Float => "Float".into(),
         Type::Text => "Text".into(),
         Type::Varchar(n) => format!("Varchar({n})"),
+        Type::Vector(n) => format!("Vector({n})"),
         Type::Bytes => "Bytes".into(),
         Type::File => "File".into(),
         Type::Uuid => "Uuid".into(),
@@ -220,6 +221,14 @@ pub fn print(schema: &Schema) -> String {
                 i.field,
                 quote(&i.path),
                 type_name(&i.ty),
+                quote(&i.name)
+            ));
+        }
+        for i in &m.vector_indexes {
+            attrs.push(format!(
+                "@@vectorIndex({}, metric: {}, name: {})",
+                i.field,
+                i.metric,
                 quote(&i.name)
             ));
         }

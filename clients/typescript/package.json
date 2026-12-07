@@ -12,7 +12,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/client.test.ts",
+    "test": "node --test test/client.test.ts test/vector.test.ts",
     "check": "tsc --noEmit"
   },
   "devDependencies": {

@@ -4,8 +4,14 @@ use postgres::{Client, Config, NoTls};
 use udb_pg::{State, desired, diff, introspect};
 
 fn database(name: &str) -> Option<(Client, impl FnOnce())> {
-    let Ok(url) = std::env::var("UDB_PG_URL") else {
-        eprintln!("UDB_PG_URL is not set: skipping the PostgreSQL test {name}");
+    database_at("UDB_PG_URL", name)
+}
+
+/// `variable` names the server: `UDB_PG_URL` for any PostgreSQL 17+, `UDB_PGVECTOR_URL` for
+/// one that has the pgvector extension available.
+fn database_at(variable: &str, name: &str) -> Option<(Client, impl FnOnce())> {
+    let Ok(url) = std::env::var(variable) else {
+        eprintln!("{variable} is not set: skipping the PostgreSQL test {name}");
         return None;
     };
     let config: Config = url.parse().unwrap();
@@ -223,6 +229,71 @@ model Profile {
             .execute(places, &[&51i64, &r#"[{"lat": 0}]"#])
             .is_err()
     );
+    std::mem::drop(client);
+    drop();
+}
+
+const DOCS: &str = "model Doc {
+  id Int @id
+  topic Text
+  embedding Vector(3)?
+  @@map(\"docs\")
+  @@vectorIndex(embedding, metric: cosine, name: \"docs_embedding\")
+}";
+
+#[test]
+fn vector_fields_push_with_the_extension_and_answer_nearest_neighbor_queries() {
+    let Some((mut client, drop)) = database_at("UDB_PGVECTOR_URL", "vector") else {
+        return;
+    };
+    let plan = push(&mut client, &state(DOCS));
+    assert_eq!(
+        plan.statements[0],
+        "CREATE EXTENSION IF NOT EXISTS \"vector\""
+    );
+    client
+        .batch_execute(
+            "INSERT INTO docs VALUES (1, 'a', '[1,0,0]'), (2, 'b', '[0,1,0]'), (3, 'c', '[0.9,0.1,0]')",
+        )
+        .unwrap();
+    let nearest = client
+        .query(
+            "SELECT id FROM docs ORDER BY embedding <=> '[1,0,0]' LIMIT 2",
+            &[],
+        )
+        .unwrap();
+    let ids: Vec<i64> = nearest.iter().map(|row| row.get(0)).collect();
+    assert_eq!(ids, [1, 3]);
+    assert!(
+        client
+            .batch_execute("INSERT INTO docs VALUES (4, 'd', '[1,0]')")
+            .is_err()
+    );
+
+    // Changing the metric rebuilds the index and nothing else.
+    let l2 = push(&mut client, &state(&DOCS.replace("cosine", "l2")));
+    assert_eq!(l2.statements.len(), 3, "{:?}", l2.statements);
+    assert!(l2.destructive.is_empty());
+    std::mem::drop(client);
+    drop();
+}
+
+#[test]
+fn a_server_without_the_vector_extension_refuses_the_push_and_keeps_nothing() {
+    let Some((mut client, drop)) = database("novector") else {
+        return;
+    };
+    if introspect::caps(&mut client).unwrap().vector {
+        eprintln!("this server has the vector extension: skipping");
+    } else {
+        let plan =
+            diff::plan(&state(DOCS), &introspect::state(&mut client).unwrap(), true).unwrap();
+        let mut transaction = client.transaction().unwrap();
+        let error = introspect::apply(&mut transaction, &plan).unwrap_err();
+        assert!(format!("{error:?}").contains("vector"), "{error:?}");
+        std::mem::drop(transaction);
+        assert!(introspect::state(&mut client).unwrap().tables.is_empty());
+    }
     std::mem::drop(client);
     drop();
 }

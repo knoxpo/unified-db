@@ -540,6 +540,10 @@ fn scalar_type(
             [n] if n.key.is_none() => Ok(Type::Varchar(number(n)?)),
             _ => at(pos, "write Varchar(length)"),
         },
+        "Vector" => match raw.args.as_slice() {
+            [n] if n.key.is_none() => Ok(Type::Vector(number(n)?)),
+            _ => at(pos, "write Vector(dimensions)"),
+        },
         "Unsupported" => match raw.args.as_slice() {
             [
                 Arg {
@@ -594,6 +598,7 @@ fn build_model(
         unique: Vec::new(),
         indexes: Vec::new(),
         json_indexes: Vec::new(),
+        vector_indexes: Vec::new(),
         search: Vec::new(),
         checks: Vec::new(),
         edge: None,
@@ -691,7 +696,7 @@ fn build_model(
         let kind = attr.name.clone();
         if !matches!(
             kind.as_str(),
-            "unique" | "index" | "jsonIndex" | "search" | "check"
+            "unique" | "index" | "jsonIndex" | "vectorIndex" | "search" | "check"
         ) && !seen.insert(kind.clone())
         {
             return at(pos, format!("`@@{kind}` appears twice"));
@@ -729,6 +734,15 @@ fn build_model(
                     field,
                     path,
                     ty,
+                });
+            }
+            "vectorIndex" => {
+                let field = name(args.need("field")?)?;
+                let metric = args.named("metric").map(name).transpose()?;
+                model.vector_indexes.push(VectorIndex {
+                    name: string(args.need("name")?)?,
+                    field,
+                    metric: metric.unwrap_or_else(|| "cosine".into()),
                 });
             }
             "search" => {

@@ -91,6 +91,7 @@ export type Type =
   | "Json"
   | { Decimal: unknown }
   | { Varchar: unknown }
+  | { Vector: number }
   | { TimestampP: number }
   | { TimeP: number }
   | { Enum: string }
@@ -140,6 +141,12 @@ export function encode(type: Type, value: unknown, what = "value"): Value {
       return { Decimal: { coefficient, scale } };
     }
     if ("Unsupported" in type) return value as Value;
+    if ("Vector" in type) {
+      // Travels as the text pgvector reads, `[1,2.5,3]`; PostgreSQL only.
+      const ok = Array.isArray(value) && value.length === type.Vector && value.every((n) => typeof n === "number" && Number.isFinite(n));
+      if (!ok) throw fail(`${type.Vector} finite numbers`);
+      return { Text: `[${(value as number[]).join(",")}]` };
+    }
     // A precision is its base type; the database rounds. Varchar and enum values travel as text.
     type = "TimestampP" in type ? "Timestamp" : "TimeP" in type ? "Time" : "Text";
   }

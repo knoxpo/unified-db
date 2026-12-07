@@ -23,6 +23,8 @@ const MAX_IDENT: usize = 63;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
     pub schemas: BTreeSet<String>,
+    /// Installed extensions. A schema file only ever asks for `vector`.
+    pub extensions: BTreeSet<String>,
     /// Enum types in `public`, by name, with their labels in order.
     pub enums: BTreeMap<String, Vec<String>>,
     pub tables: BTreeMap<Name, Table>,
@@ -124,6 +126,8 @@ fn pg_type(ty: &Type) -> Result<String> {
         Type::Varchar(n) => format!("character varying({n})"),
         Type::Bytes => "bytea".into(),
         Type::Uuid => "uuid".into(),
+        // The `vector` type of the pgvector extension, which a push creates when needed.
+        Type::Vector(n) => format!("vector({n})"),
         Type::Timestamp => "timestamp with time zone".into(),
         Type::TimestampP(p) => format!("timestamp({p}) with time zone"),
         Type::Date => "date".into(),
@@ -461,6 +465,16 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
         );
         index(i.name.clone(), false, def)?;
     }
+    for i in &model.vector_indexes {
+        let column = &model.scalar(&i.field).ok_or_else(missing)?.column;
+        let ops = match i.metric.as_str() {
+            "l2" => "vector_l2_ops",
+            "ip" => "vector_ip_ops",
+            _ => "vector_cosine_ops",
+        };
+        let def = format!("USING hnsw ({} {ops})", ident(column));
+        index(i.name.clone(), false, def)?;
+    }
     for search in &model.search {
         index(search.name.clone(), false, search_def(model, search)?)?;
     }
@@ -481,6 +495,10 @@ pub fn desired(schema: &Schema) -> Result<State> {
             return Err(format!("{LEDGER} is reserved for the migration history"));
         }
         state.tables.insert(name, table(schema, model)?);
+    }
+    let vector = |c: &Column| c.ty.starts_with("vector(");
+    if state.tables.values().flat_map(|t| &t.columns).any(vector) {
+        state.extensions.insert("vector".into());
     }
     // Index names share one namespace per schema.
     let mut seen = BTreeSet::new();

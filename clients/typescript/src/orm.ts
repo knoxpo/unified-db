@@ -937,6 +937,34 @@ export class Orm {
     });
   }
   /**
+   * The records whose `Vector` field is nearest to `vector`, nearest first, with the distance
+   * under `metric` (`cosine` by default, `l2`, or `ip`: negative inner product). PostgreSQL only.
+   */
+  nearest(
+    model: string,
+    field: string,
+    vector: number[],
+    args: { limit: number; metric?: "cosine" | "l2" | "ip"; where?: unknown },
+  ): Promise<{ record: any; distance: number }[]> {
+    return this.exclusive(async () => {
+      const info = this.info(model);
+      const ty = scalar(info, field).ty;
+      if (typeof ty !== "object" || !("Vector" in ty)) throw invalid(`\`${model}.${field}\` is not a Vector field`);
+      const operator = { cosine: "<=>", l2: "<->", ip: "<#>" }[args.metric ?? "cosine"];
+      const limit = count(args.limit, "limit");
+      if (!operator || limit === undefined) throw invalid("nearest needs a limit and metric cosine, l2 or ip");
+      const params: Value[] = [encode(ty, vector, `${model}.${field}`)];
+      const at = column(info, "t0", field);
+      let text = `SELECT (${at} ${operator} $1::vector) AS "__distance", t0.* FROM ${table(info)} AS t0 WHERE ${at} IS NOT NULL`;
+      if (args.where !== undefined) text += ` AND (${this.sql(info, "t0", this.filter(info, args.where), 0, params)})`;
+      const { columns, rows } = await this.run(`${text} ORDER BY 1 LIMIT ${limit}`, params);
+      return rows.map((row) => {
+        const { __distance, ...stored } = Object.fromEntries(row.map((value, i) => [columns[i], value]));
+        return { record: this.stored(info, stored), distance: Number(decode(__distance)) };
+      });
+    });
+  }
+  /**
    * Replaces the value at `path` inside a JSON field, or removes it when `replacement` is
    * undefined, leaving sibling paths (including ones this session may not read) untouched.
    */
@@ -1086,6 +1114,14 @@ export class Delegate<T extends ModelTypes> {
   /** Full-text matches in one of this model's `@@search` indexes, best first. */
   search(index: string, text: string, limit: number): Promise<{ record: T["model"]; score: number }[]> {
     return this.orm.search(this.model, index, text, limit);
+  }
+  /** The records whose `Vector` field is nearest to `vector`, nearest first. PostgreSQL only. */
+  nearest(
+    field: T["field"],
+    vector: number[],
+    args: { limit: number; metric?: "cosine" | "l2" | "ip"; where?: T["where"] },
+  ): Promise<{ record: T["model"]; distance: number }[]> {
+    return this.orm.nearest(this.model, field, vector, args);
   }
   /** Replaces or (without `replacement`) removes the value at `path` inside a JSON field. */
   patchJson(where: T["unique"], field: T["field"], path: string, replacement?: unknown): Promise<void> {

@@ -1,0 +1,10 @@
+// Fixture for the nearest-neighbor test. PostgreSQL with the pgvector extension only.
+model Doc {
+  id Int @id
+  title Text
+  topic Text
+  embedding Vector(3)?
+
+  @@map("docs")
+  @@vectorIndex(embedding, metric: cosine, name: "docs_embedding")
+}
