@@ -160,3 +160,69 @@ fn a_planned_statement_cannot_carry_a_second_command() {
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn the_database_refuses_json_that_lacks_the_declared_shape() {
+    let Some((mut client, drop)) = database("shape") else {
+        return;
+    };
+    let source = "enum Role { ADMIN MEMBER }
+type Geo { lat Float lon Float }
+type Contact {
+  phone Text?
+  tags Text[]
+  role Role?
+  spots Geo[]
+  visits Int @min(0)
+}
+model Profile {
+  id Int @id
+  contact Contact?
+  places Geo[]?
+}";
+    push(&mut client, &state(source));
+    let mut insert = |id: i64, contact: &str| {
+        client.execute(
+            "INSERT INTO \"Profile\" (id, contact) VALUES ($1, $2::text::jsonb)",
+            &[&id, &contact],
+        )
+    };
+    let good =
+        r#"{"tags": ["home"], "spots": [{"lat": 1.5, "lon": -2}], "visits": 3, "role": "ADMIN"}"#;
+    insert(1, good).unwrap();
+    insert(
+        2,
+        r#"{"tags": [], "spots": [], "visits": 0, "phone": null}"#,
+    )
+    .unwrap();
+    let wrong = [
+        r#"{"tags": []}"#,
+        r#"{"tags": [], "spots": [], "visits": 0, "extra": 1}"#,
+        r#"{"tags": [1], "spots": [], "visits": 0}"#,
+        r#"{"tags": [], "spots": [{"lat": 1}], "visits": 0}"#,
+        r#"{"tags": [], "spots": [{"lat": 1, "lon": "x"}], "visits": 0}"#,
+        r#"{"tags": [], "spots": [], "visits": 1.5}"#,
+        r#"{"tags": [], "spots": [], "visits": -1}"#,
+        r#"{"tags": [], "spots": [], "visits": 0, "role": "OWNER"}"#,
+        r#"{"tags": [], "spots": [], "visits": 0, "role": 5}"#,
+        r#"{"tags": "home", "spots": [], "visits": 0}"#,
+        r#"[]"#,
+    ];
+    for (at, contact) in wrong.iter().enumerate() {
+        assert!(
+            insert(10 + at as i64, contact).is_err(),
+            "accepted {contact}"
+        );
+    }
+    let places = "INSERT INTO \"Profile\" (id, places) VALUES ($1, $2::text::jsonb)";
+    client
+        .execute(places, &[&50i64, &r#"[{"lat": 0, "lon": 3}]"#])
+        .unwrap();
+    assert!(
+        client
+            .execute(places, &[&51i64, &r#"[{"lat": 0}]"#])
+            .is_err()
+    );
+    std::mem::drop(client);
+    drop();
+}

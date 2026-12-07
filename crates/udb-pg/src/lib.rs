@@ -193,6 +193,84 @@ fn hash(text: &str) -> String {
         .collect()
 }
 
+fn json_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A jsonpath predicate that holds when the value at `x` has the shape of `ty`: the rules of
+/// `db_schema::lower::json_schema`. A nullable member may be absent or `null`; an object
+/// has no members beyond the declared ones.
+///
+/// Every clause starts with a type test. jsonpath comparisons between different types are
+/// unknown rather than false, and an unknown inside `!(...)` would let a wrong value pass;
+/// a false type test makes the whole clause false instead.
+fn shape(schema: &Schema, ty: &Type, nullable: bool, x: &str) -> Result<String> {
+    let is = |name: &str| format!("{x}.type() == \"{name}\"");
+    let rule = match ty {
+        Type::Bool => is("boolean"),
+        Type::Int => format!("({} && {x} == {x}.floor())", is("number")),
+        Type::Float => is("number"),
+        Type::Text => is("string"),
+        Type::Json => return Ok("(1 == 1)".into()),
+        Type::Enum(name) => {
+            let def = schema
+                .enum_def(name)
+                .ok_or_else(|| format!("unknown type {name}"))?;
+            let values: Vec<String> = def
+                .values
+                .iter()
+                .map(|v| format!("{x} == {}", json_string(v)))
+                .collect();
+            format!("({} && ({}))", is("string"), values.join(" || "))
+        }
+        Type::Array(inner) => format!(
+            "({} && !(exists({x}[*] ? (!({})))))",
+            is("array"),
+            shape(schema, inner, false, "@")?
+        ),
+        Type::Composite(name) => {
+            let def = schema
+                .type_def(name)
+                .ok_or_else(|| format!("unknown type {name}"))?;
+            let mut clauses = vec![is("object")];
+            let others: Vec<String> = def
+                .fields
+                .iter()
+                .map(|f| format!("@.key != {}", json_string(&f.name)))
+                .collect();
+            clauses.push(match others.is_empty() {
+                true => format!("!(exists({x}.keyvalue()))"),
+                false => format!("!(exists({x}.keyvalue() ? ({})))", others.join(" && ")),
+            });
+            for f in &def.fields {
+                let member = format!("{x}.{}", json_string(&f.name));
+                let mut valid = vec![shape(schema, &f.ty, false, &member)?];
+                let number = |v: f64| match f.ty {
+                    Type::Int => (v as i64).to_string(),
+                    _ => v.to_string(),
+                };
+                for (op, bound) in [(">=", f.min), ("<=", f.max)] {
+                    valid.extend(bound.map(|v| format!("{member} {op} {}", number(v))));
+                }
+                for (op, bound) in [(">=", f.min_items), ("<=", f.max_items)] {
+                    valid.extend(bound.map(|v| format!("{member}.size() {op} {v}")));
+                }
+                let valid = valid.join(" && ");
+                clauses.push(match f.nullable {
+                    true => format!("(!(exists({member})) || {member} == null || ({valid}))"),
+                    false => format!("(exists({member}) && {valid})"),
+                });
+            }
+            format!("({})", clauses.join(" && "))
+        }
+        other => return Err(format!("{other:?} cannot be checked inside JSON")),
+    };
+    Ok(match nullable {
+        true => format!("({x} == null || {rule})"),
+        false => rule,
+    })
+}
+
 fn on_delete(action: ReferentialAction) -> char {
     match action {
         ReferentialAction::Restrict => 'r',
@@ -224,12 +302,18 @@ fn search_def(model: &Model, search: &Search) -> Result<String> {
              are not supported on PostgreSQL"
         ));
     }
-    // `english_v1` names the PostgreSQL configuration `english`.
+    // `english_v1` names the PostgreSQL configuration `english`. The default `unicode_v1`
+    // (lowercased words, no stemming, no stop words) is PostgreSQL's `simple`.
     let config = search
         .analyzer
         .rsplit_once("_v")
         .filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
         .map_or(search.analyzer.as_str(), |(name, _)| name);
+    let config = if config == "unicode" {
+        "simple"
+    } else {
+        config
+    };
     let mut weights: Vec<f64> = search.fields.iter().map(|(_, w)| *w).collect();
     weights.sort_by(|a, b| b.total_cmp(a));
     weights.dedup();
@@ -323,7 +407,20 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
             );
         }
     }
-    for check in &model.checks {
+    // A declared `type` is checked by the database, as the native engine does: a row whose
+    // JSON does not have the declared shape is refused whoever writes it.
+    let shapes = model
+        .scalars()
+        .filter(|(_, s)| s.ty.is_composite())
+        .map(|(_, s)| {
+            let (column, path) = (ident(&s.column), shape(schema, &s.ty, s.nullable, "$")?);
+            Ok(format!(
+                "{column} IS NULL OR coalesce({column} @@ {}::jsonpath, false)",
+                literal(&path)
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for check in model.checks.iter().chain(&shapes) {
         table.checks.push(Check {
             name: format!("{name}_chk_{}", hash(check)),
             expr: check.clone(),

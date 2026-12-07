@@ -677,7 +677,11 @@ export class Orm {
       return rows.map((row) => {
         const result: Rec = { by: Object.fromEntries(by.map((f, i) => [f, decode(row[i])])) };
         calls.forEach(([call, field], i) => {
-          const value = decode(row[by.length + i]);
+          let value = decode(row[by.length + i]);
+          // PostgreSQL sums 64-bit integers as a numeric; the native engine as an integer.
+          if (call === "sum" && field !== null && scalar(info, field).ty === "Int" && typeof value === "object" && value !== null) {
+            value = (value as { coefficient: bigint }).coefficient;
+          }
           if (field === null) result.count = Number(value);
           else (result[call] ??= {})[field] = value;
         });

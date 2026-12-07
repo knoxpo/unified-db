@@ -12,3 +12,4 @@
 /editors/**/target/
 /editors/**/*.vsix
 /editors/**/*.wasm
+/clients/typescript/node_modules/

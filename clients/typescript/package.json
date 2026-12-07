@@ -4,7 +4,10 @@
   "private": true,
   "description": "Experimental TypeScript client and ORM runtime for Unified DB",
   "type": "module",
-  "exports": "./src/orm.ts",
+  "exports": {
+    ".": "./src/orm.ts",
+    "./pg": "./src/pg.ts"
+  },
   "engines": {
     "node": ">=22.18"
   },
@@ -14,6 +17,11 @@
   },
   "devDependencies": {
     "@types/node": "26.6.6",
+    "@types/pg": "^8.23.1",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "pg": "^8.23.1",
+    "postgres-array": "^3.0.4"
   }
 }

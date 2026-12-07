@@ -210,8 +210,13 @@ test("a failed transaction rolls back, and a lost commit is reported, never retr
 });
 
 const config = process.env.UNIFIED_DB_CLIENT;
-test("the generated client works over the native protocol", { skip: !config && "set UNIFIED_DB_CLIENT" }, async () => {
-  const db = await UnifiedDb.connect(config!);
+// The same calls run on PostgreSQL when UDB_PG_URL names an empty database that `udb push`
+// gave crates/db-orm/src/shop.udb. The driver is loaded only then, so the native
+// protocol tests need no installed packages.
+const postgres = process.env.UDB_PG_URL;
+const backend = config ? "the native protocol" : "PostgreSQL";
+test(`the generated client works over ${backend}`, { skip: !config && !postgres && "set UNIFIED_DB_CLIENT or UDB_PG_URL" }, async () => {
+  const db = config ? await UnifiedDb.connect(config) : new UnifiedDb(await (await import("unified-db-client/pg")).connect(postgres!, SCHEMA));
   try {
     // Client-side defaults, nested creates and exact 64-bit integers.
     const big = 2n ** 53n + 1n;
