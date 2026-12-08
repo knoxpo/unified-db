@@ -584,6 +584,7 @@ fn default_value(arg: Arg) -> Result<DefaultValue> {
     Ok(match arg.val {
         Val::Call(f) if f == "uuid" => DefaultValue::Uuid,
         Val::Call(f) if f == "now" => DefaultValue::Now,
+        Val::Call(f) => DefaultValue::Call(f),
         Val::Str(s) => DefaultValue::Literal(Value::Text(s)),
         Val::Ident(b) if b == "true" || b == "false" => {
             DefaultValue::Literal(Value::Bool(b == "true"))
@@ -866,7 +867,7 @@ const MAX_IMPORTED_BYTES: usize = 16 << 20;
 
 /// A schema file's text: a regular file, read no further than the size limit, so an import
 /// of a device or a huge file fails instead of hanging or filling memory.
-fn read_schema(path: &std::path::Path) -> std::result::Result<String, String> {
+pub(crate) fn read_schema(path: &std::path::Path) -> std::result::Result<String, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
@@ -1258,16 +1259,6 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         generators,
         ..imported
     };
-    schema.validate().map_err(|mut e| {
-        // Point at the model the message names; validation itself is position-free.
-        if let Some((_, pos)) = positions
-            .iter()
-            .find(|(prefix, _)| e.message.starts_with(prefix.as_str()))
-        {
-            (e.line, e.column) = *pos;
-        }
-        e
-    })?;
     let mut known = Vec::new();
     for (toks, starts, pos, path) in &imported_routines {
         let checked = crate::logic::routines(toks, starts, &schema, &known)
@@ -1284,6 +1275,17 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         .collect();
     known.extend(own);
     schema.routines = known;
+    // After the routines, which a `@default(name())` refers to.
+    schema.validate().map_err(|mut e| {
+        // Point at the model the message names; validation itself is position-free.
+        if let Some((_, pos)) = positions
+            .iter()
+            .find(|(prefix, _)| e.message.starts_with(prefix.as_str()))
+        {
+            (e.line, e.column) = *pos;
+        }
+        e
+    })?;
     Ok(Unit {
         schema,
         toks: parser.toks,

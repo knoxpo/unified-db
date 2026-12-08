@@ -45,6 +45,30 @@ fn public(name: &str) -> String {
     qualified(&("public".to_string(), name.to_string()))
 }
 
+/// The statements that make `function` match the file, none when it already does.
+fn make_function(live: &State, name: &str, function: &crate::Function) -> Vec<String> {
+    let current = live.functions.get(name);
+    let same = current
+        .is_some_and(|c| c.signature == function.signature && c.definition == function.definition);
+    if same {
+        return Vec::new();
+    }
+    let kind = if function.kind == 'p' {
+        "PROCEDURE"
+    } else {
+        "FUNCTION"
+    };
+    vec![
+        function.create.clone(),
+        format!(
+            "COMMENT ON {kind} {}({}) IS {}",
+            qualified(&("public".to_string(), name.to_string())),
+            function.args,
+            literal(&function.comment())
+        ),
+    ]
+}
+
 fn rename_in(names: &mut [String], old: &str, new: &str) {
     for name in names.iter_mut().filter(|n| *n == old) {
         *name = new.to_string();
@@ -94,8 +118,14 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     }
     // Fails with PostgreSQL's own message when the server does not have the extension.
     for extension in desired.extensions.difference(&live.extensions) {
+        // Routines call pgcrypto as `public.gen_random_bytes`, so it goes in `public`.
+        let schema = if extension == "pgcrypto" {
+            " WITH SCHEMA \"public\""
+        } else {
+            ""
+        };
         sql.push(format!(
-            "CREATE EXTENSION IF NOT EXISTS {}",
+            "CREATE EXTENSION IF NOT EXISTS {}{schema}",
             ident(extension)
         ));
     }
@@ -270,6 +300,19 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
         }
     }
 
+    // A function a column default calls must exist before that column. PostgreSQL also
+    // resolves a row variable's table when it makes a function, so one that declares rows of
+    // a table this push creates cannot be made this early.
+    for (name, function) in desired.functions.iter().filter(|(_, f)| f.early) {
+        if let Some(table) = function.rows.iter().find(|t| !live.tables.contains_key(*t)) {
+            return Err(format!(
+                "{name} is a column default and declares rows of {}, which this push creates; push the table first, then the default",
+                qualified(table)
+            ));
+        }
+        sql.extend(make_function(&live, name, function));
+    }
+
     for (name, table) in &desired.tables {
         let on = qualified(name);
         let Some(current) = live.tables.get(name) else {
@@ -355,22 +398,8 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     }
 
     // A body change alone replaces the function in place and leaves its triggers alone.
-    for (name, function) in &desired.functions {
-        let current = live.functions.get(name);
-        let same = current.is_some_and(|c| {
-            c.signature == function.signature && c.definition == function.definition
-        });
-        if !same {
-            sql.push(function.create.clone());
-            sql.push(format!(
-                "COMMENT ON {} {}({}) IS {}",
-                routine(function.kind),
-                function_name(name),
-                function.args,
-                literal(&function.comment())
-            ));
-        }
-    }
+    let later = desired.functions.iter().filter(|(_, f)| !f.early);
+    sql.extend(later.flat_map(|(name, function)| make_function(&live, name, function)));
 
     let empty = Table::default();
     for (name, table) in &desired.tables {

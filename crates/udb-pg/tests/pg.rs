@@ -639,3 +639,88 @@ model Server {
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn the_crypto_plugin_fills_ids_through_column_defaults() {
+    let Some((mut client, drop)) = database("crypto") else {
+        return;
+    };
+    let source = "import { nanoid, objectId } from \"udb:crypto\"
+model Post {
+  id Text @id @default(nanoid())
+  ref Text @default(objectId())
+  title Text
+}
+function sumBelow(n: Int): Int {
+  let total: Int = 0
+  for (i in 0..n) {
+    total = total + i
+  }
+  return total
+}";
+    let plan = push(&mut client, &state(source));
+    let at = |prefix: &str| {
+        plan.statements
+            .iter()
+            .position(|s| s.starts_with(prefix))
+            .unwrap_or_else(|| panic!("{prefix}: {:#?}", plan.statements))
+    };
+    assert!(
+        plan.statements[0]
+            .starts_with("CREATE EXTENSION IF NOT EXISTS \"pgcrypto\" WITH SCHEMA \"public\"")
+    );
+    // The defaults' functions come before the table that uses them.
+    assert!(
+        at("CREATE OR REPLACE FUNCTION \"public\".\"nanoid\"")
+            < at("CREATE TABLE \"public\".\"Post\"")
+    );
+    assert!(
+        at("CREATE OR REPLACE FUNCTION \"public\".\"objectId\"")
+            < at("CREATE TABLE \"public\".\"Post\"")
+    );
+    client
+        .batch_execute("INSERT INTO \"Post\" (title) VALUES ('a'), ('b')")
+        .unwrap();
+    let rows = client.query("SELECT id, ref FROM \"Post\"", &[]).unwrap();
+    let ids: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    for row in &rows {
+        let (id, reference): (String, String) = (row.get(0), row.get(1));
+        assert!(
+            id.len() == 21
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "{id}"
+        );
+        assert!(
+            reference.len() == 24 && reference.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{reference}"
+        );
+        // The first 8 hex digits are the creation second.
+        let seconds = i64::from_str_radix(&reference[..8], 16).unwrap();
+        let now: f64 = client
+            .query_one("SELECT extract(epoch FROM now())::float8", &[])
+            .unwrap()
+            .get(0);
+        assert!((now as i64 - seconds).abs() < 120, "{reference}");
+    }
+    assert_ne!(ids[0], ids[1]);
+    let total: i64 = client
+        .query_one("SELECT public.\"sumBelow\"(5)", &[])
+        .unwrap()
+        .get(0);
+    let none: i64 = client
+        .query_one("SELECT public.\"sumBelow\"(0)", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!((total, none), (10, 0));
+    let error = client
+        .batch_execute("SELECT public.\"nanoidOf\"(0)")
+        .unwrap_err();
+    assert_eq!(
+        error.as_db_error().unwrap().message(),
+        "nanoid size must be 1 to 255"
+    );
+    std::mem::drop(client);
+    drop();
+}

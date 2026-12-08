@@ -24,6 +24,10 @@ pub struct Compiled {
     pub create: String,
     /// The table and `CREATE TRIGGER …` for a trigger.
     pub trigger: Option<(Name, String)>,
+    /// Extensions the routine needs installed.
+    pub extensions: Vec<&'static str>,
+    /// Tables whose row type it declares: PostgreSQL resolves them when the function is made.
+    pub rows: Vec<Name>,
 }
 
 /// A parameter, variable or result type. Enums are named with their schema: a routine runs
@@ -58,6 +62,8 @@ struct Compiler<'a> {
     /// Models being queried, innermost last, with their aliases.
     scopes: Vec<(String, String)>,
     aliases: usize,
+    /// Extensions the compiled body calls into.
+    extensions: std::collections::BTreeSet<&'static str>,
 }
 
 impl<'a> Compiler<'a> {
@@ -204,15 +210,37 @@ impl<'a> Compiler<'a> {
                 args,
                 builtin,
             } => {
-                let args = args
+                let parts = args
                     .iter()
                     .map(|a| self.expr(a))
-                    .collect::<Result<Vec<_>>>()?
-                    .join(", ");
-                match builtin {
-                    // The built-ins carry PostgreSQL's names and meanings.
-                    true => format!("{name}({args})"),
-                    false => format!("{}({args})", qualified(&("public".into(), name.clone()))),
+                    .collect::<Result<Vec<_>>>()?;
+                let args = parts.join(", ");
+                let arg = |i: usize| parts.get(i).cloned().unwrap_or_default();
+                match (builtin, name.as_str()) {
+                    // Positions are 0-based in the schema language, 1-based in PostgreSQL.
+                    (true, "substring") => format!(
+                        "substr({}, ({})::int + 1, ({})::int)",
+                        arg(0),
+                        arg(1),
+                        arg(2)
+                    ),
+                    (true, "padStart") => {
+                        format!("lpad({}, ({})::int, {})", arg(0), arg(1), arg(2))
+                    }
+                    (true, "toHex") => format!("to_hex({})", arg(0)),
+                    (true, "hex") => format!("encode({}, 'hex')", arg(0)),
+                    (true, "byteAt") => format!("get_byte({}, ({})::int)::bigint", arg(0), arg(1)),
+                    // pgcrypto's, which the push installs in `public`.
+                    (true, "randomBytes") => {
+                        self.extensions.insert("pgcrypto");
+                        format!("public.gen_random_bytes(({})::int)", arg(0))
+                    }
+                    (true, "epochSeconds") => "floor(extract(epoch FROM now()))::bigint".into(),
+                    // The others carry PostgreSQL's names and meanings.
+                    (true, _) => format!("{name}({args})"),
+                    (false, _) => {
+                        format!("{}({args})", qualified(&("public".into(), name.clone())))
+                    }
                 }
             }
             Expr::Query {
@@ -342,6 +370,18 @@ impl<'a> Compiler<'a> {
                     self.body(out, body, kind, depth + 1)?;
                     let _ = writeln!(out, "{pad}END LOOP;");
                 }
+                // `to` is excluded; PostgreSQL's integer FOR includes its upper bound.
+                Stmt::Range {
+                    var: name,
+                    from,
+                    to,
+                    body,
+                } => {
+                    let (from, to) = (self.expr(from)?, self.expr(to)?);
+                    let _ = writeln!(out, "{pad}FOR {} IN {from}..({to}) - 1 LOOP", var(name));
+                    self.body(out, body, kind, depth + 1)?;
+                    let _ = writeln!(out, "{pad}END LOOP;");
+                }
                 Stmt::Return(Some(value)) => {
                     let _ = writeln!(out, "{pad}RETURN {};", self.expr(value)?);
                 }
@@ -458,6 +498,12 @@ fn declared(body: &[Stmt], out: &mut Vec<(String, Holds)>) {
                 out.push((row.clone(), Holds::Row(model.clone())));
                 declared(body, out);
             }
+            // PostgreSQL declares an integer FOR's variable itself; declaring it as well only
+            // gives the compiler its type.
+            Stmt::Range { var, body, .. } => {
+                out.push((var.clone(), Holds::Value(Type::Int)));
+                declared(body, out);
+            }
             _ => {}
         }
     }
@@ -494,6 +540,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         vars: BTreeMap::new(),
         scopes: Vec::new(),
         aliases: 0,
+        extensions: Default::default(),
     };
     let context = |e: String| format!("{}: {e}", routine.name);
     let mut params = Vec::new();
@@ -505,14 +552,16 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     }
     let mut locals = Vec::new();
     declared(&routine.body, &mut locals);
-    let mut declare = String::new();
+    let (mut declare, mut rows) = (String::new(), Vec::new());
     for (name, holds) in &locals {
         let ty = match holds {
             Holds::Value(ty) => routine_type(ty).map_err(context)?,
-            Holds::Row(model) => format!(
-                "{}%ROWTYPE",
-                qualified(&table(c.model(model).map_err(context)?))
-            ),
+            Holds::Row(model) => {
+                let on = table(c.model(model).map_err(context)?);
+                let ty = format!("{}%ROWTYPE", qualified(&on));
+                rows.push(on);
+                ty
+            }
         };
         let _ = writeln!(declare, "  {} {ty};", var(name));
         c.vars.insert(name.clone(), holds.clone());
@@ -594,5 +643,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         signature,
         create,
         trigger,
+        extensions: c.extensions.into_iter().collect(),
+        rows,
     })
 }

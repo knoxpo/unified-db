@@ -234,7 +234,7 @@ pub fn plan(schema: &Schema, catalog: &AdminCatalog, options: Options) -> Result
                 let backfill = match default {
                     Some(DefaultValue::Literal(value)) => Some(value.clone()),
                     Some(DefaultValue::Now) => Some(Value::Timestamp(options.now_micros)),
-                    Some(DefaultValue::Uuid) | None => None,
+                    Some(DefaultValue::Uuid | DefaultValue::Call(_)) | None => None,
                 };
                 if backfill.is_none() && !column.nullable {
                     return Err(SchemaError::new(format!(

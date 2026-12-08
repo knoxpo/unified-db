@@ -206,6 +206,9 @@ pub enum DefaultValue {
     Uuid,
     Now,
     Literal(Value),
+    /// `@default(name())`: a function of the schema without parameters, run by the database
+    /// for each new row. PostgreSQL only.
+    Call(String),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Arity {
@@ -743,6 +746,32 @@ impl Schema {
     }
 
     fn validate_default(&self, ty: &Type, default: &DefaultValue) -> Result<()> {
+        if let DefaultValue::Call(name) = default {
+            use crate::logic::RoutineKind;
+            let found = self.routines.iter().find(|r| r.name == *name);
+            let returns = match found.map(|r| (&r.kind, r.params.is_empty())) {
+                Some((RoutineKind::Function { returns }, true)) => returns,
+                Some(_) => {
+                    return err(format!(
+                        "@default({name}()) needs a function without parameters"
+                    ));
+                }
+                None => {
+                    return err(format!(
+                        "@default({name}()): no function `{name}` is declared or imported"
+                    ));
+                }
+            };
+            let text = |t: &Type| matches!(t, Type::Text | Type::Varchar(_));
+            if returns != ty && !(text(returns) && text(ty)) {
+                return err(format!(
+                    "@default({name}()) returns {}, not the field's {}",
+                    crate::print::type_name(returns),
+                    crate::print::type_name(ty)
+                ));
+            }
+            return Ok(());
+        }
         let ok = match (default, ty) {
             (DefaultValue::Uuid, Type::Uuid)
             | (DefaultValue::Now, Type::Timestamp | Type::TimestampP(_)) => true,

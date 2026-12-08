@@ -792,6 +792,8 @@ impl<E: Executor> Orm<E> {
             let value = match &scalar.default {
                 Some(DefaultValue::Uuid) => random_uuid()?,
                 Some(DefaultValue::Now) => Value::Timestamp(now_micros()),
+                // The database runs it.
+                Some(DefaultValue::Call(_)) => continue,
                 Some(DefaultValue::Literal(value)) => value.clone(),
                 None if scalar.nullable => Value::Null,
                 None => return invalid(format!("`{model_name}.{field}` is required")),

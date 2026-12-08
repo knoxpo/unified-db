@@ -47,6 +47,10 @@ pub struct Function {
     pub definition: String,
     /// Desired only: the `CREATE OR REPLACE` statement.
     pub create: String,
+    /// Desired only: a column default calls it, so it must exist before the tables.
+    pub early: bool,
+    /// Desired only: tables whose row type it declares, which must exist when it is made.
+    pub rows: Vec<Name>,
 }
 impl Function {
     /// The comment that marks a function as managed and records what it was made from.
@@ -181,6 +185,7 @@ fn default_sql(default: &DefaultValue) -> Result<String> {
     Ok(match default {
         DefaultValue::Uuid => "gen_random_uuid()".into(),
         DefaultValue::Now => "now()".into(),
+        DefaultValue::Call(name) => format!("{}()", qualified(&("public".into(), name.clone()))),
         DefaultValue::Literal(value) => match value {
             Value::Bool(v) => v.to_string(),
             Value::Int(v) => v.to_string(),
@@ -209,6 +214,15 @@ fn default_sql(default: &DefaultValue) -> Result<String> {
 /// A default as PostgreSQL reports it and as this crate writes it, made comparable: the
 /// trailing cast PostgreSQL adds to a string literal and the quotes around it are dropped.
 pub fn normal_default(default: &str) -> String {
+    // A function default: PostgreSQL drops the `public.` it finds on the search path and the
+    // quotes a lowercase name does not need, so compare without either.
+    if !default.starts_with('\'') && default.ends_with("()") {
+        let bare = default
+            .strip_prefix("\"public\".")
+            .or_else(|| default.strip_prefix("public."))
+            .unwrap_or(default);
+        return bare.replace('"', "");
+    }
     let uncast = match default.rfind("'::") {
         Some(at) if default.starts_with('\'') => &default[..=at],
         _ => default,
@@ -554,6 +568,9 @@ pub fn desired(schema: &Schema) -> Result<State> {
             ));
         }
         let compiled = logic::compile(schema, routine)?;
+        state
+            .extensions
+            .extend(compiled.extensions.iter().map(|e| e.to_string()));
         if let Some((on, create)) = compiled.trigger {
             let table = state
                 .tables
@@ -563,12 +580,18 @@ pub fn desired(schema: &Schema) -> Result<State> {
                 .triggers
                 .insert(routine.name.clone(), (hash(&create), create));
         }
+        let default_of = |m: &Model| {
+            m.scalars()
+                .any(|(_, s)| s.default == Some(DefaultValue::Call(routine.name.clone())))
+        };
         let function = Function {
             kind: compiled.kind,
             args: compiled.args,
             signature: compiled.signature,
             definition: hash(&compiled.create),
             create: compiled.create,
+            early: schema.models.iter().any(default_of),
+            rows: compiled.rows,
         };
         state.functions.insert(routine.name.clone(), function);
     }

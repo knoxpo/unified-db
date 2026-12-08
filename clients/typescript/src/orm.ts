@@ -14,7 +14,7 @@ interface ScalarDef {
   column: string;
   ty: Type;
   nullable: boolean;
-  default: "Uuid" | "Now" | { Literal: Value } | null;
+  default: "Uuid" | "Now" | { Literal: Value } | { Call: string } | null;
 }
 interface RelationDef {
   model: string;
@@ -775,6 +775,7 @@ export class Orm {
       if (Object.hasOwn(values, field)) continue;
       if (def.default === "Uuid") values[field] = randomUuid();
       else if (def.default === "Now") values[field] = { Timestamp: BigInt(Date.now()) * 1000n };
+      else if (def.default && "Call" in def.default) continue; // The database runs the function.
       else if (def.default) values[field] = def.default.Literal;
       else if (def.nullable) values[field] = "Null";
       else throw invalid(`\`${info.def.name}.${field}\` is required`);

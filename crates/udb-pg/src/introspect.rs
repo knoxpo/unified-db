@@ -195,6 +195,7 @@ pub fn state(client: &mut Client) -> Result<State> {
             signature: signature.into(),
             definition: definition.into(),
             create: String::new(),
+            ..Function::default()
         };
         state.functions.insert(row.get(0), function);
     }

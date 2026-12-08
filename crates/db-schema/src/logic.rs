@@ -79,6 +79,13 @@ pub enum Stmt {
         filter: Option<Expr>,
         body: Vec<Stmt>,
     },
+    /// `for (i in from..to)`: `i` takes each Int from `from` up to, not including, `to`.
+    Range {
+        var: String,
+        from: Expr,
+        to: Expr,
+        body: Vec<Stmt>,
+    },
     Return(Option<Expr>),
     Raise(String),
     Insert {
@@ -188,9 +195,24 @@ const QUERIES: [(&str, QueryKind); 6] = [
     ("avg", QueryKind::Avg),
 ];
 /// Built-in functions. Every backend must give them these meanings.
-pub const BUILTINS: [&str; 8] = [
-    "now", "coalesce", "length", "lower", "upper", "abs", "round", "concat",
+pub const BUILTINS: [&str; 15] = [
+    "now",
+    "coalesce",
+    "length",
+    "lower",
+    "upper",
+    "abs",
+    "round",
+    "concat",
+    "substring",
+    "padStart",
+    "toHex",
+    "hex",
+    "byteAt",
+    "randomBytes",
+    "epochSeconds",
 ];
+
 const KEYWORDS: [&str; 18] = [
     "let", "if", "else", "for", "in", "return", "raise", "insert", "update", "delete", "set",
     "where", "new", "old", "null", "true", "false", "one",
@@ -402,6 +424,7 @@ impl<'a> Checker<'a> {
             ("Time", []) => Type::Time,
             ("Interval", []) => Type::Interval,
             ("Json", []) => Type::Json,
+            ("Bytes", []) => Type::Bytes,
             ("Decimal", [p, s]) if (1..=38).contains(p) && (0..=*p).contains(s) => Type::Decimal {
                 precision: *p as u8,
                 scale: *s as u8,
@@ -675,6 +698,8 @@ impl<'a> Checker<'a> {
             };
         let number = |ty: &Ty| matches!(ty, Ty::Num(_) | Ty::Null);
         let text = |ty: &Ty| matches!(ty, Ty::Text | Ty::Null);
+        let int = |ty: &Ty| matches!(ty, Ty::Num(Type::Int) | Ty::Null);
+        let bytes = |ty: &Ty| matches!(ty, Ty::Other(Type::Bytes) | Ty::Null);
         let (ty, builtin) = match name.as_str() {
             "now" => {
                 count(0)?;
@@ -718,6 +743,42 @@ impl<'a> Checker<'a> {
                     need(index, text, "Text")?;
                 }
                 (Ty::Text, true)
+            }
+            // Text and bytes, for building identifiers and codes.
+            "substring" | "padStart" => {
+                count(3)?;
+                need(0, text, "Text")?;
+                need(1, int, "Int")?;
+                match name.as_str() {
+                    "substring" => need(2, int, "Int")?,
+                    _ => need(2, text, "Text")?,
+                }
+                (Ty::Text, true)
+            }
+            "toHex" => {
+                count(1)?;
+                need(0, int, "Int")?;
+                (Ty::Text, true)
+            }
+            "hex" => {
+                count(1)?;
+                need(0, bytes, "Bytes")?;
+                (Ty::Text, true)
+            }
+            "byteAt" => {
+                count(2)?;
+                need(0, bytes, "Bytes")?;
+                need(1, int, "Int")?;
+                (Ty::Num(Type::Int), true)
+            }
+            "randomBytes" => {
+                count(1)?;
+                need(0, int, "Int")?;
+                (Ty::Other(Type::Bytes), true)
+            }
+            "epochSeconds" => {
+                count(0)?;
+                (Ty::Num(Type::Int), true)
             }
             _ => {
                 let Some(signature) = self.signatures.get(&name) else {
@@ -988,6 +1049,34 @@ impl<'a> Checker<'a> {
                 self.p.expect('(')?;
                 let (row_pos, row) = (self.p.pos(), self.name()?);
                 self.expect_word("in")?;
+                // `in Model …` loops over rows; anything else is a range of Ints.
+                let names_model = matches!(self.p.peek(), Some(Tok::Ident(name)) if self.schema.model(name).is_some());
+                if !names_model {
+                    let bound = |c: &mut Self| -> Result<Expr> {
+                        let pos = c.p.pos();
+                        let (value, ty) = c.expr()?;
+                        match ty {
+                            Ty::Num(Type::Int) => Ok(value),
+                            other => {
+                                at(pos, format!("a range bound is Int, found {}", other.name()))
+                            }
+                        }
+                    };
+                    let from = bound(self)?;
+                    if !self.eat_op("..") {
+                        return at(self.p.pos(), "expected a model or a range such as `0..10`");
+                    }
+                    let to = bound(self)?;
+                    self.p.expect(')')?;
+                    self.declare(&row, Ty::Num(Type::Int), row_pos, false)?;
+                    let body = self.block()?;
+                    return Ok(Stmt::Range {
+                        var: row,
+                        from,
+                        to,
+                        body,
+                    });
+                }
                 let model = self.model()?;
                 let filter = match self.eat_word("where") {
                     true => Some(self.filter(model)?),
@@ -1130,8 +1219,8 @@ impl<'a> Checker<'a> {
 }
 
 /// Every operator, two-character ones first so the lexer takes the longest.
-const ALL_OPERATORS: [&str; 17] = [
-    "||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "!", ".", ";", "=",
+const ALL_OPERATORS: [&str; 18] = [
+    "||", "&&", "==", "!=", "<=", ">=", "..", "<", ">", "+", "-", "*", "/", "%", "!", ".", ";", "=",
 ];
 
 /// The operator spelled `text`, as the lexer names it.
@@ -1524,6 +1613,17 @@ fn body_text(out: &mut String, body: &[Stmt], depth: usize) {
                 body_text(out, body, depth + 1);
                 let _ = writeln!(out, "{pad}}}");
             }
+            Stmt::Range {
+                var,
+                from,
+                to,
+                body,
+            } => {
+                let range = format!("{}..{}", expr_text(from), expr_text(to));
+                let _ = writeln!(out, "{pad}for ({var} in {range}) {{");
+                body_text(out, body, depth + 1);
+                let _ = writeln!(out, "{pad}}}");
+            }
             Stmt::Return(None) => {
                 let _ = writeln!(out, "{pad}return;");
             }
@@ -1654,6 +1754,16 @@ pub(crate) fn calls(routine: &Routine) -> std::collections::BTreeSet<String> {
                     ..
                 } => {
                     filter.iter().for_each(|f| expr(f, out));
+                    body(inner, out);
+                }
+                Stmt::Range {
+                    from,
+                    to,
+                    body: inner,
+                    ..
+                } => {
+                    expr(from, out);
+                    expr(to, out);
                     body(inner, out);
                 }
                 Stmt::Return(value) => value.iter().for_each(|v| expr(v, out)),

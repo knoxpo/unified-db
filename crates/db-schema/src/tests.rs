@@ -1643,3 +1643,54 @@ mod import_limits {
         }
     }
 }
+
+#[test]
+fn function_defaults_ranges_and_byte_builtins_are_checked() {
+    let base = "function code(): Text {\n  let bytes = randomBytes(4)\n  let out = \"\"\n  for (i in 0..4) {\n    out = concat(out, padStart(toHex(byteAt(bytes, i)), 2, \"0\"))\n  }\n  return concat(substring(out, 0, 6), hex(randomBytes(1)), toHex(epochSeconds()))\n}\nprocedure touch() {\n  return;\n}\nfunction count2(n: Int): Int {\n  return n\n}\n";
+    let ok = format!(
+        "{base}model Item {{\n  id Text @id @default(code())\n  label Varchar(40) @default(code())\n}}\n"
+    );
+    let schema = parse(&ok).unwrap();
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    assert_eq!(
+        schema.models[0].scalar("id").unwrap().default,
+        Some(DefaultValue::Call("code".into()))
+    );
+    // The native engine runs no routines, so it refuses the schema.
+    assert!(lower(&schema).is_err());
+    for (field, message) in [
+        ("id Text @id @default(nope())", "no function `nope`"),
+        (
+            "id Text @id @default(touch())",
+            "needs a function without parameters",
+        ),
+        (
+            "id Int @id @default(count2())",
+            "needs a function without parameters",
+        ),
+        (
+            "id Int @id @default(code())",
+            "returns Text, not the field's Int",
+        ),
+    ] {
+        let source = format!("{base}model Item {{\n  {field}\n}}\n");
+        let error = parse(&source).unwrap_err();
+        assert!(error.message.contains(message), "{field}: {error}");
+    }
+    for (body, message) in [
+        (
+            "for (i in 0..\"x\") {\n    touch()\n  }",
+            "a range bound is Int",
+        ),
+        (
+            "for (i in 0..3) {\n    i = 1\n  }",
+            "`i` cannot be assigned",
+        ),
+        ("let b = byteAt(\"x\", 1)\n  touch()", "needs Bytes"),
+        ("let t = substring(\"x\", \"0\", 1)\n  touch()", "needs Int"),
+    ] {
+        let source = format!("{base}procedure p() {{\n  {body}\n}}\n");
+        let error = parse(&source).unwrap_err();
+        assert!(error.message.contains(message), "{body}: {error}");
+    }
+}

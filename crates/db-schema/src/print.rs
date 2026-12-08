@@ -161,6 +161,7 @@ pub fn print(schema: &Schema) -> String {
                         let value = match default {
                             DefaultValue::Uuid => "uuid()".into(),
                             DefaultValue::Now => "now()".into(),
+                            DefaultValue::Call(f) => format!("{f}()"),
                             DefaultValue::Literal(Value::Text(t))
                                 if matches!(s.ty, Type::Enum(_)) =>
                             {
