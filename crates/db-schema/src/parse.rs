@@ -860,6 +860,38 @@ pub fn builtin(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Every file a root parse reads: at most this many, and this many bytes in all.
+const MAX_IMPORTED_FILES: usize = 256;
+const MAX_IMPORTED_BYTES: usize = 16 << 20;
+
+/// A schema file's text: a regular file, read no further than the size limit, so an import
+/// of a device or a huge file fails instead of hanging or filling memory.
+fn read_schema(path: &std::path::Path) -> std::result::Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut text = String::new();
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() > MAX_SOURCE_BYTES {
+        return Err("larger than 1 MiB".into());
+    }
+    Ok(text)
+}
+
+/// State shared by every file one root parse reads.
+struct Imports<'l, 'a> {
+    load: &'l mut Load<'a>,
+    /// Files being parsed, outermost first, to refuse cycles.
+    stack: Vec<String>,
+    /// Each file is parsed once, however many files import it.
+    cache: std::collections::BTreeMap<String, std::rc::Rc<Unit>>,
+    bytes: usize,
+}
+
 /// Parses schema text. Built-in plugins can be imported; another file cannot, since the
 /// text has no location to find it from: use [`parse_file`] or [`parse_at`].
 pub fn parse(source: &str) -> Result<Schema> {
@@ -869,13 +901,19 @@ pub fn parse(source: &str) -> Result<Schema> {
             "cannot import \"{path}\" from text without a file location; built-in plugins are \"udb:…\""
         )),
     };
-    Ok(parse_unit(source, "", &mut load, &mut Vec::new())?.schema)
+    let mut imports = Imports {
+        load: &mut load,
+        stack: Vec::new(),
+        cache: Default::default(),
+        bytes: 0,
+    };
+    Ok(parse_unit(source, "", &mut imports)?.schema)
 }
 
 /// Parses the schema file at `path`, with its imports.
 pub fn parse_file(path: &std::path::Path) -> Result<Schema> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|e| SchemaError::new(format!("{}: {e}", path.display())))?;
+    let source =
+        read_schema(path).map_err(|e| SchemaError::new(format!("{}: {e}", path.display())))?;
     parse_at(&source, path)
 }
 
@@ -892,16 +930,22 @@ pub fn parse_at(source: &str, path: &std::path::Path) -> Result<Schema> {
         let base = std::path::Path::new(from)
             .parent()
             .unwrap_or(std::path::Path::new("."));
-        let target = base.join(import);
-        let key = target
+        let key = base
+            .join(import)
             .canonicalize()
             .map_err(|e| format!("\"{import}\": {e}"))?;
-        let source = std::fs::read_to_string(&key).map_err(|e| format!("\"{import}\": {e}"))?;
+        let source = read_schema(&key).map_err(|e| format!("\"{import}\": {e}"))?;
         Ok((key.display().to_string(), source))
     };
     let root = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let root = root.display().to_string();
-    Ok(parse_unit(source, &root, &mut load, &mut vec![root.clone()])?.schema)
+    let mut imports = Imports {
+        load: &mut load,
+        stack: vec![root.clone()],
+        cache: Default::default(),
+        bytes: 0,
+    };
+    Ok(parse_unit(source, &root, &mut imports)?.schema)
 }
 
 /// An error inside an imported file, reported at the `import` that brought it in.
@@ -931,14 +975,14 @@ struct Unit {
     starts: std::collections::BTreeMap<String, usize>,
 }
 
-fn parse_unit(source: &str, file: &str, load: &mut Load, stack: &mut Vec<String>) -> Result<Unit> {
+fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     let mut parser = Parser {
         toks: tokenize(source)?,
         i: 0,
     };
     let (mut enums, mut raw_models, mut raw_types) = (Vec::new(), Vec::new(), Vec::new());
     let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
-    let mut imports: Vec<Import> = Vec::new();
+    let mut statements: Vec<Import> = Vec::new();
     let mut declared = BTreeSet::new();
     while parser.peek().is_some() {
         let pos = parser.pos();
@@ -963,7 +1007,7 @@ fn parse_unit(source: &str, file: &str, load: &mut Load, stack: &mut Vec<String>
                 return at(parser.pos(), "expected the path as a quoted string");
             };
             parser.i += 1;
-            imports.push((pos, names, path));
+            statements.push((pos, names, path));
             continue;
         }
         if let Some(Tok::Ident(name)) = parser.peek() {
@@ -1058,17 +1102,30 @@ fn parse_unit(source: &str, file: &str, load: &mut Load, stack: &mut Vec<String>
     // again against the joined schema below.
     let mut imported = Schema::default();
     let mut imported_routines: Vec<Pending> = Vec::new();
-    for (pos, names, path) in imports {
-        let (key, source) = load(file, &path).or_else(|e| at(pos, e))?;
-        if stack.contains(&key) {
+    for (pos, names, path) in statements {
+        let (key, source) = (imports.load)(file, &path).or_else(|e| at(pos, e))?;
+        if imports.stack.contains(&key) {
             return at(
                 pos,
                 format!("\"{path}\" imports this file back: an import cycle"),
             );
         }
-        stack.push(key.clone());
-        let unit = parse_unit(&source, &key, load, stack).map_err(|e| nested(e, pos, &path))?;
-        stack.pop();
+        let unit = match imports.cache.get(&key) {
+            Some(unit) => unit.clone(),
+            None => {
+                imports.bytes += source.len();
+                if imports.cache.len() >= MAX_IMPORTED_FILES || imports.bytes > MAX_IMPORTED_BYTES {
+                    return at(pos, "imports read more than 256 files or 16 MiB");
+                }
+                imports.stack.push(key.clone());
+                let parsed =
+                    parse_unit(&source, &key, imports).map_err(|e| nested(e, pos, &path))?;
+                imports.stack.pop();
+                let parsed = std::rc::Rc::new(parsed);
+                imports.cache.insert(key, parsed.clone());
+                parsed
+            }
+        };
         let (mut wanted, mut named) = (Vec::new(), BTreeSet::new());
         for (name_pos, name) in names {
             named.insert(name.clone());
@@ -1114,7 +1171,7 @@ fn parse_unit(source: &str, file: &str, load: &mut Load, stack: &mut Vec<String>
             }
             starts.push(start);
         }
-        imported_routines.push((unit.toks, starts, pos, path));
+        imported_routines.push((unit.toks.clone(), starts, pos, path));
     }
     let model_names: BTreeSet<String> = raw_models
         .iter()

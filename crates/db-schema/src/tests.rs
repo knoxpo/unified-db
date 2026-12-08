@@ -1590,3 +1590,56 @@ mod imports {
         );
     }
 }
+
+mod import_limits {
+    use crate::*;
+    use std::fs;
+
+    #[test]
+    fn shared_imports_are_read_once_and_reads_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each level imports both files of the next: a ladder of diamonds, 2^24 paths deep.
+        let levels = 24;
+        for level in 0..levels {
+            for side in ["a", "b"] {
+                let text = match level + 1 == levels {
+                    true => format!("model M{level}{side} {{\n  id Int @id\n}}\n"),
+                    false => {
+                        let next = level + 1;
+                        format!(
+                            "import {{ M{next}a }} from \"./{next}a.udb\"\nimport {{ M{next}b }} from \"./{next}b.udb\"\nmodel M{level}{side} {{\n  id Int @id\n}}\n"
+                        )
+                    }
+                };
+                fs::write(dir.path().join(format!("{level}{side}.udb")), text).unwrap();
+            }
+        }
+        fs::write(
+            dir.path().join("main.udb"),
+            "import { M0a } from \"./0a.udb\"\n",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let schema = parse_file(&dir.path().join("main.udb")).unwrap();
+        assert_eq!(schema.models.len(), 1);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "imports were parsed more than once"
+        );
+
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        fs::write(dir.path().join("big.udb"), "x".repeat(MAX_SOURCE_BYTES + 1)).unwrap();
+        for (import, message) in [
+            ("./folder", "not a regular file"),
+            ("./big.udb", "larger than 1 MiB"),
+        ] {
+            fs::write(
+                dir.path().join("main.udb"),
+                format!("import {{ X }} from \"{import}\"\n"),
+            )
+            .unwrap();
+            let error = parse_file(&dir.path().join("main.udb")).unwrap_err();
+            assert!(error.message.contains(message), "{import}: {error}");
+        }
+    }
+}
