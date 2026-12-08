@@ -265,6 +265,7 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
     for routine in &schema.routines {
         let method = exported(&routine.name);
         let clash = method == "Tx"
+            || (method == "As" && !schema.roles.is_empty())
             || ["Load", "Reach"].iter().any(|p| method.starts_with(p))
             || schema.models.iter().any(|m| exported(&m.name) == method);
         let returns = match &routine.kind {
@@ -313,6 +314,83 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
             }
         };
     }
+    Ok(())
+}
+
+/// With roles: a constant per role, an `Auth` holding a role and the schema's auth values,
+/// and `As`, which runs a transaction as that role with those values set.
+fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
+    if schema.roles.is_empty() {
+        return Ok(());
+    }
+    let taken = |name: &str| {
+        let declared = schema
+            .enums
+            .iter()
+            .map(|e| &e.name)
+            .chain(schema.types.iter().map(|t| &t.name))
+            .chain(schema.models.iter().map(|m| &m.name))
+            .any(|n| exported(n) == name);
+        let value = schema.enums.iter().any(|e| {
+            e.values
+                .iter()
+                .any(|v| format!("{}{v}", exported(&e.name)) == name)
+        });
+        declared || value || RESERVED.contains(&name)
+    };
+    if taken("Auth") {
+        return Err(
+            "Auth is a name the Go client uses for roles; rename the model, type or enum".into(),
+        );
+    }
+    w.push_str("// The roles of the schema, for Auth.Role.\nconst (\n");
+    for role in &schema.roles {
+        let constant = format!("Role{}", exported(&role.name));
+        if taken(&constant) {
+            return Err(format!(
+                "{constant} is a name the Go client already uses; rename the role {}",
+                role.name
+            ));
+        }
+        let _ = writeln!(w, "\t{constant} = {}", quoted(&role.name)?);
+    }
+    w.push_str(")\n\n// Auth is who a transaction runs as: a role of the schema and its auth values. A nil\n// value is unset, and rules comparing it match nothing.\ntype Auth struct {\n\tRole string\n");
+    let mut settings = String::new();
+    for a in &schema.auth {
+        let field = exported(&a.name);
+        let setting = quoted(&crate::logic::setting(&a.name))?;
+        let (ty, nilable) = column_type(&a.ty)?;
+        let _ = match (a.nullable, nilable) {
+            (false, _) => writeln!(
+                settings,
+                "\tsettings = append(settings, [2]string{{{setting}, authText(auth.{field})}})"
+            ),
+            (true, false) => writeln!(
+                settings,
+                "\tif auth.{field} != nil {{\n\t\tsettings = append(settings, [2]string{{{setting}, authText(*auth.{field})}})\n\t}}"
+            ),
+            (true, true) => writeln!(
+                settings,
+                "\tif auth.{field} != nil {{\n\t\tsettings = append(settings, [2]string{{{setting}, authText(auth.{field})}})\n\t}}"
+            ),
+        };
+        let ty = match a.nullable {
+            true => optional(&a.ty)?,
+            false => ty,
+        };
+        let _ = writeln!(w, "\t{field} {ty}");
+    }
+    w.push_str("}\n\n");
+    let roles: Vec<String> = schema
+        .roles
+        .iter()
+        .map(|r| quoted(&r.name))
+        .collect::<Result<_>>()?;
+    let _ = writeln!(
+        methods,
+        "// As runs fn in one transaction as auth.Role, with auth's values set for that transaction\n// only: the database's rules for the role decide what fn's client sees and changes. Call it\n// on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\tvar settings [][2]string\n{settings}\treturn asRole(ctx, d.q, auth.Role, []string{{{}}}, settings, fn)\n}}\n",
+        roles.join(", ")
+    );
     Ok(())
 }
 
@@ -539,6 +617,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         }
     }
     calls(schema, &mut methods)?;
+    access(schema, &mut w, &mut methods)?;
     let _ = writeln!(
         w,
         "// DB is the client: one Table per model.\ntype DB struct {{\n\tq Querier\n{fields}}}\n"
@@ -750,6 +829,14 @@ mod tests {
             models.contains("func (d *DB) ReachUserFollowing(ctx context.Context, key0 string, hops int) ([]User, error)")
                 && models.contains("func (d *DB) ReachUserFollowers(")
                 && !models.contains("ReachFollows")
+        );
+        // A role becomes a constant beside the enum Role's, and As takes the auth values.
+        assert!(
+            models.contains("\tRoleReader = \"reader\"\n")
+                && models.contains("type Auth struct {\n\tRole string\n\tUserId string\n}")
+                && models.contains(
+                    "func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {"
+                )
         );
 
         // Each relation is a field, a loader and a condition. A nullable key relates to nothing.

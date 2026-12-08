@@ -1,4 +1,4 @@
-// udb:owned d5355661423f361d — written by `udb generate`; this file is yours to edit.
+// udb:owned 1329612b7f2901b2 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -80,6 +80,41 @@ func InTenant(ctx context.Context, q Querier, tenant string, fn func(*DB) error)
 		}
 		return fn(New(tx))
 	})
+}
+
+// asRole runs fn in a transaction as role, one of roles, with each setting (name, value) set for
+// that transaction only, so the database's rules for that role decide what fn sees and changes.
+// It needs a *sql.DB or *sql.Conn: inside an open transaction the role would outlast fn.
+func asRole(ctx context.Context, q Querier, role string, roles []string, settings [][2]string, fn func(*DB) error) error {
+	known := false
+	for _, r := range roles {
+		known = known || r == role
+	}
+	if !known {
+		return fmt.Errorf("%q is not a role of the schema", role)
+	}
+	if _, ok := q.(beginner); !ok {
+		return errors.New("As runs its own transaction: call it on a client over a *sql.DB or *sql.Conn, not inside Tx")
+	}
+	return inTx(ctx, q, func(tx Querier) error {
+		if err := exec(ctx, tx, `SET LOCAL ROLE "`+strings.ReplaceAll(role, `"`, `""`)+`"`); err != nil {
+			return err
+		}
+		for _, s := range settings {
+			if err := exec(ctx, tx, "SELECT set_config($1, $2, true)", s[0], s[1]); err != nil {
+				return err
+			}
+		}
+		return fn(New(tx))
+	})
+}
+
+// authText is an auth value in the text form PostgreSQL reads it back from a setting.
+func authText(v any) string {
+	if t, ok := v.(time.Time); ok {
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return fmt.Sprint(v)
 }
 
 // SQLState is the five-character SQLSTATE of a database error, such as 23505 for a unique

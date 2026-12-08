@@ -104,6 +104,34 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 		}
 	}
 
+	// As a reader, Bob sees his own posts only and may not change them; nothing outlives
+	// the transaction, so the client sees every post again afterwards.
+	var seen []string
+	err = db.As(ctx, Auth{Role: RoleReader, UserId: bob.Id}, func(tx *DB) error {
+		mine, err := tx.Post.FindMany(ctx, Query{OrderBy: []OrderBy{PostCols.Id.Asc()}})
+		if err != nil {
+			return err
+		}
+		seen = titles(mine)
+		_, err = tx.Post.Update(ctx, All(), PostCols.Views.Set(1))
+		return err
+	})
+	if SQLState(err) != "42501" || !reflect.DeepEqual(seen, []string{"Vector search basics", "No embedding"}) {
+		t.Fatalf("as reader: %v %v", seen, err)
+	}
+	if every, err := db.Post.Count(ctx, All()); err != nil || every != 4 {
+		t.Fatalf("after as: %d %v", every, err)
+	}
+	if err := db.As(ctx, Auth{Role: "postgres"}, func(*DB) error { return nil }); err == nil || !strings.Contains(err.Error(), "not a role of the schema") {
+		t.Fatalf("undeclared role: %v", err)
+	}
+	must(db.Tx(ctx, func(tx *DB) error {
+		if err := tx.As(ctx, Auth{Role: RoleReader, UserId: bob.Id}, func(*DB) error { return nil }); err == nil {
+			t.Fatal("as inside a transaction")
+		}
+		return nil
+	}))
+
 	// Conditions, ordering, paging, count.
 	found, err := db.Post.FindMany(ctx, Query{Where: PostCols.AuthorId.Eq(ann.Id).Or(PostCols.Title.ContainsFold("VECTOR")), OrderBy: []OrderBy{PostCols.Id.Desc()}, Limit: 2, Offset: 1})
 	must(err)

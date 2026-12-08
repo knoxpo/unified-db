@@ -187,6 +187,18 @@ func insertFeedCache(in FeedCacheCreate) ([]string, []any) {
 	return columns, values
 }
 
+// The roles of the schema, for Auth.Role.
+const (
+	RoleReader = "reader"
+)
+
+// Auth is who a transaction runs as: a role of the schema and its auth values. A nil
+// value is unset, and rules comparing it match nothing.
+type Auth struct {
+	Role   string
+	UserId string
+}
+
 // DB is the client: one Table per model.
 type DB struct {
 	q         Querier
@@ -265,4 +277,13 @@ func (d *DB) LoadPostAuthor(ctx context.Context, records []Post) error {
 // Cond asks only that one exists. Not(WherePostAuthor(cond)) matches those with none.
 func WherePostAuthor(cond Cond) Cond {
 	return related([]string{"\"author_id\""}, "\"public\".\"users\"", []string{"\"id\""}, cond)
+}
+
+// As runs fn in one transaction as auth.Role, with auth's values set for that transaction
+// only: the database's rules for the role decide what fn's client sees and changes. Call it
+// on a client over a *sql.DB or *sql.Conn.
+func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
+	var settings [][2]string
+	settings = append(settings, [2]string{"udb.userid", authText(auth.UserId)})
+	return asRole(ctx, d.q, auth.Role, []string{"reader"}, settings, fn)
 }

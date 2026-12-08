@@ -6,6 +6,13 @@ enum Role {
   MEMBER
 }
 
+// A reader sees only their own posts, through db.As.
+role reader
+
+auth {
+  userId Uuid
+}
+
 // The shape of Post.meta. PostgreSQL refuses a row whose JSON does not match it.
 type PostMeta {
   tags     Text[]
@@ -42,6 +49,7 @@ model Post {
   @@jsonIndex(meta, "$.minutes", type: Int, name: "posts_minutes")
   @@search(name: "post_text", fields: [title: 2.0, body], analyzer: "english_v1")
   @@vectorIndex(embedding, metric: cosine, name: "posts_embedding")
+  @@allow(read, reader, where: authorId == auth.userId)
 }
 
 // Graph edge: follower -> followee.
