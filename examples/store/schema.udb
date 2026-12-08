@@ -16,6 +16,16 @@ generator go {
   package "store"
 }
 
+// Who may see what. A request made through the clients' `as` runs as one of these roles,
+// with the `auth` values set for its transaction; the program's own login is not restricted.
+role customer
+role staff
+role admin inherits staff
+
+auth {
+  userId Int
+}
+
 model Customer {
   id        Int        @id
   email     Text       @unique
@@ -30,6 +40,8 @@ model Customer {
   wishlist  Product[]  @edge(Wishes.product)
 
   @@map("customers")
+  @@allow(read, customer, where: id == auth.userId)
+  @@allow(all, staff)
 }
 
 // A category tree: each category may have a parent.
@@ -54,6 +66,8 @@ model Product {
   description Text
   price       Int
   stock       Int
+  // What the store paid: staff may read it, customers may not.
+  cost        Int?        @deny(read, customer)
   specs       Specs
   embedding   Vector(3)?
   updatedAt   Timestamp?  @map("updated_at")
@@ -71,6 +85,8 @@ model Product {
   @@jsonIndex(specs, "$.weightG", type: Int, name: "products_weight")
   @@search(name: "product_text", fields: [name: 2.0, description], analyzer: "english_v1")
   @@vectorIndex(embedding, metric: cosine, name: "products_embedding")
+  @@allow(read, customer)
+  @@allow(all, staff)
 }
 
 model Order {
@@ -86,6 +102,9 @@ model Order {
 
   @@map("orders")
   @@index([customerId], name: "orders_customer")
+  @@allow(read, customer, where: customerId == auth.userId)
+  @@allow(create, customer, check: customerId == auth.userId && status == "pending")
+  @@allow(all, staff)
 }
 
 model OrderItem {
@@ -113,6 +132,20 @@ model Review {
   @@map("reviews")
   @@index([productId], name: "reviews_product")
   @@index([customerId], name: "reviews_customer")
+}
+
+// The same kind of rule, written apart from its model: anyone signed in reads reviews, and
+// a customer writes only their own.
+policy ownReviews on Review {
+  roles customer
+  allow create, update, delete
+  where customerId == auth.userId
+  check customerId == auth.userId && rating >= 1 && rating <= 5
+}
+
+policy readReviews on Review {
+  roles customer, staff
+  allow read
 }
 
 model Supplier {

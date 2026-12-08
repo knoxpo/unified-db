@@ -244,6 +244,50 @@ func main() {
 	check(err)
 	show("tools", each(tools, func(p store.Product) any { return p.Name })...)
 
+	// Access: run as a role, a request sees and changes only what the schema's rules allow.
+	asAnn := store.Auth{Role: store.RoleCustomer, UserId: 1}
+	orderIDs := func(found []store.Order, err error) []any {
+		check(err)
+		return each(found, func(o store.Order) any { return o.Id })
+	}
+	byID := store.Query{OrderBy: []store.OrderBy{store.OrderCols.Id.Asc()}}
+	check(db.As(ctx, asAnn, func(tx *store.DB) error {
+		show("ann sees orders", orderIDs(tx.Order.FindMany(ctx, byID))...)
+		return nil
+	}))
+	err = db.As(ctx, asAnn, func(tx *store.DB) error {
+		_, err := tx.Order.Create(ctx, store.OrderCreate{Id: 101, CustomerId: 2})
+		return err
+	})
+	show("order for bob as ann refused", refused(err) != "accepted")
+	check(db.As(ctx, asAnn, func(tx *store.DB) error {
+		_, err := tx.Order.Create(ctx, store.OrderCreate{Id: 101, CustomerId: 1})
+		return err
+	}))
+	check(db.As(ctx, asAnn, func(tx *store.DB) error {
+		seen, err := tx.Customer.FindMany(ctx, store.Query{})
+		check(err)
+		show("ann sees customers", each(seen, func(c store.Customer) any { return c.Name })...)
+		return nil
+	}))
+	err = db.As(ctx, asAnn, func(tx *store.DB) error {
+		_, err := tx.Product.FindMany(ctx, store.Query{})
+		return err
+	})
+	show("cost hidden from ann", refused(err) != "accepted")
+	check(db.As(ctx, store.Auth{Role: store.RoleAdmin}, func(tx *store.DB) error {
+		show("admin sees orders", orderIDs(tx.Order.FindMany(ctx, byID))...)
+		return nil
+	}))
+	review := func(id, customer int64) string {
+		return refused(db.As(ctx, asAnn, func(tx *store.DB) error {
+			_, err := tx.Review.Create(ctx, store.ReviewCreate{Id: id, ProductId: 3, CustomerId: customer, Rating: 4, Body: "solid"})
+			return err
+		}))
+	}
+	show("ann reviews claw hammer", review(2, 1))
+	show("ann reviews as bob refused", review(3, 2) != "accepted")
+
 	// A transaction that fails changes nothing.
 	_ = db.Tx(ctx, func(tx *store.DB) error {
 		if _, err := tx.Product.Update(ctx, store.ProductCols.Id.Eq(1), store.ProductCols.Price.Set(1)); err != nil {

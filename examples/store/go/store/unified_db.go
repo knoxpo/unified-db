@@ -181,6 +181,7 @@ type Product struct {
 	Description string     `json:"description"`
 	Price       int64      `json:"price"`
 	Stock       int64      `json:"stock"`
+	Cost        *int64     `json:"cost"`
 	Specs       Specs      `json:"specs"`
 	Embedding   Vector     `json:"embedding"`
 	UpdatedAt   *time.Time `json:"updatedAt"`
@@ -201,6 +202,7 @@ type ProductCreate struct {
 	Description string
 	Price       int64
 	Stock       int64
+	Cost        *int64
 	Specs       Specs
 	Embedding   Vector
 	UpdatedAt   *time.Time
@@ -215,6 +217,7 @@ var ProductCols = struct {
 	Description TextCol
 	Price       Col[int64]
 	Stock       Col[int64]
+	Cost        Col[int64]
 	Specs       Col[Specs]
 	Embedding   VectorCol
 	UpdatedAt   Col[time.Time]
@@ -226,17 +229,21 @@ var ProductCols = struct {
 	Description: TextCol{Col[string]{"\"description\""}},
 	Price:       Col[int64]{"\"price\""},
 	Stock:       Col[int64]{"\"stock\""},
+	Cost:        Col[int64]{"\"cost\""},
 	Specs:       Col[Specs]{"\"specs\""},
 	Embedding:   VectorCol{Col[Vector]{"\"embedding\""}},
 	UpdatedAt:   Col[time.Time]{"\"updated_at\""},
 }
 
 func destsProduct(m *Product) []any {
-	return []any{&m.Id, &m.CategoryId, &m.Sku, &m.Name, &m.Description, &m.Price, &m.Stock, scanJSON(&m.Specs), &m.Embedding, &m.UpdatedAt}
+	return []any{&m.Id, &m.CategoryId, &m.Sku, &m.Name, &m.Description, &m.Price, &m.Stock, &m.Cost, scanJSON(&m.Specs), &m.Embedding, &m.UpdatedAt}
 }
 
 func insertProduct(in ProductCreate) ([]string, []any) {
 	columns, values := []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"specs\""}, []any{in.Id, in.CategoryId, in.Sku, in.Name, in.Description, in.Price, in.Stock, in.Specs}
+	if in.Cost != nil {
+		columns, values = append(columns, "\"cost\""), append(values, *in.Cost)
+	}
 	if in.Embedding != nil {
 		columns, values = append(columns, "\"embedding\""), append(values, in.Embedding)
 	}
@@ -628,6 +635,20 @@ func insertSessionCache(in SessionCacheCreate) ([]string, []any) {
 	return columns, values
 }
 
+// The roles of the schema, for Auth.Role.
+const (
+	RoleCustomer = "customer"
+	RoleStaff    = "staff"
+	RoleAdmin    = "admin"
+)
+
+// Auth is who a transaction runs as: a role of the schema and its auth values. A nil
+// value is unset, and rules comparing it match nothing.
+type Auth struct {
+	Role   string
+	UserId int64
+}
+
 // DB is the client: one Table per model.
 type DB struct {
 	q            Querier
@@ -652,7 +673,7 @@ func New(q Querier) *DB {
 		q:            q,
 		Customer:     Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}},
 		Category:     Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}},
-		Product:      Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}},
+		Product:      Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}},
 		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}},
 		OrderItem:    Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}},
 		Review:       Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}},
@@ -732,7 +753,7 @@ func (d *DB) ReachCustomerWishlist(ctx context.Context, key0 int64, hops int) ([
 	if hops < 0 || hops > 1 {
 		return nil, errors.New("hops must be 0 to 1")
 	}
-	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"product_id\", 1 FROM \"public\".\"wishes\" e WHERE (e.\"customer_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"product_id\", r.depth + 1 FROM \"public\".\"wishes\" e JOIN reach r ON (e.\"customer_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"product_id\", 1 FROM \"public\".\"wishes\" e WHERE (e.\"customer_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"product_id\", r.depth + 1 FROM \"public\".\"wishes\" e JOIN reach r ON (e.\"customer_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"cost\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // LoadCategoryParent fills Parent with the Category of every record, in one query.
@@ -864,7 +885,7 @@ func (d *DB) ReachProductAddOns(ctx context.Context, key0 int64, hops int) ([]Pr
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
-	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"add_on_id\", 1 FROM \"public\".\"pairs\" e WHERE (e.\"base_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"add_on_id\", r.depth + 1 FROM \"public\".\"pairs\" e JOIN reach r ON (e.\"base_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"add_on_id\", 1 FROM \"public\".\"pairs\" e WHERE (e.\"base_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"add_on_id\", r.depth + 1 FROM \"public\".\"pairs\" e JOIN reach r ON (e.\"base_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"cost\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // ReachProductAddOnFor returns the Product records within `hops` steps (at most 8) of the
@@ -873,7 +894,7 @@ func (d *DB) ReachProductAddOnFor(ctx context.Context, key0 int64, hops int) ([]
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
-	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"base_id\", 1 FROM \"public\".\"pairs\" e WHERE (e.\"add_on_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"base_id\", r.depth + 1 FROM \"public\".\"pairs\" e JOIN reach r ON (e.\"add_on_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"base_id\", 1 FROM \"public\".\"pairs\" e WHERE (e.\"add_on_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"base_id\", r.depth + 1 FROM \"public\".\"pairs\" e JOIN reach r ON (e.\"add_on_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"cost\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // ReachProductSuppliers returns the Supplier records within `hops` steps (at most 1) of the
@@ -999,7 +1020,7 @@ func (d *DB) ReachSupplierSupplies(ctx context.Context, key0 int64, hops int) ([
 	if hops < 0 || hops > 1 {
 		return nil, errors.New("hops must be 0 to 1")
 	}
-	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"product_id\", 1 FROM \"public\".\"supplies\" e WHERE (e.\"supplier_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"product_id\", r.depth + 1 FROM \"public\".\"supplies\" e JOIN reach r ON (e.\"supplier_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"product_id\", 1 FROM \"public\".\"supplies\" e WHERE (e.\"supplier_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"product_id\", r.depth + 1 FROM \"public\".\"supplies\" e JOIN reach r ON (e.\"supplier_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"cost\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // ObjectId runs the function objectId. The result is nil when it returns null.
@@ -1020,4 +1041,13 @@ func (d *DB) Restock(ctx context.Context, productId int64, amount int64) error {
 // PayOrder runs the procedure payOrder.
 func (d *DB) PayOrder(ctx context.Context, orderId int64) error {
 	return exec(ctx, d.q, "CALL \"public\".\"payOrder\"($1)", orderId)
+}
+
+// As runs fn in one transaction as auth.Role, with auth's values set for that transaction
+// only: the database's rules for the role decide what fn's client sees and changes. Call it
+// on a client over a *sql.DB or *sql.Conn.
+func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
+	var settings [][2]string
+	settings = append(settings, [2]string{"udb.userid", authText(auth.UserId)})
+	return asRole(ctx, d.q, auth.Role, []string{"customer", "staff", "admin"}, settings, fn)
 }

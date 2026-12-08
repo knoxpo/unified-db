@@ -120,6 +120,50 @@ change pushed to every tenant in one transaction, refusals) and
 `tenant_tables_are_named_without_a_schema` in `crates/udb-pg/src/go.rs`. The commands were also
 run by hand on PostgreSQL 19 with a tenant model that is also range partitioned.
 
+## Access
+
+What `role`, `auth`, `@@allow`, `policy` and `@deny` become (see `specs/schema-language.md`,
+Access):
+
+- A role is `CREATE ROLE name NOLOGIN`, commented `udb:`, and granted to the pushing login
+  `WITH INHERIT FALSE, SET TRUE`: the login may switch to it but does not take on its
+  privileges or policies. `inherits` is `GRANT parent TO child`. A role that exists without
+  the marker is refused rather than taken over; `COMMENT ON ROLE name IS 'udb:'` hands it
+  over. Roles are never dropped, since every database on the server shares them: a role taken
+  out of the file loses its privileges here and its memberships in roles the file declares,
+  and a note names it.
+- A rule is table privileges for its roles (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) and one
+  `CREATE POLICY … AS PERMISSIVE FOR <command> TO <roles>` per operation (`FOR ALL` for
+  `all`), commented `udb:<hash>`. `where` is `USING`, `check` is `WITH CHECK`. `@deny` turns a
+  role's `SELECT` or `UPDATE` into a column list without the denied columns; a deny that a role
+  it inherits would undo is refused. Usage on a non-`public` schema, a tenant's included, is
+  granted to the roles that need it.
+- Row-level security is enabled on a table with rules and not forced, so the owner (the login
+  that pushes) is not restricted. It is turned off when the last rule goes, unless the table
+  has a policy push did not make. A model taken out of the file but kept (no `--prune`) loses
+  its managed policies and privileges and keeps row security on.
+- Conditions compile like routines: columns qualified by the table name, queries aliased, text
+  through literals. `auth.name` is `NULLIF(current_setting('udb.<name in lower case>', true),
+  '')::<type>`. A query inside a condition is itself subject to the role's rules.
+- Whenever the rest of a push changes anything, managed policies are dropped first and made
+  again last, in the same transaction, so a policy never stands in the way of altering a column
+  or replacing a function it uses. Otherwise only a changed policy is replaced.
+- Clients: TypeScript `db.as({ role, …auth }, work)` and Go `db.As(ctx, Auth{…}, fn)` begin a
+  transaction, `SET LOCAL ROLE`, `set_config('udb.<name>', value, true)` with bound
+  parameters, run the work and commit, so nothing outlives the transaction. They refuse an
+  undeclared role or value before any statement, and refuse to run inside another
+  transaction. Clients read back the rows they write, so a role that creates or updates needs
+  `read` on those rows. The Rust client has no `as` yet.
+- Push needs a login that may create roles. Not built: restrictive policies, forced row
+  security, logins per end user, the native engine (which refuses roles and rules).
+
+Evidence: `crates/udb-pg/tests/access.rs` on PostgreSQL 17 and 19 (rules enforced per role,
+`@deny`, inheritance, one changed policy replaced alone, rules removed, a foreign role refused,
+removed roles and models, foreign row security kept, tenant tables);
+`clients/typescript/test/access.test.ts` (node-postgres, postgres.js);
+`TestGeneratedClientOnPostgres` in `clients/go` (pgx, lib/pq); `examples/store/run.sh` (Node,
+Bun, Go print the same access lines).
+
 ## Advice
 
 `udb advise FILE` proposes how to split data; `--json` prints the same as a list for an agent.

@@ -2,7 +2,7 @@
 
 [schema.udb](schema.udb) and the files it imports define everything: tables, typed JSON,
 search, vectors, a graph of four edges, a cache table, database logic (a function, two procedures,
-five triggers), identifiers made by the built-in crypto plugin, and which clients to
+five triggers), access rules for three roles, identifiers made by the built-in crypto plugin, and which clients to
 generate. A TypeScript program and a Go program then run the
 same steps against the same database and print the same lines.
 
@@ -63,6 +63,14 @@ when Bun is installed, and the Go program. It exits non-zero if any output diffe
   month, ahead: 3, keep: 24)`); `udb partitions schema.udb` keeps the window current.
 - **Search** (`ts_rank`) and **nearest neighbours** (pgvector cosine).
 - **Relations** in both directions, and a transaction that rolls back.
+
+- **Access rules**: roles `customer`, `staff` and `admin` (which inherits staff), an `auth`
+  block with `userId`, `@@allow` rules on customers, products and orders, a `policy` block on
+  reviews, and `@deny(read, customer)` on `Product.cost`. Run through `db.as({ role:
+  "customer", userId: 1 }, …)` (Go: `db.As(ctx, store.Auth{…}, …)`), Ann sees only her own
+  order and customer row, may create an order and a review only for herself, and cannot read
+  costs; admin sees every order. The programs' own connection is not restricted. PostgreSQL
+  roles belong to the whole server, so two copies of this example on one server share them.
 
 ## Changing it
 

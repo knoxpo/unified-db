@@ -30,4 +30,11 @@ bolt suppliers: Acme, Forge
 bolt lead days: 3, 7
 ann orders: 100 with 2 items
 tools: Claw hammer, Cordless drill
+ann sees orders: 100
+order for bob as ann refused: true
+ann sees customers: Ann
+cost hidden from ann: true
+admin sees orders: 100, 101
+ann reviews claw hammer: accepted
+ann reviews as bob refused: true
 price after rollback: 25

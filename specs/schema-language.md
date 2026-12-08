@@ -190,7 +190,8 @@ policy bigOrders on Order {
 - **Default deny.** A role reaches only what rules grant it; a model without rules grants
   nothing. Rules add up: a row any rule allows is allowed.
 - Requests are restricted when a client runs them as a role: `db.as({ role: "customer",
-  userId: 1 }, async (tx) => …)` in TypeScript. Without it, a connection keeps its login's
+  userId: 1 }, async (tx) => …)` in TypeScript, `db.As(ctx, store.Auth{Role: store.RoleCustomer,
+  UserId: 1}, func(tx *store.DB) error { … })` in Go. Without it, a connection keeps its login's
   access, as migrations and back-office jobs need. Clients read back the rows they write, so a
   role that creates or updates needs `read` on those rows too.
 - PostgreSQL only (see `specs/postgres.md`, Access); the native engine refuses schemas with
