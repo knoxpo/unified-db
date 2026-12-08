@@ -74,7 +74,10 @@ rev = "<commit that contains editors/tree-sitter-udb>"
 Then run `zed: install dev extension` and choose `editors/zed`. Zed needs Rust installed
 through rustup; it adds the `wasm32-wasip2` target and downloads the WASI SDK itself.
 
-After a grammar change: commit it, set `rev` to that commit, and rebuild the extension
+After any grammar or server change, run `editors/zed/dev-install.sh` (add `--restart` to
+quit and reopen Zed). It installs `unified-db`, builds the grammar from the working tree
+into the extension, checks its queries against it, and pins `rev` to the last commit that
+changed the grammar. Doing it by hand: commit the grammar, set `rev` to that commit, and rebuild the extension
 (Extensions page, the dev extension's Rebuild button). Zed keeps the grammar it compiled
 until then; if the queries name a node the old grammar lacks, the log shows
 `failed to load language Unified DB Schema … Invalid node type` and the file is shown as
