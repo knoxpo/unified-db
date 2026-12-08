@@ -764,3 +764,141 @@ fn imported_names_hover_jump_and_complete_across_files() {
             .contains("`nothing` is not declared")
     );
 }
+
+#[test]
+fn navigation_resolves_fields_types_routines_and_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("types.udb"),
+        "type Address {\n  street Text\n  city Text\n}\nenum Tier {\n  standard\n  gold\n}\n",
+    )
+    .unwrap();
+    let main = dir.path().join("main.udb");
+    let source = "import { Address, Tier } from \"./types.udb\"\n\nmodel Customer {\n  id Int @id\n  tier Tier @default(standard)\n  address Address\n  orders Order[]\n}\n\nmodel Category {\n  id Int @id\n  parentId Int?\n  parent Category? @relation(\"tree\", fields: [parentId], references: [id], onDelete: SetNull)\n  children Category[] @relation(\"tree\")\n  @@index([parentId], name: \"by_parent\")\n}\n\nmodel Order {\n  id Int @id\n  customerId Int\n  total Int\n  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)\n}\n\nfunction orderTotal(orderId: Int): Int {\n  let order = one(Order where id == orderId)\n  if (order == null) {\n    return 0\n  }\n  return order.total + double(orderId)\n}\n\nfunction double(n: Int): Int {\n  return n * 2\n}\n\nprocedure settle(orderId: Int) {\n  update Order set { total: orderTotal(orderId) } where id == orderId\n}\n\ntrigger keep after update on Order {\n  update Customer set { tier: \"gold\" } where id == new.customerId\n}\n";
+    std::fs::write(&main, source).unwrap();
+    let uri = json!(format!("file://{}", main.display()));
+    let document = Document::new(source).at(file_path(uri.as_str().unwrap()));
+    // The cursor `offset` characters into the n-th occurrence of `needle`.
+    let at = |needle: &str, n: usize, offset: usize| {
+        let i = source
+            .match_indices(needle)
+            .nth(n)
+            .unwrap_or_else(|| panic!("{needle}"))
+            .0
+            + offset;
+        let line = source[..i].matches('\n').count();
+        (
+            line,
+            source[..i].rsplit('\n').next().unwrap().chars().count(),
+        )
+    };
+    let line_of = |json: &Json| json["range"]["start"]["line"].as_u64().unwrap() as usize;
+    let decl_line = |needle: &str| source[..source.find(needle).unwrap()].matches('\n').count();
+    let def = |needle: &str, n: usize, offset: usize| {
+        let (l, c) = at(needle, n, offset);
+        navigate::definition(&document, &uri, l, c)
+    };
+
+    // Field names, wherever they are named, go to the field.
+    assert_eq!(
+        line_of(&def("fields: [parentId]", 0, 10)),
+        decl_line("  parentId Int?")
+    );
+    assert_eq!(
+        line_of(&def("@@index([parentId]", 0, 10)),
+        decl_line("  parentId Int?")
+    );
+    // `references:` names fields of the related model.
+    assert_eq!(
+        line_of(&def("references: [id], onDelete: Cascade", 0, 13)),
+        decl_line("model Customer {\n  id") + 1
+    );
+    assert_eq!(line_of(&def("order.total", 0, 7)), decl_line("  total Int"));
+    assert_eq!(
+        line_of(&def("where id == new.customerId", 0, 17)),
+        decl_line("  customerId Int")
+    );
+    // A bare name in a query is a field of the queried model; a variable wins over it.
+    assert_eq!(
+        line_of(&def("where id == orderId)", 0, 6)),
+        decl_line("model Order {\n  id") + 1
+    );
+    assert_eq!(
+        line_of(&def("where id == orderId)", 0, 13)),
+        decl_line("function orderTotal")
+    );
+    assert_eq!(
+        line_of(&def("set { total:", 0, 7)),
+        decl_line("  total Int")
+    );
+    // Types, routines and enum values; imported names open their file.
+    assert_eq!(
+        line_of(&def("children Category[]", 0, 10)),
+        decl_line("model Category {")
+    );
+    assert_eq!(
+        line_of(&def("double(orderId)", 0, 2)),
+        decl_line("function double")
+    );
+    let address = def("  address Address", 0, 11);
+    assert!(
+        address["uri"].as_str().unwrap().ends_with("/types.udb") && line_of(&address) == 0,
+        "{address}"
+    );
+    let value = def("@default(standard)", 0, 10);
+    assert!(
+        value["uri"].as_str().unwrap().ends_with("/types.udb") && line_of(&value) == 5,
+        "{value}"
+    );
+
+    // Type definition: a field's type, a row variable's model, a function's result.
+    let (l, c) = at("  children Category[]", 0, 3);
+    assert_eq!(
+        line_of(&navigate::type_definition(&document, &uri, l, c)),
+        decl_line("model Category {")
+    );
+    let (l, c) = at("  address Address", 0, 3);
+    assert!(
+        navigate::type_definition(&document, &uri, l, c)["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/types.udb")
+    );
+    let (l, c) = at("order.total", 0, 2);
+    assert_eq!(
+        line_of(&navigate::type_definition(&document, &uri, l, c)),
+        decl_line("model Order {")
+    );
+
+    // References: every place that names `Order.total`, with and without its declaration.
+    let (l, c) = at("  total Int", 0, 3);
+    let lines =
+        |found: Json| -> Vec<usize> { found.as_array().unwrap().iter().map(line_of).collect() };
+    assert_eq!(
+        lines(navigate::references(&document, &uri, l, c, true)),
+        [
+            decl_line("order.total"),
+            decl_line("set { total:"),
+            decl_line("  total Int")
+        ]
+    );
+    assert_eq!(
+        lines(navigate::references(&document, &uri, l, c, false)).len(),
+        2
+    );
+    // Implementation of a model: its triggers.
+    let (l, c) = at("model Order {", 0, 7);
+    assert_eq!(
+        lines(navigate::implementation(&document, &uri, l, c)),
+        [decl_line("trigger keep")]
+    );
+
+    // Call hierarchy: orderTotal calls double, and settle calls orderTotal.
+    let (l, c) = at("function orderTotal", 0, 10);
+    let item = navigate::prepare_call_hierarchy(&document, &uri, l, c);
+    assert_eq!(item[0]["name"], "orderTotal");
+    let outgoing = navigate::outgoing_calls(&document, &uri, "orderTotal");
+    assert_eq!(outgoing[0]["to"]["name"], "double");
+    let incoming = navigate::incoming_calls(&document, &uri, "orderTotal");
+    assert_eq!(incoming[0]["from"]["name"], "settle");
+}

@@ -741,3 +741,26 @@ pub(super) fn in_import(document: &Document, before: &[Token], line: usize) -> O
     out.retain(|e| !taken.contains(&e.label.as_str()));
     Some(out)
 }
+
+/// Where a field or enum value of an imported model, type or enum is declared.
+pub(super) fn imported_member(
+    document: &Document,
+    owner: &str,
+    member: &str,
+) -> Option<serde_json::Value> {
+    let (source, file, _) = importing(document, owner)?;
+    let other = Document::new(&source);
+    let block = other.blocks.iter().find(|b| b.name.text == owner)?;
+    let (token, _) = block.fields.iter().find(|(n, _)| n.text == member)?;
+    let uri = format!("file://{}", file?.display());
+    Some(serde_json::json!({"uri": uri, "range": other.range(token)}))
+}
+
+/// The type written on a field of an imported model or type.
+pub(super) fn imported_field_type(document: &Document, owner: &str, field: &str) -> Option<String> {
+    let (source, _, _) = importing(document, owner)?;
+    let other = Document::new(&source);
+    let block = other.blocks.iter().find(|b| b.name.text == owner)?;
+    let (_, ty) = block.fields.iter().find(|(n, _)| n.text == field)?;
+    ty.map(|t| t.text.to_string())
+}

@@ -1102,21 +1102,11 @@ fn hover(source: &str, uri: Option<&str>, position: &Json) -> Json {
     }
 }
 
+#[cfg(test)]
 fn definition(source: &str, uri: &Json, position: &Json) -> Json {
     let document = Document::new(source).at(uri.as_str().and_then(file_path));
     let (line, col) = document.cursor(position);
-    let Some((token, _)) = document.word(line, col) else {
-        return Json::Null;
-    };
-    let target = document
-        .block(token.text)
-        .map(|block| block.name)
-        .or_else(|| logic::definition(&document, token.text));
-    match target {
-        Some(name) => json!({"uri": uri, "range": document.range(&name)}),
-        // Declared in an imported file: there, when it is a file on disk.
-        None => logic::imported_definition(&document, token.text).unwrap_or(Json::Null),
-    }
+    navigate::definition(&document, uri, line, col)
 }
 
 fn symbols(source: &str) -> Json {
@@ -1286,6 +1276,12 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
                         "completionProvider": {"triggerCharacters": ["@", "(", "[", ":", ",", " "]},
                         "hoverProvider": true,
                         "definitionProvider": true,
+                        "declarationProvider": true,
+                        "typeDefinitionProvider": true,
+                        "implementationProvider": true,
+                        "referencesProvider": true,
+                        "documentHighlightProvider": true,
+                        "callHierarchyProvider": true,
                         "documentSymbolProvider": true,
                         "documentFormattingProvider": true,
                     },
@@ -1326,8 +1322,49 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
                 completion(s, uri.as_str(), position, snippets)
             }),
             "textDocument/hover" => source.map_or(Json::Null, |s| hover(s, uri.as_str(), position)),
-            "textDocument/definition" => {
-                source.map_or(Json::Null, |s| definition(s, uri, position))
+            "textDocument/definition"
+            | "textDocument/declaration"
+            | "textDocument/typeDefinition"
+            | "textDocument/implementation"
+            | "textDocument/references"
+            | "textDocument/documentHighlight"
+            | "textDocument/prepareCallHierarchy" => source.map_or(Json::Null, |s| {
+                let document = Document::new(s).at(uri.as_str().and_then(file_path));
+                let (line, col) = document.cursor(position);
+                match method {
+                    "textDocument/definition" | "textDocument/declaration" => {
+                        navigate::definition(&document, uri, line, col)
+                    }
+                    "textDocument/typeDefinition" => {
+                        navigate::type_definition(&document, uri, line, col)
+                    }
+                    "textDocument/implementation" => {
+                        navigate::implementation(&document, uri, line, col)
+                    }
+                    "textDocument/references" => {
+                        let with = params["context"]["includeDeclaration"] != false;
+                        navigate::references(&document, uri, line, col, with)
+                    }
+                    "textDocument/documentHighlight" => navigate::highlights(&document, line, col),
+                    _ => navigate::prepare_call_hierarchy(&document, uri, line, col),
+                }
+            }),
+            // These name their document in the item, not in `textDocument`.
+            "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls" => {
+                let item_uri = &params["item"]["uri"];
+                let name = params["item"]["name"].as_str().unwrap_or("");
+                match item_uri.as_str().and_then(|u| documents.get(u)) {
+                    Some(s) => {
+                        let document = Document::new(s).at(item_uri.as_str().and_then(file_path));
+                        match method {
+                            "callHierarchy/incomingCalls" => {
+                                navigate::incoming_calls(&document, item_uri, name)
+                            }
+                            _ => navigate::outgoing_calls(&document, item_uri, name),
+                        }
+                    }
+                    None => json!([]),
+                }
             }
             "textDocument/documentSymbol" => source.map_or(Json::Null, |s| symbols(s)),
             "textDocument/formatting" => source.map_or(Json::Null, |s| formatting(s, uri.as_str())),
@@ -1354,5 +1391,6 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
 }
 
 mod logic;
+mod navigate;
 #[cfg(test)]
 mod tests;
