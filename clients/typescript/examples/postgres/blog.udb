@@ -1,0 +1,62 @@
+// A small blog: relations, typed JSON, full-text search, a graph edge, vectors and a cache.
+// Push it with `udb push`, generate the client with `unified-db generate`. See README.md.
+
+enum Role {
+  ADMIN
+  MEMBER
+}
+
+// The shape of Post.meta. PostgreSQL refuses a row whose JSON does not match it.
+type PostMeta {
+  tags Text[]
+  minutes Int @min(1)
+  featured Bool?
+}
+
+model User {
+  id Uuid @id @default(uuid())
+  email Text @unique
+  name Text
+  role Role @default(MEMBER)
+  createdAt Timestamp @default(now()) @map("created_at")
+  posts Post[]
+
+  @@map("users")
+}
+
+model Post {
+  id Int @id
+  authorId Uuid @map("author_id")
+  title Text
+  body Text
+  views Int @default(0)
+  meta PostMeta
+  embedding Vector(3)?
+  author User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@map("posts")
+  @@check("views >= 0")
+  @@index([authorId], name: "posts_author")
+  @@jsonIndex(meta, "$.minutes", type: Int, name: "posts_minutes")
+  @@search(name: "post_text", fields: [title: 2.0, body], analyzer: "english_v1")
+  @@vectorIndex(embedding, metric: cosine, name: "posts_embedding")
+}
+
+// Graph edge: follower -> followee.
+model Follows {
+  followerId Uuid @map("follower")
+  followeeId Uuid @map("followee")
+
+  @@id([followerId, followeeId])
+  @@map("follows")
+  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
+}
+
+// A cache: an UNLOGGED table on PostgreSQL.
+model FeedCache {
+  userId Uuid @id @map("user_id")
+  postIds Int[] @map("post_ids")
+
+  @@map("feed_cache")
+  @@storage(MemoryOnly)
+}
