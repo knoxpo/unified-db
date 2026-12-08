@@ -120,12 +120,38 @@ change pushed to every tenant in one transaction, refusals) and
 `tenant_tables_are_named_without_a_schema` in `crates/udb-pg/src/go.rs`. The commands were also
 run by hand on PostgreSQL 19 with a tenant model that is also range partitioned.
 
+## Advice
+
+`udb advise FILE` proposes how to split data; `--json` prints the same as a list for an agent.
+It only reads. With a URL (`--url` or `DATABASE_URL`) it also reads the planner's row
+estimates, table sizes and insert, update and delete counts (`pg_class`,
+`pg_stat_user_tables`; a partitioned table sums its pieces, a tenant model sums every
+tenant's copy). Each piece of advice names the schema text to add, the changes it forces,
+what it costs, a confidence and the statistics behind it. The rules:
+
+- Range partitioning for a model with a required time field (defaulted to `now()`, or named
+  like `createdAt`) whose table is large (10 million rows or 10 GiB) and mostly added to
+  (updates and deletes at most a tenth of inserts). Medium rather than high when other
+  models hold keys into it, since those keys would need the time field. Without statistics,
+  only a log-like name (`…Event`, `…Log`, `…Audit` and so on) gets a low-confidence guess.
+- Hash partitioning on the first key field for a table of 100 million rows or more with no
+  time field, at low confidence.
+- `@@tenant` for two or more shared models that each hold a key into an `Organization`, `Org`,
+  `Tenant`, `Account`, `Workspace`, `Company` or `Team` model, with the schema count and the
+  keys that would block it as costs.
+- For range-partitioned tables, when a database is given: rows in the default piece, pieces
+  the window needs that are missing, and no `keep` on a large table.
+
+Not used yet: `pg_stat_statements` (which columns queries filter on) and shard keys.
+Evidence: `advice_follows_size_write_pattern_and_keys` in `crates/udb-pg/src/advise.rs` and
+`advise_reads_statistics_and_reports_partition_upkeep` in `crates/udb-pg/tests/pg.rs`, run on
+PostgreSQL 17 and 19.
+
 ## Not built
 
 - `udb pull` (database to schema file) and migration files with a shadow database.
 - Turning an existing table into a partitioned one (a copy and swap), sharding (planned:
-  distribution keys on Citus), and a `udb advise` command that
-  proposes partition and shard keys from table statistics.
+  distribution keys on Citus), and shard keys in `udb advise`.
 - Property graphs. PostgreSQL 19.0 answers `CREATE PROPERTY GRAPH` and `GRAPH_TABLE` with a
   syntax error (checked again 2026-12-08), so traversal stays a recursive query on every
   version. Edge models and traversal fields map onto vertex and edge tables if a later

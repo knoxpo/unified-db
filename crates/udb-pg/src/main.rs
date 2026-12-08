@@ -20,6 +20,9 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
                     Make the range partitions the date now needs; with the flag, also drop
                     those older than keep. Safe to run from cron
   tenants           List the tenants: schemas t_<tenant> made by push --tenant
+  advise FILE [--json]
+                    Propose partitions and tenant schemas from the schema file and, with a
+                    URL, the database's own statistics. Only reads
   generate FILE     Write the clients the file's generator blocks name (go, typescript,
                     rust), each into its output directory, relative to FILE
   generate FILE --out DIR [--package NAME]
@@ -136,6 +139,7 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"push") => &["--accept-data-loss", "--prune", "--all-tenants"],
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
         Some(&"diff") => &["--all-tenants"],
+        Some(&"advise") => &["--json"],
         _ => &[],
     };
     let tenant_ok = matches!(words.first(), Some(&("push" | "partitions" | "diff")));
@@ -260,6 +264,28 @@ fn run(args: &[String]) -> Result<()> {
                 for note in plan.notes {
                     eprintln!("note: {note}");
                 }
+            }
+        }
+        ["advise", file] => {
+            let (_, schema) = load(file)?;
+            // Statistics when a database is named; the schema alone otherwise.
+            let found = match &url {
+                Some(_) => {
+                    let mut client = connect()?;
+                    let live = introspect::state(&mut client)?;
+                    let stats = udb_pg::advise::stats(&mut client, &live)?;
+                    Some((live, stats))
+                }
+                None => None,
+            };
+            let advice = udb_pg::advise::advise(
+                &schema,
+                found.as_ref().map(|f| &f.0),
+                found.as_ref().map(|f| &f.1),
+            );
+            match flags.contains(&"--json") {
+                true => println!("{}", serde_json::to_string_pretty(&advice)?),
+                false => print!("{}", udb_pg::advise::text(&advice)),
             }
         }
         ["tenants"] => {

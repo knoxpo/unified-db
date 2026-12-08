@@ -3,6 +3,7 @@
 //! A schema file lowers to a [`State`]; the live database introspects into the same shape;
 //! [`diff::plan`] turns the difference into SQL that runs in one transaction. Constructs
 //! PostgreSQL cannot honor exactly are rejected, never approximated.
+pub mod advise;
 pub mod diff;
 pub mod go;
 pub mod introspect;

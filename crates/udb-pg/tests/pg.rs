@@ -1037,3 +1037,76 @@ model Item {
     }
     drop();
 }
+
+/// `udb advise` reads statistics without changing anything: a partitioned table counts its
+/// pieces, rows in the default piece and missing range pieces are reported as upkeep.
+#[test]
+fn advise_reads_statistics_and_reports_partition_upkeep() {
+    let Some((mut client, drop)) = database("advise") else {
+        return;
+    };
+    let source = r#"
+model Event {
+  id Int
+  at Timestamp @default(now())
+  @@id([id, at])
+  @@partition(range: at, every: month, ahead: 1)
+}
+"#;
+    let schema = db_schema::parse(source).unwrap();
+    push(&mut client, &desired(&schema).unwrap());
+    client
+        .batch_execute(
+            "INSERT INTO \"Event\" (id) SELECT g FROM generate_series(1, 50) g; \
+             INSERT INTO \"Event\" VALUES (99, '1999-01-01 00:00:00+00'); ANALYZE \"Event\"",
+        )
+        .unwrap();
+    let before = introspect::state(&mut client).unwrap();
+    let stats = udb_pg::advise::stats(&mut client, &before).unwrap();
+    let event = stats.tables[&("public".to_string(), "Event".to_string())];
+    assert_eq!(event.rows, Some(51.0), "the pieces' rows are summed");
+    assert!(event.bytes > 0);
+    assert_eq!(
+        stats.default_rows,
+        [("public".to_string(), "Event".to_string())]
+    );
+    // Next month's piece goes missing, as when upkeep has not run.
+    let rule = udb_pg::RangeRule {
+        every: db_schema::Period::Month,
+        ahead: 1,
+        keep: None,
+        date: false,
+    };
+    let today = before.today.as_deref().unwrap();
+    let next = udb_pg::range_pieces("Event", &rule, today).unwrap()[1]
+        .0
+        .clone();
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE \"Event\" DETACH PARTITION \"{next}\"; DROP TABLE \"{next}\""
+        ))
+        .unwrap();
+    let live = introspect::state(&mut client).unwrap();
+    let stats = udb_pg::advise::stats(&mut client, &live).unwrap();
+    let advice = udb_pg::advise::advise(&schema, Some(&live), Some(&stats));
+    let reasons: Vec<&str> = advice.iter().map(|a| a.reason.as_str()).collect();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("default piece holds rows")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains(&format!("lacks the pieces {next}"))),
+        "{reasons:?}"
+    );
+    assert!(
+        advice.iter().all(|a| a.kind == "upkeep"),
+        "a small table gets no split advice"
+    );
+    // Nothing was changed by reading.
+    assert_eq!(introspect::state(&mut client).unwrap(), live);
+    drop();
+}

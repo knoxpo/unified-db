@@ -18,6 +18,8 @@ tokio-postgres-rustls = "0.13"
 rustls.workspace = true
 rustls-native-certs = "0.8"
 sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
