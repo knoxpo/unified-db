@@ -27,6 +27,9 @@ pub struct Access {
 pub struct TableAccess {
     /// Row-level security is enabled.
     pub rls: bool,
+    /// Live only: the table has a policy this tool did not make, so its row security is
+    /// someone else's too and is never turned off.
+    pub foreign: bool,
     /// Policies this tool manages, by name: the hash of the statement that makes it, and
     /// (desired only) the statement.
     pub policies: BTreeMap<String, (String, String)>,
@@ -108,6 +111,24 @@ fn policies(schema: &Schema, model: &Model, rule: &Rule) -> Result<Vec<(String, 
     Ok(out)
 }
 
+/// Every role `role` inherits from, directly or through its parents.
+fn ancestors(schema: &Schema, role: &str) -> BTreeSet<String> {
+    let (mut found, mut todo) = (BTreeSet::new(), vec![role.to_string()]);
+    while let Some(r) = todo.pop() {
+        for parent in schema
+            .roles
+            .iter()
+            .filter(|x| x.name == r)
+            .flat_map(|x| &x.parents)
+        {
+            if found.insert(parent.clone()) {
+                todo.push(parent.clone());
+            }
+        }
+    }
+    found
+}
+
 /// What a schema asks for. `schema` has its models placed in the namespaces their tables
 /// live in, tenant models in the tenant's schema.
 pub fn desired(schema: &Schema) -> Result<Access> {
@@ -182,6 +203,31 @@ pub fn desired(schema: &Schema) -> Result<Access> {
                 access.usage.insert((model.namespace.clone(), role.into()));
             }
         }
+        // A role holds its parents' privileges too: a column denied to it must not be
+        // granted to any role it inherits, or the deny would not hold.
+        for (field, s) in model.scalars() {
+            for deny in &s.deny {
+                for role in &deny.roles {
+                    for ancestor in ancestors(schema, role) {
+                        for op in &deny.ops {
+                            let reaches = table.grants.iter().any(|(r, p, c)| {
+                                *r == ancestor
+                                    && p == command(*op)
+                                    && (c.is_empty() || *c == s.column)
+                            });
+                            if reaches {
+                                return Err(format!(
+                                    "model {}: `{field}` is denied to {role} for {op}, but {role} inherits {ancestor}, \
+                                     which may {op} it: deny it to {ancestor} too, or stop {role} inheriting {ancestor}",
+                                    model.name,
+                                    op = op.name()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if table != TableAccess::default() {
             let name = (model.namespace.clone(), model.table.clone());
             access.tables.insert(name, table);
@@ -232,6 +278,15 @@ pub fn live(client: &mut impl GenericClient) -> Result<Access> {
     );
     for row in sql(client.query(rls.as_str(), &[]))? {
         tables.entry((row.get(0), row.get(1))).or_default().rls = true;
+    }
+    let foreign = format!(
+        "SELECT DISTINCT n.nspname::text, c.relname::text FROM pg_policy p \
+         JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass \
+         WHERE (d.description IS NULL OR d.description NOT LIKE 'udb:%') AND {TABLES}"
+    );
+    for row in sql(client.query(foreign.as_str(), &[]))? {
+        tables.entry((row.get(0), row.get(1))).or_default().foreign = true;
     }
     let policies = format!(
         "SELECT n.nspname::text, c.relname::text, p.polname::text, d.description \
@@ -323,7 +378,16 @@ pub fn plan(
             after.push(format!("REVOKE {} FROM {}", ident(parent), ident(role)));
         }
     }
-    for role in have.roles.keys().filter(|r| !want.roles.contains_key(*r)) {
+    for (role, held) in have
+        .roles
+        .iter()
+        .filter(|(r, _)| !want.roles.contains_key(*r))
+    {
+        // Memberships belong to the whole server: only one in a role this schema declares is
+        // this schema's to take back, since it would carry that role's access here.
+        for parent in held.iter().filter(|p| want.roles.contains_key(*p)) {
+            after.push(format!("REVOKE {} FROM {}", ident(parent), ident(role)));
+        }
         notes.push(format!(
             "role {role} is not in the schema file; its privileges here are revoked, and the role is kept \
              because roles belong to the whole server: DROP ROLE {} when no database uses it",
@@ -331,6 +395,34 @@ pub fn plan(
         ));
     }
     let empty = TableAccess::default();
+    // A table the file no longer declares but that stays (no --prune) keeps no managed
+    // policy or privilege. Its row security stays on, so it fails closed. Done first, while
+    // it still has its old name and before any drop.
+    let renamed: BTreeSet<Name> = desired
+        .tables
+        .iter()
+        .filter_map(|(name, t)| t.was.as_ref().map(|w| (name.0.clone(), w.clone())))
+        .collect();
+    for (name, table) in &have.tables {
+        let gone = !desired.tables.contains_key(name) && !renamed.contains(name);
+        if !gone || !live.tables.contains_key(name) {
+            continue;
+        }
+        for policy in table.policies.keys() {
+            before.push(format!(
+                "DROP POLICY {} ON {}",
+                ident(policy),
+                qualified(name)
+            ));
+        }
+        for (role, privilege, column) in &table.grants {
+            let on = match column.is_empty() {
+                true => format!("{privilege} ON {}", qualified(name)),
+                false => format!("{privilege} ({}) ON {}", ident(column), qualified(name)),
+            };
+            before.push(format!("REVOKE {on} FROM {}", ident(role)));
+        }
+    }
     let (mut privileges, mut security, mut made) = (Vec::new(), Vec::new(), Vec::new());
     for (name, table) in &desired.tables {
         let want_table = want.tables.get(name).unwrap_or(&empty);
@@ -377,10 +469,11 @@ pub fn plan(
                 qualified(name)
             )),
             // Only where this tool's policies were: row security someone else turned on stays.
-            (false, true) if !have_table.policies.is_empty() => security.push(format!(
-                "ALTER TABLE {} DISABLE ROW LEVEL SECURITY",
-                qualified(name)
-            )),
+            (false, true) if !have_table.policies.is_empty() && !have_table.foreign => security
+                .push(format!(
+                    "ALTER TABLE {} DISABLE ROW LEVEL SECURITY",
+                    qualified(name)
+                )),
             _ => {}
         }
         let on = |privilege: &str, column: &str| match column.is_empty() {

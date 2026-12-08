@@ -329,3 +329,62 @@ fn tenant_tables_get_their_policies_and_schema_usage_in_the_tenant_schema() {
     let shared = udb_pg::desired_for(&schema, None).unwrap();
     assert!(shared.access.tables.is_empty() && shared.access.roles.contains_key("member"));
 }
+
+#[test]
+fn a_deny_that_an_inherited_role_would_undo_is_refused() {
+    let source = "role staff\nrole intern inherits staff\nmodel Pay {\n  id Int @id\n  amount Int @deny(read, intern)\n  @@allow(read, [staff, intern])\n}\n";
+    let error = desired(&db_schema::parse(source).unwrap()).unwrap_err();
+    assert!(error.contains("intern inherits staff"), "{error}");
+    let fixed = source.replace("@deny(read, intern)", "@deny(read, [intern, staff])");
+    desired(&db_schema::parse(&fixed).unwrap()).unwrap();
+}
+
+#[test]
+fn removed_roles_and_models_lose_their_access_and_foreign_row_security_stays_on() {
+    let suffix = format!("{}_gone", std::process::id());
+    let (base, child) = (format!("base_{suffix}"), format!("child_{suffix}"));
+    let Some((mut client, _scratch)) = scratch("gone", &[&base, &child]) else {
+        return;
+    };
+    let full = format!(
+        "role {base}\nrole {child} inherits {base}\nmodel Keep {{\n  id Int @id\n  @@allow(read, {base})\n}}\nmodel Drop {{\n  id Int @id\n  @@allow(read, {base})\n}}\n"
+    );
+    push(&mut client, &state(&full));
+    // Someone else's policy on Keep: its row security is theirs too.
+    client
+        .batch_execute(&format!(
+            "CREATE POLICY theirs ON \"Keep\" FOR SELECT TO \"{base}\" USING (true)"
+        ))
+        .unwrap();
+    let less = format!("role {base}\nmodel Keep {{\n  id Int @id\n}}\n");
+    // Without --prune the Drop table stays, but keeps no managed policy or privilege.
+    let plan = diff::plan(
+        &state(&less),
+        &introspect::state(&mut client).unwrap(),
+        false,
+    )
+    .unwrap();
+    let text = plan.statements.join(";\n");
+    assert!(
+        text.contains("DROP POLICY \"allow_read_") && text.contains("ON \"public\".\"Drop\""),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "REVOKE SELECT ON \"public\".\"Drop\" FROM \"{base}\""
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("REVOKE \"{base}\" FROM \"{child}\"")),
+        "{text}"
+    );
+    assert!(!text.contains("DISABLE ROW LEVEL SECURITY"), "{text}");
+    let mut tx = client.transaction().unwrap();
+    introspect::apply(&mut tx, &plan).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        as_role(&mut client, &base, None, "SELECT id::bigint FROM \"Drop\""),
+        Err(SqlState::INSUFFICIENT_PRIVILEGE)
+    );
+}
