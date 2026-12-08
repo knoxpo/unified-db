@@ -1013,24 +1013,6 @@ func (d *DB) ObjectId(ctx context.Context) (*string, error) {
 	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*string])
 }
 
-// Nanoid runs the function nanoid. The result is nil when it returns null.
-func (d *DB) Nanoid(ctx context.Context) (*string, error) {
-	rows, err := d.q.Query(ctx, "SELECT \"public\".\"nanoid\"()")
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*string])
-}
-
-// NanoidOf runs the function nanoidOf. The result is nil when it returns null.
-func (d *DB) NanoidOf(ctx context.Context, size int64) (*string, error) {
-	rows, err := d.q.Query(ctx, "SELECT \"public\".\"nanoidOf\"($1)", size)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*string])
-}
-
 // OrderTotal runs the function orderTotal. The result is nil when it returns null.
 func (d *DB) OrderTotal(ctx context.Context, orderId int64) (*int64, error) {
 	rows, err := d.q.Query(ctx, "SELECT \"public\".\"orderTotal\"($1)", orderId)

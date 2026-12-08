@@ -2,7 +2,7 @@
 // clients come from this file and the two it imports. See README.md to run it.
 
 import { OrderStatus, Tier, Address, Specs } from "./types.udb"
-import { nanoid, objectId } from "udb:crypto"
+import { objectId } from "udb:crypto"
 
 generator typescript {
   output "./typescript"
@@ -39,6 +39,7 @@ model Category {
   products Product[]
 
   @@map("categories")
+  @@index([parentId], name: "categories_parent")
 }
 
 // Prices are whole cents.
@@ -94,6 +95,7 @@ model OrderItem {
 
   @@id([orderId, productId])
   @@map("order_items")
+  @@index([productId], name: "order_items_product")
 }
 
 model Review {
@@ -106,6 +108,8 @@ model Review {
   customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   @@map("reviews")
+  @@index([productId], name: "reviews_product")
+  @@index([customerId], name: "reviews_customer")
 }
 
 model Supplier {

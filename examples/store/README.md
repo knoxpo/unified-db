@@ -39,7 +39,7 @@ once, and runs both programs. It exits non-zero if either output differs from
 ## What it shows
 
 - **Imports**: `import { OrderStatus, Tier, Address, Specs } from "./types.udb"`, and the
-  built-in plugin `import { nanoid, objectId } from "udb:crypto"`.
+  built-in plugin `import { objectId } from "udb:crypto"` (it also offers `nanoid()`).
 - **Typed JSON**: `Address` and `Specs` are checked by the database; `weightG: 0` is refused.
   `Specs` ends with `[attribute] Text`, so a product may carry other text attributes, such as
   the bolt's `thread`.

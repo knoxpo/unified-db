@@ -22,24 +22,31 @@ line. The packages here only colour text and start that command.
 ## What the server does
 
 - **Diagnostics**: the parser's error, at its position. The parser stops at the first
-  error, so a file shows one problem at a time.
+  error, so a file shows one problem at a time. A file that parses gets advice instead: a
+  warning on an imported name it never uses, information on foreign key fields no index
+  starts with, and a hint on an edge model no model walks.
 - **Formatting**: one declaration per line, two-space indentation, at most one blank line;
   comments and declaration order are kept. Field names, types and attributes line up in
   columns within each run of fields (a blank line or an `@@` line starts a new run), as do
   `[key]` lines and generator settings. Routine bodies are re-indented and spaced around
   operators; their line breaks are kept. A file that does not parse is left untouched.
 - **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`;
-  types (scalars, models, enums); `@` and `@@` attributes; argument names not yet written;
+  types (scalars, models, types and enums, imported ones included); `@` and `@@` attributes; argument names not yet written;
   field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index` and `@@search`
   lists; in `@edge(`, `from`, `to` and the edge ends a traversal can walk; `onDelete`
-  actions, `@default` values including enum members, `@@storage` values. In a generator block: `provider`, `output`, `package`. In a routine: statements,
+  actions, `@@storage` values. `@default(` offers what fits the field: an enum's values
+  (imported enums too), `now()` on a timestamp, `uuid()` on a Uuid, a literal, and functions
+  without parameters that return the field's type. In a generator block: `provider`,
+  `output`, `package`. In a routine: statements,
   built-ins, functions and procedures, variables, `new`/`old` in a trigger, models after
   `insert`/`update`/`delete`/`in`, and a model's fields after `new.`, `old.`, a row
   variable or `Model.`.
 - **Hover**: attributes; a field's declaration wherever it is named (in its model, in an
   attribute list, as `Model.field`, `new.field` or `row.field`); models, enums and types;
   a routine's signature at its declaration and at calls; a variable and what it holds;
-  generator blocks and settings; the routine language's keywords and built-ins.
+  generator blocks and settings; the routine language's keywords and built-ins; an enum
+  value where it is declared or used. Each shows its `///` documentation: the `///` lines
+  right above the declaration, or a `///` comment at the end of its line.
 - **Go to definition** for models, enums, types, routines and generators; **outline** with
   models, enums, types, routines and generators.
 

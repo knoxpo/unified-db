@@ -99,8 +99,10 @@ the other's.
 The ends and traversals are not columns and do not appear in the schema's records; the edge
 model's own fields do.
 
-Comments start with `//`. Names are ASCII letters, digits and underscore, at most
-128 bytes. A source file is at most 1 MiB.
+Comments start with `//`. A `///` comment documents what it sits on: `///` lines right
+above a model, type, enum, field, enum value or routine, or a `///` comment at the end of
+its line. Editors show it on hover; it does not change the schema. Names are ASCII letters,
+digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 
 | Type | Catalog type |
 | --- | --- |

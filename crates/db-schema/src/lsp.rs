@@ -840,6 +840,68 @@ fn attributes(model: bool, prefix: &str) -> Vec<Entry> {
         .collect()
 }
 
+/// What `@default(…)` may hold on a field of type `ty`: an enum's values, `now()` on a
+/// timestamp, `uuid()` on a Uuid, a literal of the type, and functions without parameters
+/// that return the type. A type it cannot place gets every built-in.
+fn default_values(
+    ty: &str,
+    blocks: &[Block],
+    document: &Document,
+    imported: &[logic::Imported],
+) -> Vec<Entry> {
+    let value = |label: &str, insert: Option<&str>, doc: &'static str| Entry {
+        label: label.to_string(),
+        kind: VALUE,
+        insert: insert.map(str::to_string),
+        doc,
+    };
+    if let Some(found) = blocks
+        .iter()
+        .find(|b| !b.model && !b.typed && b.name.text == ty)
+    {
+        return entries(found.fields.iter().map(|(v, _)| v.text), ENUM_MEMBER);
+    }
+    if let Some(found) = imported.iter().find(|i| i.kind == "enum" && i.name == ty) {
+        return entries(found.values.iter().map(String::as_str), ENUM_MEMBER);
+    }
+    // Text-like types take a Text function; the language has no other subtypes.
+    let fits = |returns: &str| returns == ty || (ty == "Varchar" && returns == "Text");
+    let mut out = match ty {
+        "Uuid" => vec![value(
+            "uuid()",
+            None,
+            "A random UUID, made by the client on create.",
+        )],
+        "Timestamp" | "Date" | "Time" => vec![value(
+            "now()",
+            None,
+            "The time of the create, set by the client.",
+        )],
+        "Bool" => entries(["true", "false"], VALUE),
+        "Int" | "Float" | "Decimal" => vec![value("0", None, "A number literal.")],
+        "Text" | "Varchar" => vec![value("\"\"", Some("\"$1\""), "A text literal.")],
+        _ => entries(["uuid()", "now()", "true", "false"], VALUE),
+    };
+    let local = document
+        .routines
+        .iter()
+        .filter_map(|r| Some((r.name.text, logic::no_argument_result(&r.header)?)));
+    let far = imported
+        .iter()
+        .filter_map(|i| Some((i.name.as_str(), i.returns.clone()?)));
+    for (name, returns) in local.chain(far) {
+        if fits(&returns) {
+            out.push(Entry {
+                label: format!("{name}()"),
+                kind: 3,
+                insert: None,
+                doc: "A function of the schema, run by the database for each new row.",
+            });
+        }
+    }
+    out
+}
+
 /// What may be written at a zero-based line and character column.
 #[cfg(test)]
 fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
@@ -940,9 +1002,18 @@ fn complete_in(
             .filter(|(_, ty)| ty.is_none_or(|ty| !is_model(ty.text)));
         entries(scalars.map(|(name, _)| name.text), FIELD)
     };
+    let imported = logic::imported(&document);
     let models = || {
+        let far = imported
+            .iter()
+            .filter(|i| i.kind == "model")
+            .map(|i| i.name.as_str());
         entries(
-            blocks.iter().filter(|b| b.model).map(|b| b.name.text),
+            blocks
+                .iter()
+                .filter(|b| b.model)
+                .map(|b| b.name.text)
+                .chain(far),
             CLASS,
         )
     };
@@ -960,12 +1031,18 @@ fn complete_in(
             .iter()
             .filter(|t| t.line == line)
             .collect();
+        // Declared here or brought in by an import.
         let declared = |typed: bool, kind: u8| {
             let names = blocks
                 .iter()
                 .filter(move |b| !b.model && b.typed == typed)
                 .map(|b| b.name.text);
-            entries(names, kind)
+            let want = if typed { "type" } else { "enum" };
+            let far = imported
+                .iter()
+                .filter(move |i| i.kind == want)
+                .map(|i| i.name.as_str());
+            entries(names.chain(far), kind)
         };
         if block.typed {
             // Only what a JSON schema can check.
@@ -1068,19 +1145,7 @@ fn complete_in(
         return Vec::new();
     }
     match (attr, on_model) {
-        ("default", false) => {
-            let mut values = entries(["uuid()", "now()", "true", "false"], VALUE);
-            if let Some(found) = blocks
-                .iter()
-                .find(|b| !b.model && !b.typed && b.name.text == field_type)
-            {
-                values.extend(entries(
-                    found.fields.iter().map(|(name, _)| name.text),
-                    ENUM_MEMBER,
-                ));
-            }
-            values
-        }
+        ("default", false) => default_values(field_type, &blocks, &document, &imported),
         // An edge end, or a traversal: an end of another model typed like this field.
         ("edge", false) if last == "(" => {
             let mut values = entries(["from", "to"], KEYWORD);
@@ -1202,6 +1267,56 @@ impl<'a> Document<'a> {
     fn block(&self, name: &str) -> Option<&Block<'a>> {
         self.blocks.iter().find(|b| b.name.text == name)
     }
+    /// The `///` documentation of what is declared on `line`: the `///` lines right above it,
+    /// then a `///` comment at the end of the line itself.
+    fn docs(&self, line: usize) -> Option<String> {
+        let mut found: Vec<&str> = self.lines[..line.min(self.lines.len())]
+            .iter()
+            .rev()
+            .map_while(|l| l.trim().strip_prefix("///"))
+            .map(str::trim)
+            .collect();
+        found.reverse();
+        found.extend(self.lines.get(line).and_then(|l| trailing_doc(l)));
+        (!found.is_empty()).then(|| found.join("\n"))
+    }
+    /// The declaration on `line` without its comment.
+    fn code_on(&self, line: usize) -> &'a str {
+        let text = self.lines.get(line).copied().unwrap_or("");
+        let code = code_end(text);
+        text[..code].trim()
+    }
+}
+
+/// Where the code on a line ends: at a `//` outside a string, or at its end.
+fn code_end(line: &str) -> usize {
+    let mut quoted = false;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' if i == 0 || bytes[i - 1] != b'\\' => quoted = !quoted,
+            b'/' if !quoted && bytes.get(i + 1) == Some(&b'/') => return i,
+            _ => {}
+        }
+    }
+    line.len()
+}
+
+/// A `///` comment after code on the same line.
+fn trailing_doc(line: &str) -> Option<&str> {
+    let end = code_end(line);
+    if line[..end].trim().is_empty() {
+        return None;
+    }
+    line[end..].strip_prefix("///").map(str::trim)
+}
+
+/// `text`, then the documentation as its own paragraph.
+fn with_docs(text: String, docs: Option<String>) -> String {
+    match docs {
+        Some(docs) => format!("{text}\n\n---\n\n{docs}"),
+        None => text,
+    }
 }
 
 /// The local path a `file://` URI names, with `%XX` escapes decoded.
@@ -1224,14 +1339,101 @@ pub(crate) fn file_path(uri: &str) -> Option<std::path::PathBuf> {
     String::from_utf8(bytes).ok().map(std::path::PathBuf::from)
 }
 
+/// Warnings and hints for a file that parses: an imported name the file never uses, foreign
+/// key fields no index starts with, and an edge model no model walks.
+fn advice(document: &Document, schema: &crate::Schema) -> Vec<Json> {
+    const WARNING: u8 = 2;
+    const INFORMATION: u8 = 3;
+    const HINT: u8 = 4;
+    let mut out = Vec::new();
+    let mut note = |token: &Token, severity: u8, message: String| {
+        out.push(json!({
+            "range": document.range(token),
+            "severity": severity,
+            "source": "unified-db",
+            "message": message,
+        }));
+    };
+    for import in logic::imports(&document.code) {
+        for name in &import.names {
+            let used = document
+                .code
+                .iter()
+                .any(|t| t.text == name.text && t.line != import.line);
+            if !used {
+                note(
+                    name,
+                    WARNING,
+                    format!("`{}` is imported but not used", name.text),
+                );
+            }
+        }
+    }
+    // Only this file's models: imported ones get their advice in their own file.
+    let field = |model: &str, field: &str| {
+        let block = document
+            .blocks
+            .iter()
+            .find(|b| b.model && b.name.text == model)?;
+        block
+            .fields
+            .iter()
+            .find(|(n, _)| n.text == field)
+            .map(|(n, _)| *n)
+    };
+    for m in &schema.models {
+        let indexed = |fields: &[String]| {
+            let starts =
+                |with: &[String]| with.len() >= fields.len() && with[..fields.len()] == *fields;
+            starts(&m.primary_key)
+                || m.unique.iter().any(|u| starts(u))
+                || m.indexes.iter().any(|i| starts(&i.fields))
+        };
+        for (name, relation) in m.relations() {
+            if relation.owns_key()
+                && !indexed(&relation.fields)
+                && let Some(token) = field(&m.name, name)
+            {
+                let fields = relation.fields.join(", ");
+                note(
+                    &token,
+                    INFORMATION,
+                    format!(
+                        "no index starts with [{fields}]: loading the `{}` side of `{name}` and deleting a `{}` scan this table; add @@index([{fields}])",
+                        relation.model, relation.model,
+                    ),
+                );
+            }
+        }
+        if let Some(edge) = &m.edge
+            && !schema
+                .models
+                .iter()
+                .any(|o| o.traversals.iter().any(|t| t.edge == m.name))
+            && let Some(token) = field(&m.name, &edge.from_name)
+        {
+            note(
+                &token,
+                HINT,
+                format!(
+                    "no model walks `{}`: declare a traversal such as `… {}[] @edge({}.{})` on `{}` to get a reach method in the clients",
+                    m.name, edge.to_model, m.name, edge.to_name, edge.from_model
+                ),
+            );
+        }
+    }
+    out
+}
+
 /// The file's first error. A file the editor names by path resolves its imports from disk.
 fn diagnostics(source: &str, uri: Option<&str>) -> Json {
     let parsed = match uri.and_then(file_path) {
         Some(path) => crate::parse_at(source, &path),
         None => parse(source),
     };
-    let Err(error) = parsed else {
-        return json!([]);
+    let error = match parsed {
+        Ok(schema) => return json!(advice(&Document::new(source), &schema)),
+        Err(error) => error,
     };
     let document = Document::new(source);
     let (line, col) = (error.line.saturating_sub(1), error.column.saturating_sub(1));
@@ -1245,6 +1447,54 @@ fn diagnostics(source: &str, uri: Option<&str>) -> Json {
         "source": "unified-db",
         "message": error.message,
     }])
+}
+
+/// A model, type or enum in one line: its kind, name and member names.
+fn block_text(block: &Block) -> String {
+    let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
+    match (block.model, block.typed) {
+        (true, _) => format!("model `{}` — fields: {}", block.name.text, names.join(", ")),
+        (_, true) => format!("type `{}` — fields: {}", block.name.text, names.join(", ")),
+        _ => format!("enum `{}` — {}", block.name.text, names.join(", ")),
+    }
+}
+
+/// A value of an enum, declared here or imported: at its declaration or where it is used,
+/// such as `@default(gold)`.
+fn enum_value_hover(document: &Document, token: Token) -> Option<String> {
+    let text = |doc: &Document, block: &Block, from: Option<&str>| {
+        let (value, _) = block.fields.iter().find(|(v, _)| v.text == token.text)?;
+        let place = from.map_or(String::new(), |path| format!(" from \"{path}\""));
+        Some(with_docs(
+            format!(
+                "`{}` — value of enum `{}`{place}",
+                token.text, block.name.text
+            ),
+            doc.docs(value.line),
+        ))
+    };
+    let enums = |doc: &Document| -> Vec<usize> {
+        (0..doc.blocks.len())
+            .filter(|&i| !doc.blocks[i].model && !doc.blocks[i].typed)
+            .collect()
+    };
+    for i in enums(document) {
+        if let Some(found) = text(document, &document.blocks[i], None) {
+            return Some(found);
+        }
+    }
+    for (source, path, names) in logic::imported_sources(document) {
+        let other = Document::new(&source);
+        for i in enums(&other) {
+            if !names.iter().any(|n| n == other.blocks[i].name.text) {
+                continue;
+            }
+            if let Some(found) = text(&other, &other.blocks[i], Some(&path)) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn hover(source: &str, uri: Option<&str>, position: &Json) -> Json {
@@ -1267,16 +1517,11 @@ fn hover(source: &str, uri: Option<&str>, position: &Json) -> Json {
     })
     .or_else(|| logic::imported_hover(&document, token.text))
     .or_else(|| {
-        document.block(token.text).map(|block| {
-            let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
-            if block.model || block.typed {
-                let kind = if block.model { "model" } else { "type" };
-                format!("{kind} `{}` — fields: {}", token.text, names.join(", "))
-            } else {
-                format!("enum `{}` — {}", token.text, names.join(", "))
-            }
-        })
+        document
+            .block(token.text)
+            .map(|block| with_docs(block_text(block), document.docs(block.name.line)))
     })
+    .or_else(|| enum_value_hover(&document, token))
     .or_else(|| {
         TYPES
             .iter()

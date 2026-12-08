@@ -250,10 +250,8 @@ fn completion_follows_the_position_in_the_file() {
     ));
     assert_eq!(found, ["Restrict", "Cascade"]);
     let found = labels(&format!("{base}model User {{\n  role Role @default(|)\n}}"));
-    assert_eq!(
-        found,
-        ["uuid()", "now()", "true", "false", "ADMIN", "MEMBER"]
-    );
+    // An enum field takes only its values.
+    assert_eq!(found, ["ADMIN", "MEMBER"]);
     let found = labels(&format!(
         "{base}model User {{\n  id Int @id\n  @@storage(|)\n}}"
     ));
@@ -356,8 +354,11 @@ fn a_session_lints_formats_and_navigates() {
         published[0][0]["range"],
         json!({"start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 6}})
     );
-    assert_eq!(published[1], &json!([]));
-    assert_eq!(published[2], &json!([]));
+    // Fixed, the file has no errors; the unindexed foreign key is only advice.
+    for fixed in &published[1..] {
+        let all = fixed.as_array().unwrap();
+        assert!(all.iter().all(|d| d["severity"] == 3), "{fixed}");
+    }
 
     // A file with an error is left alone; a valid one becomes its formatted text.
     assert_eq!(reply(2)["result"], Json::Null);
@@ -721,7 +722,7 @@ fn imported_names_hover_jump_and_complete_across_files() {
     };
     assert!(
         hover_text("  total Money", 9)
-            .contains("type `Money` — amount\n\nfrom \"./lib/billing.udb\"")
+            .contains("type `Money` — fields: amount\n\nfrom \"./lib/billing.udb\"")
     );
     assert!(hover_text("return cents", 8).contains("function cents(amount: Int): Int"));
     assert!(hover_text("@default(nanoid", 10).contains("from \"udb:crypto\""));
@@ -902,4 +903,162 @@ fn navigation_resolves_fields_types_routines_and_calls() {
     assert_eq!(outgoing[0]["to"]["name"], "double");
     let incoming = navigate::incoming_calls(&document, &uri, "orderTotal");
     assert_eq!(incoming[0]["from"]["name"], "settle");
+}
+
+/// Line and column of the `‸` marker, and the text without it.
+fn at_marker(marked: &str) -> (String, usize, usize) {
+    let offset = marked.find('‸').expect("marker");
+    let line = marked[..offset].matches('\n').count();
+    let col = marked[..offset]
+        .rsplit('\n')
+        .next()
+        .unwrap()
+        .chars()
+        .count();
+    (marked.replacen('‸', "", 1), line, col)
+}
+
+#[test]
+fn defaults_complete_by_the_field_type_and_imports_count() {
+    let labels = |marked: &str, path: Option<&str>| {
+        let (source, line, col) = at_marker(marked);
+        let path = path.map(|p| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p));
+        complete_in(&source, path, line, col)
+            .into_iter()
+            .map(|e| e.label)
+            .collect::<Vec<_>>()
+    };
+    let schema = |field: &str| {
+        format!(
+            "import {{ objectId }} from \"udb:crypto\"\nenum Tier {{\n  basic\n  gold\n}}\nfunction stamp(): Timestamp {{\n  return now()\n}}\nmodel A {{\n  id Int @id\n  {field}\n}}"
+        )
+    };
+    // Only what fits: an enum's values, a timestamp's now() and functions returning one,
+    // a text literal and Text functions, imported or declared here.
+    assert_eq!(
+        labels(&schema("t Tier @default(‸)"), None),
+        ["basic", "gold"]
+    );
+    assert_eq!(
+        labels(&schema("t Tier @default(go‸)"), None),
+        ["basic", "gold"]
+    );
+    assert_eq!(
+        labels(&schema("at Timestamp @default(‸)"), None),
+        ["now()", "stamp()"]
+    );
+    assert_eq!(
+        labels(&schema("ref Text @default(‸)"), None),
+        ["\"\"", "objectId()"]
+    );
+    assert_eq!(
+        labels(&schema("ok Bool @default(‸)"), None),
+        ["true", "false"]
+    );
+    assert_eq!(labels(&schema("n Int @default(‸)"), None), ["0"]);
+    assert_eq!(labels(&schema("u Uuid @default(‸)"), None), ["uuid()"]);
+
+    // An enum imported from a file, and imported names in type position.
+    let store = "../../examples/store/schema.udb";
+    let tier = STORE.replace("@default(standard)", "@default(‸)");
+    assert_eq!(labels(&tier, Some(store)), ["standard", "gold"]);
+    let typed = STORE.replacen("  address   Address", "  address   Ad‸", 1);
+    let found = labels(&typed, Some(store));
+    for name in [
+        "Address",
+        "Specs",
+        "OrderStatus",
+        "Tier",
+        "Customer",
+        "Text",
+    ] {
+        assert!(found.iter().any(|l| l == name), "{name}: {found:?}");
+    }
+}
+
+#[test]
+fn triple_slash_comments_document_what_they_sit_on() {
+    let source = "/// People who buy.\nmodel User {\n  id Int @id\n  /// Where receipts go.\n  /// Unique per user.\n  email Text @unique\n  tier Tier /// Billing level.\n  // not documentation\n  name Text\n}\n\nenum Tier {\n  /// Pays nothing.\n  free\n  paid\n}\n";
+    let hover_at = |word: &str, nth: usize| {
+        let offset = source.match_indices(word).nth(nth).unwrap().0 + 1;
+        let line = source[..offset].matches('\n').count();
+        let col = source[..offset]
+            .rsplit('\n')
+            .next()
+            .unwrap()
+            .chars()
+            .count();
+        let found = hover(source, None, &json!({"line": line, "character": col}));
+        found["contents"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    assert!(hover_at("email", 0).contains("Where receipts go.\nUnique per user."));
+    // The comment is documentation, not part of the declaration shown.
+    let tier = hover_at("tier", 0);
+    assert!(
+        tier.contains("Billing level.") && !tier.contains("tier Tier ///"),
+        "{tier}"
+    );
+    assert!(!hover_at("name", 0).contains("not documentation"));
+    assert!(hover_at("User", 0).contains("People who buy."));
+    assert!(
+        hover_at("free", 0).contains("value of enum `Tier`")
+            && hover_at("free", 0).contains("Pays nothing.")
+    );
+    assert!(!hover_at("paid", 0).contains("Pays nothing."));
+
+    // From a plugin: its functions are documented with `///`.
+    let plugin =
+        "import { nanoid } from \"udb:crypto\"\nmodel A {\n  id Text @id @default(nanoid())\n}\n";
+    let offset = plugin.find("{ nanoid").unwrap() + 3;
+    let found = hover(plugin, None, &json!({"line": 0, "character": offset}));
+    assert!(
+        found["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("21 characters")
+    );
+}
+
+#[test]
+fn a_file_that_parses_gets_warnings_and_hints() {
+    let messages = |source: &str| {
+        diagnostics(source, None)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["severity"].as_u64().unwrap(),
+                    d["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let source = "import { nanoid, objectId } from \"udb:crypto\"\nmodel U {\n  id Text @id @default(objectId())\n  posts P[]\n}\nmodel P {\n  id Int @id\n  uId Text\n  u U @relation(fields: [uId], references: [id])\n}\nmodel F {\n  a Text\n  b Text\n  x U @edge(from, fields: [a], references: [id])\n  y U @edge(to, fields: [b], references: [id])\n  @@id([a, b])\n}\n";
+    let found = messages(source);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(found[0].0 == 2 && found[0].1.contains("`nanoid` is imported but not used"));
+    assert!(found[1].0 == 3 && found[1].1.contains("add @@index([uId])"));
+    assert!(found[2].0 == 4 && found[2].1.contains("no model walks `F`"));
+    // Each goes away once it is dealt with: the composite key covers `a`.
+    let fixed = source
+        .replace("nanoid, ", "")
+        .replace("  u U @relation", "  @@index([uId])\n  u U @relation")
+        .replace("  posts P[]", "  posts P[]\n  out U[] @edge(F.y)");
+    assert_eq!(messages(&fixed), [], "{fixed}");
+    // The example has none.
+    assert_eq!(
+        messages(
+            STORE
+                .replace("from \"./types.udb\"", "from \"udb:crypto\"")
+                .as_str()
+        )
+        .iter()
+        .filter(|m| m.0 > 2)
+        .count(),
+        0
+    );
 }

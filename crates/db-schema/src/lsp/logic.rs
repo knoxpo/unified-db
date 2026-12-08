@@ -359,11 +359,11 @@ fn model<'d, 'a>(document: &'d Document<'a>, name: &str) -> Option<&'d Block<'a>
 /// A field as its declaration line reads, with the model it belongs to.
 fn field_text(document: &Document, block: &Block, field: &str) -> Option<String> {
     let (name, _) = block.fields.iter().find(|(name, _)| name.text == field)?;
-    let line = document.lines.get(name.line)?.trim();
+    let line = document.code_on(name.line);
     let kind = if block.model { "model" } else { "type" };
-    Some(format!(
-        "```udb\n{line}\n```\nfield of {kind} `{}`",
-        block.name.text
+    Some(super::with_docs(
+        format!("```udb\n{line}\n```\nfield of {kind} `{}`", block.name.text),
+        document.docs(name.line),
     ))
 }
 
@@ -408,10 +408,13 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
         return model(document, &found).and_then(|block| field_text(document, block, token.text));
     }
     if let Some(found) = document.routines.iter().find(|r| r.name.text == token.text) {
-        return Some(format!(
-            "```udb\n{}\n```\n{}",
-            found.header,
-            word(found.kind).unwrap_or("")
+        return Some(super::with_docs(
+            format!(
+                "```udb\n{}\n```\n{}",
+                found.header,
+                word(found.kind).unwrap_or("")
+            ),
+            document.docs(found.name.line),
         ));
     }
     if let Some(found) = document
@@ -677,23 +680,93 @@ fn importing<'a>(
     Some((source, file, import.path))
 }
 
+/// Each import that resolves: the imported file's text, the path as written and the names
+/// taken from it.
+pub(super) fn imported_sources(document: &Document) -> Vec<(String, String, Vec<String>)> {
+    imports(&document.code)
+        .into_iter()
+        .filter_map(|import| {
+            let (source, _) = imported_source(document, &import.path)?;
+            let names = import.names.iter().map(|n| n.text.to_string()).collect();
+            Some((source, import.path, names))
+        })
+        .collect()
+}
+
+/// A declaration another file supplies through an import.
+pub(super) struct Imported {
+    pub name: String,
+    /// `model`, `type`, `enum` or `function`.
+    pub kind: &'static str,
+    /// An enum's values.
+    pub values: Vec<String>,
+    /// A function's result type when it takes no parameters, as `@default(name())` needs.
+    pub returns: Option<String>,
+}
+
+/// What the file's imports bring in, in import order.
+pub(super) fn imported(document: &Document) -> Vec<Imported> {
+    let mut out = Vec::new();
+    for (source, _, names) in imported_sources(document) {
+        let other = Document::new(&source);
+        for name in &names {
+            if let Some(block) = other.blocks.iter().find(|b| b.name.text == name) {
+                out.push(Imported {
+                    name: name.clone(),
+                    kind: match (block.model, block.typed) {
+                        (true, _) => "model",
+                        (_, true) => "type",
+                        _ => "enum",
+                    },
+                    values: match block.model || block.typed {
+                        true => Vec::new(),
+                        false => block
+                            .fields
+                            .iter()
+                            .map(|(v, _)| v.text.to_string())
+                            .collect(),
+                    },
+                    returns: None,
+                });
+            } else if let Some(routine) = other.routines.iter().find(|r| r.name.text == name) {
+                out.push(Imported {
+                    name: name.clone(),
+                    kind: "function",
+                    values: Vec::new(),
+                    returns: no_argument_result(&routine.header),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The result type of `function name(): T`, for a function without parameters.
+pub(super) fn no_argument_result(header: &str) -> Option<String> {
+    let rest = header.strip_prefix("function ")?;
+    let (_, after) = rest.split_once("()")?;
+    let ty = after.trim().strip_prefix(':')?.trim();
+    let ty = ty.split(|c: char| c.is_whitespace() || c == '{').next()?;
+    (!ty.is_empty()).then(|| ty.to_string())
+}
+
 /// Hover for a name declared in an imported file.
 pub(super) fn imported_hover(document: &Document, name: &str) -> Option<String> {
     let (source, _, path) = importing(document, name)?;
     let other = Document::new(&source);
-    let text = if let Some(routine) = other.routines.iter().find(|r| r.name.text == name) {
-        format!("```udb\n{}\n```", routine.header)
+    let (text, line) = if let Some(routine) = other.routines.iter().find(|r| r.name.text == name) {
+        (
+            format!("```udb\n{}\n```", routine.header),
+            routine.name.line,
+        )
     } else {
         let block = other.blocks.iter().find(|b| b.name.text == name)?;
-        let names: Vec<&str> = block.fields.iter().map(|(n, _)| n.text).collect();
-        let kind = match (block.model, block.typed) {
-            (true, _) => "model",
-            (_, true) => "type",
-            _ => "enum",
-        };
-        format!("{kind} `{name}` — {}", names.join(", "))
+        (super::block_text(block), block.name.line)
     };
-    Some(format!("{text}\n\nfrom \"{path}\""))
+    Some(super::with_docs(
+        format!("{text}\n\nfrom \"{path}\""),
+        other.docs(line),
+    ))
 }
 
 /// Where an imported name is declared, when its file is on disk.
