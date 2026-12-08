@@ -83,6 +83,64 @@ pub struct Schema {
     /// Functions, procedures and triggers. A backend compiles them; clients do not read them.
     #[serde(default, skip_serializing)]
     pub routines: Vec<crate::logic::Routine>,
+    /// `role name inherits …`: who rules grant access to. Clients read the names to refuse
+    /// an undeclared role before sending anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<Role>,
+    /// `auth { userId Int }`: values a client sets for one transaction, read as `auth.userId`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<AuthValue>,
+}
+/// A role. Rules granted to a parent apply to it too.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Role {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<String>,
+}
+/// One value of the `auth` block. Unset, it is null.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthValue {
+    pub name: String,
+    pub ty: Type,
+    pub nullable: bool,
+}
+/// What a rule allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Op {
+    Read,
+    Create,
+    Update,
+    Delete,
+}
+impl Op {
+    pub const ALL: [Op; 4] = [Op::Read, Op::Create, Op::Update, Op::Delete];
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::Read => "read",
+            Op::Create => "create",
+            Op::Update => "update",
+            Op::Delete => "delete",
+        }
+    }
+}
+/// `@@allow(ops, roles, where: …, check: …)`, or with a name, `policy name on Model { … }`.
+/// `using` limits the existing rows a role sees, updates or deletes; `check` limits the rows
+/// it may create or leave behind after an update.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rule {
+    pub name: Option<String>,
+    /// Sorted, without repeats; all four is written `all`.
+    pub ops: Vec<Op>,
+    pub roles: Vec<String>,
+    pub using: Option<crate::logic::Expr>,
+    pub check: Option<crate::logic::Expr>,
+}
+/// `@deny(ops, roles)` on a field: those roles may not read or update that column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Deny {
+    pub ops: Vec<Op>,
+    pub roles: Vec<String>,
 }
 /// `generator name { provider "…" output "…" key "value" }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,6 +216,9 @@ pub struct Model {
     /// Conditions every row satisfies, as SQL over the collection's column names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
+    /// Who may do what to which rows. A backend enforces them; clients do not read them.
+    #[serde(default, skip_serializing)]
+    pub rules: Vec<Rule>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Field {
@@ -178,6 +239,8 @@ pub struct Scalar {
     pub default: Option<DefaultValue>,
     /// Earlier column name; turns an add into a rename.
     pub was: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub deny: Vec<Deny>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Type {
@@ -355,6 +418,16 @@ pub fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Names PostgreSQL keeps for itself or that `SET ROLE` reads specially.
+pub fn reserved_role(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("pg_")
+        || matches!(
+            lower.as_str(),
+            "public" | "postgres" | "none" | "current_user" | "session_user" | "current_role"
+        )
+}
+
 impl Model {
     pub fn scalar(&self, field: &str) -> Option<&Scalar> {
         self.scalars().find(|(n, _)| *n == field).map(|(_, s)| s)
@@ -482,6 +555,76 @@ impl Schema {
             self.validate_model(m)?;
             if !tables.insert(m.canonical()) {
                 return err(format!("collection `{}` is mapped twice", m.canonical()));
+            }
+        }
+        self.validate_access()
+    }
+
+    /// Roles form no cycle and name no reserved role; auth values are plain scalars whose
+    /// names differ ignoring case (PostgreSQL lowercases setting names); rules name roles.
+    fn validate_access(&self) -> Result<()> {
+        let role = |name: &str| self.roles.iter().find(|r| r.name == name);
+        for r in &self.roles {
+            let at = |what: String| SchemaError::new(format!("role `{}`: {what}", r.name));
+            if !valid_name(&r.name) || reserved_role(&r.name) {
+                return Err(at("is reserved by PostgreSQL; choose another name".into()));
+            }
+            if self.roles.iter().filter(|o| o.name == r.name).count() > 1 {
+                return Err(at("is declared twice".into()));
+            }
+            if let Some(p) = r.parents.iter().find(|p| role(p).is_none()) {
+                return Err(at(format!("inherits unknown role `{p}`")));
+            }
+            // Walk the parents: reaching `r` again is a cycle.
+            let (mut seen, mut todo) = (BTreeSet::new(), r.parents.clone());
+            while let Some(p) = todo.pop() {
+                if p == r.name {
+                    return Err(at("inherits itself through its parents".into()));
+                }
+                if seen.insert(p.clone()) {
+                    todo.extend(role(&p).map(|r| r.parents.clone()).unwrap_or_default());
+                }
+            }
+        }
+        let mut lower = BTreeSet::new();
+        for a in &self.auth {
+            let at = |what: &str| SchemaError::new(format!("auth value `{}`: {what}", a.name));
+            if !valid_name(&a.name) || !lower.insert(a.name.to_lowercase()) {
+                return Err(at(
+                    "is invalid or repeated (names are compared ignoring case)",
+                ));
+            }
+            if matches!(
+                a.ty,
+                Type::Json
+                    | Type::File
+                    | Type::Composite(_)
+                    | Type::Array(_)
+                    | Type::Vector(_)
+                    | Type::Unsupported(_)
+            ) {
+                return Err(at("is a plain scalar: Int, Text, Uuid, an enum, …"));
+            }
+        }
+        for m in &self.models {
+            let at = |what: String| SchemaError::new(format!("model `{}`: {what}", m.name));
+            let named = m.rules.iter().map(|r| &r.roles);
+            let denied = m
+                .scalars()
+                .flat_map(|(_, s)| s.deny.iter().map(|d| &d.roles));
+            for roles in named.chain(denied) {
+                if let Some(r) = roles.iter().find(|r| role(r).is_none()) {
+                    return Err(at(format!("unknown role `{r}`")));
+                }
+            }
+            let mut names = BTreeSet::new();
+            if let Some(n) = m
+                .rules
+                .iter()
+                .flat_map(|r| &r.name)
+                .find(|n| !names.insert(*n))
+            {
+                return Err(at(format!("two policies are named `{n}`")));
             }
         }
         Ok(())

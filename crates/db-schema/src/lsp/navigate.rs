@@ -39,6 +39,9 @@ fn field_type<'a>(document: &Document<'a>, owner: &str, field: &str) -> Option<&
     let (_, ty) = block.fields.iter().find(|(n, _)| n.text == field)?;
     ty.map(|t| t.text)
 }
+fn is_role(document: &Document, name: &str) -> bool {
+    document.roles.iter().any(|r| r.text == name)
+}
 fn is_model(document: &Document, name: &str) -> bool {
     block(document, name).is_some_and(|b| b.model) || imported(document, name)
 }
@@ -52,6 +55,7 @@ fn top_level(document: &Document, name: &str) -> bool {
     block(document, name).is_some()
         || document.routines.iter().any(|r| r.name.text == name)
         || document.generators.iter().any(|g| g.name.text == name)
+        || is_role(document, name)
         || imported(document, name)
 }
 
@@ -77,6 +81,9 @@ pub(super) fn index<'a>(document: &Document<'a>) -> Index<'a> {
     for g in &document.generators {
         index.decls.push((g.name, Sym::Named(g.name.text.into())));
     }
+    for r in &document.roles {
+        index.decls.push((*r, Sym::Named(r.text.into())));
+    }
     for import in logic::imports(code) {
         for name in import.names {
             index.uses.push((name, Sym::Named(name.text.into())));
@@ -99,10 +106,56 @@ pub(super) fn index<'a>(document: &Document<'a>) -> Index<'a> {
             {
                 i = routine_body(document, &mut index, i + 1);
             }
+            "role" | "policy" if i == 0 || code[i - 1].line < token.line => {
+                i = access_body(document, &mut index, i);
+            }
             _ => i += 1,
         }
     }
     index
+}
+
+/// A `role … inherits …` line or a `policy name on Model { … }` block from its keyword:
+/// roles, the model, its fields and `auth.` values.
+fn access_body<'a>(document: &Document<'a>, index: &mut Index<'a>, at: usize) -> usize {
+    let code = &document.code;
+    let end = match code[at].text {
+        "role" => (at..code.len())
+            .find(|&j| code[j].line != code[at].line)
+            .unwrap_or(code.len()),
+        _ => closing(code, at),
+    };
+    let model = (code[at].text == "policy")
+        .then(|| code.get(at + 3).map(|t| t.text))
+        .flatten()
+        .unwrap_or("");
+    for j in at + 2..end {
+        let t = code[j];
+        if t.kind != Kind::Ident {
+            continue;
+        }
+        let previous = code[j - 1].text;
+        let sym = if previous == "." && code[j - 2].text == "auth" {
+            Some(Sym::Field("auth".into(), t.text.into()))
+        } else if (is_role(document, t.text) && previous != ".")
+            || (t.text == model && previous == "on")
+        {
+            Some(Sym::Named(t.text.into()))
+        } else if has_field(document, model, t.text) && previous != "." {
+            Some(Sym::Field(model.into(), t.text.into()))
+        } else {
+            None
+        };
+        let known = match &sym {
+            Some(Sym::Field(o, f)) => has_field(document, o, f),
+            Some(Sym::Named(n)) => top_level(document, n),
+            _ => false,
+        };
+        if known {
+            index.uses.push((t, sym.expect("known")));
+        }
+    }
+    end
 }
 
 /// The index of the token after the `}` closing the block whose `{` follows `from`.
@@ -238,6 +291,14 @@ fn attribute<'a>(
                         target.map(|t| Sym::Value(t.into(), token.text.into()))
                     }
                     (true, "edge", "from" | "to") => Some(Sym::Named(token.text.into())),
+                    (_, "allow" | "deny", "") if is_role(document, token.text) => {
+                        Some(Sym::Named(token.text.into()))
+                    }
+                    (true, "allow", _)
+                        if i >= 2 && code[i - 1].text == "." && code[i - 2].text == "auth" =>
+                    {
+                        Some(Sym::Field("auth".into(), token.text.into()))
+                    }
                     _ if has_field(document, owner, token.text) => {
                         Some(Sym::Field(owner.into(), token.text.into()))
                     }

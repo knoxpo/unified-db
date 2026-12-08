@@ -1916,3 +1916,178 @@ fn tenant_models_stay_out_of_shared_tables() {
         assert!(error.message.contains(expected), "{source}: {error}");
     }
 }
+
+const ACCESS: &str = r#"
+role customer
+role staff
+role admin inherits staff
+
+auth {
+  userId Int
+  region Text?
+}
+
+model Customer {
+  id    Int  @id
+  email Text @deny(read, customer)
+  @@allow(read, customer, where: id == auth.userId)
+  @@allow(all, staff)
+}
+
+model Order {
+  id         Int  @id
+  customerId Int
+  total      Int
+  note       Text @deny([read, update], [customer, staff])
+  @@allow(read, customer, where: customerId == auth.userId && exists(Customer where Customer.id == Order.customerId))
+  @@allow(create, customer, check: customerId == auth.userId && total > 0)
+  @@allow(all, staff)
+}
+
+policy bigOrders on Order {
+  roles customer, staff
+  allow read, update
+  where total >= 100
+  check total >= 100
+}
+"#;
+
+#[test]
+fn roles_auth_and_rules_round_trip_in_both_forms() {
+    let schema = parse(ACCESS).unwrap();
+    assert_eq!(schema.roles.len(), 3);
+    assert_eq!(schema.roles[2].parents, ["staff"]);
+    assert_eq!(schema.auth[1].ty, Type::Text);
+    let order = schema.model("Order").unwrap();
+    assert_eq!(order.rules.len(), 4);
+    assert_eq!(order.rules[2].ops, Op::ALL);
+    assert_eq!(order.rules[3].name.as_deref(), Some("bigOrders"));
+    assert_eq!(
+        order.scalar("note").unwrap().deny[0].ops,
+        [Op::Read, Op::Update]
+    );
+    let printed = print(&schema);
+    assert_eq!(parse(&printed).unwrap(), schema, "{printed}");
+    // Each form prints as written.
+    assert!(printed.contains("@@allow(read, customer, where: customerId == auth.userId && exists(Customer where Customer.id == Order.customerId))"), "{printed}");
+    assert!(printed.contains("policy bigOrders on Order {"), "{printed}");
+    // A schema without access serializes as before: nothing new reaches the clients.
+    let json = serde_json::to_string(&parse("model A { id Int @id }").unwrap()).unwrap();
+    assert!(!json.contains("roles") && !json.contains("auth") && !json.contains("rules"));
+    let refused = crate::lower::lower(&schema).unwrap_err();
+    assert!(refused.message.contains("need PostgreSQL"), "{refused}");
+}
+
+#[test]
+fn access_rules_are_checked_with_a_position() {
+    let cases = [
+        (
+            ACCESS.replace("role admin inherits staff", "role admin inherits boss"),
+            "unknown role `boss`",
+            (0, 0),
+        ),
+        (
+            ACCESS.replace("role staff", "role staff inherits admin"),
+            "inherits itself",
+            (0, 0),
+        ),
+        (
+            ACCESS.replace("role customer", "role customer\nrole postgres"),
+            "reserved",
+            (0, 0),
+        ),
+        (
+            ACCESS.replace(
+                "@@allow(all, staff)\n}\n\nmodel Order",
+                "@@allow(all, staf)\n}\n\nmodel Order",
+            ),
+            "unknown role `staf`",
+            (15, 16),
+        ),
+        (
+            ACCESS.replace(
+                "@@allow(create, customer, check:",
+                "@@allow(create, customer, where:",
+            ),
+            "`create` has no existing row",
+            (24, 5),
+        ),
+        (
+            ACCESS.replace("where total >= 100", "where total"),
+            "a condition is Bool",
+            (31, 9),
+        ),
+        (
+            ACCESS.replace("allow read, update", "allow read, delete"),
+            "`check` limits rows written",
+            (28, 8),
+        ),
+        (
+            ACCESS.replace("auth.userId && total", "auth.user && total"),
+            "`auth` has no value `user`",
+            (24, 55),
+        ),
+        (
+            ACCESS.replace("where: id == auth.userId", "where: idd == auth.userId"),
+            "unknown name `idd`",
+            (14, 34),
+        ),
+        (
+            ACCESS.replace(
+                "@@allow(read, customer, where: id",
+                "@@allow(write, customer, where: id",
+            ),
+            "an operation is",
+            (14, 11),
+        ),
+        (
+            ACCESS.replace(
+                "id    Int  @id\n  email",
+                "id    Int  @id @deny(read, customer)\n  email",
+            ),
+            "part of the primary key",
+            (12, 19),
+        ),
+        (
+            ACCESS.replace("@deny(read, customer)", "@deny(create, customer)"),
+            "`@deny` takes read and update",
+            (13, 15),
+        ),
+        (
+            ACCESS.replace("auth {\n  userId Int\n  region Text?\n}\n", ""),
+            "declare `auth",
+            (10, 40),
+        ),
+        (
+            ACCESS.replace("region Text?", "userid Text?"),
+            "repeated",
+            (8, 3),
+        ),
+        (
+            ACCESS.replace("roles customer, staff\n", ""),
+            "needs `roles` and `allow`",
+            (28, 8),
+        ),
+        (
+            format!("{ACCESS}\npolicy bigOrders on Order {{ roles staff allow read }}"),
+            "declared twice",
+            (0, 0),
+        ),
+        (
+            ACCESS.replace("total >= 100\n}", "total >= 100\n  where total > 1\n}"),
+            "`where` is set twice",
+            (33, 3),
+        ),
+    ];
+    for (source, expected, (line, column)) in cases {
+        let error = parse(&source).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
+        if line > 0 {
+            assert_eq!(
+                (error.line, error.column),
+                (line, column),
+                "{expected}: {error}"
+            );
+        }
+    }
+}

@@ -128,6 +128,9 @@ enum Val {
     Ident(String),
     Call(String),
     List(Vec<Arg>),
+    /// `where:` and `check:` take a condition of the routine language: its tokens, from the
+    /// first to just past the last, checked once every model is known.
+    Cond(usize, usize),
 }
 #[derive(Debug, Clone)]
 struct Arg {
@@ -212,6 +215,28 @@ impl Parser {
                 }
                 _ => None,
             };
+            if matches!(key.as_deref(), Some("where" | "check")) {
+                // To the `,` or closing bracket that ends this argument.
+                let (start, mut depth) = (self.i, 0usize);
+                while let Some(tok) = self.peek() {
+                    match tok {
+                        Tok::Sym('(' | '[' | '{') => depth += 1,
+                        Tok::Sym(c) if depth == 0 && (*c == ',' || *c == close) => break,
+                        Tok::Sym(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return at(pos, "expected a condition");
+                }
+                args.push(Arg {
+                    key,
+                    val: Val::Cond(start, self.i),
+                    pos,
+                });
+                continue;
+            }
             let val = match self.peek().cloned() {
                 Some(Tok::Str(s)) => {
                     self.i += 1;
@@ -396,6 +421,116 @@ fn action(arg: Arg) -> Result<ReferentialAction> {
         "SetNull" => Ok(ReferentialAction::SetNull),
         _ => at(pos, "onDelete is Restrict, Cascade or SetNull"),
     }
+}
+
+/// `policy name on Model { roles a, b  allow read, update  where …  check … }`. Its
+/// conditions are measured here and read again by [`rules`], like an `@@allow`'s.
+fn policy(toks: &[(Tok, Pos)], start: usize, schema: &Schema) -> Result<RawRule> {
+    let mut p = Parser {
+        toks: toks.to_vec(),
+        i: start + 1,
+    };
+    let pos = p.pos();
+    let name = p.ident()?;
+    if p.peek() != Some(&Tok::Ident("on".into())) {
+        return at(p.pos(), "expected `on Model`");
+    }
+    p.i += 1;
+    let (model_pos, model_name) = (p.pos(), p.ident()?);
+    let Some(model) = schema.model(&model_name) else {
+        return at(model_pos, format!("unknown model `{model_name}`"));
+    };
+    p.expect('{')?;
+    let list = |p: &mut Parser| -> Result<Vec<(String, Pos)>> {
+        let mut out = Vec::new();
+        loop {
+            let pos = p.pos();
+            out.push((p.ident()?, pos));
+            if !p.eat(',') {
+                return Ok(out);
+            }
+        }
+    };
+    let (mut roles, mut ops, mut using, mut check) = (None, None, None, None);
+    while !p.eat('}') {
+        let (key_pos, key) = (p.pos(), p.ident()?);
+        let seen = match key.as_str() {
+            "roles" => roles.replace(list(&mut p)?).is_some(),
+            "allow" => ops.replace(op_names(&list(&mut p)?)?).is_some(),
+            "where" | "check" => {
+                let (_, end) = crate::logic::condition(&p.toks, p.i, None, schema, model)?;
+                let found = (p.i, Some(end));
+                p.i = end;
+                match key.as_str() {
+                    "where" => using.replace(found),
+                    _ => check.replace(found),
+                }
+                .is_some()
+            }
+            _ => {
+                return at(
+                    key_pos,
+                    "a policy takes `roles`, `allow`, `where` and `check`",
+                );
+            }
+        };
+        if seen {
+            return at(key_pos, format!("`{key}` is set twice"));
+        }
+    }
+    let (Some(roles), Some(ops)) = (roles, ops) else {
+        return at(pos, "a policy needs `roles` and `allow`");
+    };
+    rule_shape(&ops, using.is_some(), check.is_some(), pos)?;
+    Ok(RawRule {
+        model: model_name,
+        name: Some(name),
+        ops,
+        roles,
+        using,
+        check,
+    })
+}
+
+/// Reads each rule's conditions against the finished schema and adds it to its model.
+fn rules(toks: &[(Tok, Pos)], raw: Vec<RawRule>, schema: &mut Schema) -> Result<()> {
+    for r in raw {
+        let unknown = r
+            .roles
+            .iter()
+            .find(|(n, _)| !schema.roles.iter().any(|role| &role.name == n));
+        if let Some((role, pos)) = unknown {
+            return at(
+                *pos,
+                format!("unknown role `{role}`; declare it with `role {role}`"),
+            );
+        }
+        let model = schema
+            .model(&r.model)
+            .expect("the rule's model is declared");
+        let read = |found: Option<CondAt>| {
+            found
+                .map(|(start, end)| crate::logic::condition(toks, start, end, schema, model))
+                .transpose()
+                .map(|c| c.map(|(cond, _)| cond))
+        };
+        let (using, check) = (read(r.using)?, read(r.check)?);
+        let rule = Rule {
+            name: r.name,
+            ops: r.ops,
+            roles: r.roles.into_iter().map(|(n, _)| n).collect(),
+            using,
+            check,
+        };
+        schema
+            .models
+            .iter_mut()
+            .find(|m| m.name == r.model)
+            .expect("the rule's model is declared")
+            .rules
+            .push(rule);
+    }
+    Ok(())
 }
 
 /// `[a, b: Desc]` as sort keys; a bare name sorts ascending.
@@ -673,6 +808,68 @@ fn partition(args: &mut Args, pos: Pos) -> Result<Partition> {
 
 /// An edge end's `references`, checked against the end's key once every model is known.
 type EndCheck = (String, Vec<String>, Pos);
+
+/// A condition's tokens: where it starts, and where it ends when that is known already.
+type CondAt = (usize, Option<usize>);
+/// A rule as written, its conditions read once every model and routine is known.
+struct RawRule {
+    model: String,
+    name: Option<String>,
+    ops: Vec<Op>,
+    roles: Vec<(String, Pos)>,
+    using: Option<CondAt>,
+    check: Option<CondAt>,
+}
+
+/// `read`, `create`, `update`, `delete` or `all`, sorted and without repeats.
+fn op_names(items: &[(String, Pos)]) -> Result<Vec<Op>> {
+    let mut ops = BTreeSet::new();
+    for (item, pos) in items {
+        match item.as_str() {
+            "read" => ops.insert(Op::Read),
+            "create" => ops.insert(Op::Create),
+            "update" => ops.insert(Op::Update),
+            "delete" => ops.insert(Op::Delete),
+            "all" => {
+                ops.extend(Op::ALL);
+                true
+            }
+            _ => return at(*pos, "an operation is read, create, update, delete or all"),
+        };
+    }
+    Ok(ops.into_iter().collect())
+}
+/// One name, or a list like `[a, b]`.
+fn name_list(arg: Arg) -> Result<Vec<(String, Pos)>> {
+    match arg.val {
+        Val::Ident(n) => Ok(vec![(n, arg.pos)]),
+        Val::List(items) if !items.is_empty() => items
+            .into_iter()
+            .map(|item| {
+                let pos = item.pos;
+                Ok((name(item)?, pos))
+            })
+            .collect(),
+        _ => at(arg.pos, "expected a name or a list like [a, b]"),
+    }
+}
+/// `where` limits existing rows (read, update, delete), `check` the rows written (create,
+/// update). Each applies to the operations it fits; one that fits none is refused.
+fn rule_shape(ops: &[Op], using: bool, check: bool, pos: Pos) -> Result<()> {
+    if using && ops == [Op::Create] {
+        return at(
+            pos,
+            "`create` has no existing row for `where`: limit new rows with `check`",
+        );
+    }
+    if check && !ops.iter().any(|o| matches!(o, Op::Create | Op::Update)) {
+        return at(
+            pos,
+            "`check` limits rows written by create and update; read and delete take `where`",
+        );
+    }
+    Ok(())
+}
 struct EdgeEnd {
     from: bool,
     name: String,
@@ -688,7 +885,7 @@ fn build_model(
     models: &BTreeSet<String>,
     enums: &BTreeSet<String>,
     types: &BTreeSet<String>,
-) -> Result<(Model, Vec<EndCheck>)> {
+) -> Result<(Model, Vec<EndCheck>, Vec<RawRule>)> {
     let mut model = Model {
         table: raw.name.clone(),
         name: raw.name,
@@ -707,9 +904,11 @@ fn build_model(
         traversals: Vec::new(),
         partition: None,
         tenant: false,
+        rules: Vec::new(),
     };
     // Default index names need the mapped collection name.
     let mut pending_indexes = Vec::new();
+    let (mut rules, mut denied) = (Vec::new(), Vec::new());
     let mut ends: Vec<EdgeEnd> = Vec::new();
     for field in raw.fields {
         let pos = field.pos;
@@ -824,6 +1023,7 @@ fn build_model(
             nullable: field.ty.optional,
             default: None,
             was: None,
+            deny: Vec::new(),
         };
         for attr in field.attrs {
             let attr_pos = attr.pos;
@@ -843,6 +1043,19 @@ fn build_model(
                 "map" => scalar.column = string(args.need("name")?)?,
                 "was" => scalar.was = Some(string(args.need("name")?)?),
                 "default" => scalar.default = Some(default_value(args.need("value")?)?),
+                "deny" => {
+                    let ops = op_names(&name_list(args.need("ops")?)?)?;
+                    if ops.iter().any(|o| !matches!(o, Op::Read | Op::Update)) {
+                        return at(
+                            attr_pos,
+                            "`@deny` takes read and update; rows are created and deleted whole, so limit those with `@@allow`",
+                        );
+                    }
+                    let roles = name_list(args.need("roles")?)?;
+                    let roles = roles.into_iter().map(|r| r.0).collect();
+                    scalar.deny.push(Deny { ops, roles });
+                    denied.push((field.name.clone(), attr_pos));
+                }
                 other => return at(attr_pos, format!("unknown field attribute `@{other}`")),
             }
             args.finish()?;
@@ -889,7 +1102,7 @@ fn build_model(
         let kind = attr.name.clone();
         if !matches!(
             kind.as_str(),
-            "unique" | "index" | "jsonIndex" | "vectorIndex" | "search" | "check"
+            "unique" | "index" | "jsonIndex" | "vectorIndex" | "search" | "check" | "allow"
         ) && !seen.insert(kind.clone())
         {
             return at(pos, format!("`@@{kind}` appears twice"));
@@ -993,6 +1206,28 @@ fn build_model(
             }
             "partition" => model.partition = Some(partition(&mut args, pos)?),
             "tenant" => model.tenant = true,
+            "allow" => {
+                let ops = op_names(&name_list(args.need("ops")?)?)?;
+                let roles = name_list(args.need("roles")?)?;
+                let mut cond = |key: &str| match args.named(key) {
+                    None => Ok(None),
+                    Some(Arg {
+                        val: Val::Cond(start, end),
+                        ..
+                    }) => Ok(Some((start, Some(end)))),
+                    Some(other) => at(other.pos, "expected a condition"),
+                };
+                let (using, check) = (cond("where")?, cond("check")?);
+                rule_shape(&ops, using.is_some(), check.is_some(), pos)?;
+                rules.push(RawRule {
+                    model: model.name.clone(),
+                    name: None,
+                    ops,
+                    roles,
+                    using,
+                    check,
+                });
+            }
             "edge" => {
                 return at(
                     pos,
@@ -1011,7 +1246,13 @@ fn build_model(
             unique,
         });
     }
-    Ok((model, checks))
+    if let Some((field, pos)) = denied.iter().find(|(f, _)| model.primary_key.contains(f)) {
+        return at(
+            *pos,
+            format!("`{field}` is part of the primary key, which every role that sees a row reads"),
+        );
+    }
+    Ok((model, checks, rules))
 }
 
 /// `<collection>_<columns>_idx`, the name an unnamed `@@index` gets.
@@ -1154,6 +1395,8 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     };
     let (mut enums, mut raw_models, mut raw_types) = (Vec::new(), Vec::new(), Vec::new());
     let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
+    let (mut policy_starts, mut roles, mut raw_auth) = (Vec::new(), Vec::new(), None);
+    let mut positions = Vec::new();
     let mut statements: Vec<Import> = Vec::new();
     let mut declared = BTreeSet::new();
     while parser.peek().is_some() {
@@ -1204,8 +1447,11 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
             "type" => raw_types.push(parser.block()?),
             // A routine is read after the models it refers to; here only its extent is found:
             // from the keyword to the brace that closes its body.
-            "function" | "procedure" | "trigger" => {
-                routine_starts.push(parser.i - 1);
+            "function" | "procedure" | "trigger" | "policy" => {
+                match keyword.as_str() {
+                    "policy" => policy_starts.push(parser.i - 1),
+                    _ => routine_starts.push(parser.i - 1),
+                }
                 while parser.peek().is_some_and(|t| *t != Tok::Sym('{')) {
                     parser.i += 1;
                 }
@@ -1215,7 +1461,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                         Some(Tok::Sym('{')) => depth += 1,
                         Some(Tok::Sym('}')) => depth -= 1,
                         Some(_) => {}
-                        None => return at(pos, "this routine's body is not closed"),
+                        None => return at(pos, format!("this {keyword}'s body is not closed")),
                     }
                     parser.i += 1;
                     if depth == 0 {
@@ -1259,11 +1505,53 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 }
                 generators.push(generator);
             }
+            // `role name inherits a, b`
+            "role" => {
+                let name = parser.ident()?;
+                positions.push((format!("role `{name}`"), pos));
+                let mut parents = Vec::new();
+                if parser.peek() == Some(&Tok::Ident("inherits".into())) {
+                    parser.i += 1;
+                    loop {
+                        parents.push(parser.ident()?);
+                        if !parser.eat(',') {
+                            break;
+                        }
+                    }
+                }
+                roles.push(Role { name, parents });
+            }
+            // `auth { name Type? … }`: types are resolved once enums are known.
+            "auth" => {
+                if raw_auth.is_some() {
+                    return at(pos, "a schema has one `auth` block");
+                }
+                parser.expect('{')?;
+                let mut values = Vec::new();
+                while !parser.eat('}') {
+                    let (value_pos, name) = (parser.pos(), parser.ident()?);
+                    positions.push((format!("auth value `{name}`"), value_pos));
+                    let ty_name = parser.ident()?;
+                    let args = match parser.eat('(') {
+                        true => parser.args(')', 0)?,
+                        false => Vec::new(),
+                    };
+                    let optional = parser.eat('?');
+                    let ty = RawType {
+                        name: ty_name,
+                        args,
+                        arrays: 0,
+                        optional,
+                    };
+                    values.push((name, ty, value_pos));
+                }
+                raw_auth = Some(values);
+            }
             other => {
                 return at(
                     pos,
                     format!(
-                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger`, `generator` or `import`, found `{other}`"
+                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger`, `generator`, `role`, `auth`, `policy` or `import`, found `{other}`"
                     ),
                 );
             }
@@ -1315,6 +1603,8 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 imported.types.push(found.clone());
             } else if let Some(found) = s.model(&name) {
                 imported.models.push(found.clone());
+            } else if let Some(found) = s.roles.iter().find(|r| r.name == name) {
+                imported.roles.push(found.clone());
             } else if s.routines.iter().any(|r| r.name == name) {
                 wanted.push(name);
             } else {
@@ -1367,7 +1657,6 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         .map(|t| t.name.clone())
         .chain(imported.types.iter().map(|t| t.name.clone()))
         .collect();
-    let mut positions = Vec::new();
     let mut types = Vec::new();
     for raw in raw_types {
         positions.push((format!("type `{}`", raw.name), raw.pos));
@@ -1419,7 +1708,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
             extra,
         });
     }
-    let mut models = Vec::new();
+    let (mut models, mut raw_rules) = (Vec::new(), Vec::new());
     let mut end_checks = Vec::new();
     for raw in raw_models {
         positions.push((format!("model `{}`", raw.name), raw.pos));
@@ -1429,9 +1718,10 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 "only a `type` takes other keys; a model's columns are all named",
             );
         }
-        let (model, checks) = build_model(raw, &model_names, &enum_names, &type_names)?;
+        let (model, checks, rules) = build_model(raw, &model_names, &enum_names, &type_names)?;
         models.push(model);
         end_checks.extend(checks);
+        raw_rules.extend(rules);
     }
     imported.enums.extend(enums);
     imported.types.extend(types);
@@ -1448,6 +1738,12 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 ),
             );
         }
+    }
+    imported.roles.extend(roles);
+    for (name, ty, pos) in raw_auth.unwrap_or_default() {
+        let nullable = ty.optional;
+        let ty = scalar_type(&ty, &enum_names, &type_names, pos)?;
+        imported.auth.push(AuthValue { name, ty, nullable });
     }
     let mut schema = Schema {
         generators,
@@ -1469,6 +1765,10 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         .collect();
     known.extend(own);
     schema.routines = known;
+    for start in policy_starts {
+        raw_rules.push(policy(&parser.toks, start, &schema)?);
+    }
+    rules(&parser.toks, raw_rules, &mut schema)?;
     // After the routines, which a `@default(name())` refers to.
     schema.validate().map_err(|mut e| {
         // Point at the model the message names; validation itself is position-free.

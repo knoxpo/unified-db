@@ -213,9 +213,9 @@ pub const BUILTINS: [&str; 15] = [
     "epochSeconds",
 ];
 
-const KEYWORDS: [&str; 18] = [
+const KEYWORDS: [&str; 19] = [
     "let", "if", "else", "for", "in", "return", "raise", "insert", "update", "delete", "set",
-    "where", "new", "old", "null", "true", "false", "one",
+    "where", "new", "old", "null", "true", "false", "one", "auth",
 ];
 
 /// What the checker knows a value to be.
@@ -296,6 +296,9 @@ struct Checker<'a> {
     trigger: Option<(&'a Model, bool, Vec<Event>)>,
     /// The model whose fields bare names may mean, and how many were used.
     query: Option<&'a Model>,
+    /// The model a rule protects: its fields are reachable by bare name, or as `Model.field`
+    /// inside a query over another model.
+    policy: Option<&'a Model>,
     columns: usize,
     /// What a function returns; none in a procedure or trigger.
     result: Option<Ty>,
@@ -628,6 +631,24 @@ impl<'a> Checker<'a> {
                 let ty = self.field(model, &field, field_pos)?;
                 return Ok((Expr::Field { row: name, field }, ty));
             }
+            "auth" if self.next_is(0, &Tok::Op(".")) => {
+                self.p.i += 1;
+                let (value_pos, value) = (self.p.pos(), self.p.ident()?);
+                if self.schema.auth.is_empty() {
+                    return at(pos, "declare `auth { name Type }` to read `auth.` values");
+                }
+                let Some(found) = self.schema.auth.iter().find(|a| a.name == value) else {
+                    return at(value_pos, format!("`auth` has no value `{value}`"));
+                };
+                let ty = Ty::of(&found.ty);
+                return Ok((
+                    Expr::Field {
+                        row: name,
+                        field: value,
+                    },
+                    ty,
+                ));
+            }
             _ => {}
         }
         if self.p.eat('(') {
@@ -638,6 +659,11 @@ impl<'a> Checker<'a> {
             // `Model.field` inside a query over that model, else a row variable's field.
             if let Some(model) = self.query.filter(|m| m.name == name) {
                 self.columns += 1;
+                let ty = self.field(model, &field, field_pos)?;
+                return Ok((Expr::Column { model: name, field }, ty));
+            }
+            // The protected row, from inside a query over another model.
+            if let Some(model) = self.policy.filter(|m| m.name == name) {
                 let ty = self.field(model, &field, field_pos)?;
                 return Ok((Expr::Column { model: name, field }, ty));
             }
@@ -672,6 +698,13 @@ impl<'a> Checker<'a> {
                 },
                 ty,
             ));
+        }
+        if let Some(model) = self.policy
+            && model.scalar(&name).is_some()
+        {
+            let ty = self.field(model, &name, pos)?;
+            let model = model.name.clone();
+            return Ok((Expr::Column { model, field: name }, ty));
         }
         at(pos, format!("unknown name `{name}`"))
     }
@@ -1279,6 +1312,7 @@ pub(crate) fn routines(
             vars: Vec::new(),
             trigger: None,
             query: None,
+            policy: None,
             columns: 0,
             result: None,
         };
@@ -1397,6 +1431,7 @@ pub(crate) fn routines(
             vars: Vec::new(),
             trigger: None,
             query: None,
+            policy: None,
             columns: 0,
             result: None,
         };
@@ -1457,6 +1492,59 @@ pub(crate) fn routines(
     Ok(out)
 }
 
+/// A rule's condition over `model`, from token `start`: to `end` when the extent is known
+/// (an attribute argument), otherwise as far as the expression goes. Bare names are the
+/// model's fields; `auth.x` and the schema's functions are in reach. Returns the condition
+/// and the token after it.
+pub(crate) fn condition(
+    toks: &[(Tok, Pos)],
+    start: usize,
+    end: Option<usize>,
+    schema: &Schema,
+    model: &Model,
+) -> Result<(Expr, usize)> {
+    let mut signatures = BTreeMap::new();
+    for routine in &schema.routines {
+        let returns = match &routine.kind {
+            RoutineKind::Function { returns } => Some(returns.clone()),
+            RoutineKind::Procedure => None,
+            RoutineKind::Trigger { .. } => continue,
+        };
+        let params = routine.params.iter().map(|p| p.ty.clone()).collect();
+        signatures.insert(routine.name.clone(), Signature { params, returns });
+    }
+    let toks = match end {
+        Some(end) => toks[..end].to_vec(),
+        None => toks.to_vec(),
+    };
+    let mut c = Checker {
+        p: Parser { toks, i: start },
+        schema,
+        signatures: &signatures,
+        vars: Vec::new(),
+        trigger: None,
+        query: None,
+        policy: Some(model),
+        columns: 0,
+        result: None,
+    };
+    let pos = c.p.pos();
+    let (cond, ty) = c.expr()?;
+    if ty != Ty::Bool {
+        return at(pos, format!("a condition is Bool, found {}", ty.name()));
+    }
+    if end.is_some() && c.p.peek().is_some() {
+        return at(c.p.pos(), "unexpected text after the condition");
+    }
+    Ok((cond, c.p.i))
+}
+
+/// A rule's condition in source form: the protected model's fields by bare name, except
+/// inside a query, where a bare name means the queried model's field.
+pub fn condition_text(expr: &Expr, model: &str) -> String {
+    text(expr, Some(model))
+}
+
 /// Whether an expression queries a model anywhere inside it.
 fn has_query(expr: &Expr) -> bool {
     match expr {
@@ -1503,9 +1591,14 @@ fn level(expr: &Expr) -> u8 {
 /// An expression in source form. A child is parenthesised only where reading it back
 /// without would group differently.
 pub fn expr_text(expr: &Expr) -> String {
+    text(expr, None)
+}
+
+/// `bare`: the model whose fields print without `Model.` outside queries.
+fn text(expr: &Expr, bare: Option<&str>) -> String {
     let child = |inner: &Expr, min: u8| match level(inner) < min {
-        true => format!("({})", expr_text(inner)),
-        false => expr_text(inner),
+        true => format!("({})", text(inner, bare)),
+        false => text(inner, bare),
     };
     let query = |inner: &Option<Box<Expr>>| inner.as_ref().map(|e| expr_text(e));
     match expr {
@@ -1516,6 +1609,7 @@ pub fn expr_text(expr: &Expr) -> String {
         Expr::Text(value) => quote(value),
         Expr::Var(name) => name.clone(),
         Expr::Field { row, field } => format!("{row}.{field}"),
+        Expr::Column { model, field } if Some(model.as_str()) == bare => field.clone(),
         Expr::Column { model, field } => format!("{model}.{field}"),
         Expr::Not(inner) => format!("!{}", child(inner, 6)),
         Expr::Neg(inner) => format!("-{}", child(inner, 7)),
@@ -1528,7 +1622,7 @@ pub fn expr_text(expr: &Expr) -> String {
             format!("{} {symbol} {}", child(left, own), child(right, own + 1))
         }
         Expr::Call { name, args, .. } => {
-            let args: Vec<String> = args.iter().map(expr_text).collect();
+            let args: Vec<String> = args.iter().map(|a| text(a, bare)).collect();
             format!("{name}({})", args.join(", "))
         }
         Expr::Query {

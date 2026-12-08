@@ -261,9 +261,28 @@ fn laid_out(source: &str, routines: bool) -> String {
             i += 1;
             continue;
         }
+        // `role name inherits a, b`: one line, spaced as a routine line is.
+        if depth == 0 && token.kind == Kind::Ident && token.text == "role" {
+            let start = offset(token);
+            i += 1;
+            let mut end = tokens.get(i).map_or(start, |t| offset(t) + t.text.len());
+            if tokens.get(i + 1).is_some_and(|t| t.text == "inherits") {
+                i += 2;
+                while let Some(t) = tokens.get(i) {
+                    end = offset(t) + t.text.len();
+                    if tokens.get(i + 1).is_none_or(|n| n.text != ",") {
+                        break;
+                    }
+                    i += 2;
+                }
+            }
+            spans.push((start, end));
+            i += 1;
+            continue;
+        }
         let routine = depth == 0
             && token.kind == Kind::Ident
-            && matches!(token.text, "function" | "procedure" | "trigger");
+            && matches!(token.text, "function" | "procedure" | "trigger" | "policy");
         if routine {
             let start = offset(token);
             while i < tokens.len() && tokens[i].text != "{" {
@@ -317,7 +336,9 @@ fn laid_out(source: &str, routines: bool) -> String {
     let lines: Vec<&str> = out.split('\n').collect();
     let mut kept = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
-        let import = |l: Option<&&str>| l.is_some_and(|l| l.starts_with("import "));
+        let import = |l: Option<&&str>| {
+            l.is_some_and(|l| l.starts_with("import ") || l.starts_with("role "))
+        };
         if line.is_empty() && i > 0 && import(lines.get(i - 1)) && import(lines.get(i + 1)) {
             continue;
         }
@@ -364,8 +385,10 @@ fn layout(source: &str) -> String {
     let mut p = 0;
     while p < code.len() {
         let model = code[p].text != "enum";
-        lines.push((p, (p + 3).min(code.len()), 0, None));
-        p += 3;
+        // `model Name {`, or `auth {` without a name.
+        let header = if code[p].text == "auth" { 2 } else { 3 };
+        lines.push((p, (p + header).min(code.len()), 0, None));
+        p += header;
         while code.get(p).is_some_and(|t| t.text != "}") {
             let start = p;
             let mut columns = None;
@@ -553,7 +576,25 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 20] = [
+const ATTRIBUTES: [Attribute; 22] = [
+    attribute(
+        "allow",
+        true,
+        "allow(${1:read}, ${2:role}${3:, where: $4})",
+        &["where", "check"],
+        "Lets roles read, create, update or delete rows (`all` for every operation). `where` limits \
+         the existing rows they see, update or delete; `check` limits the rows they create or leave \
+         after an update. Conditions name this model's fields and `auth.` values. Rules add up; \
+         a role with no rule on a model cannot touch it. PostgreSQL only: row-level security.",
+    ),
+    attribute(
+        "deny",
+        false,
+        "deny(${1:read}, ${2:role})",
+        &[],
+        "Hides this column from roles (`read`) or keeps them from changing it (`update`), even where \
+         a rule lets them at the row. PostgreSQL only: column privileges.",
+    ),
     attribute("id", false, "id", &[], "Single-field primary key."),
     attribute(
         "unique",
@@ -779,10 +820,13 @@ struct Block<'a> {
 // lists only its first field. Parser error recovery would replace this and also give more
 // than one diagnostic per file; add it when single-error linting proves too little.
 fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
+    // `auth { userId Int }`: fields like a type's, the block named by its keyword.
+    let auth = |i: usize| code[i].text == "auth" && code.get(i + 1).is_some_and(|t| t.text == "{");
     let starts = |i: usize| {
-        matches!(code[i].text, "model" | "enum" | "type")
+        (matches!(code[i].text, "model" | "enum" | "type")
             && code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident)
-            && code.get(i + 2).is_some_and(|t| t.text == "{")
+            && code.get(i + 2).is_some_and(|t| t.text == "{"))
+            || auth(i)
     };
     let mut blocks: Vec<Block> = Vec::new();
     let (mut open, mut nest, mut i) = (false, 0usize, 0);
@@ -791,14 +835,15 @@ fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
         let first = i == 0 || code[i - 1].line < token.line;
         // A declaration at the start of a line also ends a block left without its `}`.
         if starts(i) && (!open || first) {
+            let named = usize::from(!auth(i));
             blocks.push(Block {
                 model: token.text == "model",
-                typed: token.text == "type",
-                name: code[i + 1],
+                typed: token.text == "type" || named == 0,
+                name: code[i + named],
                 end: token.line,
                 fields: Vec::new(),
             });
-            (open, nest, i) = (true, 0, i + 3);
+            (open, nest, i) = (true, 0, i + 2 + named);
             continue;
         }
         i += 1;
@@ -985,7 +1030,25 @@ fn complete_in(
         .rposition(|t| t.text == "{")
         .filter(|&open| open > 0 && !before[open..].iter().any(|t| t.text == "}"));
     let Some(open) = open else {
-        return if before.is_empty() || last == "}" {
+        let on_line: Vec<&str> = before
+            .iter()
+            .filter(|t| t.line == line)
+            .map(|t| t.text)
+            .collect();
+        // `role a inherits b, c` and `policy name on Model`.
+        match on_line.as_slice() {
+            ["role", _, "inherits", ..] if matches!(last, "inherits" | ",") => {
+                return entries(document.roles.iter().map(|r| r.text), VALUE);
+            }
+            ["policy", _, "on"] => {
+                let models = blocks.iter().filter(|b| b.model).map(|b| b.name.text);
+                return entries(models, CLASS);
+            }
+            _ => {}
+        }
+        return if on_line.is_empty()
+            && (before.is_empty() || last == "}" || before.last().is_some_and(|t| t.line < line))
+        {
             vec![
                 Entry {
                     label: "model".into(),
@@ -1008,12 +1071,41 @@ fn complete_in(
             ]
             .into_iter()
             .chain(logic::top_level())
+            .chain(access_keywords())
             .collect()
         } else {
             Vec::new()
         };
     };
+    if open >= 4 && before[open - 4].text == "policy" {
+        let model = before[open - 1].text;
+        let fields = blocks
+            .iter()
+            .find(|b| b.model && b.name.text == model)
+            .map(|b| entries(b.fields.iter().map(|(n, _)| n.text), FIELD))
+            .unwrap_or_default();
+        return policy_line(&document, &before[open + 1..], line, fields);
+    }
     let name = before[open - 1];
+    if name.text == "auth" && (open == 1 || before[open - 2].line < name.line) {
+        let on_line = before[open + 1..].iter().filter(|t| t.line == line).count();
+        if on_line != 1 {
+            return Vec::new();
+        }
+        let enums = blocks
+            .iter()
+            .filter(|b| !b.model && !b.typed)
+            .map(|b| b.name.text);
+        let mut types = entries(
+            SCALARS
+                .iter()
+                .copied()
+                .filter(|s| !matches!(*s, "Json" | "File" | "Vector")),
+            KEYWORD,
+        );
+        types.extend(entries(enums, ENUM));
+        return types;
+    }
     let Some(block) = blocks
         .iter()
         .find(|b| (b.model || b.typed) && (b.name.line, b.name.col) == (name.line, name.col))
@@ -1120,6 +1212,9 @@ fn complete_in(
         return Vec::new();
     }
     let attr = before[outer - 1].text;
+    if matches!(attr, "allow" | "deny") {
+        return access_argument(&document, &before[outer..], fields(block), attr == "deny");
+    }
     let on_model = match before[outer - 2].text {
         "@" => false,
         "@@" => true,
@@ -1238,6 +1333,8 @@ struct Document<'a> {
     blocks: Vec<Block<'a>>,
     routines: Vec<logic::Routine<'a>>,
     generators: Vec<logic::Generator<'a>>,
+    /// `role name …` declarations, by their name token.
+    roles: Vec<Token<'a>>,
     /// The file the text belongs to, when the editor names one: imports resolve from it.
     path: Option<std::path::PathBuf>,
 }
@@ -1252,9 +1349,16 @@ impl<'a> Document<'a> {
             .filter(|t| t.kind != Kind::Comment)
             .collect();
         let (routines, generators) = logic::declarations(source, &code);
+        let roles = code
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| t.text == "role" && (*i == 0 || code[i - 1].line < t.line))
+            .filter_map(|(i, _)| code.get(i + 1).filter(|n| n.kind == Kind::Ident).copied())
+            .collect();
         Self {
             lines: source.split('\n').collect(),
             blocks: outline(&code),
+            roles,
             code,
             routines,
             generators,
@@ -1482,6 +1586,10 @@ fn block_text(block: &Block) -> String {
     let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
     match (block.model, block.typed) {
         (true, _) => format!("model `{}` — fields: {}", block.name.text, names.join(", ")),
+        (_, true) if block.name.text == "auth" => format!(
+            "`auth` — values the client sets for each transaction: {}",
+            names.join(", ")
+        ),
         (_, true) => format!("type `{}` — fields: {}", block.name.text, names.join(", ")),
         _ => format!("enum `{}` — {}", block.name.text, names.join(", ")),
     }
@@ -1548,6 +1656,19 @@ fn hover(source: &str, uri: Option<&str>, position: &Json) -> Json {
         document
             .block(token.text)
             .map(|block| with_docs(block_text(block), document.docs(block.name.line)))
+    })
+    .or_else(|| {
+        document
+            .roles
+            .iter()
+            .find(|r| r.text == token.text)
+            .map(|r| {
+                let text = format!(
+                    "`{}` — a role; rules grant it access",
+                    document.code_on(r.line)
+                );
+                with_docs(text, document.docs(r.line))
+            })
     })
     .or_else(|| enum_value_hover(&document, token))
     .or_else(|| {
@@ -1624,6 +1745,24 @@ fn symbols(source: &str) -> Json {
             .iter()
             .map(|g| symbol(&g.name, 2, g.end, Vec::new())),
     );
+    // Constant 14 for roles, event 24 for policies.
+    all.extend(
+        document
+            .roles
+            .iter()
+            .map(|r| symbol(r, 14, r.line, Vec::new())),
+    );
+    let code = &document.code;
+    for (i, t) in code.iter().enumerate() {
+        let first = i == 0 || code[i - 1].line < t.line;
+        if let (true, "policy", Some(name)) = (first, t.text, code.get(i + 1)) {
+            let end = code[i..]
+                .iter()
+                .find(|t| t.text == "}")
+                .map_or(t.line, |t| t.line);
+            all.push(symbol(name, 24, end, Vec::new()));
+        }
+    }
     Json::Array(all)
 }
 
@@ -1857,3 +1996,132 @@ mod logic;
 mod navigate;
 #[cfg(test)]
 mod tests;
+
+/// `role`, `auth` and `policy` at the top level.
+fn access_keywords() -> Vec<Entry> {
+    vec![
+        Entry {
+            label: "role".into(),
+            kind: KEYWORD,
+            insert: Some("role ${1:name}".into()),
+            doc: "Who rules grant access to; `inherits` gives it another role's access too. \
+                  PostgreSQL: a role without login, switched to for each request.",
+        },
+        Entry {
+            label: "auth".into(),
+            kind: KEYWORD,
+            insert: Some("auth {\n  ${1:userId} ${2:Int}\n}".into()),
+            doc: "Values a client sets for one transaction, such as the user's id, read in rules \
+                  as `auth.name`. An unset value is null, so rules comparing it match nothing.",
+        },
+        Entry {
+            label: "policy".into(),
+            kind: KEYWORD,
+            insert: Some(
+                "policy ${1:name} on ${2:Model} {\n  roles ${3:role}\n  allow ${4:read}\n  where $0\n}"
+                    .into(),
+            ),
+            doc: "A named rule: the same as `@@allow` on the model, kept apart from it.",
+        },
+    ]
+}
+
+fn operations(field: bool) -> Vec<Entry> {
+    match field {
+        true => entries(["read", "update"], VALUE),
+        false => entries(["read", "create", "update", "delete", "all"], VALUE),
+    }
+}
+
+/// A condition of a rule: the protected model's fields and `auth`, or after `auth.` its
+/// values.
+fn condition_names(document: &Document, before: &[Token], fields: Vec<Entry>) -> Vec<Entry> {
+    let n = before.len();
+    if n >= 2 && before[n - 1].text == "." {
+        return match before[n - 2].text {
+            "auth" => document
+                .block("auth")
+                .map(|b| entries(b.fields.iter().map(|(f, _)| f.text), FIELD))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+    }
+    let mut out = fields;
+    out.push(Entry {
+        label: "auth".into(),
+        kind: KEYWORD,
+        insert: None,
+        doc: "The values of the `auth` block, set by the client for this transaction.",
+    });
+    out
+}
+
+/// Inside `@@allow(…)` or `@deny(…)`, from its `(`: operations first, then roles, then
+/// `where:` and `check:` with their conditions.
+fn access_argument(
+    document: &Document,
+    args: &[Token],
+    fields: Vec<Entry>,
+    deny: bool,
+) -> Vec<Entry> {
+    let (mut depth, mut index, mut key) = (0usize, 0usize, "");
+    for (i, t) in args.iter().enumerate() {
+        match t.text {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "," if depth == 1 => (index, key) = (index + 1, ""),
+            ":" if depth == 1 && i > 0 => key = args[i - 1].text,
+            _ => {}
+        }
+    }
+    if matches!(key, "where" | "check") {
+        return condition_names(document, args, fields);
+    }
+    let last = args.last().map_or("", |t| t.text);
+    if !matches!(last, "(" | "," | "[") {
+        return Vec::new();
+    }
+    match index {
+        0 => operations(deny),
+        1 => entries(document.roles.iter().map(|r| r.text), VALUE),
+        _ if depth == 1 && !deny => ["where", "check"]
+            .iter()
+            .map(|k| Entry {
+                label: k.to_string(),
+                kind: PROPERTY,
+                insert: Some(format!("{k}: ")),
+                doc: "",
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A line of a `policy` block: its keys, then roles, operations or a condition.
+fn policy_line(document: &Document, body: &[Token], line: usize, fields: Vec<Entry>) -> Vec<Entry> {
+    let on_line: Vec<&Token> = body.iter().filter(|t| t.line == line).collect();
+    match on_line.first().map(|t| t.text) {
+        None => {
+            let used: Vec<&str> = body
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i == 0 || body[i - 1].line < t.line)
+                .map(|(_, t)| t.text)
+                .collect();
+            ["roles", "allow", "where", "check"]
+                .into_iter()
+                .filter(|k| !used.contains(k))
+                .map(|k| Entry {
+                    label: k.into(),
+                    kind: PROPERTY,
+                    insert: None,
+                    doc: "",
+                })
+                .collect()
+        }
+        Some("roles") => entries(document.roles.iter().map(|r| r.text), VALUE),
+        Some("allow") => operations(false),
+        Some("where" | "check") => condition_names(document, body, fields),
+        _ => Vec::new(),
+    }
+}

@@ -1,5 +1,5 @@
 //! Canonical schema text. `parse(print(schema)) == schema` for every valid schema.
-use crate::{ir::*, parse::default_index_name};
+use crate::{ir::*, logic::condition_text, parse::default_index_name};
 use db_core::{CustomRank, FacetKind, PrefixMode, ReferentialAction, StoragePolicy, Value};
 use std::fmt::Write;
 
@@ -113,6 +113,27 @@ pub fn print(schema: &Schema) -> String {
         }
         out.push_str("}\n\n");
     }
+    for r in &schema.roles {
+        match r.parents.is_empty() {
+            true => {
+                let _ = writeln!(out, "role {}", r.name);
+            }
+            false => {
+                let _ = writeln!(out, "role {} inherits {}", r.name, r.parents.join(", "));
+            }
+        }
+    }
+    if !schema.roles.is_empty() {
+        out.push('\n');
+    }
+    if !schema.auth.is_empty() {
+        out.push_str("auth {\n");
+        for a in &schema.auth {
+            let optional = if a.nullable { "?" } else { "" };
+            let _ = writeln!(out, "  {} {}{optional}", a.name, type_name(&a.ty));
+        }
+        out.push_str("}\n\n");
+    }
     for t in &schema.types {
         let _ = writeln!(out, "type {} {{", t.name);
         let members = t.fields.iter().map(|f| (f, false));
@@ -180,6 +201,9 @@ pub fn print(schema: &Schema) -> String {
                     }
                     if let Some(was) = &s.was {
                         let _ = write!(line, " @was({})", quote(was));
+                    }
+                    for d in &s.deny {
+                        let _ = write!(line, " @deny({}, {})", ops(&d.ops), one_or_list(&d.roles));
                     }
                 }
                 FieldKind::Relation(r) => {
@@ -330,6 +354,15 @@ pub fn print(schema: &Schema) -> String {
         if let Some(was) = &m.was {
             attrs.push(format!("@@was({})", quote(was)));
         }
+        for r in m.rules.iter().filter(|r| r.name.is_none()) {
+            let mut attr = format!("@@allow({}, {}", ops(&r.ops), one_or_list(&r.roles));
+            for (key, cond) in [("where", &r.using), ("check", &r.check)] {
+                if let Some(cond) = cond {
+                    let _ = write!(attr, ", {key}: {}", condition_text(cond, &m.name));
+                }
+            }
+            attrs.push(attr + ")");
+        }
         if !attrs.is_empty() {
             out.push('\n');
         }
@@ -337,6 +370,20 @@ pub fn print(schema: &Schema) -> String {
             let _ = writeln!(out, "  {attr}");
         }
         out.push_str("}\n\n");
+    }
+    for m in &schema.models {
+        for r in &m.rules {
+            let Some(name) = &r.name else { continue };
+            let _ = writeln!(out, "policy {name} on {} {{", m.name);
+            let _ = writeln!(out, "  roles {}", r.roles.join(", "));
+            let _ = writeln!(out, "  allow {}", ops(&r.ops).trim_matches(['[', ']']));
+            for (key, cond) in [("where", &r.using), ("check", &r.check)] {
+                if let Some(cond) = cond {
+                    let _ = writeln!(out, "  {key} {}", condition_text(cond, &m.name));
+                }
+            }
+            out.push_str("}\n\n");
+        }
     }
     for routine in &schema.routines {
         out += &crate::logic::routine_text(routine);
@@ -357,4 +404,20 @@ pub fn print(schema: &Schema) -> String {
     out.push('\n');
     // Laid out as the formatter would: columns aligned, routines indented.
     crate::lsp::format(&out).unwrap_or(out)
+}
+
+/// One name bare, several as a list.
+fn one_or_list(names: &[String]) -> String {
+    match names {
+        [one] => one.clone(),
+        _ => list(names),
+    }
+}
+/// `all`, one operation, or a list of them.
+fn ops(ops: &[Op]) -> String {
+    if ops.len() == Op::ALL.len() {
+        return "all".into();
+    }
+    let names: Vec<String> = ops.iter().map(|o| o.name().to_string()).collect();
+    one_or_list(&names)
 }

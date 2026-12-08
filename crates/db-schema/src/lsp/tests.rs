@@ -62,11 +62,17 @@ model Shop {
 }
 model Hit {
   id Int @id
+  secret Text @deny(read, reader)
   @@partition(hash: id, count: 4)
+  @@allow([read, update], reader, where: id == auth.userId, check: id > 0)
 }
 model Note {
   id Int @id
   @@tenant
+}
+role reader
+auth {
+  userId Int
 }
 "#;
 
@@ -145,7 +151,10 @@ fn completion_follows_the_position_in_the_file() {
             "function",
             "procedure",
             "trigger",
-            "generator"
+            "generator",
+            "role",
+            "auth",
+            "policy"
         ]
     );
     assert_eq!(
@@ -157,7 +166,10 @@ fn completion_follows_the_position_in_the_file() {
             "function",
             "procedure",
             "trigger",
-            "generator"
+            "generator",
+            "role",
+            "auth",
+            "policy"
         ]
     );
     // Inside a type: only what a JSON schema can check, and no attributes.
@@ -1088,4 +1100,132 @@ fn a_file_that_parses_gets_warnings_and_hints() {
         .count(),
         0
     );
+}
+
+const ACCESS: &str = r#"role customer
+role staff
+role admin inherits staff
+
+/// Set by the app for each request.
+auth {
+  userId Int
+}
+
+model Order {
+  id         Int  @id
+  customerId Int
+  note       Text @deny(read, customer)
+  @@allow(read, customer, where: customerId == auth.userId)
+}
+
+policy staffOrders on Order {
+  roles staff
+  allow all
+}
+"#;
+
+fn access_labels(marked: &str) -> Vec<String> {
+    let (source, line, col) = at_marker(marked);
+    complete(&source, line, col)
+        .into_iter()
+        .map(|e| e.label)
+        .collect()
+}
+
+#[test]
+fn roles_auth_and_rules_complete_hover_jump_and_format() {
+    parse(ACCESS).unwrap();
+    let with = |from: &str, to: &str| ACCESS.replacen(from, to, 1);
+    // Top level: the access keywords; `inherits` and `on` know what follows them.
+    has(
+        &access_labels(&with("model Order", "‸\nmodel Order")),
+        &["role", "auth", "policy", "model"],
+    );
+    has(
+        &access_labels(&with("inherits staff", "inherits ‸")),
+        &["customer", "staff", "admin"],
+    );
+    has(
+        &access_labels(&with(
+            "policy staffOrders on Order",
+            "policy staffOrders on ‸",
+        )),
+        &["Order"],
+    );
+    // In `@@allow(`: operations, then roles, then `where`/`check`, then the condition.
+    let allow = |rest: &str| {
+        access_labels(&with(
+            "@@allow(read, customer, where: customerId == auth.userId)",
+            rest,
+        ))
+    };
+    has(
+        &allow("@@allow(‸"),
+        &["read", "create", "update", "delete", "all"],
+    );
+    has(&allow("@@allow(read, ‸"), &["customer", "staff", "admin"]);
+    has(&allow("@@allow(read, customer, ‸"), &["where", "check"]);
+    has(
+        &allow("@@allow(read, customer, where: ‸"),
+        &["customerId", "auth"],
+    );
+    assert_eq!(
+        allow("@@allow(read, customer, where: customerId == auth.‸"),
+        ["userId"]
+    );
+    // `@deny(` offers what a column can be denied.
+    assert_eq!(
+        access_labels(&with("@deny(read, customer)", "@deny(‸")),
+        ["read", "update"]
+    );
+    // A policy block: its keys, then what each takes.
+    has(
+        &access_labels(&with("  allow all\n", "  allow all\n  ‸\n")),
+        &["where", "check"],
+    );
+    assert!(
+        !access_labels(&with("  allow all\n", "  allow all\n  ‸\n")).contains(&"roles".to_string())
+    );
+    has(
+        &access_labels(&with("roles staff", "roles ‸")),
+        &["customer", "staff"],
+    );
+    has(
+        &access_labels(&with("allow all", "allow ‸")),
+        &["read", "all"],
+    );
+    // In `auth`: scalar types.
+    has(
+        &access_labels(&with("userId Int", "userId ‸")),
+        &["Int", "Uuid", "Text"],
+    );
+
+    // Hover: a role where it is used, with its `///` docs; the auth block.
+    assert!(hover_at(&with("roles staff", "roles st‸aff")).contains("role staff"));
+    assert!(hover_at(&with("auth.userId)", "au‸th.userId)")).contains("values the client sets"));
+    assert!(hover_at(&with("@@allow(", "@@al‸low(")).contains("row-level security"));
+
+    // Definition: a role used in a rule leads to its declaration.
+    let (source, line, col) = at_marker(&with("roles staff", "roles st‸aff"));
+    let found = definition(
+        &source,
+        &Json::Null,
+        &json!({"line": line, "character": col}),
+    );
+    assert_eq!(found["range"]["start"]["line"], 1, "{found}");
+
+    // Outline: roles, auth and policies are listed.
+    let outline = symbols(ACCESS).to_string();
+    for name in ["\"customer\"", "\"admin\"", "\"auth\"", "\"staffOrders\""] {
+        assert!(outline.contains(name), "{name}: {outline}");
+    }
+
+    // Formatting: role lines stay together, the auth block aligns, the policy keeps its lines.
+    let messy = "role  customer\n\n\nrole staff\nrole admin inherits   staff ,customer\nauth {\nuserId Int\n  region   Text?\n}\nmodel Order {\n  id Int @id\n  customerId Int\n  @@allow( read,customer , where:customerId==auth.userId )\n}\npolicy p on Order {\nroles   staff\n   allow read ,update\nwhere id>1\n}\n";
+    let formatted = format(messy).unwrap();
+    assert_eq!(
+        formatted,
+        "role customer\nrole staff\nrole admin inherits staff, customer\n\nauth {\n  userId Int\n  region Text?\n}\n\nmodel Order {\n  id         Int @id\n  customerId Int\n  @@allow(read, customer, where: customerId == auth.userId)\n}\n\npolicy p on Order {\n  roles staff\n  allow read, update\n  where id > 1\n}\n"
+    );
+    assert_eq!(format(&formatted).unwrap(), formatted);
 }
