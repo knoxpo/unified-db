@@ -8,7 +8,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/client.test.ts test/vector.test.ts test/adapters.test.ts test/tenant.test.ts",
+    "test": "node --test test/client.test.ts test/vector.test.ts test/adapters.test.ts test/tenant.test.ts test/access.test.ts",
     "check": "tsc --noEmit"
   },
   "devDependencies": {

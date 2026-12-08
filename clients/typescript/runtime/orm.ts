@@ -41,6 +41,10 @@ export interface Schema {
   /** Declared JSON types. Absent in schema models written before types existed. */
   types?: { name: string; fields: { name: string; ty: Type; nullable: boolean }[] }[];
   models: ModelDef[];
+  /** Roles access rules grant to, for `as`. Absent when the schema declares none. */
+  roles?: { name: string; parents?: string[] }[];
+  /** Per-transaction values rules read as `auth.name`. */
+  auth?: { name: string; ty: Type; nullable: boolean }[];
 }
 
 interface Info {
@@ -284,6 +288,36 @@ export class Orm {
   transaction<T>(work: (tx: Orm) => Promise<T>): Promise<T> {
     if (this.scoped) return work(this);
     return this.exclusive(() => this.atomic(true, () => work(new Orm(this.client, this.schema, this.tx))));
+  }
+  /**
+   * Runs `work` in one transaction as `auth.role`, with the schema's `auth` values set for that
+   * transaction only (an unset value is null). The database's rules for that role then decide
+   * which rows `work` sees and changes. PostgreSQL only.
+   */
+  as<T>(auth: { role: string; [value: string]: unknown }, work: (tx: Orm) => Promise<T>): Promise<T> {
+    if (this.scoped) throw invalid("call `as` on the client, not inside a transaction");
+    const roles = this.schema.roles ?? [];
+    if (!roles.some((r) => r.name === auth?.role)) throw invalid(`\`${auth?.role}\` is not a role of the schema`);
+    const declared = this.schema.auth ?? [];
+    const settings: [string, string][] = [];
+    for (const [name, value] of Object.entries(auth)) {
+      if (name === "role" || value === undefined || value === null) continue;
+      if (!declared.some((a) => a.name === name)) throw invalid(`\`${name}\` is not a value of the schema's auth block`);
+      let text: string;
+      if (typeof value === "string") text = value;
+      else if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") text = String(value);
+      else if (value instanceof Date) text = value.toISOString();
+      else throw invalid(`auth value \`${name}\` is a string, number, bigint, boolean or Date`);
+      // Setting names are folded to lower case, as the schema's rules read them.
+      settings.push([`udb.${name.toLowerCase()}`, text]);
+    }
+    return this.transaction(async (tx) => {
+      await tx.run(`SET LOCAL ROLE "${auth.role.replaceAll('"', '""')}"`, []);
+      for (const [name, text] of settings) {
+        await tx.run("SELECT set_config($1, $2, true)", [{ Text: name }, { Text: text }]);
+      }
+      return work(tx);
+    });
   }
   private write<T>(work: () => Promise<T>): Promise<T> {
     return this.exclusive(() => this.atomic(true, work));

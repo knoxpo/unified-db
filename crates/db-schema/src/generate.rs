@@ -1122,14 +1122,37 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             m.name
         );
     }
+    // `as`, and the `Auth` it takes, when the schema declares roles.
+    let (as_method, auth_type) = if schema.roles.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let roles: Vec<String> = schema
+            .roles
+            .iter()
+            .map(|r| format!("{:?}", r.name))
+            .collect();
+        let mut fields = vec![format!("role: {}", roles.join(" | "))];
+        for a in &schema.auth {
+            let ty = ts_type(&a.ty, true);
+            fields.push(match a.nullable {
+                true => format!("{}?: {ty} | null", a.name),
+                false => format!("{}: {ty}", a.name),
+            });
+        }
+        (
+            "  /** Runs `work` in one transaction as `auth.role`, with the `auth` values set for that transaction only: the database's rules for the role decide what `tx` sees and changes. */\n  as<T>(auth: Auth, work: (tx: UnifiedDb) => Promise<T>): Promise<T> {\n    return this.orm.as(auth, (orm) => work(new UnifiedDb(orm)));\n  }\n".to_string(),
+            format!("\n\n/** Who a request runs as: a role of the schema and its `auth` values. */\nexport type Auth = {{ {} }};", fields.join("; ")),
+        )
+    };
     let _ = writeln!(
         w,
         "  }}\n\
          \x20 /** Runs `work` in one transaction: committed if it resolves, rolled back if it throws. Use `tx`, not the outer client, inside. */\n\
          \x20 transaction<T>(work: (tx: UnifiedDb) => Promise<T>): Promise<T> {{\n    return this.orm.transaction((orm) => work(new UnifiedDb(orm)));\n  }}\n\
+         {as_method}\
          \x20 close(): void {{\n    (this.orm.client as {{ close?(): void }}).close?.();\n  }}\n}}\n\n\
          /**\n * A client over PostgreSQL through an adapter from ./adapters, such as\n * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.\n */\n\
-         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string }} = {{}}): Promise<UnifiedDb> {{\n  return new UnifiedDb(await connect(await adapter, SCHEMA, options));\n}}"
+         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string }} = {{}}): Promise<UnifiedDb> {{\n  return new UnifiedDb(await connect(await adapter, SCHEMA, options));\n}}{auth_type}"
     );
     Ok(out)
 }
