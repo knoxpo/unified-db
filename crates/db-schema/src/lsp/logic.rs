@@ -137,7 +137,7 @@ pub(super) fn declarations<'a>(
 }
 
 /// Keywords, built-ins and generator settings, with what they mean.
-const WORDS: [(&str, &str); 43] = [
+const WORDS: [(&str, &str); 50] = [
     ("model", "A collection: a table on PostgreSQL."),
     ("enum", "A fixed set of named values."),
     (
@@ -271,6 +271,34 @@ const WORDS: [(&str, &str); 43] = [
         "`round(number)`: rounded to the nearest whole value.",
     ),
     ("concat", "`concat(a, b, …)`: the texts joined."),
+    (
+        "substring",
+        "`substring(text, start, length)`: `length` characters from position `start`, counted from 0.",
+    ),
+    (
+        "padStart",
+        "`padStart(text, width, fill)`: the text with `fill` repeated in front up to `width` characters.",
+    ),
+    (
+        "toHex",
+        "`toHex(int)`: the number in lowercase hexadecimal, without leading zeros.",
+    ),
+    (
+        "hex",
+        "`hex(bytes)`: the bytes as lowercase hexadecimal, two digits each.",
+    ),
+    (
+        "byteAt",
+        "`byteAt(bytes, i)`: the byte at position `i`, counted from 0, as an Int from 0 to 255.",
+    ),
+    (
+        "randomBytes",
+        "`randomBytes(n)`: `n` cryptographically random bytes, 1 to 1024. PostgreSQL: pgcrypto, which a push installs.",
+    ),
+    (
+        "epochSeconds",
+        "`epochSeconds()`: whole seconds since 1970-01-01 UTC, at the start of the transaction.",
+    ),
 ];
 const SETTINGS: [(&str, &str); 3] = [
     (
@@ -289,9 +317,28 @@ const SETTINGS: [(&str, &str); 3] = [
 const STATEMENTS: [&str; 8] = [
     "let", "if", "for", "return", "raise", "insert", "update", "delete",
 ];
-const BUILTINS: [&str; 14] = [
-    "now", "coalesce", "length", "lower", "upper", "abs", "round", "concat", "count", "exists",
-    "sum", "min", "max", "avg",
+const BUILTINS: [&str; 21] = [
+    "now",
+    "coalesce",
+    "length",
+    "lower",
+    "upper",
+    "abs",
+    "round",
+    "concat",
+    "substring",
+    "padStart",
+    "toHex",
+    "hex",
+    "byteAt",
+    "randomBytes",
+    "epochSeconds",
+    "count",
+    "exists",
+    "sum",
+    "min",
+    "max",
+    "avg",
 ];
 
 fn word(text: &str) -> Option<&'static str> {
@@ -564,5 +611,133 @@ pub(super) fn in_routine(document: &Document, before: &[Token], line: usize) -> 
             .map(|b| b.name.text),
         CLASS,
     ));
+    Some(out)
+}
+
+/// `import { names } from "path"` as written: the names and the path.
+pub(super) struct Import<'a> {
+    pub names: Vec<Token<'a>>,
+    pub path: String,
+    pub line: usize,
+}
+
+pub(super) fn imports<'a>(code: &[Token<'a>]) -> Vec<Import<'a>> {
+    let mut out = Vec::new();
+    for (i, token) in code.iter().enumerate() {
+        if token.text != "import" || code.get(i + 1).is_none_or(|t| t.text != "{") {
+            continue;
+        }
+        let rest = &code[i + 2..];
+        let close = rest
+            .iter()
+            .position(|t| t.text == "}")
+            .unwrap_or(rest.len());
+        let names = rest[..close]
+            .iter()
+            .filter(|t| t.kind == Kind::Ident)
+            .copied()
+            .collect();
+        let path = rest
+            .get(close + 1..close + 3)
+            .filter(|tail| tail[0].text == "from" && tail[1].kind == Kind::Str)
+            .map(|tail| tail[1].text.trim_matches('"').to_string())
+            .unwrap_or_default();
+        out.push(Import {
+            names,
+            path,
+            line: token.line,
+        });
+    }
+    out
+}
+
+/// The text of an imported file, and where it is on disk when it is a file.
+fn imported_source(
+    document: &Document,
+    path: &str,
+) -> Option<(String, Option<std::path::PathBuf>)> {
+    if let Some(source) = crate::builtin(path) {
+        return Some((source.to_string(), None));
+    }
+    let base = document.path.as_ref()?.parent()?.to_path_buf();
+    let file = base.join(path).canonicalize().ok()?;
+    let source = crate::parse::read_schema(&file).ok()?;
+    Some((source, Some(file)))
+}
+
+/// The import that names `name`, and that file's text.
+fn importing<'a>(
+    document: &Document<'a>,
+    name: &str,
+) -> Option<(String, Option<std::path::PathBuf>, String)> {
+    let import = imports(&document.code)
+        .into_iter()
+        .find(|i| i.names.iter().any(|n| n.text == name))?;
+    let (source, file) = imported_source(document, &import.path)?;
+    Some((source, file, import.path))
+}
+
+/// Hover for a name declared in an imported file.
+pub(super) fn imported_hover(document: &Document, name: &str) -> Option<String> {
+    let (source, _, path) = importing(document, name)?;
+    let other = Document::new(&source);
+    let text = if let Some(routine) = other.routines.iter().find(|r| r.name.text == name) {
+        format!("```udb\n{}\n```", routine.header)
+    } else {
+        let block = other.blocks.iter().find(|b| b.name.text == name)?;
+        let names: Vec<&str> = block.fields.iter().map(|(n, _)| n.text).collect();
+        let kind = match (block.model, block.typed) {
+            (true, _) => "model",
+            (_, true) => "type",
+            _ => "enum",
+        };
+        format!("{kind} `{name}` — {}", names.join(", "))
+    };
+    Some(format!("{text}\n\nfrom \"{path}\""))
+}
+
+/// Where an imported name is declared, when its file is on disk.
+pub(super) fn imported_definition(document: &Document, name: &str) -> Option<serde_json::Value> {
+    let (source, file, _) = importing(document, name)?;
+    let other = Document::new(&source);
+    let token = other
+        .blocks
+        .iter()
+        .find(|b| b.name.text == name)
+        .map(|b| b.name)
+        .or_else(|| definition(&other, name))?;
+    let uri = format!("file://{}", file?.display());
+    Some(serde_json::json!({"uri": uri, "range": other.range(&token)}))
+}
+
+/// Inside `import { … }` on `line`: what the named file declares.
+pub(super) fn in_import(document: &Document, before: &[Token], line: usize) -> Option<Vec<Entry>> {
+    let import = imports(&document.code)
+        .into_iter()
+        .find(|i| i.line == line)?;
+    // Only before `from`.
+    if before.iter().any(|t| t.line == line && t.text == "from") {
+        return None;
+    }
+    let (source, _) = imported_source(document, &import.path)?;
+    let other = Document::new(&source);
+    let mut out: Vec<Entry> = other
+        .blocks
+        .iter()
+        .map(|b| Entry {
+            label: b.name.text.to_string(),
+            kind: CLASS,
+            insert: None,
+            doc: "",
+        })
+        .collect();
+    out.extend(other.routines.iter().map(|r| Entry {
+        label: r.name.text.to_string(),
+        kind: FUNCTION,
+        insert: None,
+        doc: "",
+    }));
+    let taken: Vec<&str> = import.names.iter().map(|n| n.text).collect();
+    out.retain(|e| !taken.contains(&e.label.as_str()));
     Some(out)
 }

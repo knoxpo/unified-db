@@ -1,6 +1,8 @@
 (comment) @comment
 
-["enum" "model" "type" "generator" "function" "procedure" "trigger"] @keyword
+["enum" "model" "type" "generator" "function" "procedure" "trigger" "import" "from"] @keyword
+
+(import_declaration name: (identifier) @type)
 
 [
   "let" "if" "else" "for" "in" "return" "raise" "insert" "update" "delete" "set" "where"
@@ -51,6 +53,7 @@
 ((call_expression function: (identifier) @function.builtin)
   (#any-of? @function.builtin
     "now" "coalesce" "length" "lower" "upper" "abs" "round" "concat"
+    "substring" "padStart" "toHex" "hex" "byteAt" "randomBytes" "epochSeconds"
     "count" "exists" "sum" "min" "max" "avg" "one"))
 (null) @constant.builtin
 

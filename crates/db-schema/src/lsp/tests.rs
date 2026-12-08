@@ -417,9 +417,9 @@ fn positions_count_utf16_units_and_survive_being_out_of_range() {
         json!({"line": -1, "character": "x"}),
         Json::Null,
     ] {
-        let _ = hover(source, &position);
+        let _ = hover(source, None, &position);
         let _ = definition(source, &Json::Null, &position);
-        let _ = completion(source, &position, true);
+        let _ = completion(source, None, &position, true);
     }
 }
 
@@ -505,8 +505,8 @@ fn damaged_frames_and_sources_never_panic() {
         for (line, text) in lines.iter().enumerate().step_by(3) {
             for character in (0..=text.len()).step_by(10) {
                 let position = json!({"line": line, "character": character});
-                let _ = completion(&source, &position, true);
-                let _ = hover(&source, &position);
+                let _ = completion(&source, None, &position, true);
+                let _ = hover(&source, None, &position);
                 let _ = definition(&source, &Json::Null, &position);
             }
         }
@@ -524,7 +524,7 @@ fn type_blocks_format_and_describe_like_models() {
         "type Geo {\n  lat Float\n  lon Float?\n}\n\nmodel M {\n  id Int @id\n  at Geo\n}\n";
     assert_eq!(format(source).unwrap(), formatted);
     let position = json!({"line": 7, "character": 6});
-    let text = hover(formatted, &position)["contents"]["value"].to_string();
+    let text = hover(formatted, None, &position)["contents"]["value"].to_string();
     assert!(text.contains("type `Geo` — fields: lat, lon"), "{text}");
     let outline = symbols(formatted);
     assert_eq!(outline[0]["kind"], 23);
@@ -559,7 +559,7 @@ fn hover_at(marked: &str) -> String {
         .unwrap()
         .chars()
         .count();
-    let found = hover(&source, &json!({"line": line, "character": col}));
+    let found = hover(&source, None, &json!({"line": line, "character": col}));
     found["contents"]["value"]
         .as_str()
         .unwrap_or("")
@@ -685,4 +685,82 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
             "{wanted} not in {names:?}"
         );
     }
+}
+
+#[test]
+fn imported_names_hover_jump_and_complete_across_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(
+        lib.join("billing.udb"),
+        "type Money {\n  amount Int\n}\nmodel Account {\n  id Int @id\n  balance Money\n}\nfunction cents(amount: Int): Int {\n  return amount * 100\n}\n",
+    )
+    .unwrap();
+    let main = dir.path().join("main.udb");
+    let source = "import { Money, cents } from \"./lib/billing.udb\"\nimport { nanoid } from \"udb:crypto\"\nmodel Order {\n  id Text @id @default(nanoid())\n  total Money\n}\nfunction charge(amount: Int): Int {\n  return cents(amount)\n}\n";
+    std::fs::write(&main, source).unwrap();
+    let uri = format!("file://{}", main.display().to_string().replace(' ', "%20"));
+    let at = |needle: &str, offset: usize| {
+        let i = source.find(needle).unwrap() + offset;
+        let line = source[..i].matches('\n').count();
+        let character = source[..i].rsplit('\n').next().unwrap().chars().count();
+        (line, character)
+    };
+    let hover_text = |needle: &str, offset: usize| {
+        let (line, character) = at(needle, offset);
+        hover(
+            source,
+            Some(&uri),
+            &json!({"line": line, "character": character}),
+        )["contents"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    assert!(
+        hover_text("  total Money", 9)
+            .contains("type `Money` — amount\n\nfrom \"./lib/billing.udb\"")
+    );
+    assert!(hover_text("return cents", 8).contains("function cents(amount: Int): Int"));
+    assert!(hover_text("@default(nanoid", 10).contains("from \"udb:crypto\""));
+
+    let (line, character) = at("return cents", 8);
+    let found = definition(
+        source,
+        &json!(uri),
+        &json!({"line": line, "character": character}),
+    );
+    assert!(
+        found["uri"].as_str().unwrap().ends_with("/lib/billing.udb"),
+        "{found}"
+    );
+    assert_eq!(found["range"]["start"]["line"], 7);
+    // A built-in plugin has no file to open.
+    let (line, character) = at("@default(nanoid", 10);
+    assert_eq!(
+        definition(
+            source,
+            &json!(uri),
+            &json!({"line": line, "character": character})
+        ),
+        Json::Null
+    );
+
+    // Inside the braces: what the file declares and the import does not name yet.
+    let (line, col) = at("import { Money", 9);
+    let names: Vec<String> = complete_in(source, file_path(&uri), line, col)
+        .into_iter()
+        .map(|e| e.label)
+        .collect();
+    assert_eq!(names, ["Account"]);
+    // Diagnostics read the import from disk; a missing name is an error at the import.
+    assert_eq!(diagnostics(source, Some(&uri)), json!([]));
+    let wrong = source.replace("Money, cents", "Money, nothing");
+    assert!(
+        diagnostics(&wrong, Some(&uri))[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`nothing` is not declared")
+    );
 }

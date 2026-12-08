@@ -7,6 +7,9 @@
       "include": "#comment"
     },
     {
+      "include": "#import"
+    },
+    {
       "include": "#generator"
     },
     {
@@ -400,7 +403,7 @@
           "name": "variable.language.udb"
         },
         {
-          "match": "\\b(now|coalesce|length|lower|upper|abs|round|concat|count|exists|sum|min|max|avg|one)(?=\\s*\\()",
+          "match": "\\b(now|coalesce|length|lower|upper|abs|round|concat|substring|padStart|toHex|hex|byteAt|randomBytes|epochSeconds|count|exists|sum|min|max|avg|one)(?=\\s*\\()",
           "name": "support.function.builtin.udb"
         },
         {
@@ -429,6 +432,29 @@
         {
           "match": "\\b[A-Za-z_][A-Za-z0-9_]*",
           "name": "variable.other.udb"
+        }
+      ]
+    },
+    "import": {
+      "name": "meta.import.udb",
+      "begin": "^\\s*\\b(import)\\b",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.control.import.udb"
+        }
+      },
+      "end": "(?<=\")|$",
+      "patterns": [
+        {
+          "match": "\\bfrom\\b",
+          "name": "keyword.control.from.udb"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*",
+          "name": "entity.name.type.udb"
         }
       ]
     }

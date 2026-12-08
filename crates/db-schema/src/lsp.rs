@@ -659,7 +659,18 @@ fn attributes(model: bool, prefix: &str) -> Vec<Entry> {
 }
 
 /// What may be written at a zero-based line and character column.
+#[cfg(test)]
 fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
+    complete_in(source, None, line, col)
+}
+
+/// [`complete`] for the file at `path`, whose imports it can read.
+fn complete_in(
+    source: &str,
+    path: Option<std::path::PathBuf>,
+    line: usize,
+    col: usize,
+) -> Vec<Entry> {
     let all = lex(source);
     let in_text = |t: &Token| match t.kind {
         Kind::Comment => t.col < col,
@@ -689,7 +700,10 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
         before.pop();
     }
     let last = before.last().map_or("", |t| t.text);
-    let document = Document::new(source);
+    let document = Document::new(source).at(path);
+    if let Some(found) = logic::in_import(&document, &before, line) {
+        return found;
+    }
     if let Some(found) = logic::in_routine(&document, &before, line) {
         return found;
     }
@@ -931,8 +945,14 @@ struct Document<'a> {
     blocks: Vec<Block<'a>>,
     routines: Vec<logic::Routine<'a>>,
     generators: Vec<logic::Generator<'a>>,
+    /// The file the text belongs to, when the editor names one: imports resolve from it.
+    path: Option<std::path::PathBuf>,
 }
 impl<'a> Document<'a> {
+    fn at(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.path = path;
+        self
+    }
     fn new(source: &'a str) -> Self {
         let code: Vec<Token> = lex(source)
             .into_iter()
@@ -945,6 +965,7 @@ impl<'a> Document<'a> {
             code,
             routines,
             generators,
+            path: None,
         }
     }
     /// The index of the name at the cursor.
@@ -1026,8 +1047,8 @@ fn diagnostics(source: &str, uri: Option<&str>) -> Json {
     }])
 }
 
-fn hover(source: &str, position: &Json) -> Json {
-    let document = Document::new(source);
+fn hover(source: &str, uri: Option<&str>, position: &Json) -> Json {
+    let document = Document::new(source).at(uri.and_then(file_path));
     let (line, col) = document.cursor(position);
     let Some((token, previous)) = document.word(line, col) else {
         return Json::Null;
@@ -1044,6 +1065,7 @@ fn hover(source: &str, position: &Json) -> Json {
             .index(line, col)
             .and_then(|i| logic::hover(&document, i))
     })
+    .or_else(|| logic::imported_hover(&document, token.text))
     .or_else(|| {
         document.block(token.text).map(|block| {
             let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
@@ -1071,7 +1093,7 @@ fn hover(source: &str, position: &Json) -> Json {
 }
 
 fn definition(source: &str, uri: &Json, position: &Json) -> Json {
-    let document = Document::new(source);
+    let document = Document::new(source).at(uri.as_str().and_then(file_path));
     let (line, col) = document.cursor(position);
     let Some((token, _)) = document.word(line, col) else {
         return Json::Null;
@@ -1082,7 +1104,8 @@ fn definition(source: &str, uri: &Json, position: &Json) -> Json {
         .or_else(|| logic::definition(&document, token.text));
     match target {
         Some(name) => json!({"uri": uri, "range": document.range(&name)}),
-        None => Json::Null,
+        // Declared in an imported file: there, when it is a file on disk.
+        None => logic::imported_definition(&document, token.text).unwrap_or(Json::Null),
     }
 }
 
@@ -1161,10 +1184,10 @@ fn formatting(source: &str, uri: Option<&str>) -> Json {
     }])
 }
 
-fn completion(source: &str, position: &Json, snippets: bool) -> Json {
+fn completion(source: &str, uri: Option<&str>, position: &Json, snippets: bool) -> Json {
     let document = Document::new(source);
     let (line, col) = document.cursor(position);
-    let items: Vec<Json> = complete(source, line, col)
+    let items: Vec<Json> = complete_in(source, uri.and_then(file_path), line, col)
         .into_iter()
         .map(|entry| {
             let mut item = json!({"label": entry.label, "kind": entry.kind});
@@ -1289,10 +1312,10 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
                 }
                 continue;
             }
-            "textDocument/completion" => {
-                source.map_or(Json::Null, |s| completion(s, position, snippets))
-            }
-            "textDocument/hover" => source.map_or(Json::Null, |s| hover(s, position)),
+            "textDocument/completion" => source.map_or(Json::Null, |s| {
+                completion(s, uri.as_str(), position, snippets)
+            }),
+            "textDocument/hover" => source.map_or(Json::Null, |s| hover(s, uri.as_str(), position)),
             "textDocument/definition" => {
                 source.map_or(Json::Null, |s| definition(s, uri, position))
             }

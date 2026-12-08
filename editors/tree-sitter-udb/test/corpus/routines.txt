@@ -234,3 +234,54 @@ trigger audit after update on Product when (old.stock != new.stock) {
               (member_expression
                 (identifier)
                 (identifier)))))))))
+
+==================
+Imports, function defaults and range loops
+==================
+
+import { nanoid, Money } from "udb:crypto"
+
+function sumBelow(n: Int): Int {
+  let total: Int = 0
+  for (i in 0..n) {
+    total = total + i
+  }
+  return total
+}
+
+---
+
+(source_file
+  (import_declaration
+    (identifier)
+    (identifier)
+    (string
+      (string_content)))
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (type
+      (identifier))
+    (block
+      (let_statement
+        (identifier)
+        (type
+          (identifier))
+        (number))
+      (for_statement
+        (identifier)
+        (range
+          (number)
+          (identifier))
+        (block
+          (assignment
+            (identifier)
+            (binary_expression
+              (identifier)
+              (identifier)))))
+      (return_statement
+        (identifier)))))

@@ -25,8 +25,13 @@ export default grammar({
           $.procedure_declaration,
           $.trigger_declaration,
           $.generator_declaration,
+          $.import_declaration,
         ),
       ),
+
+    // `import { Money, nanoid } from "./billing.udb"`
+    import_declaration: ($) =>
+      seq("import", "{", commaSep1(field("name", $.identifier)), "}", "from", field("path", $.string)),
 
     // `generator go { output "./db" package "db" }`
     generator_declaration: ($) =>
@@ -96,11 +101,12 @@ export default grammar({
         "(",
         field("row", $.identifier),
         "in",
-        field("model", $.identifier),
-        optional($.where_clause),
+        choice(seq(field("model", $.identifier), optional($.where_clause)), field("range", $.range)),
         ")",
         field("body", $.block),
       ),
+    // `0..n`: from `from` up to, not including, `to`.
+    range: ($) => seq(field("from", $._expression), "..", field("to", $._expression)),
     // A bare `return` is followed by `;` or the closing brace.
     return_statement: ($) => prec.right(seq("return", optional(field("value", $._expression)))),
     raise_statement: ($) => seq("raise", field("message", $.string)),
