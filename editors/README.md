@@ -30,7 +30,7 @@ line. The packages here only colour text and start that command.
   columns within each run of fields (a blank line or an `@@` line starts a new run), as do
   `[key]` lines and generator settings. Routine bodies are re-indented and spaced around
   operators; their line breaks are kept. A file that does not parse is left untouched.
-- **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`;
+- **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`/`role`/`auth`/`policy`;
   types (scalars, models, types and enums, imported ones included); `@` and `@@` attributes; argument names not yet written;
   field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index` and `@@search`
   lists; in `@edge(`, `from`, `to` and the edge ends a traversal can walk; `onDelete`
@@ -38,7 +38,10 @@ line. The packages here only colour text and start that command.
   periods. `@default(` offers what fits the field: an enum's values
   (imported enums too), `now()` on a timestamp, `uuid()` on a Uuid, a literal, and functions
   without parameters that return the field's type. In a generator block: `provider`,
-  `output`, `package`. In a routine: statements,
+  `output`, `package`. In `@@allow(` and `@deny(`: operations, then roles, then `where:`/`check:` and the
+  model's fields and `auth`, with the `auth` values after `auth.`; the same on a policy
+  block's `roles`, `allow`, `where` and `check` lines; roles after `inherits`; models after
+  `policy name on`. In a routine: statements,
   built-ins, functions and procedures, variables, `new`/`old` in a trigger, models after
   `insert`/`update`/`delete`/`in`, and a model's fields after `new.`, `old.`, a row
   variable or `Model.`.
@@ -46,10 +49,11 @@ line. The packages here only colour text and start that command.
   attribute list, as `Model.field`, `new.field` or `row.field`); models, enums and types;
   a routine's signature at its declaration and at calls; a variable and what it holds;
   generator blocks and settings; the routine language's keywords and built-ins; an enum
-  value where it is declared or used. Each shows its `///` documentation: the `///` lines
+  value where it is declared or used; a role and the `auth` block. Each shows its `///` documentation: the `///` lines
   right above the declaration, or a `///` comment at the end of its line.
 - **Go to definition** for models, enums, types, routines and generators; **outline** with
-  models, enums, types, routines and generators.
+  models, enums, types, routines, generators, roles, the `auth` block and policies; a role
+  used in a rule leads to its declaration.
 
 Completion, definition and outline work on files that do not currently parse. They find
 declarations by line shape, so a model written entirely on one line lists only its first

@@ -137,6 +137,65 @@ and underscores, starting with a letter.
   Both refuse a tenant without a schema, and a push refuses while `public` holds a table
   with a tenant table's name, so a connection never falls through to shared rows.
 - The native engine refuses the attribute.
+
+### Access
+
+Who may see and change which rows is declared in the file and enforced by PostgreSQL.
+
+```
+role customer
+role staff
+role admin inherits staff
+
+auth {
+  userId Int
+}
+
+model Order {
+  id         Int  @id
+  customerId Int
+  total      Int
+  note       Text @deny(read, customer)
+  @@allow(read, customer, where: customerId == auth.userId)
+  @@allow(create, customer, check: customerId == auth.userId && total > 0)
+  @@allow(all, staff)
+}
+
+policy bigOrders on Order {
+  roles customer
+  allow read
+  where total >= 1000
+}
+```
+
+- `role name inherits a, b`: a role, with the access of the roles it inherits. Names that
+  PostgreSQL keeps (`public`, `postgres`, `none`, `current_user`, `session_user`,
+  `current_role`, `pg_…`) are refused, as is a cycle of `inherits`.
+- `auth { name Type }`: values a client sets for one transaction, read in conditions as
+  `auth.name`. Plain scalar types and enums; names must differ ignoring case. An unset value
+  is null, so a condition comparing it is not true and the row is left out.
+- `@@allow(ops, roles, where: …, check: …)` and the named form `policy name on Model { roles …
+  allow … where … check … }` mean the same; the printer keeps the form written. `ops` is
+  `read`, `create`, `update`, `delete`, `all`, or a list. `where` limits the existing rows a
+  role reads, updates or deletes; `check` limits the rows it creates or leaves after an
+  update (without `check`, an updated row must still pass `where`). A `where` on `create`
+  alone, or a `check` on `read` or `delete` alone, is refused.
+- Conditions are the routine language (see Routines): bare names are the model's fields,
+  `Model.field` reaches the protected row from inside a query, `exists(…)`, `count(…)` and
+  the file's functions are in reach. A query inside a condition sees only what the role may
+  see: rules apply to it as to any read.
+- `@deny(read | update, roles)` on a field keeps those roles from reading or changing that
+  column even where a rule lets them at the row. Not on a primary key field, and refused when
+  a role it names inherits a role that may still read or update the column.
+- **Default deny.** A role reaches only what rules grant it; a model without rules grants
+  nothing. Rules add up: a row any rule allows is allowed.
+- Requests are restricted when a client runs them as a role: `db.as({ role: "customer",
+  userId: 1 }, async (tx) => …)` in TypeScript. Without it, a connection keeps its login's
+  access, as migrations and back-office jobs need. Clients read back the rows they write, so a
+  role that creates or updates needs `read` on those rows too.
+- PostgreSQL only (see `specs/postgres.md`, Access); the native engine refuses schemas with
+  roles or rules, its grants being managed through its admin interface.
+
 Comments start with `//`. A `///` comment documents what it sits on: `///` lines right
 above a model, type, enum, field, enum value or routine, or a `///` comment at the end of
 its line. Editors show it on hover; it does not change the schema. Names are ASCII letters,
@@ -167,6 +226,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@relation(["name",] fields: […], references: […], onDelete: Restrict \| Cascade \| SetNull)` | foreign key on this model |
 | `@edge(from \| to, fields: […], references: […], onDelete: Restrict \| Cascade)` | an end of an edge model (see Edges) |
 | `@edge(Edge.end)` on a `Model[]` field | a traversal: the records one edge away, walking towards that end |
+| `@deny(read \| update, roles)` | those roles may not read or change this column (see Access) |
 
 | Model attribute | Meaning |
 | --- | --- |
@@ -181,6 +241,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |
 | `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
 | `@@tenant` | one copy of the collection per tenant; PostgreSQL only (see Tenants) |
+| `@@allow(ops, roles, where: …, check: …)` | lets roles at rows; repeatable; PostgreSQL only (see Access) |
 | `@@was("old_collection")` | the collection's earlier name in the same namespace |
 
 A relation field holds no column. The side with `fields` owns the foreign key and is
@@ -280,8 +341,9 @@ switches have no syntax; a push keeps whatever the database holds for them.
   are not in the record.
 - **Blocking.** Schema changes rewrite and revalidate affected rows inside the
   transaction. There are no online builds.
-- Grants, roles and policies are outside the language. Routines and triggers are in it
-  (see Routines), for PostgreSQL only.
+- Roles, rules and column denials are in the language (see Access), as are routines and
+  triggers (see Routines), for PostgreSQL only. Restrictive policies, forced row security
+  and logins per end user are not.
 
 ## Routines
 
