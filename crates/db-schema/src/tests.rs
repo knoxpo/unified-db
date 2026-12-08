@@ -1292,6 +1292,14 @@ trigger auditStock after update on Product when (old.stock != new.stock) {
                 .message
                 .contains("declared twice")
         );
+        // PostgreSQL cannot run a query in a trigger's WHEN, so the checker refuses it first.
+        let when = "trigger t after update on Product when (exists(Product where Product.id == new.id)) {\n  new.stock = 1\n}";
+        assert!(
+            parse(&source(when))
+                .unwrap_err()
+                .message
+                .contains("cannot query")
+        );
         let keyword = "procedure p() {\n  let where = 1\n}";
         assert!(
             parse(&source(keyword))

@@ -6,6 +6,7 @@
 pub mod diff;
 pub mod go;
 pub mod introspect;
+pub mod logic;
 
 use db_core::{ReferentialAction, SearchSettings, StoragePolicy, Value};
 use db_schema::{DefaultValue, Model, Schema, Search, Type};
@@ -29,9 +30,35 @@ pub struct State {
     /// Enum types in `public`, by name, with their labels in order.
     pub enums: BTreeMap<String, Vec<String>>,
     pub tables: BTreeMap<Name, Table>,
+    /// Functions and procedures in `public` that this tool manages, by name. A live one is
+    /// managed when its comment starts with `udb:`; every other function is left alone.
+    pub functions: BTreeMap<String, Function>,
+}
+/// A function, procedure or trigger function compiled from a routine.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Function {
+    /// `f` function, `p` procedure, `t` trigger function.
+    pub kind: char,
+    /// Parameter types, as `DROP` and `COMMENT ON` name the function.
+    pub args: String,
+    /// A hash of kind, parameter types and result. A change needs a drop first.
+    pub signature: String,
+    /// A hash of the whole definition. A change alone is a replace in place.
+    pub definition: String,
+    /// Desired only: the `CREATE OR REPLACE` statement.
+    pub create: String,
+}
+impl Function {
+    /// The comment that marks a function as managed and records what it was made from.
+    pub fn comment(&self) -> String {
+        format!("udb:{}:{}", self.signature, self.definition)
+    }
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Table {
+    /// Managed triggers by name: a hash of the `CREATE TRIGGER` statement, and, desired only,
+    /// the statement. A live trigger is managed when its comment starts with `udb:`.
+    pub triggers: BTreeMap<String, (String, String)>,
     pub columns: Vec<Column>,
     pub primary_key: Vec<String>,
     /// Live only: the primary key constraint's name.
@@ -117,7 +144,7 @@ pub fn idents(names: &[String]) -> String {
     format!("({})", names.join(", "))
 }
 
-fn pg_type(ty: &Type) -> Result<String> {
+pub(crate) fn pg_type(ty: &Type) -> Result<String> {
     Ok(match ty {
         Type::Bool => "boolean".into(),
         Type::Int => "bigint".into(),
@@ -193,7 +220,7 @@ pub fn normal_default(default: &str) -> String {
         .to_string()
 }
 
-fn hash(text: &str) -> String {
+pub(crate) fn hash(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .take(4)
@@ -506,6 +533,32 @@ pub fn desired(schema: &Schema) -> Result<State> {
     let vector = |c: &Column| c.ty.starts_with("vector(");
     if state.tables.values().flat_map(|t| &t.columns).any(vector) {
         state.extensions.insert("vector".into());
+    }
+    for routine in &schema.routines {
+        if routine.name.len() > MAX_IDENT {
+            return Err(format!(
+                "name {} is longer than PostgreSQL's {MAX_IDENT} bytes",
+                routine.name
+            ));
+        }
+        let compiled = logic::compile(schema, routine)?;
+        if let Some((on, create)) = compiled.trigger {
+            let table = state
+                .tables
+                .get_mut(&on)
+                .ok_or_else(|| format!("{}: unknown table", routine.name))?;
+            table
+                .triggers
+                .insert(routine.name.clone(), (hash(&create), create));
+        }
+        let function = Function {
+            kind: compiled.kind,
+            args: compiled.args,
+            signature: compiled.signature,
+            definition: hash(&compiled.create),
+            create: compiled.create,
+        };
+        state.functions.insert(routine.name.clone(), function);
     }
     // Index names share one namespace per schema.
     let mut seen = BTreeSet::new();

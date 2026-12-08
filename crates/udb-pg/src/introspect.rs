@@ -1,5 +1,5 @@
 //! Reads a live PostgreSQL database into a [`State`].
-use crate::{Check, Column, ForeignKey, Index, Result, State, idents};
+use crate::{Check, Column, ForeignKey, Function, Index, Result, State, idents};
 use postgres::Client;
 use std::sync::Arc;
 
@@ -170,6 +170,49 @@ pub fn state(client: &mut Client) -> Result<State> {
                 constraint: row.get(8),
             },
         );
+    }
+    // Only functions and triggers this tool made: extensions own many functions in `public`.
+    let functions = "SELECT p.proname::text, p.prokind::text, p.prorettype = 'trigger'::regtype, \
+           pg_get_function_identity_arguments(p.oid), d.description \
+         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_proc'::regclass AND d.objsubid = 0 \
+         WHERE n.nspname = 'public' AND d.description LIKE 'udb:%'";
+    for row in sql(client.query(functions, &[]))? {
+        let comment: String = row.get(4);
+        let mut parts = comment.splitn(3, ':').skip(1);
+        let (signature, definition) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
+        let kind = match (row.get::<_, String>(1).as_str(), row.get::<_, bool>(2)) {
+            ("p", _) => 'p',
+            (_, true) => 't',
+            _ => 'f',
+        };
+        let function = Function {
+            kind,
+            args: row.get(3),
+            signature: signature.into(),
+            definition: definition.into(),
+            create: String::new(),
+        };
+        state.functions.insert(row.get(0), function);
+    }
+    let triggers = format!(
+        "SELECT n.nspname::text, c.relname::text, t.tgname::text, d.description \
+         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_description d ON d.objoid = t.oid AND d.classoid = 'pg_trigger'::regclass \
+         WHERE NOT t.tgisinternal AND d.description LIKE 'udb:%' AND {USER_TABLE}"
+    );
+    for row in sql(client.query(&triggers, &[]))? {
+        let Some(table) = state.tables.get_mut(&(row.get(0), row.get(1))) else {
+            continue;
+        };
+        let comment: String = row.get(3);
+        let definition = comment.trim_start_matches("udb:").to_string();
+        table
+            .triggers
+            .insert(row.get(2), (definition, String::new()));
     }
     Ok(state)
 }

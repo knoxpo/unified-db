@@ -1,0 +1,584 @@
+//! Compiles the schema language's routines to PL/pgSQL.
+//!
+//! Every name in the output comes from the schema through `ident`, every text value through
+//! `literal`; nothing from the schema file is pasted in as SQL. Variables and parameters are
+//! emitted as `"_v_name"` and every column is qualified by its table alias, so a variable
+//! can never be read as a column or the other way round.
+use crate::{Name, Result, hash, ident, literal, pg_type, qualified};
+use db_schema::{
+    Model, Schema, Type,
+    logic::{BinaryOp, Event, Expr, QueryKind, Routine, RoutineKind, Stmt},
+};
+use std::{collections::BTreeMap, fmt::Write as _};
+
+/// A routine as PostgreSQL objects.
+#[derive(Debug, Clone)]
+pub struct Compiled {
+    /// `f` function, `p` procedure, `t` trigger function.
+    pub kind: char,
+    /// Parameter types in order, as `DROP FUNCTION name(…)` and `COMMENT ON` name them.
+    pub args: String,
+    /// What a caller depends on: kind, parameter types and result. A change needs a drop.
+    pub signature: String,
+    /// `CREATE OR REPLACE FUNCTION|PROCEDURE …`.
+    pub create: String,
+    /// The table and `CREATE TRIGGER …` for a trigger.
+    pub trigger: Option<(Name, String)>,
+}
+
+fn var(name: &str) -> String {
+    ident(&format!("_v_{name}"))
+}
+
+fn table(model: &Model) -> Name {
+    (model.namespace.clone(), model.table.clone())
+}
+
+/// What a variable holds: a value of a schema type, or a row of a model.
+#[derive(Clone)]
+enum Holds {
+    Value(Type),
+    Row(String),
+}
+
+struct Compiler<'a> {
+    schema: &'a Schema,
+    /// The trigger's model, for `new` and `old`.
+    trigger: Option<&'a Model>,
+    vars: BTreeMap<String, Holds>,
+    /// Models being queried, innermost last, with their aliases.
+    scopes: Vec<(String, String)>,
+    aliases: usize,
+}
+
+impl<'a> Compiler<'a> {
+    fn model(&self, name: &str) -> Result<&'a Model> {
+        self.schema
+            .model(name)
+            .ok_or_else(|| format!("unknown model {name}"))
+    }
+    fn column(&self, model: &Model, field: &str) -> Result<String> {
+        let scalar = model
+            .scalar(field)
+            .ok_or_else(|| format!("`{}` has no field `{field}`", model.name))?;
+        Ok(ident(&scalar.column))
+    }
+    /// Runs `work` with `model` in scope under a fresh alias, which it is given.
+    fn scoped<T>(
+        &mut self,
+        model: &Model,
+        work: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        self.aliases += 1;
+        let alias = format!("_t{}", self.aliases);
+        self.scopes.push((model.name.clone(), alias.clone()));
+        let result = work(self, &alias);
+        self.scopes.pop();
+        result
+    }
+    /// The schema type of a value where it is plain to see; enough to tell an enum from text.
+    fn static_type(&self, expr: &Expr) -> Option<Type> {
+        let scalar = |model: &Model, field: &str| model.scalar(field).map(|s| s.ty.clone());
+        match expr {
+            Expr::Text(_) => Some(Type::Text),
+            Expr::Var(name) => match self.vars.get(name) {
+                Some(Holds::Value(ty)) => Some(ty.clone()),
+                _ => None,
+            },
+            Expr::Column { model, field } => scalar(self.schema.model(model)?, field),
+            Expr::Field { row, field } => match row.as_str() {
+                "new" | "old" => scalar(self.trigger?, field),
+                _ => match self.vars.get(row) {
+                    Some(Holds::Row(model)) => scalar(self.schema.model(model)?, field),
+                    _ => None,
+                },
+            },
+            Expr::Call {
+                name,
+                builtin: true,
+                ..
+            } if matches!(name.as_str(), "lower" | "upper" | "concat") => Some(Type::Text),
+            _ => None,
+        }
+    }
+    fn filter(&mut self, filter: &Option<Box<Expr>>) -> Result<String> {
+        match filter {
+            Some(filter) => Ok(format!(" WHERE {}", self.expr(filter)?)),
+            None => Ok(String::new()),
+        }
+    }
+    fn expr(&mut self, expr: &Expr) -> Result<String> {
+        Ok(match expr {
+            Expr::Null => "NULL".into(),
+            Expr::Bool(value) => if *value { "TRUE" } else { "FALSE" }.into(),
+            Expr::Int(value) => value.to_string(),
+            Expr::Float(value) => format!("{value:?}::float8"),
+            Expr::Text(value) => literal(value),
+            Expr::Var(name) => var(name),
+            Expr::Field { row, field } => match row.as_str() {
+                "new" | "old" => {
+                    let model = self
+                        .trigger
+                        .ok_or("`new` and `old` exist only in a trigger")?;
+                    format!("{}.{}", row.to_uppercase(), self.column(model, field)?)
+                }
+                _ => {
+                    let Some(Holds::Row(model)) = self.vars.get(row).cloned() else {
+                        return Err(format!("`{row}` is not a row"));
+                    };
+                    format!("{}.{}", var(row), self.column(self.model(&model)?, field)?)
+                }
+            },
+            Expr::Column { model, field } => {
+                let alias = self
+                    .scopes
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == model)
+                    .map(|(_, alias)| alias.clone())
+                    .ok_or_else(|| {
+                        format!("`{model}.{field}` is used outside a query over `{model}`")
+                    })?;
+                format!("{alias}.{}", self.column(self.model(model)?, field)?)
+            }
+            Expr::Not(inner) => format!("(NOT {})", self.expr(inner)?),
+            Expr::Neg(inner) => format!("(-{})", self.expr(inner)?),
+            Expr::Binary { op, left, right } => {
+                let comparison = matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                );
+                // `x == null` asks whether x is null; SQL's `= NULL` would be unknown.
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && (**left == Expr::Null || **right == Expr::Null)
+                {
+                    let other = if **left == Expr::Null { right } else { left };
+                    let not = if *op == BinaryOp::Ne { " NOT" } else { "" };
+                    return Ok(format!("({} IS{not} NULL)", self.expr(other)?));
+                }
+                let (mut a, mut b) = (self.expr(left)?, self.expr(right)?);
+                // PostgreSQL compares an enum with a text literal but not with a text value.
+                let is_enum = |e: &Expr| matches!(self.static_type(e), Some(Type::Enum(_)));
+                let is_text =
+                    |e: &Expr| matches!(self.static_type(e), Some(Type::Text | Type::Varchar(_)));
+                let text_value = |e: &Expr| is_text(e) && !matches!(e, Expr::Text(_));
+                if comparison
+                    && ((is_enum(left) && text_value(right))
+                        || (is_enum(right) && text_value(left)))
+                {
+                    (a, b) = (format!("{a}::text"), format!("{b}::text"));
+                }
+                let symbol = match op {
+                    BinaryOp::Or => "OR",
+                    BinaryOp::And => "AND",
+                    BinaryOp::Eq => "=",
+                    BinaryOp::Ne => "<>",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Ge => ">=",
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Rem => "%",
+                };
+                format!("({a} {symbol} {b})")
+            }
+            Expr::Call {
+                name,
+                args,
+                builtin,
+            } => {
+                let args = args
+                    .iter()
+                    .map(|a| self.expr(a))
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ");
+                match builtin {
+                    // The built-ins carry PostgreSQL's names and meanings.
+                    true => format!("{name}({args})"),
+                    false => format!("{}({args})", qualified(&("public".into(), name.clone()))),
+                }
+            }
+            Expr::Query {
+                kind,
+                model,
+                value,
+                filter,
+            } => {
+                let model = self.model(model)?;
+                let from = qualified(&table(model));
+                self.scoped(model, |c, alias| {
+                    let filter = c.filter(filter)?;
+                    let value = match value {
+                        Some(value) => c.expr(value)?,
+                        None => String::new(),
+                    };
+                    Ok(match kind {
+                        QueryKind::Count => {
+                            format!("(SELECT count(*) FROM {from} AS {alias}{filter})")
+                        }
+                        QueryKind::Exists => {
+                            format!("(EXISTS (SELECT 1 FROM {from} AS {alias}{filter}))")
+                        }
+                        QueryKind::Sum | QueryKind::Min | QueryKind::Max | QueryKind::Avg => {
+                            let name = format!("{kind:?}").to_lowercase();
+                            format!("(SELECT {name}({value}) FROM {from} AS {alias}{filter})")
+                        }
+                    })
+                })?
+            }
+        })
+    }
+    fn values(
+        &mut self,
+        model: &Model,
+        values: &[(String, Expr)],
+    ) -> Result<Vec<(String, String)>> {
+        values
+            .iter()
+            .map(|(field, value)| Ok((self.column(model, field)?, self.expr(value)?)))
+            .collect()
+    }
+    /// What a trigger gives back where it ends: the row to write for `before`, nothing for
+    /// `after` (PostgreSQL ignores it).
+    fn trigger_end(kind: &RoutineKind) -> String {
+        match kind {
+            RoutineKind::Trigger { before: false, .. } => "RETURN NULL;".into(),
+            RoutineKind::Trigger { events, .. } if events == &[Event::Delete] => {
+                "RETURN OLD;".into()
+            }
+            RoutineKind::Trigger { events, .. } if events.contains(&Event::Delete) => {
+                "IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW;".into()
+            }
+            _ => "RETURN NEW;".into(),
+        }
+    }
+    fn body(
+        &mut self,
+        out: &mut String,
+        body: &[Stmt],
+        kind: &RoutineKind,
+        depth: usize,
+    ) -> Result<()> {
+        let pad = "  ".repeat(depth);
+        for stmt in body {
+            match stmt {
+                Stmt::Let { name, value, .. } | Stmt::Assign { name, value } => {
+                    let _ = writeln!(out, "{pad}{} := {};", var(name), self.expr(value)?);
+                }
+                Stmt::LetRow {
+                    name,
+                    model,
+                    filter,
+                } => {
+                    let model = self.model(model)?;
+                    let (from, order) = (qualified(&table(model)), self.order(model)?);
+                    let filter = filter.clone().map(Box::new);
+                    let select = self.scoped(model, |c, alias| {
+                        let filter = c.filter(&filter)?;
+                        Ok(format!(
+                            "SELECT {alias}.* INTO {} FROM {from} AS {alias}{filter} ORDER BY {}",
+                            var(name),
+                            order(alias)
+                        ))
+                    })?;
+                    let _ = writeln!(out, "{pad}{select} LIMIT 1;");
+                }
+                Stmt::SetNew { field, value } => {
+                    let model = self.trigger.ok_or("`new` exists only in a trigger")?;
+                    let _ = writeln!(
+                        out,
+                        "{pad}NEW.{} := {};",
+                        self.column(model, field)?,
+                        self.expr(value)?
+                    );
+                }
+                Stmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    let _ = writeln!(out, "{pad}IF {} THEN", self.expr(cond)?);
+                    self.body(out, then, kind, depth + 1)?;
+                    if !otherwise.is_empty() {
+                        let _ = writeln!(out, "{pad}ELSE");
+                        self.body(out, otherwise, kind, depth + 1)?;
+                    }
+                    let _ = writeln!(out, "{pad}END IF;");
+                }
+                Stmt::For {
+                    row,
+                    model,
+                    filter,
+                    body,
+                } => {
+                    let model = self.model(model)?;
+                    let (from, order) = (qualified(&table(model)), self.order(model)?);
+                    let filter = filter.clone().map(Box::new);
+                    let select = self.scoped(model, |c, alias| {
+                        let filter = c.filter(&filter)?;
+                        Ok(format!(
+                            "SELECT {alias}.* FROM {from} AS {alias}{filter} ORDER BY {}",
+                            order(alias)
+                        ))
+                    })?;
+                    let _ = writeln!(out, "{pad}FOR {} IN {select} LOOP", var(row));
+                    self.body(out, body, kind, depth + 1)?;
+                    let _ = writeln!(out, "{pad}END LOOP;");
+                }
+                Stmt::Return(Some(value)) => {
+                    let _ = writeln!(out, "{pad}RETURN {};", self.expr(value)?);
+                }
+                Stmt::Return(None) => {
+                    let end = match kind {
+                        RoutineKind::Trigger { .. } => Self::trigger_end(kind),
+                        _ => "RETURN;".into(),
+                    };
+                    let _ = writeln!(out, "{pad}{end}");
+                }
+                // USING MESSAGE takes the text as it is; a `%` in it is not a placeholder.
+                Stmt::Raise(message) => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}RAISE EXCEPTION USING MESSAGE = {};",
+                        literal(message)
+                    );
+                }
+                Stmt::Insert { model, values } => {
+                    let model = self.model(model)?;
+                    let pairs = self.values(model, values)?;
+                    let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
+                    let exprs: Vec<&str> = pairs.iter().map(|(_, e)| e.as_str()).collect();
+                    let into = qualified(&table(model));
+                    let _ = match pairs.is_empty() {
+                        true => writeln!(out, "{pad}INSERT INTO {into} DEFAULT VALUES;"),
+                        false => writeln!(
+                            out,
+                            "{pad}INSERT INTO {into} ({}) VALUES ({});",
+                            columns.join(", "),
+                            exprs.join(", ")
+                        ),
+                    };
+                }
+                Stmt::Update {
+                    model,
+                    values,
+                    filter,
+                } => {
+                    let model = self.model(model)?;
+                    let into = qualified(&table(model));
+                    let filter = Some(Box::new(filter.clone()));
+                    let statement = self.scoped(model, |c, alias| {
+                        let set: Vec<String> = c
+                            .values(model, values)?
+                            .into_iter()
+                            .map(|(column, value)| format!("{column} = {value}"))
+                            .collect();
+                        Ok(format!(
+                            "UPDATE {into} AS {alias} SET {}{}",
+                            set.join(", "),
+                            c.filter(&filter)?
+                        ))
+                    })?;
+                    let _ = writeln!(out, "{pad}{statement};");
+                }
+                Stmt::Delete { model, filter } => {
+                    let model = self.model(model)?;
+                    let from = qualified(&table(model));
+                    let filter = Some(Box::new(filter.clone()));
+                    let statement = self.scoped(model, |c, alias| {
+                        Ok(format!(
+                            "DELETE FROM {from} AS {alias}{}",
+                            c.filter(&filter)?
+                        ))
+                    })?;
+                    let _ = writeln!(out, "{pad}{statement};");
+                }
+                Stmt::Call { name, args } => {
+                    let args = args
+                        .iter()
+                        .map(|a| self.expr(a))
+                        .collect::<Result<Vec<_>>>()?
+                        .join(", ");
+                    let _ = writeln!(
+                        out,
+                        "{pad}CALL {}({args});",
+                        qualified(&("public".into(), name.clone()))
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The model's primary key as an ORDER BY over an alias, so loops and `one` are stable.
+    fn order(&self, model: &Model) -> Result<impl Fn(&str) -> String + use<>> {
+        let key = model
+            .columns(&model.primary_key)
+            .ok_or("a primary key names an undeclared field")?;
+        Ok(move |alias: &str| {
+            key.iter()
+                .map(|c| format!("{alias}.{}", ident(c)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+}
+
+/// Variables a body declares, in order, with what they hold.
+fn declared(body: &[Stmt], out: &mut Vec<(String, Holds)>) {
+    for stmt in body {
+        match stmt {
+            Stmt::Let { name, ty, .. } => out.push((name.clone(), Holds::Value(ty.clone()))),
+            Stmt::LetRow { name, model, .. } => out.push((name.clone(), Holds::Row(model.clone()))),
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                declared(then, out);
+                declared(otherwise, out);
+            }
+            Stmt::For {
+                row, model, body, ..
+            } => {
+                out.push((row.clone(), Holds::Row(model.clone())));
+                declared(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A dollar-quote tag that does not occur in `body`.
+fn tag(body: &str) -> String {
+    let mut n = 0;
+    loop {
+        let tag = if n == 0 {
+            "$udb$".to_string()
+        } else {
+            format!("$udb{n}$")
+        };
+        if !body.contains(&tag) {
+            return tag;
+        }
+        n += 1;
+    }
+}
+
+pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
+    let trigger = match &routine.kind {
+        RoutineKind::Trigger { model, .. } => Some(
+            schema
+                .model(model)
+                .ok_or_else(|| format!("unknown model {model}"))?,
+        ),
+        _ => None,
+    };
+    let mut c = Compiler {
+        schema,
+        trigger,
+        vars: BTreeMap::new(),
+        scopes: Vec::new(),
+        aliases: 0,
+    };
+    let context = |e: String| format!("{}: {e}", routine.name);
+    let mut params = Vec::new();
+    for param in &routine.params {
+        let ty = pg_type(&param.ty).map_err(context)?;
+        c.vars
+            .insert(param.name.clone(), Holds::Value(param.ty.clone()));
+        params.push((var(&param.name), ty));
+    }
+    let mut locals = Vec::new();
+    declared(&routine.body, &mut locals);
+    let mut declare = String::new();
+    for (name, holds) in &locals {
+        let ty = match holds {
+            Holds::Value(ty) => pg_type(ty).map_err(context)?,
+            Holds::Row(model) => format!(
+                "{}%ROWTYPE",
+                qualified(&table(c.model(model).map_err(context)?))
+            ),
+        };
+        let _ = writeln!(declare, "  {} {ty};", var(name));
+        c.vars.insert(name.clone(), holds.clone());
+    }
+    let mut body = String::new();
+    c.body(&mut body, &routine.body, &routine.kind, 1)
+        .map_err(context)?;
+    let (kind, returns) = match &routine.kind {
+        RoutineKind::Function { returns } => ('f', Some(pg_type(returns).map_err(context)?)),
+        RoutineKind::Procedure => ('p', None),
+        RoutineKind::Trigger { .. } => {
+            let _ = writeln!(body, "  {}", Compiler::trigger_end(&routine.kind));
+            ('t', Some("trigger".to_string()))
+        }
+    };
+    let declare = if declare.is_empty() {
+        String::new()
+    } else {
+        format!("DECLARE\n{declare}")
+    };
+    let source = format!("\n{declare}BEGIN\n{body}END\n");
+    let tag = tag(&source);
+    let name = qualified(&("public".into(), routine.name.clone()));
+    let signature: Vec<String> = params.iter().map(|(n, t)| format!("{n} {t}")).collect();
+    let args: Vec<&str> = params.iter().map(|(_, t)| t.as_str()).collect();
+    let header = match &returns {
+        Some(returns) => format!(
+            "FUNCTION {name}({}) RETURNS {returns}",
+            signature.join(", ")
+        ),
+        None => format!("PROCEDURE {name}({})", signature.join(", ")),
+    };
+    let create = format!("CREATE OR REPLACE {header} LANGUAGE plpgsql AS {tag}{source}{tag}");
+    let trigger = match &routine.kind {
+        RoutineKind::Trigger {
+            before,
+            events,
+            when,
+            ..
+        } => {
+            let model = trigger.expect("a trigger has its model");
+            let events: Vec<&str> = events
+                .iter()
+                .map(|e| match e {
+                    Event::Insert => "INSERT",
+                    Event::Update => "UPDATE",
+                    Event::Delete => "DELETE",
+                })
+                .collect();
+            let when = match when {
+                Some(cond) => format!(" WHEN ({})", c.expr(cond).map_err(context)?),
+                None => String::new(),
+            };
+            let timing = if *before { "BEFORE" } else { "AFTER" };
+            let on = table(model);
+            let create = format!(
+                "CREATE TRIGGER {} {timing} {} ON {} FOR EACH ROW{when} EXECUTE FUNCTION {name}()",
+                ident(&routine.name),
+                events.join(" OR "),
+                qualified(&on)
+            );
+            Some((on, create))
+        }
+        _ => None,
+    };
+    let signature = hash(&format!(
+        "{kind}({}){}",
+        args.join(","),
+        returns.unwrap_or_default()
+    ));
+    Ok(Compiled {
+        kind,
+        args: args.join(", "),
+        signature,
+        create,
+        trigger,
+    })
+}

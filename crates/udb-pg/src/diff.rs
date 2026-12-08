@@ -1,8 +1,9 @@
 //! Plans the SQL that takes a live database to a schema file's state.
 //!
-//! Order: schemas, enum types, renames, drops of stale keys, indexes and checks, table
-//! changes, pruning, then new indexes, checks and foreign keys. The plan is meant to run
-//! inside one transaction.
+//! Order: schemas, enum types, renames, drops of stale keys, indexes, checks and triggers,
+//! drops of functions whose signature changed, table changes, pruning, functions, then new
+//! indexes, checks, foreign keys and triggers. The plan is meant to run inside one
+//! transaction.
 use crate::{
     LEDGER, Name, Result, State, Table, ident, idents, literal, normal_default, qualified,
 };
@@ -210,6 +211,58 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
             }
             keep
         });
+        current.triggers.retain(|trigger, (definition, _)| {
+            let keep = table
+                .triggers
+                .get(trigger)
+                .is_some_and(|d| d.0 == *definition);
+            if !keep {
+                sql.push(format!("DROP TRIGGER {} ON {on}", ident(trigger)));
+            }
+            keep
+        });
+    }
+    // A table the file no longer declares keeps its rows until --prune, but a trigger on it
+    // whose routine is gone must go now, before that routine's function is dropped.
+    for (name, current) in live
+        .tables
+        .iter_mut()
+        .filter(|(n, _)| !desired.tables.contains_key(*n))
+    {
+        current.triggers.retain(|trigger, _| {
+            let keep = desired.functions.contains_key(trigger);
+            if !keep {
+                sql.push(format!(
+                    "DROP TRIGGER {} ON {}",
+                    ident(trigger),
+                    qualified(name)
+                ));
+            }
+            keep
+        });
+    }
+
+    // A function whose parameters, result or kind changed is dropped and made again: CREATE
+    // OR REPLACE cannot change those. One the file no longer declares goes with --prune,
+    // except a trigger's, which goes with its trigger.
+    let routine = |kind: char| if kind == 'p' { "PROCEDURE" } else { "FUNCTION" };
+    let function_name = |name: &str| qualified(&("public".to_string(), name.to_string()));
+    for (name, old) in &live.functions {
+        let wanted = desired.functions.get(name);
+        let changed = wanted.is_some_and(|f| f.signature != old.signature);
+        if changed || (wanted.is_none() && (prune || old.kind == 't')) {
+            sql.push(format!(
+                "DROP {} {}({})",
+                routine(old.kind),
+                function_name(name),
+                old.args
+            ));
+        } else if wanted.is_none() {
+            plan.notes.push(format!(
+                "{} {name} is not in the schema file; --prune drops it",
+                routine(old.kind).to_lowercase()
+            ));
+        }
     }
 
     for (name, table) in &desired.tables {
@@ -296,6 +349,24 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
         }
     }
 
+    // A body change alone replaces the function in place and leaves its triggers alone.
+    for (name, function) in &desired.functions {
+        let current = live.functions.get(name);
+        let same = current.is_some_and(|c| {
+            c.signature == function.signature && c.definition == function.definition
+        });
+        if !same {
+            sql.push(function.create.clone());
+            sql.push(format!(
+                "COMMENT ON {} {}({}) IS {}",
+                routine(function.kind),
+                function_name(name),
+                function.args,
+                literal(&function.comment())
+            ));
+        }
+    }
+
     let empty = Table::default();
     for (name, table) in &desired.tables {
         let on = qualified(name);
@@ -350,6 +421,21 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
                 qualified(&key.parent),
                 idents(&key.parent_columns),
             ));
+        }
+    }
+    // Triggers last: their table, columns and function all exist by now.
+    for (name, table) in &desired.tables {
+        let current = live.tables.get(name).unwrap_or(&empty);
+        for (trigger, (definition, create)) in &table.triggers {
+            if !current.triggers.contains_key(trigger) {
+                sql.push(create.clone());
+                sql.push(format!(
+                    "COMMENT ON TRIGGER {} ON {} IS {}",
+                    ident(trigger),
+                    qualified(name),
+                    literal(&format!("udb:{definition}"))
+                ));
+            }
         }
     }
 

@@ -1325,6 +1325,9 @@ pub(crate) fn routines(
                         "`when` may use `old` only without insert, and `new` only without delete",
                     );
                 }
+                if has_query(&cond) {
+                    return at(when_pos, "`when` cannot query a model; test it in the body");
+                }
                 *when = Some(cond);
             }
         }
@@ -1352,6 +1355,17 @@ pub(crate) fn routines(
         });
     }
     Ok(out)
+}
+
+/// Whether an expression queries a model anywhere inside it.
+fn has_query(expr: &Expr) -> bool {
+    match expr {
+        Expr::Query { .. } => true,
+        Expr::Not(inner) | Expr::Neg(inner) => has_query(inner),
+        Expr::Binary { left, right, .. } => has_query(left) || has_query(right),
+        Expr::Call { args, .. } => args.iter().any(has_query),
+        _ => false,
+    }
 }
 
 /// Whether an expression reads a field of the row named `row`.

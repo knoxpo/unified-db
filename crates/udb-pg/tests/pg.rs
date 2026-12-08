@@ -297,3 +297,250 @@ fn a_server_without_the_vector_extension_refuses_the_push_and_keeps_nothing() {
     std::mem::drop(client);
     drop();
 }
+
+const SHOP_LOGIC: &str = "enum Status {
+  pending
+  paid
+}
+model Product {
+  id Int @id
+  name Text
+  stock Int
+  updatedAt Timestamp? @map(\"updated_at\")
+  @@map(\"products\")
+}
+model StockEvent {
+  id Uuid @id @default(uuid())
+  productId Int @map(\"product_id\")
+  delta Int
+  @@map(\"stock_events\")
+}
+model Order {
+  id Int @id
+  status Status @default(pending)
+  total Int @default(0)
+  @@map(\"orders\")
+}
+model OrderItem {
+  orderId Int @map(\"order_id\")
+  productId Int @map(\"product_id\")
+  qty Int
+  unitPrice Int @map(\"unit_price\")
+  @@id([orderId, productId])
+  @@map(\"order_items\")
+}
+
+function orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+procedure restock(productId: Int, amount: Int) {
+  if (amount <= 0) {
+    raise \"amount must be positive, 100% sure\"
+  }
+  update Product set { stock: stock + amount } where id == productId
+}
+
+// A parameter named like a column: the value is the parameter, the filter the column.
+procedure setStock(stock: Int, productId: Int) {
+  update Product set { stock: stock } where Product.id == productId
+}
+
+procedure settle(orderId: Int) {
+  let order = one(Order where id == orderId)
+  if (order == null || order.status == \"paid\") {
+    return;
+  }
+  let taken: Int = 0
+  for (item in OrderItem where OrderItem.orderId == orderId) {
+    taken = taken + item.qty
+    update Product set { stock: stock - item.qty } where id == item.productId
+  }
+  update Order set { status: \"paid\", total: orderTotal(orderId) } where id == orderId
+  if (taken == 0) {
+    raise \"nothing to settle\"
+  }
+}
+
+trigger touchProduct before insert, update on Product {
+  new.updatedAt = now()
+}
+
+trigger auditStock after update on Product when (old.stock != new.stock) {
+  insert StockEvent { productId: new.id, delta: new.stock - old.stock }
+}
+
+trigger keepTotal after insert, update, delete on OrderItem {
+  update Order set { total: orderTotal(coalesce(new.orderId, old.orderId)) } where id == coalesce(new.orderId, old.orderId)
+}
+";
+
+fn plan_for(client: &mut Client, source: &str, prune: bool) -> diff::Plan {
+    diff::plan(&state(source), &introspect::state(client).unwrap(), prune).unwrap()
+}
+
+#[test]
+fn routines_compile_run_as_written_and_migrate_by_what_changed() {
+    let Some((mut client, drop)) = database("logic") else {
+        return;
+    };
+    push(&mut client, &state(SHOP_LOGIC));
+    // A function the tool did not make is never touched.
+    client
+        .batch_execute("CREATE FUNCTION public.keep_me() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+        .unwrap();
+    let one = |client: &mut Client, sql: &str| client.query_one(sql, &[]).unwrap();
+
+    // Triggers fire: the before trigger stamps the row, the after trigger audits a change.
+    client
+        .batch_execute(
+            "INSERT INTO products (id, name, stock) VALUES (1, 'bolt', 10), (2, 'nut', 5)",
+        )
+        .unwrap();
+    let stamped: bool = one(
+        &mut client,
+        "SELECT updated_at IS NOT NULL FROM products WHERE id = 1",
+    )
+    .get(0);
+    assert!(stamped);
+    client.batch_execute("CALL public.restock(1, 4)").unwrap();
+    client
+        .batch_execute("UPDATE products SET name = 'bolt m4' WHERE id = 1")
+        .unwrap();
+    let events: Vec<i64> = client
+        .query("SELECT delta FROM stock_events ORDER BY delta", &[])
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(events, [4], "a rename alone is not a stock change");
+
+    // A raised message reaches the caller as written, % included.
+    let error = client
+        .batch_execute("CALL public.restock(1, 0)")
+        .unwrap_err();
+    assert_eq!(
+        error.as_db_error().unwrap().message(),
+        "amount must be positive, 100% sure"
+    );
+
+    // A parameter named like a column is the parameter.
+    client
+        .batch_execute("CALL public.\"setStock\"(42, 2)")
+        .unwrap();
+    let stock: i64 = one(&mut client, "SELECT stock FROM products WHERE id = 2").get(0);
+    assert_eq!(stock, 42);
+
+    // Functions, loops, row variables and the trigger that keeps a total.
+    client
+        .batch_execute(
+            "INSERT INTO orders (id) VALUES (7), (8); \
+             INSERT INTO order_items VALUES (7, 1, 2, 300), (7, 2, 1, 50)",
+        )
+        .unwrap();
+    let kept: i64 = one(&mut client, "SELECT total FROM orders WHERE id = 7").get(0);
+    let total: i64 = one(&mut client, "SELECT public.\"orderTotal\"(7)").get(0);
+    let empty: i64 = one(&mut client, "SELECT public.\"orderTotal\"(8)").get(0);
+    assert_eq!((kept, total, empty), (650, 650, 0));
+    client.batch_execute("CALL public.settle(7)").unwrap();
+    let row = one(
+        &mut client,
+        "SELECT status::text, total FROM orders WHERE id = 7",
+    );
+    let stocks: Vec<i64> = client
+        .query("SELECT stock FROM products ORDER BY id", &[])
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        (row.get::<_, String>(0), row.get::<_, i64>(1), stocks),
+        ("paid".into(), 650, vec![12, 41])
+    );
+    // Settling again does nothing; an order without items is refused and rolled back.
+    client.batch_execute("CALL public.settle(7)").unwrap();
+    let error = client.batch_execute("CALL public.settle(8)").unwrap_err();
+    assert_eq!(error.as_db_error().unwrap().message(), "nothing to settle");
+    let status: String = one(&mut client, "SELECT status::text FROM orders WHERE id = 8").get(0);
+    assert_eq!(status, "pending");
+    client
+        .batch_execute("DELETE FROM order_items WHERE order_id = 7 AND product_id = 2")
+        .unwrap();
+    let kept: i64 = one(&mut client, "SELECT total FROM orders WHERE id = 7").get(0);
+    assert_eq!(kept, 600, "the trigger runs on delete too");
+
+    // A body change replaces one function in place and leaves every trigger alone.
+    let body = SHOP_LOGIC.replace("    return 0\n", "    return -1\n");
+    let plan = push(&mut client, &state(&body));
+    assert_eq!(plan.statements.len(), 2, "{:#?}", plan.statements);
+    assert!(plan.statements[0].starts_with("CREATE OR REPLACE FUNCTION \"public\".\"orderTotal\""));
+    assert!(plan.statements[1].starts_with("COMMENT ON FUNCTION"));
+    let empty: i64 = one(&mut client, "SELECT public.\"orderTotal\"(8)").get(0);
+    assert_eq!(empty, -1);
+
+    // A signature change drops the old function first; CREATE OR REPLACE would add an overload.
+    let signature = body.replace(
+        "function orderTotal(orderId: Int): Int {",
+        "function orderTotal(orderId: Int, bonus: Int): Int {\n  if (bonus > 0) {\n    return bonus\n  }",
+    )
+    .replace("orderTotal(orderId)", "orderTotal(orderId, 0)")
+    .replace("orderTotal(coalesce(new.orderId, old.orderId))", "orderTotal(coalesce(new.orderId, old.orderId), 0)");
+    let plan = push(&mut client, &state(&signature));
+    assert!(
+        plan.statements
+            .iter()
+            .any(|s| s.starts_with("DROP FUNCTION \"public\".\"orderTotal\"(")),
+        "{:#?}",
+        plan.statements
+    );
+    let overloads: i64 = one(
+        &mut client,
+        "SELECT count(*) FROM pg_proc WHERE proname = 'orderTotal'",
+    )
+    .get(0);
+    assert_eq!(overloads, 1);
+
+    // Removing a trigger drops it and its function; removing a procedure needs --prune.
+    let start = signature.find("trigger auditStock").unwrap();
+    let end = start + signature[start..].find("\n}\n").unwrap() + 3;
+    let fewer = format!("{}{}", &signature[..start], &signature[end..]);
+    let start = fewer.find("procedure setStock").unwrap();
+    let fewer =
+        fewer[..start].to_string() + &fewer[start + fewer[start..].find("\n}\n").unwrap() + 3..];
+    let kept = plan_for(&mut client, &fewer, false);
+    assert!(
+        kept.statements
+            .iter()
+            .any(|s| s.starts_with("DROP TRIGGER \"auditStock\""))
+    );
+    assert!(
+        kept.statements
+            .iter()
+            .any(|s| s.starts_with("DROP FUNCTION \"public\".\"auditStock\"("))
+    );
+    assert!(!kept.statements.iter().any(|s| s.contains("setStock")));
+    assert!(
+        kept.notes.iter().any(|n| n.contains("setStock")),
+        "{:?}",
+        kept.notes
+    );
+    let pruned = push(&mut client, &state(&fewer));
+    assert!(
+        pruned
+            .statements
+            .iter()
+            .any(|s| s.starts_with("DROP PROCEDURE \"public\".\"setStock\"(")),
+        "{:#?}",
+        pruned.statements
+    );
+    assert!(!pruned.statements.iter().any(|s| s.contains("keep_me")));
+    let kept: i32 = one(&mut client, "SELECT public.keep_me()").get(0);
+    assert_eq!(kept, 1);
+
+    std::mem::drop(client);
+    drop();
+}
