@@ -1,5 +1,9 @@
 //! `udb`: schema file commands against PostgreSQL.
-use std::{env, fs, io, process::ExitCode};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use udb_pg::{LEDGER, desired, diff, introspect};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -12,9 +16,10 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
   diff FILE         Print the SQL that push would run
   push FILE [--accept-data-loss] [--prune]
                     Make the database match FILE in one transaction
+  generate FILE     Write the clients the file's generator blocks name (go, typescript,
+                    rust), each into its output directory, relative to FILE
   generate FILE --out DIR [--package NAME]
-                    Write a typed Go client (package NAME, default db) into DIR; it needs
-                    github.com/jackc/pgx/v5. TypeScript and Rust clients: unified-db generate
+                    Write only a typed Go client (package NAME, default db) into DIR
 The connection URL comes from --url or the DATABASE_URL environment variable.";
 
 fn load(path: &str) -> Result<(String, udb_pg::State)> {
@@ -24,6 +29,35 @@ fn load(path: &str) -> Result<(String, udb_pg::State)> {
         source,
         desired(&schema).map_err(|e| format!("{path}: {e}"))?,
     ))
+}
+
+/// Writes generated files into `dir`. Only a file this tool wrote, which starts with the
+/// `// @generated` marker, is replaced; checking all first means nothing is half written.
+fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Result<()> {
+    for (name, _) in &files {
+        let target = dir.join(name);
+        if target.exists() && !fs::read_to_string(&target)?.starts_with(udb_pg::go::MARKER) {
+            return Err(format!(
+                "{} exists and was not generated; refusing to replace it",
+                target.display()
+            )
+            .into());
+        }
+    }
+    fs::create_dir_all(dir)?;
+    for (name, content) in files {
+        let target = dir.join(name);
+        fs::write(&target, content)?;
+        if gofmt {
+            // Standard formatting when gofmt is installed; the code compiles either way.
+            let _ = std::process::Command::new("gofmt")
+                .arg("-w")
+                .arg(&target)
+                .status();
+        }
+        println!("wrote {}", target.display());
+    }
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<()> {
@@ -55,30 +89,52 @@ fn run(args: &[String]) -> Result<()> {
         ["generate", file] => {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             let schema = db_schema::parse(&source).map_err(|e| format!("{file}:{e}"))?;
-            let out = std::path::PathBuf::from(out.ok_or(USAGE)?);
-            let files =
-                udb_pg::go::generate(&schema, &package).map_err(|e| format!("{file}: {e}"))?;
-            fs::create_dir_all(&out)?;
-            for (name, _) in &files {
-                // Only a file this command wrote is replaced.
-                let target = out.join(name);
-                if target.exists() && !fs::read_to_string(&target)?.starts_with(udb_pg::go::MARKER)
-                {
+            // --out picks one Go client by hand; otherwise every generator block runs.
+            let jobs: Vec<(String, PathBuf, String)> = match out {
+                Some(out) => vec![("go".into(), PathBuf::from(out), package)],
+                None if schema.generators.is_empty() => {
                     return Err(format!(
-                        "{} exists and was not generated; refusing to replace it",
-                        target.display()
+                        "{file}: no generator block; add one, such as generator go {{ output \"./db\" }}, or pass --out"
                     )
                     .into());
                 }
-            }
-            for (name, content) in files {
-                fs::write(out.join(name), content)?;
-                // Standard formatting when gofmt is installed; the code compiles either way.
-                let _ = std::process::Command::new("gofmt")
-                    .arg("-w")
-                    .arg(out.join(name))
-                    .status();
-                println!("wrote {}", out.join(name).display());
+                None => {
+                    let base = Path::new(file).parent().unwrap_or(Path::new("."));
+                    schema
+                        .generators
+                        .iter()
+                        .map(|g| {
+                            let package = g
+                                .options
+                                .get("package")
+                                .cloned()
+                                .unwrap_or_else(|| "db".into());
+                            (g.provider.clone(), base.join(&g.output), package)
+                        })
+                        .collect()
+                }
+            };
+            for (provider, dir, package) in jobs {
+                let files: Vec<(String, String)> = match provider.as_str() {
+                    "go" => udb_pg::go::generate(&schema, &package)
+                        .map_err(|e| format!("{file}: {e}"))?
+                        .into_iter()
+                        .map(|(name, content)| (name.to_string(), content))
+                        .collect(),
+                    "typescript" => vec![(
+                        "unified_db.ts".into(),
+                        db_schema::generate::typescript(&schema)
+                            .map_err(|e| format!("{file}: {e}"))?,
+                    )],
+                    "rust" => vec![(
+                        "unified_db.rs".into(),
+                        db_schema::generate::rust(&schema).map_err(|e| format!("{file}: {e}"))?,
+                    )],
+                    other => {
+                        return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript or rust").into());
+                    }
+                };
+                write_generated(&dir, files, provider == "go")?;
             }
         }
         ["validate", file] => {

@@ -199,6 +199,95 @@ fn relations(schema: &Schema, m: &Model, record: &mut String, methods: &mut Stri
     Ok(())
 }
 
+/// Go keywords, and the names the generated methods use for their own parameters.
+const GO_TAKEN: [&str; 27] = [
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+    "ctx",
+    "d",
+];
+
+/// A method on the client per function and procedure. A function's result is a pointer, nil
+/// when the function returns null. Triggers are run by the database and get none.
+fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
+    use db_schema::logic::RoutineKind;
+    for routine in &schema.routines {
+        let method = exported(&routine.name);
+        let clash = method == "Tx"
+            || ["Load", "Reach"].iter().any(|p| method.starts_with(p))
+            || schema.models.iter().any(|m| exported(&m.name) == method);
+        let returns = match &routine.kind {
+            RoutineKind::Trigger { .. } => continue,
+            RoutineKind::Function { returns } => Some(returns),
+            RoutineKind::Procedure => None,
+        };
+        if clash {
+            return Err(format!(
+                "{}: the Go client already has a {method}; rename the routine",
+                routine.name
+            ));
+        }
+        let (mut params, mut args, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, param) in routine.params.iter().enumerate() {
+            if GO_TAKEN.contains(&param.name.as_str()) {
+                return Err(format!(
+                    "{}: `{}` cannot name a parameter in Go; rename it",
+                    routine.name, param.name
+                ));
+            }
+            params.push(format!("{} {}", param.name, column_type(&param.ty)?.0));
+            args.push(param.name.clone());
+            marks.push(format!("${}", i + 1));
+        }
+        let name = qualified(&("public".to_string(), routine.name.clone()));
+        let params = params.iter().map(|p| format!(", {p}")).collect::<String>();
+        let args = args.iter().map(|a| format!(", {a}")).collect::<String>();
+        let _ = match returns {
+            Some(returns) => {
+                let ty = column_type(returns)?.0;
+                let sql = quoted(&format!("SELECT {name}({})", marks.join(", ")))?;
+                writeln!(
+                    methods,
+                    "// {method} runs the function {}. The result is nil when it returns null.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nrows, err := d.q.Query(ctx, {sql}{args})\nif err != nil {{\nreturn nil, err\n}}\nreturn pgx.CollectExactlyOneRow(rows, pgx.RowTo[*{ty}])\n}}\n",
+                    routine.name
+                )
+            }
+            None => {
+                let sql = quoted(&format!("CALL {name}({})", marks.join(", ")))?;
+                writeln!(
+                    methods,
+                    "// {method} runs the procedure {}.\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\n_, err := d.q.Exec(ctx, {sql}{args})\nreturn err\n}}\n",
+                    routine.name
+                )
+            }
+        };
+    }
+    Ok(())
+}
+
 fn models(schema: &Schema, package: &str) -> Result<String> {
     let mut w = String::new();
     let names = schema
@@ -373,6 +462,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             }
         }
     }
+    calls(schema, &mut methods)?;
     let _ = writeln!(
         w,
         "// DB is the client: one Table per model.\ntype DB struct {{\n\tq Querier\n{fields}}}\n"

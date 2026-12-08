@@ -650,6 +650,100 @@ const TS_RESERVED_FIELDS: [&str; 15] = [
     "__lookupSetter__",
 ];
 
+/// JavaScript reserved words, which cannot name a parameter.
+const JS_RESERVED: [&str; 38] = [
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "try",
+    "typeof",
+    "var",
+    "void",
+];
+
+/// Members of the client's `fn` object: one per function and procedure. Arguments are
+/// encoded as the schema types them and travel as parameters, never inside the statement.
+fn ts_calls(schema: &Schema) -> Result<String> {
+    use crate::logic::RoutineKind;
+    let mut out = String::new();
+    for routine in &schema.routines {
+        let returns = match &routine.kind {
+            RoutineKind::Trigger { .. } => continue,
+            RoutineKind::Function { returns } => Some(returns),
+            RoutineKind::Procedure => None,
+        };
+        let (mut params, mut values, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, param) in routine.params.iter().enumerate() {
+            if JS_RESERVED.contains(&param.name.as_str()) {
+                return Err(SchemaError::new(format!(
+                    "{}: `{}` cannot name a parameter in TypeScript; rename it",
+                    routine.name, param.name
+                )));
+            }
+            let ty =
+                serde_json::to_string(&param.ty).map_err(|e| SchemaError::new(e.to_string()))?;
+            params.push(format!("{}: {}", param.name, ts_type(&param.ty, true)));
+            values.push(format!("rt.encode({ty}, {0}, \"{0}\")", param.name));
+            marks.push(format!("${}", i + 1));
+        }
+        let name = format!("\"public\".\"{}\"", routine.name);
+        let js =
+            |sql: String| serde_json::to_string(&sql).map_err(|e| SchemaError::new(e.to_string()));
+        let (params, values) = (params.join(", "), values.join(", "));
+        let _ = match returns {
+            Some(returns) => {
+                let ty = ts_type(returns, false);
+                let sql = js(format!("SELECT {name}({})", marks.join(", ")))?;
+                writeln!(
+                    out,
+                    "    {}: async ({params}): Promise<{ty} | null> =>\n      (await this.orm.queryRaw({sql}, [{values}])).rows[0][0] as {ty} | null,",
+                    routine.name
+                )
+            }
+            None => {
+                let sql = js(format!("CALL {name}({})", marks.join(", ")))?;
+                writeln!(
+                    out,
+                    "    {}: async ({params}): Promise<void> => {{\n      await this.orm.executeRaw({sql}, [{values}]);\n    }},",
+                    routine.name
+                )
+            }
+        };
+    }
+    Ok(out)
+}
+
 fn ts_type(ty: &Type, input: bool) -> String {
     let pick = |input_type: &str, output: &str| if input { input_type } else { output }.to_string();
     match ty {
@@ -746,7 +840,14 @@ pub fn typescript(schema: &Schema) -> Result<String> {
     }
     let mut delegates = Names::new(
         "schema",
-        &["orm", "transaction", "close", "connect", "constructor"],
+        &[
+            "orm",
+            "transaction",
+            "close",
+            "connect",
+            "constructor",
+            "fn",
+        ],
     );
     let mut models = Vec::new();
     for m in &schema.models {
@@ -923,6 +1024,13 @@ pub fn typescript(schema: &Schema) -> Result<String> {
     );
     for (_, ty, delegate) in &models {
         let _ = writeln!(w, "  readonly {delegate}: rt.Delegate<{ty}Types>;");
+    }
+    let calls = ts_calls(schema)?;
+    if !calls.is_empty() {
+        let _ = writeln!(
+            w,
+            "  /** The schema's functions and procedures. PostgreSQL only; a function's result is null when it returns null. */\n  readonly fn = {{\n{calls}  }};"
+        );
     }
     let _ = writeln!(w, "  constructor(orm: rt.Orm) {{\n    this.orm = orm;");
     for (m, _, delegate) in &models {
