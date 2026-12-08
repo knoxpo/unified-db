@@ -26,6 +26,15 @@ pub struct Compiled {
     pub trigger: Option<(Name, String)>,
 }
 
+/// A parameter, variable or result type. Enums are named with their schema: a routine runs
+/// with `search_path` pinned to `pg_catalog`, so nothing it names is found through the path.
+fn routine_type(ty: &Type) -> Result<String> {
+    match ty {
+        Type::Enum(name) => Ok(qualified(&("public".into(), name.clone()))),
+        other => pg_type(other),
+    }
+}
+
 fn var(name: &str) -> String {
     ident(&format!("_v_{name}"))
 }
@@ -489,7 +498,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     let context = |e: String| format!("{}: {e}", routine.name);
     let mut params = Vec::new();
     for param in &routine.params {
-        let ty = pg_type(&param.ty).map_err(context)?;
+        let ty = routine_type(&param.ty).map_err(context)?;
         c.vars
             .insert(param.name.clone(), Holds::Value(param.ty.clone()));
         params.push((var(&param.name), ty));
@@ -499,7 +508,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     let mut declare = String::new();
     for (name, holds) in &locals {
         let ty = match holds {
-            Holds::Value(ty) => pg_type(ty).map_err(context)?,
+            Holds::Value(ty) => routine_type(ty).map_err(context)?,
             Holds::Row(model) => format!(
                 "{}%ROWTYPE",
                 qualified(&table(c.model(model).map_err(context)?))
@@ -512,7 +521,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     c.body(&mut body, &routine.body, &routine.kind, 1)
         .map_err(context)?;
     let (kind, returns) = match &routine.kind {
-        RoutineKind::Function { returns } => ('f', Some(pg_type(returns).map_err(context)?)),
+        RoutineKind::Function { returns } => ('f', Some(routine_type(returns).map_err(context)?)),
         RoutineKind::Procedure => ('p', None),
         RoutineKind::Trigger { .. } => {
             let _ = writeln!(body, "  {}", Compiler::trigger_end(&routine.kind));
@@ -536,7 +545,12 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         ),
         None => format!("PROCEDURE {name}({})", signature.join(", ")),
     };
-    let create = format!("CREATE OR REPLACE {header} LANGUAGE plpgsql AS {tag}{source}{tag}");
+    // A routine runs as whoever calls it or fires its trigger, with their search_path. Pinned
+    // to pg_catalog, no schema on that path can put a closer-typed `upper(varchar)` or
+    // operator in front of the built-in one; everything else the body names is qualified.
+    let create = format!(
+        "CREATE OR REPLACE {header} LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS {tag}{source}{tag}"
+    );
     let trigger = match &routine.kind {
         RoutineKind::Trigger {
             before,

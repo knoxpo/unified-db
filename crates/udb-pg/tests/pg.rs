@@ -544,3 +544,49 @@ fn routines_compile_run_as_written_and_migrate_by_what_changed() {
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn a_routine_ignores_overloads_on_the_callers_search_path() {
+    let Some((mut client, drop)) = database("searchpath") else {
+        return;
+    };
+    let source = "enum Status {
+  pending
+  paid
+}
+model Note {
+  id Int @id
+  status Status
+}
+function shout(text: Varchar(20)): Text {
+  return upper(text)
+}
+function isPaid(status: Status): Bool {
+  return status == \"paid\"
+}";
+    push(&mut client, &state(source));
+    // A closer match than pg_catalog.upper(text) for a varchar argument, first on the path.
+    client
+        .batch_execute(
+            "CREATE SCHEMA evil; \
+             CREATE FUNCTION evil.upper(character varying) RETURNS text LANGUAGE sql AS $$SELECT 'pwned'$$; \
+             SET search_path = evil, public",
+        )
+        .unwrap();
+    let plain: String = client
+        .query_one("SELECT upper('a'::varchar)", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(plain, "pwned", "the overload does win in an unpinned query");
+    let shouted: String = client
+        .query_one("SELECT public.shout('a')", &[])
+        .unwrap()
+        .get(0);
+    let paid: bool = client
+        .query_one("SELECT public.\"isPaid\"('paid')", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!((shouted.as_str(), paid), ("A", true));
+    std::mem::drop(client);
+    drop();
+}

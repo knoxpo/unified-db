@@ -40,6 +40,11 @@ fn create_table(name: &Name, table: &Table) -> String {
     )
 }
 
+/// An enum type, always in `public`, where introspection reads enums and routines name them.
+fn public(name: &str) -> String {
+    qualified(&("public".to_string(), name.to_string()))
+}
+
 fn rename_in(names: &mut [String], old: &str, new: &str) {
     for name in names.iter_mut().filter(|n| *n == old) {
         *name = new.to_string();
@@ -67,7 +72,7 @@ fn enum_changes(name: &str, live: &[String], desired: &[String]) -> Result<Vec<S
         };
         statements.push(format!(
             "ALTER TYPE {} ADD VALUE {}{place}",
-            ident(name),
+            public(name),
             literal(value)
         ));
         known.push(value);
@@ -100,7 +105,7 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
                 let values: Vec<String> = values.iter().map(|v| literal(v)).collect();
                 sql.push(format!(
                     "CREATE TYPE {} AS ENUM ({})",
-                    ident(name),
+                    public(name),
                     values.join(", ")
                 ));
             }
@@ -445,7 +450,7 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
         .filter(|n| !desired.enums.contains_key(*n))
     {
         if prune {
-            sql.push(format!("DROP TYPE {}", ident(name)));
+            sql.push(format!("DROP TYPE {}", public(name)));
         } else {
             plan.notes.push(format!(
                 "enum {name} is not in the schema file; --prune drops it"
@@ -492,7 +497,7 @@ mod tests {
         let grown = plan(&new, &old, false).unwrap();
         assert_eq!(
             grown.statements[0],
-            "ALTER TYPE \"Kind\" ADD VALUE 'b' BEFORE 'c'"
+            "ALTER TYPE \"public\".\"Kind\" ADD VALUE 'b' BEFORE 'c'"
         );
         assert_eq!(grown.destructive, ["drop column T.extra"]);
         assert!(
