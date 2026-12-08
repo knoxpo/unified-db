@@ -420,13 +420,23 @@ func first[T any](found []T) *T {
 	return &value
 }
 
+// keyText is a map key for a relation key. Two keys get the same text only when every part
+// has the same type and value: each part is written as its type, the length of its value and
+// the value, so neither large integers nor text holding a separator can run together.
+func keyText(key []any) string {
+	var out strings.Builder
+	for _, part := range key {
+		value := fmt.Sprintf("%v", part)
+		fmt.Fprintf(&out, "%T:%d:%s;", part, len(value), value)
+	}
+	return out.String()
+}
+
 // load fills one relation on every record with a single query per 500 distinct keys: the
 // target rows whose `columns` equal a record's local key, in primary key order. local
 // returns nil when the record's key holds a NULL, which relates it to nothing.
 func load[R, T, C any](ctx context.Context, target Table[T, C], records []R, columns []string, local func(*R) []any, remote func(*T) []any, set func(*R, []T)) error {
-	// ponytail: keys are matched by their quoted text; fine for the integer, text and uuid
-	// keys the schema language allows as references.
-	text := func(key []any) string { return fmt.Sprintf("%q", key) }
+	text := keyText
 	keys, seen := [][]any{}, map[string]bool{}
 	for i := range records {
 		if key := local(&records[i]); key != nil && !seen[text(key)] {

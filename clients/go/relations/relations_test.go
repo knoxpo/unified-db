@@ -139,4 +139,24 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 	if north != 1 {
 		t.Fatalf("empty north seats %d", north)
 	}
+
+	// Keys far above a million stay apart: each report gets its own manager, each manager
+	// only its own report.
+	for _, person := range []PersonCreate{
+		{Id: 2000000, Name: "Eve"}, {Id: 3000000, Name: "Fay"},
+		{Id: 2000001, Name: "Gus", ManagerId: ptr(int64(2000000))}, {Id: 3000001, Name: "Hal", ManagerId: ptr(int64(3000000))},
+	} {
+		_, err := db.Person.Create(ctx, person)
+		must(err)
+	}
+	big, err := db.Person.FindMany(ctx, Query{Where: PersonCols.Id.Gte(2000000), OrderBy: []Order{PersonCols.Id.Asc()}})
+	must(err)
+	must(db.LoadPersonManager(ctx, big))
+	must(db.LoadPersonReports(ctx, big))
+	if big[1].Manager.Name != "Eve" || big[3].Manager.Name != "Fay" {
+		t.Fatalf("managers %s %s", big[1].Manager.Name, big[3].Manager.Name)
+	}
+	if len(big[0].Reports) != 1 || big[0].Reports[0].Name != "Gus" || len(big[2].Reports) != 1 || big[2].Reports[0].Name != "Hal" {
+		t.Fatalf("reports %+v %+v", big[0].Reports, big[2].Reports)
+	}
 }

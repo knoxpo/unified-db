@@ -156,3 +156,7 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
   19 against a database `udb push` gave `clients/go/relations/relations.udb`: loaders over a
   self relation with a nullable key and over a composite key, and conditions across one, two
   and three tables.
+- Loader keys: an earlier version matched relation keys by their quoted text, which prints
+  every integer above 1,114,111 alike, so records with large ids received another record's
+  related rows. Fixed on 2026-12-08; the relations test fails on the old runtime
+  (`managers Eve Eve`) and passes on the fixed one, with a unit test over colliding shapes.

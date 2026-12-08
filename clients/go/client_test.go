@@ -225,3 +225,23 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 		t.Fatalf("deleted %d left %d", deleted, left)
 	}
 }
+
+func TestRelationKeysNeverRunTogether(t *testing.T) {
+	distinct := [][]any{
+		// Integers beyond the Unicode range, which a quoted form prints alike.
+		{int64(1114112)}, {int64(1114113)}, {int64(5000000)}, {int64(-1)}, {int64(0xD800)}, {int64(0xDFFF)},
+		// The same digits as text, and parts that only differ in where they split.
+		{"1114112"}, {"a", "bc"}, {"ab", "c"}, {"abc"}, {"a;string:1:b"}, {"a", "b"},
+		{"north", int64(1)}, {"north", int64(11)}, {"north1", int64(1)},
+	}
+	seen := map[string]int{}
+	for i, key := range distinct {
+		if other, dup := seen[keyText(key)]; dup {
+			t.Fatalf("%v and %v share the key %q", distinct[other], key, keyText(key))
+		}
+		seen[keyText(key)] = i
+	}
+	if keyText([]any{int64(7), "x"}) != keyText([]any{int64(7), "x"}) {
+		t.Fatal("equal keys differ")
+	}
+}
