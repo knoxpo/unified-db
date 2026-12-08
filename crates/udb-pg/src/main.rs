@@ -109,7 +109,11 @@ fn run(args: &[String]) -> Result<()> {
                                 .get("package")
                                 .cloned()
                                 .unwrap_or_else(|| "db".into());
-                            (g.provider.clone(), base.join(&g.output), package)
+                            (
+                                g.provider.clone(),
+                                base.join(g.output.trim_start_matches("./")),
+                                package,
+                            )
                         })
                         .collect()
                 }

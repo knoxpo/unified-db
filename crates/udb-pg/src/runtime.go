@@ -104,11 +104,11 @@ func (c Col[T]) In(values ...T) Cond {
 	return Cond{sql: c.name + " IN (" + strings.TrimSuffix(strings.Repeat(mark+", ", len(values)), ", ") + ")", args: args}
 }
 
-// Order is one ORDER BY term.
-type Order struct{ sql string }
+// OrderBy is one ORDER BY term.
+type OrderBy struct{ sql string }
 
-func (c Col[T]) Asc() Order  { return Order{c.name + " ASC"} }
-func (c Col[T]) Desc() Order { return Order{c.name + " DESC"} }
+func (c Col[T]) Asc() OrderBy  { return OrderBy{c.name + " ASC"} }
+func (c Col[T]) Desc() OrderBy { return OrderBy{c.name + " DESC"} }
 
 // Assign sets one column in an Update.
 type Assign struct {
@@ -194,7 +194,7 @@ const (
 // Query selects rows for FindMany and FindFirst. Limit 0 means no limit.
 type Query struct {
 	Where   Cond
-	OrderBy []Order
+	OrderBy []OrderBy
 	Limit   int
 	Offset  int
 }
@@ -451,7 +451,7 @@ func load[R, T, C any](ctx context.Context, target Table[T, C], records []R, col
 		for _, key := range chunk {
 			where.args = append(where.args, key...)
 		}
-		rows, err := target.FindMany(ctx, Query{Where: where, OrderBy: []Order{{strings.Join(target.key, ", ")}}})
+		rows, err := target.FindMany(ctx, Query{Where: where, OrderBy: []OrderBy{{strings.Join(target.key, ", ")}}})
 		if err != nil {
 			return err
 		}

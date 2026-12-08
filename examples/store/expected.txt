@@ -1,0 +1,21 @@
+categories: Hardware > Fasteners + Tools
+products: 4
+bad specs: new row for relation "products" violates check constraint "products_chk_b475e66b"
+customers: Ann standard, Bob standard, Cy standard
+sessions: 1
+order total from trigger: 1750
+order total from function: 1750
+restock 0: restock amount must be positive
+order 100: paid
+stock: Steel bolt M6 140, Claw hammer 9
+stock events: -10, -1, 50
+ann tier: gold
+pay again: only a pending order can be paid
+rating 7: rating must be between 1 and 5
+reviews: 1
+search: Steel bolt M6, Claw hammer
+nearest: Steel bolt M6 0.000, Wood screw 4x40 0.006
+ann reaches: Bob, Cy
+ann orders: 100 with 2 items
+tools: Claw hammer, Cordless drill
+price after rollback: 25

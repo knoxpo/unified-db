@@ -1,7 +1,7 @@
 package blog
 
 // The end-to-end test needs UDB_PGVECTOR_URL naming a database that `udb push` gave
-// clients/typescript/examples/postgres/blog.udb; it empties the tables it uses.
+// clients/go/blog.udb; it empties the tables it uses.
 
 import (
 	"context"
@@ -111,7 +111,7 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 	}
 
 	// Conditions, ordering, paging, count.
-	found, err := db.Post.FindMany(ctx, Query{Where: PostCols.AuthorId.Eq(ann.Id).Or(PostCols.Title.ContainsFold("VECTOR")), OrderBy: []Order{PostCols.Id.Desc()}, Limit: 2, Offset: 1})
+	found, err := db.Post.FindMany(ctx, Query{Where: PostCols.AuthorId.Eq(ann.Id).Or(PostCols.Title.ContainsFold("VECTOR")), OrderBy: []OrderBy{PostCols.Id.Desc()}, Limit: 2, Offset: 1})
 	must(err)
 	if !reflect.DeepEqual(titles(found), []string{"Typed JSON columns", "Postgres as a graph store"}) {
 		t.Fatalf("found %v", titles(found))
@@ -174,13 +174,13 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 	}
 
 	// Relations: one query fills a relation on every record, and conditions reach across it.
-	users, err := db.User.FindMany(ctx, Query{OrderBy: []Order{UserCols.Name.Asc()}})
+	users, err := db.User.FindMany(ctx, Query{OrderBy: []OrderBy{UserCols.Name.Asc()}})
 	must(err)
 	must(db.LoadUserPosts(ctx, users))
 	if !reflect.DeepEqual(titles(users[0].Posts), []string{"Postgres as a graph store", "Typed JSON columns"}) || len(users[2].Posts) != 0 {
 		t.Fatalf("posts %+v", users)
 	}
-	withAuthor, err := db.Post.FindMany(ctx, Query{Where: WherePostAuthor(UserCols.Name.Eq("Bob")), OrderBy: []Order{PostCols.Id.Asc()}})
+	withAuthor, err := db.Post.FindMany(ctx, Query{Where: WherePostAuthor(UserCols.Name.Eq("Bob")), OrderBy: []OrderBy{PostCols.Id.Asc()}})
 	must(err)
 	must(db.LoadPostAuthor(ctx, withAuthor))
 	if len(withAuthor) != 2 || withAuthor[0].Author.Email != "bob@example.com" {

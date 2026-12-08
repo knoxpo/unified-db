@@ -1,5 +1,5 @@
-// A small blog: relations, typed JSON, full-text search, a graph edge, vectors and a cache.
-// Push it with `udb push`, generate the client with `unified-db generate`. See README.md.
+// Fixture for the Go client tests in this directory: relations, typed JSON, search, a graph
+// edge, vectors and a cache. The runnable example is examples/store.
 
 enum Role {
   ADMIN

@@ -1,0 +1,11 @@
+{
+  "name": "store-example",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "unified-db-client": "file:../../../clients/typescript"
+  }
+}

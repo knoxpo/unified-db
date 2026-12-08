@@ -60,7 +60,7 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 	}
 	names := func(where Cond) (out []string) {
 		t.Helper()
-		people, err := db.Person.FindMany(ctx, Query{Where: where, OrderBy: []Order{PersonCols.Id.Asc()}})
+		people, err := db.Person.FindMany(ctx, Query{Where: where, OrderBy: []OrderBy{PersonCols.Id.Asc()}})
 		must(err)
 		for _, p := range people {
 			out = append(out, p.Name)
@@ -69,7 +69,7 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 	}
 
 	// To-one over a nullable key, and its to-many other side, on the same table.
-	people, err := db.Person.FindMany(ctx, Query{OrderBy: []Order{PersonCols.Id.Asc()}})
+	people, err := db.Person.FindMany(ctx, Query{OrderBy: []OrderBy{PersonCols.Id.Asc()}})
 	must(err)
 	must(db.LoadPersonManager(ctx, people))
 	must(db.LoadPersonReports(ctx, people))
@@ -90,7 +90,7 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 	}
 
 	// Composite keys, both directions.
-	seats, err := db.Seat.FindMany(ctx, Query{OrderBy: []Order{SeatCols.Id.Asc()}})
+	seats, err := db.Seat.FindMany(ctx, Query{OrderBy: []OrderBy{SeatCols.Id.Asc()}})
 	must(err)
 	must(db.LoadSeatRoom(ctx, seats))
 	must(db.LoadSeatPerson(ctx, seats))
@@ -100,7 +100,7 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 	if seats[0].Person.Name != "Bob" || seats[1].Person != nil {
 		t.Fatalf("seat people %+v", seats)
 	}
-	rooms, err := db.Room.FindMany(ctx, Query{OrderBy: []Order{RoomCols.Building.Asc()}})
+	rooms, err := db.Room.FindMany(ctx, Query{OrderBy: []OrderBy{RoomCols.Building.Asc()}})
 	must(err)
 	must(db.LoadRoomSeats(ctx, rooms))
 	ids := func(seats []Seat) (out []int64) {
@@ -149,7 +149,7 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 		_, err := db.Person.Create(ctx, person)
 		must(err)
 	}
-	big, err := db.Person.FindMany(ctx, Query{Where: PersonCols.Id.Gte(2000000), OrderBy: []Order{PersonCols.Id.Asc()}})
+	big, err := db.Person.FindMany(ctx, Query{Where: PersonCols.Id.Gte(2000000), OrderBy: []OrderBy{PersonCols.Id.Asc()}})
 	must(err)
 	must(db.LoadPersonManager(ctx, big))
 	must(db.LoadPersonReports(ctx, big))

@@ -1,0 +1,215 @@
+// A small store: one schema file drives the PostgreSQL tables, the database logic and the
+// TypeScript and Go clients. See README.md to run it.
+
+generator typescript {
+  output "./typescript"
+}
+
+generator go {
+  output "./go/store"
+  package "store"
+}
+
+enum OrderStatus {
+  pending
+  paid
+  cancelled
+}
+
+enum Tier {
+  standard
+  gold
+}
+
+// Shapes of JSON columns. PostgreSQL refuses a row whose JSON does not match.
+type Address {
+  street  Text
+  city    Text
+  country Text
+  zip     Text?
+}
+
+type Specs {
+  weightG Int @min(1)
+  color   Text?
+}
+
+model Customer {
+  id        Int       @id
+  email     Text      @unique
+  name      Text
+  tier      Tier      @default(standard)
+  address   Address
+  createdAt Timestamp @default(now()) @map("created_at")
+  orders    Order[]
+  reviews   Review[]
+
+  @@map("customers")
+}
+
+// A category tree: each category may have a parent.
+model Category {
+  id       Int        @id
+  name     Text
+  parentId Int?       @map("parent_id")
+  parent   Category?  @relation("tree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Category[] @relation("tree")
+  products Product[]
+
+  @@map("categories")
+}
+
+// Prices are whole cents.
+model Product {
+  id          Int        @id
+  categoryId  Int        @map("category_id")
+  sku         Text       @unique
+  name        Text
+  description Text
+  price       Int
+  stock       Int
+  specs       Specs
+  embedding   Vector(3)?
+  updatedAt   Timestamp? @map("updated_at")
+  category    Category   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  items       OrderItem[]
+  reviews     Review[]
+
+  @@map("products")
+  @@check("price >= 0 AND stock >= 0")
+  @@index([categoryId], name: "products_category")
+  @@jsonIndex(specs, "$.weightG", type: Int, name: "products_weight")
+  @@search(name: "product_text", fields: [name: 2.0, description], analyzer: "english_v1")
+  @@vectorIndex(embedding, metric: cosine, name: "products_embedding")
+}
+
+model Order {
+  id         Int         @id
+  customerId Int         @map("customer_id")
+  status     OrderStatus @default(pending)
+  total      Int         @default(0)
+  placedAt   Timestamp   @default(now()) @map("placed_at")
+  customer   Customer    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  items      OrderItem[]
+
+  @@map("orders")
+  @@index([customerId], name: "orders_customer")
+}
+
+model OrderItem {
+  orderId   Int     @map("order_id")
+  productId Int     @map("product_id")
+  qty       Int
+  unitPrice Int     @map("unit_price")
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@id([orderId, productId])
+  @@map("order_items")
+}
+
+model Review {
+  id         Int      @id
+  productId  Int      @map("product_id")
+  customerId Int      @map("customer_id")
+  rating     Int
+  body       Text
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("reviews")
+}
+
+// Graph edge: one customer follows another.
+model Follows {
+  followerId Int @map("follower")
+  followeeId Int @map("followee")
+
+  @@id([followerId, followeeId])
+  @@map("follows")
+  @@edge(from: Customer, fromFields: [followerId], to: Customer, toFields: [followeeId], onDelete: Cascade)
+}
+
+// Written by the auditStock trigger. No foreign key: the history outlives a product.
+model StockEvent {
+  id        Uuid      @id @default(uuid())
+  productId Int       @map("product_id")
+  delta     Int
+  at        Timestamp @default(now())
+
+  @@map("stock_events")
+}
+
+// A cache: an UNLOGGED table on PostgreSQL, emptied after a crash.
+model SessionCache {
+  token      Text @id
+  customerId Int  @map("customer_id")
+
+  @@map("session_cache")
+  @@storage(MemoryOnly)
+}
+
+// The total of an order from its items; 0 when it has none.
+function orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+// Adds stock. A non-positive amount is refused.
+procedure restock(productId: Int, amount: Int) {
+  if (amount <= 0) {
+    raise "restock amount must be positive"
+  }
+  update Product set { stock: stock + amount } where id == productId
+}
+
+// Pays a pending order and takes its items out of stock, all or nothing.
+procedure payOrder(orderId: Int) {
+  let order = one(Order where id == orderId)
+  if (order == null) {
+    raise "no such order"
+  }
+  if (order.status != "pending") {
+    raise "only a pending order can be paid"
+  }
+  for (item in OrderItem where OrderItem.orderId == orderId) {
+    let product = one(Product where id == item.productId)
+    if (product.stock < item.qty) {
+      raise "not enough stock"
+    }
+    update Product set { stock: stock - item.qty } where id == item.productId
+  }
+  update Order set { status: "paid" } where id == orderId
+}
+
+trigger touchProduct before update on Product {
+  new.updatedAt = now()
+}
+
+// Every stock change leaves a row in StockEvent.
+trigger auditStock after update on Product when (old.stock != new.stock) {
+  insert StockEvent { productId: new.id, delta: new.stock - old.stock }
+}
+
+// An order's total follows its items.
+trigger keepOrderTotal after insert, update, delete on OrderItem {
+  let orderId = coalesce(new.orderId, old.orderId)
+  update Order set { total: orderTotal(orderId) } where id == orderId
+}
+
+trigger checkRating before insert, update on Review {
+  if (new.rating < 1 || new.rating > 5) {
+    raise "rating must be between 1 and 5"
+  }
+}
+
+// A customer whose paid orders reach 1000 cents becomes gold.
+trigger promoteGold after update on Order when (old.status != new.status) {
+  let spent = sum(Order.total where Order.customerId == new.customerId && Order.status == "paid")
+  if (spent != null && spent >= 1000) {
+    update Customer set { tier: "gold" } where id == new.customerId
+  }
+}

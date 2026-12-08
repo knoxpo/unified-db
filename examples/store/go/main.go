@@ -1,0 +1,205 @@
+// The store example in Go. typescript/main.ts does the same steps and prints the same lines.
+// Run from this directory: DATABASE_URL=postgres://... go run .   (README.md has the steps before it)
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+
+	"store-example/store"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func ptr[T any](v T) *T { return &v }
+
+func show(label string, values ...any) {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = fmt.Sprint(v)
+	}
+	fmt.Printf("%s: %s\n", label, strings.Join(parts, ", "))
+}
+
+// refused is PostgreSQL's own message, as the TypeScript client reports it.
+func refused(err error) string {
+	var pg *pgconn.PgError
+	switch {
+	case err == nil:
+		return "accepted"
+	case errors.As(err, &pg):
+		return pg.Message
+	default:
+		return err.Error()
+	}
+}
+
+func each[T any](items []T, text func(T) any) []any {
+	out := make([]any, len(items))
+	for i, item := range items {
+		out[i] = text(item)
+	}
+	return out
+}
+
+func main() {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	db := store.New(conn)
+	check := func(err error) {
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// Start clean so the example can run again. Deleting customers cascades to their orders,
+	// items, reviews and follows.
+	for _, clear := range []func() (int64, error){
+		func() (int64, error) { return db.SessionCache.Delete(ctx, store.All()) },
+		func() (int64, error) { return db.StockEvent.Delete(ctx, store.All()) },
+		func() (int64, error) { return db.Customer.Delete(ctx, store.All()) },
+		func() (int64, error) { return db.Product.Delete(ctx, store.All()) },
+		func() (int64, error) { return db.Category.Delete(ctx, store.All()) },
+	} {
+		_, err := clear()
+		check(err)
+	}
+
+	// A category tree.
+	for _, category := range []store.CategoryCreate{{Id: 1, Name: "Hardware"}, {Id: 2, Name: "Fasteners", ParentId: ptr(int64(1))}, {Id: 3, Name: "Tools", ParentId: ptr(int64(1))}} {
+		_, err := db.Category.Create(ctx, category)
+		check(err)
+	}
+	roots, err := db.Category.FindMany(ctx, store.Query{Where: store.CategoryCols.ParentId.IsNull()})
+	check(err)
+	check(db.LoadCategoryChildren(ctx, roots))
+	for _, root := range roots {
+		names := []string{}
+		for _, child := range root.Children {
+			names = append(names, child.Name)
+		}
+		show("categories", root.Name+" > "+strings.Join(names, " + "))
+	}
+
+	// Products: typed JSON specs, an embedding for similarity, text for search.
+	for _, product := range []store.ProductCreate{
+		{Id: 1, CategoryId: 2, Sku: "B-M6", Name: "Steel bolt M6", Description: "Zinc plated hex bolt for wood and metal.", Price: 25, Stock: 100, Specs: store.Specs{WeightG: 12, Color: ptr("silver")}, Embedding: store.Vector{1, 0, 0}},
+		{Id: 2, CategoryId: 2, Sku: "S-440", Name: "Wood screw 4x40", Description: "Countersunk screw for timber.", Price: 8, Stock: 500, Specs: store.Specs{WeightG: 4}, Embedding: store.Vector{0.9, 0.1, 0}},
+		{Id: 3, CategoryId: 3, Sku: "H-CLAW", Name: "Claw hammer", Description: "Steel hammer with a hickory handle.", Price: 1500, Stock: 10, Specs: store.Specs{WeightG: 600, Color: ptr("black")}, Embedding: store.Vector{0, 1, 0}},
+		{Id: 4, CategoryId: 3, Sku: "D-18V", Name: "Cordless drill", Description: "Drill with two batteries.", Price: 8900, Stock: 3, Specs: store.Specs{WeightG: 1500}},
+	} {
+		_, err := db.Product.Create(ctx, product)
+		check(err)
+	}
+	products, err := db.Product.Count(ctx, store.Cond{})
+	check(err)
+	show("products", products)
+	_, err = db.Product.Create(ctx, store.ProductCreate{Id: 9, CategoryId: 2, Sku: "X", Name: "x", Description: "x", Price: 1, Stock: 1, Specs: store.Specs{WeightG: 0}})
+	show("bad specs", refused(err))
+
+	// Customers with a typed JSON address; tier and created_at are database defaults.
+	for _, c := range []struct {
+		id         int64
+		name, city string
+	}{{1, "Ann", "Pune"}, {2, "Bob", "Lisbon"}, {3, "Cy", "Austin"}} {
+		address := store.Address{Street: "1 Main St", City: c.city, Country: "XX"}
+		_, err := db.Customer.Create(ctx, store.CustomerCreate{Id: c.id, Email: strings.ToLower(c.name) + "@example.com", Name: c.name, Address: address})
+		check(err)
+	}
+	for _, edge := range []store.FollowsCreate{{FollowerId: 1, FolloweeId: 2}, {FollowerId: 2, FolloweeId: 3}} {
+		_, err := db.Follows.Create(ctx, edge)
+		check(err)
+	}
+	_, err = db.SessionCache.Create(ctx, store.SessionCacheCreate{Token: "t-ann", CustomerId: 1})
+	check(err)
+	customers, err := db.Customer.FindMany(ctx, store.Query{OrderBy: []store.OrderBy{store.CustomerCols.Id.Asc()}})
+	check(err)
+	show("customers", each(customers, func(c store.Customer) any { return fmt.Sprintf("%s %s", c.Name, c.Tier) })...)
+	sessions, err := db.SessionCache.Count(ctx, store.Cond{})
+	check(err)
+	show("sessions", sessions)
+
+	// An order: the keepOrderTotal trigger keeps its total, and orderTotal computes the same.
+	_, err = db.Order.Create(ctx, store.OrderCreate{Id: 100, CustomerId: 1})
+	check(err)
+	for _, item := range []store.OrderItemCreate{{OrderId: 100, ProductId: 1, Qty: 10, UnitPrice: 25}, {OrderId: 100, ProductId: 3, Qty: 1, UnitPrice: 1500}} {
+		_, err := db.OrderItem.Create(ctx, item)
+		check(err)
+	}
+	order := func() *store.Order {
+		found, err := db.Order.FindFirst(ctx, store.Query{Where: store.OrderCols.Id.Eq(100)})
+		check(err)
+		return found
+	}
+	show("order total from trigger", order().Total)
+	total, err := db.OrderTotal(ctx, 100)
+	check(err)
+	show("order total from function", *total)
+
+	// A procedure that refuses a bad amount; the auditStock trigger records each change.
+	check(db.Restock(ctx, 1, 50))
+	show("restock 0", refused(db.Restock(ctx, 1, 0)))
+
+	// Paying takes stock and promotes the customer through two more triggers.
+	check(db.PayOrder(ctx, 100))
+	show("order 100", order().Status)
+	stock, err := db.Product.FindMany(ctx, store.Query{Where: store.ProductCols.Id.In(1, 3), OrderBy: []store.OrderBy{store.ProductCols.Id.Asc()}})
+	check(err)
+	show("stock", each(stock, func(p store.Product) any { return fmt.Sprintf("%s %d", p.Name, p.Stock) })...)
+	events, err := db.StockEvent.FindMany(ctx, store.Query{OrderBy: []store.OrderBy{store.StockEventCols.Delta.Asc()}})
+	check(err)
+	show("stock events", each(events, func(e store.StockEvent) any { return e.Delta })...)
+	ann, err := db.Customer.FindFirst(ctx, store.Query{Where: store.CustomerCols.Id.Eq(1)})
+	check(err)
+	show("ann tier", ann.Tier)
+	show("pay again", refused(db.PayOrder(ctx, 100)))
+
+	// The checkRating trigger.
+	_, err = db.Review.Create(ctx, store.ReviewCreate{Id: 1, ProductId: 3, CustomerId: 1, Rating: 7, Body: "great"})
+	show("rating 7", refused(err))
+	_, err = db.Review.Create(ctx, store.ReviewCreate{Id: 1, ProductId: 3, CustomerId: 1, Rating: 5, Body: "great"})
+	check(err)
+	reviews, err := db.Review.Count(ctx, store.WhereReviewProduct(store.ProductCols.Name.Eq("Claw hammer")))
+	check(err)
+	show("reviews", reviews)
+
+	// Search, similarity and the follow graph.
+	hits, err := db.Product.Search(ctx, "product_text", "hammer or bolt", 5)
+	check(err)
+	show("search", each(hits, func(h store.Hit[store.Product]) any { return h.Record.Name })...)
+	near, err := db.Product.Nearest(ctx, store.ProductCols.Embedding, store.Vector{1, 0, 0}, store.Cosine, 2, store.Cond{})
+	check(err)
+	show("nearest", each(near, func(n store.Near[store.Product]) any { return fmt.Sprintf("%s %.3f", n.Record.Name, n.Distance) })...)
+	reached, err := db.ReachFollows(ctx, 1, 2)
+	check(err)
+	show("ann reaches", each(reached, func(c store.Customer) any { return c.Name })...)
+
+	// Relations both ways.
+	anns := []store.Customer{*ann}
+	check(db.LoadCustomerOrders(ctx, anns))
+	check(db.LoadOrderItems(ctx, anns[0].Orders))
+	show("ann orders", each(anns[0].Orders, func(o store.Order) any { return fmt.Sprintf("%d with %d items", o.Id, len(o.Items)) })...)
+	tools, err := db.Product.FindMany(ctx, store.Query{Where: store.WhereProductCategory(store.CategoryCols.Name.Eq("Tools")), OrderBy: []store.OrderBy{store.ProductCols.Id.Asc()}})
+	check(err)
+	show("tools", each(tools, func(p store.Product) any { return p.Name })...)
+
+	// A transaction that fails changes nothing.
+	_ = db.Tx(ctx, func(tx *store.DB) error {
+		if _, err := tx.Product.Update(ctx, store.ProductCols.Id.Eq(1), store.ProductCols.Price.Set(1)); err != nil {
+			return err
+		}
+		return errors.New("changed my mind")
+	})
+	bolt, err := db.Product.FindFirst(ctx, store.Query{Where: store.ProductCols.Id.Eq(1)})
+	check(err)
+	show("price after rollback", bolt.Price)
+}

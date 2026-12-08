@@ -16,7 +16,7 @@ const RESERVED: [&str; 17] = [
     "Raw",
     "Not",
     "Col",
-    "Order",
+    "OrderBy",
     "Assign",
     "TextCol",
     "Vector",
@@ -518,7 +518,7 @@ pub fn generate(schema: &Schema, package: &str) -> Result<Vec<(&'static str, Str
 mod tests {
     use super::*;
 
-    const BLOG: &str = include_str!("../../../clients/typescript/examples/postgres/blog.udb");
+    const BLOG: &str = include_str!("../../../clients/go/blog.udb");
 
     fn files(source: &str) -> Result<Vec<(&'static str, String)>> {
         generate(
@@ -540,8 +540,50 @@ mod tests {
         assert_eq!(
             dense(&files[0].1),
             dense(include_str!("../../../clients/go/unified_db.go")),
-            "regenerate: udb generate clients/typescript/examples/postgres/blog.udb --out clients/go --package blog"
+            "regenerate: udb generate clients/go/blog.udb --out clients/go --package blog"
         );
+    }
+
+    #[test]
+    fn the_store_example_clients_are_what_its_generator_blocks_produce() {
+        let schema = db_schema::parse(include_str!("../../../examples/store/schema.udb")).unwrap();
+        let providers: Vec<(&str, &str)> = schema
+            .generators
+            .iter()
+            .map(|g| (g.provider.as_str(), g.output.as_str()))
+            .collect();
+        assert_eq!(
+            providers,
+            [("typescript", "./typescript"), ("go", "./go/store")]
+        );
+        let regenerate = "regenerate: udb generate examples/store/schema.udb";
+        assert_eq!(
+            db_schema::generate::typescript(&schema).unwrap(),
+            include_str!("../../../examples/store/typescript/unified_db.ts"),
+            "{regenerate}"
+        );
+        let go = generate(&schema, "store").unwrap();
+        let dense = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            dense(&go[0].1),
+            dense(include_str!(
+                "../../../examples/store/go/store/unified_db.go"
+            )),
+            "{regenerate}"
+        );
+        assert_eq!(
+            go[1].1,
+            include_str!("../../../examples/store/go/store/unified_db_runtime.go"),
+            "{regenerate}"
+        );
+        // Each function and procedure is a typed call; a trigger is not.
+        for call in [
+            "func (d *DB) OrderTotal(ctx context.Context, orderId int64) (*int64, error)",
+            "func (d *DB) PayOrder(",
+        ] {
+            assert!(go[0].1.contains(call), "{call}");
+        }
+        assert!(!go[0].1.contains("AuditStock"));
     }
 
     #[test]
