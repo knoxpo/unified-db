@@ -663,7 +663,7 @@ func New(q Querier) *DB {
 		Wishes:       Table[Wishes, WishesCreate]{q: q, name: "\"public\".\"wishes\"", columns: []string{"\"customer_id\"", "\"product_id\"", "\"added_at\""}, key: []string{"\"customer_id\"", "\"product_id\""}, dests: destsWishes, insert: insertWishes, search: map[string]searchIndex{}},
 		Pairs:        Table[Pairs, PairsCreate]{q: q, name: "\"public\".\"pairs\"", columns: []string{"\"base_id\"", "\"add_on_id\""}, key: []string{"\"base_id\"", "\"add_on_id\""}, dests: destsPairs, insert: insertPairs, search: map[string]searchIndex{}},
 		Supplies:     Table[Supplies, SuppliesCreate]{q: q, name: "\"public\".\"supplies\"", columns: []string{"\"supplier_id\"", "\"product_id\"", "\"lead_days\""}, key: []string{"\"supplier_id\"", "\"product_id\""}, dests: destsSupplies, insert: insertSupplies, search: map[string]searchIndex{}},
-		StockEvent:   Table[StockEvent, StockEventCreate]{q: q, name: "\"public\".\"stock_events\"", columns: []string{"\"id\"", "\"product_id\"", "\"delta\"", "\"at\""}, key: []string{"\"id\""}, dests: destsStockEvent, insert: insertStockEvent, search: map[string]searchIndex{}},
+		StockEvent:   Table[StockEvent, StockEventCreate]{q: q, name: "\"public\".\"stock_events\"", columns: []string{"\"id\"", "\"product_id\"", "\"delta\"", "\"at\""}, key: []string{"\"id\"", "\"at\""}, dests: destsStockEvent, insert: insertStockEvent, search: map[string]searchIndex{}},
 		SessionCache: Table[SessionCache, SessionCacheCreate]{q: q, name: "\"public\".\"session_cache\"", columns: []string{"\"token\"", "\"customer_id\""}, key: []string{"\"token\""}, dests: destsSessionCache, insert: insertSessionCache, search: map[string]searchIndex{}},
 	}
 }

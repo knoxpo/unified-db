@@ -297,6 +297,30 @@ pub fn print(schema: &Schema) -> String {
             attrs.push(format!("@@namespace({})", quote(&m.namespace)));
         }
         attrs.extend(m.checks.iter().map(|c| format!("@@check({})", quote(c))));
+        if let Some(p) = &m.partition {
+            let rest = match &p.by {
+                PartitionBy::Range { every, ahead, keep } => {
+                    let keep = keep.map_or(String::new(), |k| format!(", keep: {k}"));
+                    format!(
+                        "range: {}, every: {}, ahead: {ahead}{keep}",
+                        p.field,
+                        every.name()
+                    )
+                }
+                PartitionBy::List { values } => {
+                    let groups: Vec<String> = values
+                        .iter()
+                        .map(|(name, group)| {
+                            let group: Vec<String> = group.iter().map(|v| quote(v)).collect();
+                            format!("{name}: [{}]", group.join(", "))
+                        })
+                        .collect();
+                    format!("list: {}, values: [{}]", p.field, groups.join(", "))
+                }
+                PartitionBy::Hash { count } => format!("hash: {}, count: {count}", p.field),
+            };
+            attrs.push(format!("@@partition({rest})"));
+        }
         if m.storage == StoragePolicy::MemoryOnly {
             attrs.push("@@storage(MemoryOnly)".into());
         }

@@ -210,6 +210,12 @@ pub fn lower(schema: &Schema) -> Result<Vec<Table>> {
             "functions, procedures and triggers need PostgreSQL; the native engine does not run them yet",
         ));
     }
+    if let Some(m) = schema.models.iter().find(|m| m.partition.is_some()) {
+        return Err(SchemaError::new(format!(
+            "model `{}`: @@partition needs PostgreSQL; the native engine stores a table in one piece",
+            m.name
+        )));
+    }
     let missing = || SchemaError::new("schema refers to an undeclared field");
     let columns = |m: &Model, fields: &[String]| m.columns(fields).ok_or_else(missing);
     let target = |name: &str| schema.model(name).ok_or_else(missing);
@@ -635,6 +641,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
             search,
             checks: Vec::new(),
             traversals: Vec::new(),
+            partition: None,
             edge: match &t.edge {
                 Some(e) => match (model_of.get(&e.from_table), model_of.get(&e.to_table)) {
                     // The engine keeps no end names; a pulled schema calls them `source`

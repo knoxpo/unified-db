@@ -602,6 +602,75 @@ fn default_value(arg: Arg) -> Result<DefaultValue> {
     })
 }
 
+/// `@@partition(range: f, every: month, ahead: 3, keep: 24)`, `(list: f, values: [g: ["a"]])`
+/// or `(hash: f, count: 16)`.
+fn partition(args: &mut Args, pos: Pos) -> Result<Partition> {
+    let whole = |arg: Arg| number::<u32>(&arg);
+    let kinds = [
+        args.named("range").map(|a| ("range", a)),
+        args.named("list").map(|a| ("list", a)),
+        args.named("hash").map(|a| ("hash", a)),
+    ];
+    let mut kinds = kinds.into_iter().flatten();
+    let (Some((kind, field)), None) = (kinds.next(), kinds.next()) else {
+        return at(
+            pos,
+            "@@partition takes one of range: field, list: field or hash: field",
+        );
+    };
+    let field = name(field)?;
+    let by = match kind {
+        "range" => {
+            let every = args.named("every").map_or_else(
+                || at(pos, "@@partition(range: …) needs every: day, month or year"),
+                |a| {
+                    let pos = a.pos;
+                    match name(a)?.as_str() {
+                        "day" => Ok(Period::Day),
+                        "month" => Ok(Period::Month),
+                        "year" => Ok(Period::Year),
+                        _ => at(pos, "every is day, month or year"),
+                    }
+                },
+            )?;
+            PartitionBy::Range {
+                every,
+                ahead: args.named("ahead").map(whole).transpose()?.unwrap_or(3),
+                keep: args.named("keep").map(whole).transpose()?,
+            }
+        }
+        "list" => {
+            let Some(Arg {
+                val: Val::List(groups),
+                ..
+            }) = args.named("values")
+            else {
+                return at(
+                    pos,
+                    "@@partition(list: …) needs values: [group: [\"value\", …]]",
+                );
+            };
+            let values = groups
+                .into_iter()
+                .map(|group| match (group.key, group.val) {
+                    (Some(name), Val::List(items)) => {
+                        Ok((name, items.into_iter().map(string).collect::<Result<_>>()?))
+                    }
+                    _ => at(group.pos, "expected group: [\"value\", …]"),
+                })
+                .collect::<Result<_>>()?;
+            PartitionBy::List { values }
+        }
+        _ => PartitionBy::Hash {
+            count: args.named("count").map_or_else(
+                || at(pos, "@@partition(hash: …) needs count: pieces"),
+                whole,
+            )?,
+        },
+    };
+    Ok(Partition { field, by })
+}
+
 /// An edge end's `references`, checked against the end's key once every model is known.
 type EndCheck = (String, Vec<String>, Pos);
 struct EdgeEnd {
@@ -636,6 +705,7 @@ fn build_model(
         checks: Vec::new(),
         edge: None,
         traversals: Vec::new(),
+        partition: None,
     };
     // Default index names need the mapped collection name.
     let mut pending_indexes = Vec::new();
@@ -920,6 +990,7 @@ fn build_model(
                     _ => return at(pos, "storage is Durable or MemoryOnly"),
                 }
             }
+            "partition" => model.partition = Some(partition(&mut args, pos)?),
             "edge" => {
                 return at(
                     pos,

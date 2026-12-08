@@ -149,6 +149,9 @@ pub struct Model {
     /// edge away, reached by walking edges of `edge` towards its end `end`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traversals: Vec<Traversal>,
+    /// How the collection is split into pieces. PostgreSQL only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<Partition>,
     /// Conditions every row satisfies, as SQL over the collection's column names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
@@ -270,6 +273,41 @@ pub struct Search {
     /// default limit, highlight and sort; anything else stays as the database has it.
     #[serde(default)]
     pub settings: SearchSettings,
+}
+/// `@@partition`: the table is stored in pieces by one field. PostgreSQL only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Partition {
+    pub field: String,
+    pub by: PartitionBy,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PartitionBy {
+    /// One piece per period of a time field, made `ahead` periods in advance; pieces older
+    /// than `keep` periods are dropped by the upkeep command.
+    Range {
+        every: Period,
+        ahead: u32,
+        keep: Option<u32>,
+    },
+    /// One piece per named group of values; other values go to a default piece.
+    List { values: Vec<(String, Vec<String>)> },
+    /// `count` pieces by a hash of the field.
+    Hash { count: u32 },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Period {
+    Day,
+    Month,
+    Year,
+}
+impl Period {
+    pub fn name(self) -> &'static str {
+        match self {
+            Period::Day => "day",
+            Period::Month => "month",
+            Period::Year => "year",
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Traversal {
@@ -757,6 +795,99 @@ impl Schema {
                     "`{}`: `{}.{}` leads from `{start}` to `{reached}`; declare it on `{start}` as `{reached}[]`",
                     t.name, t.edge, t.end
                 )));
+            }
+        }
+        if let Some(p) = &m.partition {
+            self.validate_partition(m, p).map_err(|e| at(&e.message))?;
+        }
+        Ok(())
+    }
+
+    /// The rules PostgreSQL enforces on a partitioned table, checked here so the editor
+    /// shows them instead of the server refusing the push.
+    fn validate_partition(&self, m: &Model, p: &Partition) -> Result<()> {
+        let field = &p.field;
+        let Some(scalar) = m.scalar(field) else {
+            return err(format!(
+                "@@partition names `{field}`, which is not a scalar field"
+            ));
+        };
+        if scalar.nullable {
+            return err(format!("@@partition: `{field}` must not be optional"));
+        }
+        if m.storage == StoragePolicy::MemoryOnly {
+            return err("@@partition does not apply to a MemoryOnly model");
+        }
+        if !m.primary_key.contains(field) {
+            return err(format!(
+                "@@partition: the primary key must include `{field}`; PostgreSQL keeps keys unique per piece"
+            ));
+        }
+        let uniques = m
+            .unique
+            .iter()
+            .chain(m.indexes.iter().filter(|i| i.unique).map(|i| &i.fields));
+        if let Some(unique) = uniques.into_iter().find(|u| !u.contains(field)) {
+            return err(format!(
+                "@@partition: unique [{}] must include `{field}`; PostgreSQL keeps keys unique per piece",
+                unique.join(", ")
+            ));
+        }
+        let ty = &scalar.ty;
+        match &p.by {
+            PartitionBy::Range { ahead, keep, .. } => {
+                if !matches!(ty, Type::Timestamp | Type::TimestampP(_) | Type::Date) {
+                    return err(format!(
+                        "@@partition(range: …) needs a Timestamp or Date field; `{field}` is not one"
+                    ));
+                }
+                if *ahead > 120 || keep.is_some_and(|k| k == 0 || k > 10_000) {
+                    return err("@@partition: ahead is 0 to 120 periods and keep is 1 to 10000");
+                }
+            }
+            PartitionBy::List { values } => {
+                if !matches!(ty, Type::Text | Type::Varchar(_) | Type::Enum(_)) {
+                    return err(format!(
+                        "@@partition(list: …) needs a Text, Varchar or enum field; `{field}` is not one"
+                    ));
+                }
+                let mut names = BTreeSet::new();
+                let mut seen = BTreeSet::new();
+                for (name, group) in values {
+                    if !valid_name(name) || name == "default" || !names.insert(name) {
+                        return err(format!(
+                            "@@partition: group `{name}` is invalid or repeated"
+                        ));
+                    }
+                    if group.is_empty() || group.iter().any(|v| !seen.insert(v)) {
+                        return err(format!(
+                            "@@partition: group `{name}` needs values that no other group has"
+                        ));
+                    }
+                    if let Type::Enum(e) = ty {
+                        let members = self.enum_def(e).map(|d| &d.values);
+                        if let Some(v) = group
+                            .iter()
+                            .find(|v| !members.is_some_and(|m| m.contains(v)))
+                        {
+                            return err(format!("@@partition: `{v}` is not a value of `{e}`"));
+                        }
+                    }
+                }
+                if values.is_empty() {
+                    return err("@@partition(list: …) needs values: [group: [\"value\", …]]");
+                }
+            }
+            PartitionBy::Hash { count } => {
+                if !(2..=256).contains(count) {
+                    return err("@@partition(hash: …) needs count: 2 to 256");
+                }
+                if matches!(
+                    ty,
+                    Type::Json | Type::Composite(_) | Type::Array(_) | Type::Vector(_)
+                ) {
+                    return err(format!("@@partition(hash: …) cannot hash `{field}`"));
+                }
             }
         }
         Ok(())

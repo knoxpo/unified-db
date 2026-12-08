@@ -9,7 +9,7 @@ pub mod introspect;
 pub mod logic;
 
 use db_core::{ReferentialAction, SearchSettings, StoragePolicy, Value};
-use db_schema::{DefaultValue, Model, Schema, Search, Type};
+use db_schema::{DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Type};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +33,8 @@ pub struct State {
     /// Functions and procedures in `public` that this tool manages, by name. A live one is
     /// managed when its comment starts with `udb:`; every other function is left alone.
     pub functions: BTreeMap<String, Function>,
+    /// Live only: the server's date in UTC, `YYYY-MM-DD`, which places range partitions.
+    pub today: Option<String>,
 }
 /// A function, procedure or trigger function compiled from a routine.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -76,6 +78,8 @@ pub struct Table {
     /// `UNLOGGED`: what `@@storage(MemoryOnly)` becomes. Contents skip the write-ahead log
     /// and are emptied after a crash, but unlike the native engine they do reach disk files.
     pub unlogged: bool,
+    /// `PARTITION BY`, and the partitions this tool made or wants.
+    pub partition: Option<Partitioning>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
@@ -408,6 +412,227 @@ pub(crate) fn search_parts(model: &Model, search: &Search) -> Result<(String, St
     Ok((literal(config), parts.join(" || "), weights))
 }
 
+/// A partitioned table: how it is split and its pieces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Partitioning {
+    /// What follows `PARTITION BY`: `RANGE ("placed_at")`.
+    pub by: String,
+    /// Pieces by table name, with what follows `PARTITION OF parent`: `DEFAULT`,
+    /// `FOR VALUES IN ('de', 'fr')`, `FOR VALUES WITH (modulus 4, remainder 0)`. Desired
+    /// range pieces depend on the date, so they are worked out by [`range_pieces`] instead.
+    pub children: BTreeMap<String, String>,
+    /// Desired only: the rule for range pieces.
+    pub range: Option<RangeRule>,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeRule {
+    pub every: Period,
+    pub ahead: u32,
+    pub keep: Option<u32>,
+    /// A `Date` column rather than a timestamp.
+    pub date: bool,
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+/// The period holding `today` (`YYYY-MM-DD`), as a count of periods.
+fn period_of(every: Period, today: &str) -> Result<i64> {
+    let bad = || format!("unexpected server date {today}");
+    let mut parts = today
+        .splitn(3, '-')
+        .map(|p| p.parse::<i64>().map_err(|_| bad()));
+    let (y, m, d) = (
+        parts.next().ok_or_else(bad)??,
+        parts.next().ok_or_else(bad)??,
+        parts.next().ok_or_else(bad)??,
+    );
+    Ok(match every {
+        Period::Day => days_from_civil(y, m, d),
+        Period::Month => y * 12 + m - 1,
+        Period::Year => y,
+    })
+}
+/// The first day of period `n`.
+fn period_start(every: Period, n: i64) -> (i64, i64, i64) {
+    match every {
+        Period::Day => civil_from_days(n),
+        Period::Month => (n.div_euclid(12), n.rem_euclid(12) + 1, 1),
+        Period::Year => (n, 1, 1),
+    }
+}
+fn piece_name(table: &str, every: Period, n: i64) -> String {
+    let (y, m, d) = period_start(every, n);
+    match every {
+        Period::Day => format!("{table}_p{y:04}_{m:02}_{d:02}"),
+        Period::Month => format!("{table}_p{y:04}_{m:02}"),
+        Period::Year => format!("{table}_p{y:04}"),
+    }
+}
+/// The period a range piece of `table` covers, read back from its name; `None` for a table
+/// this tool did not name.
+pub fn piece_period(table: &str, every: Period, name: &str) -> Option<i64> {
+    let rest = name.strip_prefix(table)?.strip_prefix("_p")?;
+    let numbers: Vec<i64> = rest
+        .split('_')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let n = match (every, numbers.as_slice()) {
+        (Period::Day, [y, m, d]) => days_from_civil(*y, *m, *d),
+        (Period::Month, [y, m]) => y * 12 + m - 1,
+        (Period::Year, [y]) => *y,
+        _ => return None,
+    };
+    (piece_name(table, every, n) == name).then_some(n)
+}
+/// The range pieces a table should have on `today`: the current period and `ahead` more.
+pub fn range_pieces(table: &str, rule: &RangeRule, today: &str) -> Result<Vec<(String, String)>> {
+    let now = period_of(rule.every, today)?;
+    let bound = |n: i64| {
+        let (y, m, d) = period_start(rule.every, n);
+        match rule.date {
+            true => format!("'{y:04}-{m:02}-{d:02}'"),
+            false => format!("'{y:04}-{m:02}-{d:02} 00:00:00+00'"),
+        }
+    };
+    (now..=now + i64::from(rule.ahead))
+        .map(|n| {
+            let name = piece_name(table, rule.every, n);
+            if name.len() > MAX_IDENT {
+                return Err(format!("{name} is longer than PostgreSQL's 63 bytes"));
+            }
+            Ok((
+                name,
+                format!("FOR VALUES FROM ({}) TO ({})", bound(n), bound(n + 1)),
+            ))
+        })
+        .collect()
+}
+
+fn partitioning(model: &Model, partition: &Partition) -> Result<Partitioning> {
+    let scalar = model
+        .scalar(&partition.field)
+        .ok_or_else(|| format!("{}: unknown field {}", model.name, partition.field))?;
+    let column = ident(&scalar.column);
+    let table = &model.table;
+    let mut children = BTreeMap::new();
+    let (by, range) = match &partition.by {
+        PartitionBy::Range { every, ahead, keep } => {
+            children.insert(format!("{table}_default"), "DEFAULT".to_string());
+            let date = scalar.ty == Type::Date;
+            let rule = RangeRule {
+                every: *every,
+                ahead: *ahead,
+                keep: *keep,
+                date,
+            };
+            (format!("RANGE ({column})"), Some(rule))
+        }
+        PartitionBy::List { values } => {
+            children.insert(format!("{table}_default"), "DEFAULT".to_string());
+            for (group, values) in values {
+                let values: Vec<String> = values.iter().map(|v| literal(v)).collect();
+                children.insert(
+                    format!("{table}_{group}"),
+                    format!("FOR VALUES IN ({})", values.join(", ")),
+                );
+            }
+            (format!("LIST ({column})"), None)
+        }
+        PartitionBy::Hash { count } => {
+            for i in 0..*count {
+                children.insert(
+                    format!("{table}_h{i}"),
+                    format!("FOR VALUES WITH (modulus {count}, remainder {i})"),
+                );
+            }
+            (format!("HASH ({column})"), None)
+        }
+    };
+    if let Some(long) = children.keys().find(|n| n.len() > MAX_IDENT) {
+        return Err(format!("{long} is longer than PostgreSQL's 63 bytes"));
+    }
+    Ok(Partitioning {
+        by,
+        children,
+        range,
+    })
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    /// Periods and names agree with the calendar across month, year and leap boundaries.
+    #[test]
+    fn range_pieces_follow_the_calendar() {
+        for z in [-800_000, -1, 0, 59, 11_016, 20_430, 2_932_896] {
+            let (y, m, d) = civil_from_days(z);
+            assert_eq!(days_from_civil(y, m, d), z);
+        }
+        assert_eq!(
+            civil_from_days(days_from_civil(2028, 2, 29) + 1),
+            (2028, 3, 1)
+        );
+        let rule = |every, date| RangeRule {
+            every,
+            ahead: 1,
+            keep: None,
+            date,
+        };
+        assert_eq!(
+            range_pieces("e", &rule(Period::Month, false), "2026-12-09").unwrap(),
+            [
+                (
+                    "e_p2026_12".to_string(),
+                    "FOR VALUES FROM ('2026-12-01 00:00:00+00') TO ('2027-01-01 00:00:00+00')"
+                        .to_string()
+                ),
+                (
+                    "e_p2027_01".to_string(),
+                    "FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00')"
+                        .to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            range_pieces("e", &rule(Period::Day, true), "2028-02-29").unwrap()[1],
+            (
+                "e_p2028_03_01".to_string(),
+                "FOR VALUES FROM ('2028-03-01') TO ('2028-03-02')".to_string()
+            )
+        );
+        assert_eq!(
+            range_pieces("e", &rule(Period::Year, true), "2026-12-31").unwrap()[0].0,
+            "e_p2026"
+        );
+        for every in [Period::Day, Period::Month, Period::Year] {
+            let name = &range_pieces("e", &rule(every, false), "2026-02-28").unwrap()[1].0;
+            let n = piece_period("e", every, name).unwrap();
+            assert_eq!(piece_name("e", every, n), *name);
+        }
+        assert_eq!(piece_period("e", Period::Month, "e_default"), None);
+        assert_eq!(piece_period("e", Period::Month, "e_p2026_13"), None);
+        assert!(range_pieces("e", &rule(Period::Month, false), "2026-1x-01").is_err());
+    }
+}
+
 fn table(schema: &Schema, model: &Model) -> Result<Table> {
     let what = &model.name;
     let missing = || format!("{what}: refers to an undeclared field");
@@ -418,6 +643,11 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
         primary_key: columns(model, &model.primary_key)?,
         unlogged: model.storage == StoragePolicy::MemoryOnly,
         was: model.was.clone(),
+        partition: model
+            .partition
+            .as_ref()
+            .map(|p| partitioning(model, p))
+            .transpose()?,
         ..Table::default()
     };
     for (field, scalar) in model.scalars() {

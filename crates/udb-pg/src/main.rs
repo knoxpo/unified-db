@@ -16,6 +16,9 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
   diff FILE         Print the SQL that push would run
   push FILE [--accept-data-loss] [--prune]
                     Make the database match FILE in one transaction
+  partitions FILE [--accept-data-loss]
+                    Make the range partitions the date now needs; with the flag, also drop
+                    those older than keep. Safe to run from cron
   generate FILE     Write the clients the file's generator blocks name (go, typescript,
                     rust), each into its output directory, relative to FILE
   generate FILE --out DIR [--package NAME]
@@ -61,6 +64,29 @@ fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Res
     Ok(())
 }
 
+/// Runs `plan` in one transaction and records it, with the schema file it came from, in the
+/// migration history.
+fn commit(client: &mut postgres::Client, plan: &diff::Plan, source: &str) -> Result<()> {
+    if plan.statements.is_empty() {
+        println!("already up to date");
+        return Ok(());
+    }
+    let applied = plan.statements.join(";\n");
+    let mut transaction = client.transaction()?;
+    introspect::apply(&mut transaction, plan)?;
+    transaction.batch_execute(&format!(
+        "CREATE TABLE IF NOT EXISTS public.{LEDGER} (id bigserial PRIMARY KEY, \
+         applied_at timestamptz NOT NULL DEFAULT now(), sql text NOT NULL, schema text NOT NULL)"
+    ))?;
+    transaction.execute(
+        &format!("INSERT INTO public.{LEDGER} (sql, schema) VALUES ($1, $2)"),
+        &[&applied, &source],
+    )?;
+    transaction.commit()?;
+    println!("applied {} statements", plan.statements.len());
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     let (mut url, mut flags, mut words) = (env::var("DATABASE_URL").ok(), Vec::new(), Vec::new());
     let (mut out, mut package) = (None, "db".to_string());
@@ -81,6 +107,7 @@ fn run(args: &[String]) -> Result<()> {
     };
     let allowed: &[&str] = match words.first() {
         Some(&"push") => &["--accept-data-loss", "--prune"],
+        Some(&"partitions") => &["--accept-data-loss"],
         _ => &[],
     };
     if flags.iter().any(|flag| !allowed.contains(flag)) {
@@ -195,23 +222,22 @@ fn run(args: &[String]) -> Result<()> {
                 )
                 .into());
             }
-            if plan.statements.is_empty() {
-                println!("already up to date");
-                return Ok(());
+            commit(&mut client, &plan, &source)?;
+        }
+        ["partitions", file] => {
+            let (source, state) = load(file)?;
+            let mut client = connect()?;
+            let drop = flags.contains(&"--accept-data-loss");
+            let plan = diff::upkeep(&state, &introspect::state(&mut client)?, drop)?;
+            for note in &plan.notes {
+                eprintln!("note: {note}");
             }
-            let applied = plan.statements.join(";\n");
-            let mut transaction = client.transaction()?;
-            introspect::apply(&mut transaction, &plan)?;
-            transaction.batch_execute(&format!(
-                "CREATE TABLE IF NOT EXISTS public.{LEDGER} (id bigserial PRIMARY KEY, \
-                 applied_at timestamptz NOT NULL DEFAULT now(), sql text NOT NULL, schema text NOT NULL)"
-            ))?;
-            transaction.execute(
-                &format!("INSERT INTO public.{LEDGER} (sql, schema) VALUES ($1, $2)"),
-                &[&applied, &source],
-            )?;
-            transaction.commit()?;
-            println!("applied {} statements", plan.statements.len());
+            if !drop {
+                for line in &plan.destructive {
+                    eprintln!("kept until --accept-data-loss: {line}");
+                }
+            }
+            commit(&mut client, &plan, &source)?;
         }
         _ => return Err(USAGE.into()),
     }

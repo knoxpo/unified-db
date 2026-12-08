@@ -48,6 +48,7 @@ Go client is PostgreSQL only.
 | `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | HNSW index with the metric's operator class |
 | `@@namespace` | schema |
 | `@@storage(MemoryOnly)` | `UNLOGGED` table |
+| `@@partition(range \| list \| hash: f, …)` | `PARTITION BY RANGE \| LIST \| HASH`, pieces named `<table>_p2026_12` (range), `<table>_<group>` (list), `<table>_h0`… (hash), and `<table>_default` for range and list |
 | `@was`, `@@was` | `RENAME COLUMN`, `RENAME TO` |
 
 ## Differences from the native engine
@@ -69,9 +70,35 @@ Go client is PostgreSQL only.
 - Enum values can be added, in place. Removing or reordering them is refused.
 - Every column type change needs `--accept-data-loss`, including widening ones.
 
+## Partitions
+
+- Range pieces follow the server's clock in UTC: bounds are written with `+00`. A push makes
+  the current period and `ahead` more; it never drops a piece.
+- `udb partitions FILE` makes the pieces the window now needs. With `--accept-data-loss` it
+  also detaches and drops pieces more than `keep` periods old; without it, it lists them.
+  Only pieces with this tool's names are considered. It is idempotent, so it can run from
+  cron, and it records what it ran in the migration history like a push.
+- A row whose range period has no piece lands in the default piece. Making a piece for a
+  period that already has rows in the default piece fails with PostgreSQL's own message;
+  keep `ahead` above zero so that does not happen.
+- A foreign key may reference a partitioned table. PostgreSQL adds one internal constraint
+  per piece; introspection skips them.
+- Refused: changing a table between partitioned and not, or changing its partition key or
+  kind (a rewrite of every row); changing or removing a list group or the hash count.
+
+Evidence: `partitioned_tables_push_place_rows_and_keep_their_window` in
+`crates/udb-pg/tests/pg.rs`, run on PostgreSQL 17 and 19, checks that a push then plans
+nothing, that rows land in their piece, that `EXPLAIN` of a range query reads one piece,
+that keys stay unique across pieces, that upkeep drops an old piece only with consent and
+then plans nothing, and that each refused change is refused. `examples/store` partitions
+`StockEvent` by month.
+
 ## Not built
 
 - `udb pull` (database to schema file) and migration files with a shadow database.
+- Turning an existing table into a partitioned one (a copy and swap), sharding (planned:
+  distribution keys on Citus), schema-per-tenant pushes, and a `udb advise` command that
+  proposes partition and shard keys from table statistics.
 - Property graphs. PostgreSQL 19.0 answers `CREATE PROPERTY GRAPH` and `GRAPH_TABLE` with a
   syntax error (checked again 2026-12-08), so traversal stays a recursive query on every
   version. Edge models and traversal fields map onto vertex and edge tables if a later

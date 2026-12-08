@@ -553,7 +553,7 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 18] = [
+const ATTRIBUTES: [Attribute; 19] = [
     attribute("id", false, "id", &[], "Single-field primary key."),
     attribute(
         "unique",
@@ -606,6 +606,21 @@ const ATTRIBUTES: [Attribute; 18] = [
          walking towards that end; clients reach further with a hop count.",
     ),
     attribute("id", true, "id([$1])", &[], "Composite primary key."),
+    attribute(
+        "partition",
+        true,
+        "partition(range: $1, every: ${2:month})",
+        &[
+            "range", "list", "hash", "every", "ahead", "keep", "values", "count",
+        ],
+        "Stores the table in pieces by one field; PostgreSQL only. \
+         `range: placedAt, every: month, ahead: 3, keep: 24` makes one piece per day, month or \
+         year of a Timestamp or Date field, `ahead` periods in advance, and `udb partitions` \
+         drops pieces older than `keep`. `list: region, values: [eu: [\"de\", \"fr\"]]` makes one \
+         piece per group of values, and a default piece for the rest. `hash: id, count: 16` \
+         spreads rows evenly. The primary key and every unique constraint must include the \
+         field. Queries that filter on the field read only the pieces they need.",
+    ),
     attribute(
         "unique",
         true,
@@ -1134,6 +1149,8 @@ fn complete_in(
         return match (attr, before[before.len() - 2].text) {
             ("relation", "onDelete") => entries(["Restrict", "Cascade", "SetNull"], VALUE),
             ("edge", "onDelete") => entries(["Restrict", "Cascade"], VALUE),
+            ("partition", "range" | "list" | "hash") => fields(block),
+            ("partition", "every") => entries(["day", "month", "year"], VALUE),
             ("jsonIndex", "type") => entries(["Int", "Text", "Bool"], KEYWORD),
             ("index", "unique") | ("search", "typo") => entries(["true", "false"], VALUE),
             ("search", "prefix") => entries(["None", "Last", "All"], VALUE),

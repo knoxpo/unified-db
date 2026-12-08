@@ -48,6 +48,22 @@ model Doc {
   embedding Vector(3)?
   @@vectorIndex(embedding, metric: cosine, name: "doc_embedding")
 }
+model Event {
+  id Int
+  at Timestamp
+  @@id([id, at])
+  @@partition(range: at, every: month, ahead: 2, keep: 12)
+}
+model Shop {
+  id Int
+  region Text
+  @@id([id, region])
+  @@partition(list: region, values: [eu: ["de", "fr"]])
+}
+model Hit {
+  id Int @id
+  @@partition(hash: id, count: 4)
+}
 "#;
 
 #[test]
@@ -212,6 +228,13 @@ fn completion_follows_the_position_in_the_file() {
     assert_eq!(search("distinct: |"), ["id", "bio"]);
     assert_eq!(search("prefix: |"), ["None", "Last", "All"]);
     assert_eq!(search("typo: |"), ["true", "false"]);
+    let partition = |args: &str| {
+        labels(&format!(
+            "{base}model Event {{\n  id Int\n  at Timestamp\n  @@partition({args}\n}}"
+        ))
+    };
+    assert_eq!(partition("range: |"), ["id", "at"]);
+    assert_eq!(partition("range: at, every: |"), ["day", "month", "year"]);
     assert_eq!(
         search("ranking: [|"),
         ["Typo", "Attribute", "Proximity", "Exactness", "Score"]

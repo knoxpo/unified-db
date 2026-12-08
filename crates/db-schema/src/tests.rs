@@ -1752,3 +1752,118 @@ fn edge_ends_and_traversals_are_checked() {
         assert!(error.line >= 1, "{source}: {error}");
     }
 }
+
+/// `@@partition` round-trips, and every rule PostgreSQL would enforce at push time is refused
+/// here with a position. A schema without it serializes exactly as before.
+#[test]
+fn partitions_are_checked_before_they_reach_postgresql() {
+    let good = "enum R { eu us }\n\
+        model E { id Int at Timestamp @@id([id, at]) @@partition(range: at, every: month, ahead: 2, keep: 12) }\n\
+        model S { id Int r R @@id([id, r]) @@partition(list: r, values: [europe: [\"eu\"], america: [\"us\"]]) }\n\
+        model H { id Int @id @@partition(hash: id, count: 4) }";
+    let schema = parse(good).unwrap();
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    assert!(matches!(
+        schema.model("E").unwrap().partition.as_ref().unwrap().by,
+        PartitionBy::Range {
+            every: Period::Month,
+            ahead: 2,
+            keep: Some(12)
+        }
+    ));
+    assert!(
+        !serde_json::to_string(&parse("model A { id Int @id }").unwrap())
+            .unwrap()
+            .contains("partition")
+    );
+    let native = crate::lower::lower(&schema).unwrap_err();
+    assert!(native.message.contains("needs PostgreSQL"), "{native}");
+
+    let range = |rest: &str| format!("model E {{ id Int at Timestamp {rest} }}");
+    let cases = [
+        (
+            range("@@id([id]) @@partition(range: at, every: month)"),
+            "primary key must include `at`",
+        ),
+        (
+            range("@@id([id, at]) @@unique([id]) @@partition(range: at, every: month)"),
+            "unique [id] must include `at`",
+        ),
+        (
+            range(
+                "@@id([id, at]) @@index([id], unique: true) @@partition(range: at, every: month)",
+            ),
+            "unique [id] must include `at`",
+        ),
+        (
+            range("@@id([id, at]) @@partition(range: at)"),
+            "needs every",
+        ),
+        (
+            range("@@id([id, at]) @@partition(range: at, every: week)"),
+            "day, month or year",
+        ),
+        (
+            range("@@id([id, at]) @@partition(range: id, every: month)"),
+            "Timestamp or Date",
+        ),
+        (
+            range("@@id([id, at]) @@partition(range: at, every: month, ahead: 500)"),
+            "ahead is 0 to 120",
+        ),
+        (
+            range("@@id([id, at]) @@partition(range: at, every: month, keep: 0)"),
+            "keep is 1 to 10000",
+        ),
+        (
+            range("@@id([id, at]) @@partition(range: at, hash: id, every: month)"),
+            "takes one of",
+        ),
+        (
+            range("@@id([id, at]) @@partition(range: nope, every: month)"),
+            "not a scalar field",
+        ),
+        (
+            range("@@id([id, at]) @@storage(MemoryOnly) @@partition(range: at, every: month)"),
+            "MemoryOnly",
+        ),
+        (
+            "model E { id Int at Timestamp? @@id([id]) @@partition(range: at, every: month) }"
+                .into(),
+            "must not be optional",
+        ),
+        (
+            "model H { id Int @id @@partition(hash: id, count: 1) }".into(),
+            "count: 2 to 256",
+        ),
+        (
+            "model H { id Int @id @@partition(hash: id) }".into(),
+            "needs count",
+        ),
+        (
+            "model S { r Text @id @@partition(list: r, values: [a: [\"x\"], b: [\"x\"]]) }".into(),
+            "no other group has",
+        ),
+        (
+            "model S { r Text @id @@partition(list: r, values: [default: [\"x\"]]) }".into(),
+            "invalid or repeated",
+        ),
+        (
+            "model S { r Int @id @@partition(list: r, values: [a: [\"1\"]]) }".into(),
+            "Text, Varchar or enum",
+        ),
+        (
+            "enum R { eu } model S { r R @id @@partition(list: r, values: [a: [\"us\"]]) }".into(),
+            "not a value of `R`",
+        ),
+        (
+            "model S { r Text @id @@partition(list: r) }".into(),
+            "needs values",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse(&source).unwrap_err();
+        assert!(error.message.contains(expected), "{source}: {error}");
+        assert!(error.line >= 1, "{source}: {error}");
+    }
+}

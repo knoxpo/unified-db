@@ -1,10 +1,11 @@
 //! Reads a live PostgreSQL database into a [`State`].
-use crate::{Check, Column, ForeignKey, Function, Index, Result, State, idents};
+use crate::{Check, Column, ForeignKey, Function, Index, Partitioning, Result, State, idents};
 use postgres::Client;
 use std::sync::Arc;
 
 /// Tables in user schemas that no extension owns.
-const USER_TABLE: &str = "c.relkind = 'r' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
+/// Partitioned tables count; their partitions are read as part of them, not as tables.
+const USER_TABLE: &str = "c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
      AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass \
                      AND x.objid = c.oid AND x.deptype = 'e')";
 
@@ -117,7 +118,7 @@ pub fn state(client: &mut Client) -> Result<State> {
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN pg_class fc ON fc.oid = con.confrelid \
          LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
-         WHERE con.contype IN ('p', 'f', 'c') AND {USER_TABLE} ORDER BY 1, 2, 3",
+         WHERE con.contype IN ('p', 'f', 'c') AND con.conparentid = 0 AND {USER_TABLE} ORDER BY 1, 2, 3",
         names("con.conrelid", "con.conkey"),
         names("con.confrelid", "con.confkey"),
     );
@@ -171,6 +172,44 @@ pub fn state(client: &mut Client) -> Result<State> {
             },
         );
     }
+    // How each partitioned table is split, as `diff` writes it, and its partitions. A foreign
+    // key that references a partitioned table gets one hidden constraint per partition; those
+    // have a parent constraint and were skipped above.
+    let partitioned = format!(
+        "SELECT n.nspname::text, c.relname::text, p.partstrat::text, {} \
+         FROM pg_partitioned_table p JOIN pg_class c ON c.oid = p.partrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {USER_TABLE}",
+        names("p.partrelid", "p.partattrs::int2[]"),
+    );
+    for row in sql(client.query(&partitioned, &[]))? {
+        let Some(table) = state.tables.get_mut(&(row.get(0), row.get(1))) else {
+            continue;
+        };
+        let strategy = match row.get::<_, String>(2).as_str() {
+            "r" => "RANGE",
+            "l" => "LIST",
+            _ => "HASH",
+        };
+        table.partition = Some(Partitioning {
+            by: format!("{strategy} {}", idents(&row.get::<_, Vec<String>>(3))),
+            children: Default::default(),
+            range: None,
+        });
+    }
+    let pieces = format!(
+        "SELECT n.nspname::text, c.relname::text, pc.relname::text, pg_get_expr(pc.relpartbound, pc.oid) \
+         FROM pg_inherits i JOIN pg_class pc ON pc.oid = i.inhrelid AND pc.relispartition \
+         JOIN pg_class c ON c.oid = i.inhparent JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE {USER_TABLE}"
+    );
+    for row in sql(client.query(&pieces, &[]))? {
+        let table = state.tables.get_mut(&(row.get(0), row.get(1)));
+        if let Some(partition) = table.and_then(|t| t.partition.as_mut()) {
+            partition.children.insert(row.get(2), row.get(3));
+        }
+    }
+    let today = sql(client.query_one("SELECT ((now() AT TIME ZONE 'UTC')::date)::text", &[]))?;
+    state.today = Some(today.get(0));
     // Only functions and triggers this tool made: extensions own many functions in `public`.
     let functions = "SELECT p.proname::text, p.prokind::text, p.prorettype = 'trigger'::regtype, \
            pg_get_function_identity_arguments(p.oid), d.description \

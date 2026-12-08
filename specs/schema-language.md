@@ -99,6 +99,25 @@ the other's.
 The ends and traversals are not columns and do not appear in the schema's records; the edge
 model's own fields do.
 
+### Partitions
+
+`@@partition` stores a model's table in pieces by one field, on PostgreSQL. Clients still
+see one model; a query that filters on the field reads only the pieces it needs.
+
+- `range: at, every: month, ahead: 3, keep: 24`: one piece per day, month or year of a
+  `Timestamp` or `Date` field, in UTC. A push makes the current period and `ahead` more
+  (default 3); `udb partitions` makes new ones as time passes and, with
+  `--accept-data-loss`, drops pieces more than `keep` periods old. A default piece takes
+  rows outside the window.
+- `list: region, values: [eu: ["de", "fr"], us: ["us"]]`: one piece per group of values of a
+  `Text`, `Varchar` or enum field, and a default piece for other values.
+- `hash: id, count: 16`: rows spread evenly over 2 to 256 pieces.
+
+The field is required, and the primary key and every unique constraint include it, because
+PostgreSQL keeps keys unique within a piece. A `MemoryOnly` model cannot be partitioned. The
+native engine refuses the attribute. Changing how a pushed table is split, or changing or
+removing a list or hash piece, would move rows, and a push refuses it.
+
 Comments start with `//`. A `///` comment documents what it sits on: `///` lines right
 above a model, type, enum, field, enum value or routine, or a `///` comment at the end of
 its line. Editors show it on hover; it does not change the schema. Names are ASCII letters,
@@ -141,6 +160,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |
 | `@@check("age >= 0")` | a condition every row satisfies, as SQL over the column names; repeatable |
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |
+| `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
 | `@@was("old_collection")` | the collection's earlier name in the same namespace |
 
 A relation field holds no column. The side with `fields` owns the foreign key and is

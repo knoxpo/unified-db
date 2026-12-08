@@ -33,8 +33,12 @@ fn create_table(name: &Name, table: &Table) -> String {
         lines.push(format!("PRIMARY KEY {}", idents(&table.primary_key)));
     }
     let unlogged = if table.unlogged { "UNLOGGED " } else { "" };
+    let partition = match &table.partition {
+        Some(p) => format!(" PARTITION BY {}", p.by),
+        None => String::new(),
+    };
     format!(
-        "CREATE {unlogged}TABLE {} (\n  {}\n)",
+        "CREATE {unlogged}TABLE {} (\n  {}\n){partition}",
         qualified(name),
         lines.join(",\n  ")
     )
@@ -102,6 +106,120 @@ fn enum_changes(name: &str, live: &[String], desired: &[String]) -> Result<Vec<S
         known.push(value);
     }
     Ok(statements)
+}
+
+/// The pieces `wanted` needs that `current` lacks. Changing how a table is split would move
+/// every row, so it is refused, as is changing or removing a list or hash piece; range pieces
+/// that fall out of the window are left to [`upkeep`].
+fn partition_changes(
+    name: &Name,
+    wanted: &Table,
+    current: Option<&Table>,
+    today: Option<&str>,
+) -> Result<Vec<String>> {
+    let table = qualified(name);
+    let (wanted, have) = (
+        wanted.partition.as_ref(),
+        current.and_then(|c| c.partition.as_ref()),
+    );
+    if current.is_some() && wanted.map(|p| &p.by) != have.map(|p| &p.by) {
+        return Err(format!(
+            "{table}: changing how a table is partitioned rewrites every row, which push does \
+             not do yet; create the new layout under another name and copy the rows"
+        ));
+    }
+    let Some(wanted) = wanted else {
+        return Ok(Vec::new());
+    };
+    let empty = Default::default();
+    let have = have.map_or(&empty, |p| &p.children);
+    let mut pieces: Vec<(String, String)> = wanted
+        .children
+        .iter()
+        .map(|(n, b)| (n.clone(), b.clone()))
+        .collect();
+    if let Some(rule) = &wanted.range {
+        let today = today.ok_or("the server's date is needed to place range partitions")?;
+        pieces.extend(crate::range_pieces(&name.1, rule, today)?);
+    } else if let Some(gone) = have.keys().find(|n| !wanted.children.contains_key(*n)) {
+        return Err(format!(
+            "{table}: removing partition {gone} would move its rows, which push does not do yet"
+        ));
+    }
+    let mut sql = Vec::new();
+    for (piece, bound) in pieces {
+        match have.get(&piece) {
+            Some(old) if wanted.range.is_some() || *old == bound => {}
+            Some(old) => {
+                return Err(format!(
+                    "{table}: partition {piece} is {old}; changing it to {bound} would move rows, \
+                     which push does not do yet"
+                ));
+            }
+            None => sql.push(format!(
+                "CREATE TABLE {} PARTITION OF {table} {bound}",
+                qualified(&(name.0.clone(), piece))
+            )),
+        }
+    }
+    Ok(sql)
+}
+
+/// Range partition upkeep: the pieces the window now needs, and, when `drop` is set, the
+/// removal of pieces more than `keep` periods old. Pieces this tool did not name are left
+/// alone. Only tables already partitioned the way the file says are touched.
+pub fn upkeep(desired: &State, live: &State, drop: bool) -> Result<Plan> {
+    let mut plan = Plan::default();
+    let today = live
+        .today
+        .as_deref()
+        .ok_or("the server's date is needed to place range partitions")?;
+    for (name, table) in &desired.tables {
+        let Some(rule) = table.partition.as_ref().and_then(|p| p.range) else {
+            continue;
+        };
+        let current = live.tables.get(name);
+        if current.and_then(|c| c.partition.as_ref()).map(|p| &p.by)
+            != table.partition.as_ref().map(|p| &p.by)
+        {
+            plan.notes.push(format!(
+                "{} is not partitioned as the file says; run push first",
+                qualified(name)
+            ));
+            continue;
+        }
+        plan.statements
+            .extend(partition_changes(name, table, current, Some(today))?);
+        let Some(keep) = rule.keep else { continue };
+        let oldest = crate::range_pieces(&name.1, &rule, today)?
+            .first()
+            .and_then(|(piece, _)| crate::piece_period(&name.1, rule.every, piece))
+            .ok_or("no current range partition")?
+            - i64::from(keep);
+        let children = current
+            .and_then(|c| c.partition.as_ref())
+            .map(|p| &p.children);
+        for piece in children.into_iter().flat_map(|c| c.keys()) {
+            let Some(n) = crate::piece_period(&name.1, rule.every, piece) else {
+                continue;
+            };
+            if n >= oldest {
+                continue;
+            }
+            let qualified_piece = qualified(&(name.0.clone(), piece.clone()));
+            plan.destructive
+                .push(format!("drop partition {qualified_piece} and its rows"));
+            if drop {
+                plan.statements.push(format!(
+                    "ALTER TABLE {} DETACH PARTITION {qualified_piece}",
+                    qualified(name)
+                ));
+                plan.statements
+                    .push(format!("DROP TABLE {qualified_piece}"));
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// The plan that makes `live` match `desired`. Empty when they already agree. With `prune`
@@ -317,8 +435,15 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
         let on = qualified(name);
         let Some(current) = live.tables.get(name) else {
             sql.push(create_table(name, table));
+            sql.extend(partition_changes(name, table, None, live.today.as_deref())?);
             continue;
         };
+        sql.extend(partition_changes(
+            name,
+            table,
+            Some(current),
+            live.today.as_deref(),
+        )?);
         for column in &table.columns {
             let quoted = ident(&column.name);
             let Some(old) = current.columns.iter().find(|c| c.name == column.name) else {

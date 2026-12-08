@@ -57,6 +57,8 @@ once, and runs both programs. It exits non-zero if either output differs from
   declare traversal fields such as `following Customer[] @edge(Follows.followee)`, and the
   clients walk them: `db.customer.reach("following", [1], { hops: 2 })` /
   `db.ReachCustomerFollowing(ctx, 1, 2)`. An edge between two models is walked one step.
+- **Partitions**: `StockEvent` is stored one month per piece (`@@partition(range: at, every:
+  month, ahead: 3, keep: 24)`); `udb partitions schema.udb` keeps the window current.
 - **Search** (`ts_rank`) and **nearest neighbours** (pgvector cosine).
 - **Relations** in both directions, and a transaction that rolls back.
 

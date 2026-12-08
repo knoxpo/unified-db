@@ -34,7 +34,8 @@ line. The packages here only colour text and start that command.
   types (scalars, models, types and enums, imported ones included); `@` and `@@` attributes; argument names not yet written;
   field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index` and `@@search`
   lists; in `@edge(`, `from`, `to` and the edge ends a traversal can walk; `onDelete`
-  actions, `@@storage` values. `@default(` offers what fits the field: an enum's values
+  actions, `@@storage` values, fields after `@@partition(range:`, `list:` or `hash:` and `every:`
+  periods. `@default(` offers what fits the field: an enum's values
   (imported enums too), `now()` on a timestamp, `uuid()` on a Uuid, a literal, and functions
   without parameters that return the field's type. In a generator block: `provider`,
   `output`, `package`. In a routine: statements,

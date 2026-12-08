@@ -724,3 +724,153 @@ function sumBelow(n: Int): Int {
     std::mem::drop(client);
     drop();
 }
+
+/// Range, list and hash partitions push once and then plan nothing; rows land in their
+/// piece; a query on the range key reads one piece; keys stay unique; upkeep keeps the window
+/// and drops old pieces only when told; changes that would move rows are refused.
+#[test]
+fn partitioned_tables_push_place_rows_and_keep_their_window() {
+    let Some((mut client, drop)) = database("partitions") else {
+        return;
+    };
+    let source = r#"
+enum Region { eu us }
+model Hit {
+  id Int @id
+  @@partition(hash: id, count: 4)
+}
+model Visit {
+  id    Int
+  at    Timestamp
+  hitId Int
+  hit   Hit @relation(fields: [hitId], references: [id], onDelete: Cascade)
+  @@id([id, at])
+  @@partition(range: at, every: day, ahead: 1, keep: 2)
+}
+model Shop {
+  id     Int
+  region Region
+  @@id([id, region])
+  @@partition(list: region, values: [europe: ["eu"], america: ["us"]])
+}
+"#;
+    let desired = state(source);
+    push(&mut client, &desired);
+    let today: String = client
+        .query_one("SELECT ((now() AT TIME ZONE 'UTC')::date)::text", &[])
+        .unwrap()
+        .get(0);
+    let piece = |table: &str| format!("{table}_p{}", today.replace('-', "_"));
+    client
+        .batch_execute(
+            "INSERT INTO \"Hit\" SELECT g FROM generate_series(1, 40) g; \
+             INSERT INTO \"Visit\" VALUES (1, now(), 1), (2, now(), 2); \
+             INSERT INTO \"Shop\" VALUES (1, 'us'), (2, 'eu')",
+        )
+        .unwrap();
+    let pieces: i64 = client
+        .query_one("SELECT count(DISTINCT tableoid) FROM \"Hit\"", &[])
+        .unwrap()
+        .get(0);
+    assert!(pieces > 1, "hashed rows spread over pieces");
+    let shop: String = client
+        .query_one(
+            "SELECT tableoid::regclass::text FROM \"Shop\" WHERE region = 'us'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(shop, "\"Shop_america\"");
+    let visits: String = client
+        .query_one(
+            "SELECT tableoid::regclass::text FROM \"Visit\" WHERE id = 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(visits, format!("\"{}\"", piece("Visit")));
+    // A condition on the range key reads today's piece only.
+    let explain: Vec<String> = client
+        .query(
+            &format!(
+                "EXPLAIN SELECT * FROM \"Visit\" WHERE at >= '{today} 00:00:00+00' AND at < '{today} 12:00:00+00'"
+            ),
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let explain = explain.join("\n");
+    assert!(explain.contains(&piece("Visit")), "{explain}");
+    assert!(!explain.contains("Visit_default"), "{explain}");
+    let duplicate = client.batch_execute(
+        "INSERT INTO \"Visit\" SELECT id, at, \"hitId\" FROM \"Visit\" WHERE id = 1",
+    );
+    assert!(duplicate.is_err(), "the key stays unique across pieces");
+
+    // An old piece is left by push, reported by upkeep, and dropped only with consent.
+    client
+        .batch_execute(
+            "CREATE TABLE \"Visit_p2000_01_01\" PARTITION OF \"Visit\" \
+             FOR VALUES FROM ('2000-01-01 00:00:00+00') TO ('2000-01-02 00:00:00+00'); \
+             INSERT INTO \"Visit\" VALUES (9, '2000-01-01 10:00:00+00', 3)",
+        )
+        .unwrap();
+    let live = introspect::state(&mut client).unwrap();
+    assert!(
+        diff::plan(&desired, &live, true)
+            .unwrap()
+            .statements
+            .is_empty()
+    );
+    let kept = diff::upkeep(&desired, &live, false).unwrap();
+    assert!(kept.statements.is_empty(), "{:?}", kept.statements);
+    assert_eq!(
+        kept.destructive,
+        ["drop partition \"public\".\"Visit_p2000_01_01\" and its rows"]
+    );
+    let upkeep = diff::upkeep(&desired, &live, true).unwrap();
+    let mut transaction = client.transaction().unwrap();
+    introspect::apply(&mut transaction, &upkeep).unwrap();
+    transaction.commit().unwrap();
+    let live = introspect::state(&mut client).unwrap();
+    let again = diff::upkeep(&desired, &live, true).unwrap();
+    assert!(again.statements.is_empty() && again.destructive.is_empty());
+    let old: i64 = client
+        .query_one("SELECT count(*) FROM \"Visit\" WHERE id = 9", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(old, 0);
+
+    // Changes that would move rows are refused, never approximated.
+    for (from, to, expected) in [
+        (
+            "@@partition(range: at, every: day, ahead: 1, keep: 2)",
+            "@@partition(hash: id, count: 2)",
+            "rewrites every row",
+        ),
+        (
+            "@@partition(range: at, every: day, ahead: 1, keep: 2)",
+            "",
+            "rewrites every row",
+        ),
+        (", america: [\"us\"]", "", "removing partition Shop_america"),
+        (
+            "europe: [\"eu\"], america: [\"us\"]",
+            "europe: [\"us\"], america: [\"eu\"]",
+            "would move rows",
+        ),
+        (
+            "europe: [\"eu\"], america: [\"us\"]",
+            "europe: [\"eu\", \"us\"]",
+            "removing partition",
+        ),
+    ] {
+        let changed = source.replace(from, to);
+        assert_ne!(changed, source, "{from}");
+        let error = diff::plan(&state(&changed), &live, true).unwrap_err();
+        assert!(error.contains(expected), "{to}: {error}");
+    }
+    drop();
+}
