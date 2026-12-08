@@ -14,14 +14,17 @@ generator go {
 }
 
 model Customer {
-  id        Int       @id
-  email     Text      @unique
+  id        Int        @id
+  email     Text       @unique
   name      Text
-  tier      Tier      @default(standard)
+  tier      Tier       @default(standard)
   address   Address
-  createdAt Timestamp @default(now()) @map("created_at")
+  createdAt Timestamp  @default(now()) @map("created_at")
   orders    Order[]
   reviews   Review[]
+  following Customer[] @edge(Follows.followee)
+  followers Customer[] @edge(Follows.follower)
+  wishlist  Product[]  @edge(Wishes.product)
 
   @@map("customers")
 }
@@ -53,6 +56,10 @@ model Product {
   category    Category    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   items       OrderItem[]
   reviews     Review[]
+  wishedBy    Customer[]  @edge(Wishes.customer)
+  addOns      Product[]   @edge(Pairs.addOn)
+  addOnFor    Product[]   @edge(Pairs.base)
+  suppliers   Supplier[]  @edge(Supplies.supplier)
 
   @@map("products")
   @@check("price >= 0 AND stock >= 0")
@@ -101,14 +108,65 @@ model Review {
   @@map("reviews")
 }
 
-// Graph edge: one customer follows another.
+model Supplier {
+  id       Int       @id
+  name     Text
+  supplies Product[] @edge(Supplies.product)
+
+  @@map("suppliers")
+}
+
+// Graph edges. A relation is read by joining; an edge is walked, any number of steps, through
+// the traversal fields on the models at its ends (Customer.following, Product.addOns, …).
+// An edge model names its two ends with @edge(from, …) and @edge(to, …) and may carry columns
+// of its own.
+
+// One customer follows another.
 model Follows {
-  followerId Int @map("follower")
-  followeeId Int @map("followee")
+  followerId Int       @map("follower")
+  followeeId Int       @map("followee")
+  since      Timestamp @default(now())
+  follower   Customer  @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee   Customer  @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
 
   @@id([followerId, followeeId])
   @@map("follows")
-  @@edge(from: Customer, fromFields: [followerId], to: Customer, toFields: [followeeId], onDelete: Cascade)
+}
+
+// A customer wants a product.
+model Wishes {
+  customerId Int       @map("customer_id")
+  productId  Int       @map("product_id")
+  addedAt    Timestamp @default(now()) @map("added_at")
+  customer   Customer  @edge(from, fields: [customerId], references: [id], onDelete: Cascade)
+  product    Product   @edge(to, fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([customerId, productId])
+  @@map("wishes")
+}
+
+// A product often bought with another: the base product leads to its add-on.
+model Pairs {
+  baseId  Int     @map("base_id")
+  addOnId Int     @map("add_on_id")
+  base    Product @edge(from, fields: [baseId], references: [id], onDelete: Cascade)
+  addOn   Product @edge(to, fields: [addOnId], references: [id], onDelete: Cascade)
+
+  @@id([baseId, addOnId])
+  @@map("pairs")
+}
+
+// A supplier delivers a product within some days.
+model Supplies {
+  supplierId Int      @map("supplier_id")
+  productId  Int      @map("product_id")
+  leadDays   Int      @map("lead_days")
+  supplier   Supplier @edge(from, fields: [supplierId], references: [id], onDelete: Cascade)
+  product    Product  @edge(to, fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([supplierId, productId])
+  @@map("supplies")
+  @@check("lead_days > 0")
 }
 
 // Written by the auditStock trigger. No foreign key: the history outlives a product.

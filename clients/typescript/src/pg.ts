@@ -246,7 +246,7 @@ export class PgExecutor implements Executor {
     throw invalid(`operation ${typeof operation === "string" ? operation : Object.keys(operation ?? {})[0]} is not supported on PostgreSQL`);
   }
 
-  /** Breadth-first over the edge table, never revisiting the start, nearest records first. */
+  /** Breadth-first over the edge table, nearest records first, never the start when both ends are one model. */
   private traverse(args: { table: string; start: Value[]; hops: number; inbound: boolean }): Promise<Record<string, Value>[]> {
     const edgeModel = this.model(args.table);
     const edge = edgeModel.edge;
@@ -258,6 +258,8 @@ export class PgExecutor implements Executor {
     const key = this.columns(reached, reached.primary_key);
     const keys = to.map((_, i) => `k${i}`);
     const start = keys.map((_, i) => `$${i + 1}`);
+    // Between two models a reached key may equal the start key without being the start.
+    const skipStart = edge.from_model === edge.to_model ? `WHERE (${keys.map((k) => `r.${k}`).join(", ")}) <> (${start.join(", ")})\n` : "";
     const sql = `WITH RECURSIVE reach(${keys.join(", ")}, depth) AS (
   SELECT ${to.map((c) => `e.${c}`).join(", ")}, 1 FROM ${this.table(edgeModel)} e
   WHERE (${from.map((c) => `e.${c}`).join(", ")}) = (${start.join(", ")}) AND $${keys.length + 1} >= 1
@@ -269,8 +271,7 @@ export class PgExecutor implements Executor {
 SELECT t.* FROM ${this.table(reached)} t
 JOIN (SELECT ${keys.join(", ")}, min(depth) AS depth FROM reach GROUP BY ${keys.join(", ")}) r
   ON (${key.map((c) => `t.${c}`).join(", ")}) = (${keys.map((k) => `r.${k}`).join(", ")})
-WHERE (${keys.map((k) => `r.${k}`).join(", ")}) <> (${start.join(", ")})
-ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
+${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
     return this.records(sql, [...args.start.map(param), args.hops]);
   }
 

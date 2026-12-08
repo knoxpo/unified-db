@@ -17,7 +17,17 @@ rating 7: rating must be between 1 and 5
 reviews: 1
 search: Steel bolt M6, Claw hammer
 nearest: Steel bolt M6 0.000, Wood screw 4x40 0.006
+ann follows: Bob
 ann reaches: Bob, Cy
+cy followers within 2: Bob, Ann
+ann wishlist: Claw hammer, Cordless drill
+drill wished by: Ann, Cy
+wishlist 2 steps refused: true
+hammer add-ons within 2: Steel bolt M6, Wood screw 4x40
+screw is an add-on for: Steel bolt M6
+acme supplies: Steel bolt M6, Wood screw 4x40
+bolt suppliers: Acme, Forge
+bolt lead days: 3, 7
 ann orders: 100 with 2 items
 tools: Claw hammer, Cordless drill
 price after rollback: 25

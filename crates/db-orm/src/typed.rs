@@ -751,7 +751,7 @@ pub fn writes<I: Input>(inputs: Vec<I>) -> Vec<Write> {
 /// Native graph, text-search and JSON operations.
 impl<M: Model, E: Executor> Delegate<'_, M, E> {
     /// Records of model `T` reachable from the record with primary key `start` over this
-    /// `@@edge` model: the edge's `to` model, or its `from` model when `inbound`.
+    /// edge model: the edge's `to` model, or its `from` model when `inbound`.
     pub fn traverse<S: UniqueKey, T: Model>(
         &mut self,
         start: S,

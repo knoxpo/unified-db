@@ -30,9 +30,9 @@ line. The packages here only colour text and start that command.
   operators; their line breaks are kept. A file that does not parse is left untouched.
 - **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`;
   types (scalars, models, enums); `@` and `@@` attributes; argument names not yet written;
-  field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index`, `@@search` and
-  `@@edge` lists; `onDelete` actions, `@default` values including enum members, `@@storage`
-  values. In a generator block: `provider`, `output`, `package`. In a routine: statements,
+  field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index` and `@@search`
+  lists; in `@edge(`, `from`, `to` and the edge ends a traversal can walk; `onDelete`
+  actions, `@default` values including enum members, `@@storage` values. In a generator block: `provider`, `output`, `package`. In a routine: statements,
   built-ins, functions and procedures, variables, `new`/`old` in a trigger, models after
   `insert`/`update`/`delete`/`in`, and a model's fields after `new.`, `old.`, a row
   variable or `Model.`.

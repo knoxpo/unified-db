@@ -395,32 +395,166 @@ func insertReview(in ReviewCreate) ([]string, []any) {
 	return columns, values
 }
 
+type Supplier struct {
+	Id   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// SupplierCreate is the input of Supplier.Create. A nil field takes the column's default, or NULL.
+type SupplierCreate struct {
+	Id   int64
+	Name string
+}
+
+// SupplierCols are Supplier's columns, for conditions, ordering and updates.
+var SupplierCols = struct {
+	Id   Col[int64]
+	Name TextCol
+}{
+	Id:   Col[int64]{"\"id\""},
+	Name: TextCol{Col[string]{"\"name\""}},
+}
+
+func destsSupplier(m *Supplier) []any {
+	return []any{&m.Id, &m.Name}
+}
+
+func insertSupplier(in SupplierCreate) ([]string, []any) {
+	columns, values := []string{"\"id\"", "\"name\""}, []any{in.Id, in.Name}
+	return columns, values
+}
+
 type Follows struct {
-	FollowerId int64 `json:"followerId"`
-	FolloweeId int64 `json:"followeeId"`
+	FollowerId int64     `json:"followerId"`
+	FolloweeId int64     `json:"followeeId"`
+	Since      time.Time `json:"since"`
 }
 
 // FollowsCreate is the input of Follows.Create. A nil field takes the column's default, or NULL.
 type FollowsCreate struct {
 	FollowerId int64
 	FolloweeId int64
+	Since      *time.Time
 }
 
 // FollowsCols are Follows's columns, for conditions, ordering and updates.
 var FollowsCols = struct {
 	FollowerId Col[int64]
 	FolloweeId Col[int64]
+	Since      Col[time.Time]
 }{
 	FollowerId: Col[int64]{"\"follower\""},
 	FolloweeId: Col[int64]{"\"followee\""},
+	Since:      Col[time.Time]{"\"since\""},
 }
 
 func destsFollows(m *Follows) []any {
-	return []any{&m.FollowerId, &m.FolloweeId}
+	return []any{&m.FollowerId, &m.FolloweeId, &m.Since}
 }
 
 func insertFollows(in FollowsCreate) ([]string, []any) {
 	columns, values := []string{"\"follower\"", "\"followee\""}, []any{in.FollowerId, in.FolloweeId}
+	if in.Since != nil {
+		columns, values = append(columns, "\"since\""), append(values, *in.Since)
+	}
+	return columns, values
+}
+
+type Wishes struct {
+	CustomerId int64     `json:"customerId"`
+	ProductId  int64     `json:"productId"`
+	AddedAt    time.Time `json:"addedAt"`
+}
+
+// WishesCreate is the input of Wishes.Create. A nil field takes the column's default, or NULL.
+type WishesCreate struct {
+	CustomerId int64
+	ProductId  int64
+	AddedAt    *time.Time
+}
+
+// WishesCols are Wishes's columns, for conditions, ordering and updates.
+var WishesCols = struct {
+	CustomerId Col[int64]
+	ProductId  Col[int64]
+	AddedAt    Col[time.Time]
+}{
+	CustomerId: Col[int64]{"\"customer_id\""},
+	ProductId:  Col[int64]{"\"product_id\""},
+	AddedAt:    Col[time.Time]{"\"added_at\""},
+}
+
+func destsWishes(m *Wishes) []any {
+	return []any{&m.CustomerId, &m.ProductId, &m.AddedAt}
+}
+
+func insertWishes(in WishesCreate) ([]string, []any) {
+	columns, values := []string{"\"customer_id\"", "\"product_id\""}, []any{in.CustomerId, in.ProductId}
+	if in.AddedAt != nil {
+		columns, values = append(columns, "\"added_at\""), append(values, *in.AddedAt)
+	}
+	return columns, values
+}
+
+type Pairs struct {
+	BaseId  int64 `json:"baseId"`
+	AddOnId int64 `json:"addOnId"`
+}
+
+// PairsCreate is the input of Pairs.Create. A nil field takes the column's default, or NULL.
+type PairsCreate struct {
+	BaseId  int64
+	AddOnId int64
+}
+
+// PairsCols are Pairs's columns, for conditions, ordering and updates.
+var PairsCols = struct {
+	BaseId  Col[int64]
+	AddOnId Col[int64]
+}{
+	BaseId:  Col[int64]{"\"base_id\""},
+	AddOnId: Col[int64]{"\"add_on_id\""},
+}
+
+func destsPairs(m *Pairs) []any {
+	return []any{&m.BaseId, &m.AddOnId}
+}
+
+func insertPairs(in PairsCreate) ([]string, []any) {
+	columns, values := []string{"\"base_id\"", "\"add_on_id\""}, []any{in.BaseId, in.AddOnId}
+	return columns, values
+}
+
+type Supplies struct {
+	SupplierId int64 `json:"supplierId"`
+	ProductId  int64 `json:"productId"`
+	LeadDays   int64 `json:"leadDays"`
+}
+
+// SuppliesCreate is the input of Supplies.Create. A nil field takes the column's default, or NULL.
+type SuppliesCreate struct {
+	SupplierId int64
+	ProductId  int64
+	LeadDays   int64
+}
+
+// SuppliesCols are Supplies's columns, for conditions, ordering and updates.
+var SuppliesCols = struct {
+	SupplierId Col[int64]
+	ProductId  Col[int64]
+	LeadDays   Col[int64]
+}{
+	SupplierId: Col[int64]{"\"supplier_id\""},
+	ProductId:  Col[int64]{"\"product_id\""},
+	LeadDays:   Col[int64]{"\"lead_days\""},
+}
+
+func destsSupplies(m *Supplies) []any {
+	return []any{&m.SupplierId, &m.ProductId, &m.LeadDays}
+}
+
+func insertSupplies(in SuppliesCreate) ([]string, []any) {
+	columns, values := []string{"\"supplier_id\"", "\"product_id\"", "\"lead_days\""}, []any{in.SupplierId, in.ProductId, in.LeadDays}
 	return columns, values
 }
 
@@ -505,7 +639,11 @@ type DB struct {
 	Order        Table[Order, OrderCreate]
 	OrderItem    Table[OrderItem, OrderItemCreate]
 	Review       Table[Review, ReviewCreate]
+	Supplier     Table[Supplier, SupplierCreate]
 	Follows      Table[Follows, FollowsCreate]
+	Wishes       Table[Wishes, WishesCreate]
+	Pairs        Table[Pairs, PairsCreate]
+	Supplies     Table[Supplies, SuppliesCreate]
 	StockEvent   Table[StockEvent, StockEventCreate]
 	SessionCache Table[SessionCache, SessionCacheCreate]
 }
@@ -520,7 +658,11 @@ func New(q Querier) *DB {
 		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}},
 		OrderItem:    Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}},
 		Review:       Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}},
-		Follows:      Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}},
+		Supplier:     Table[Supplier, SupplierCreate]{q: q, name: "\"public\".\"suppliers\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsSupplier, insert: insertSupplier, search: map[string]searchIndex{}},
+		Follows:      Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\"", "\"since\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}},
+		Wishes:       Table[Wishes, WishesCreate]{q: q, name: "\"public\".\"wishes\"", columns: []string{"\"customer_id\"", "\"product_id\"", "\"added_at\""}, key: []string{"\"customer_id\"", "\"product_id\""}, dests: destsWishes, insert: insertWishes, search: map[string]searchIndex{}},
+		Pairs:        Table[Pairs, PairsCreate]{q: q, name: "\"public\".\"pairs\"", columns: []string{"\"base_id\"", "\"add_on_id\""}, key: []string{"\"base_id\"", "\"add_on_id\""}, dests: destsPairs, insert: insertPairs, search: map[string]searchIndex{}},
+		Supplies:     Table[Supplies, SuppliesCreate]{q: q, name: "\"public\".\"supplies\"", columns: []string{"\"supplier_id\"", "\"product_id\"", "\"lead_days\""}, key: []string{"\"supplier_id\"", "\"product_id\""}, dests: destsSupplies, insert: insertSupplies, search: map[string]searchIndex{}},
 		StockEvent:   Table[StockEvent, StockEventCreate]{q: q, name: "\"public\".\"stock_events\"", columns: []string{"\"id\"", "\"product_id\"", "\"delta\"", "\"at\""}, key: []string{"\"id\""}, dests: destsStockEvent, insert: insertStockEvent, search: map[string]searchIndex{}},
 		SessionCache: Table[SessionCache, SessionCacheCreate]{q: q, name: "\"public\".\"session_cache\"", columns: []string{"\"token\"", "\"customer_id\""}, key: []string{"\"token\""}, dests: destsSessionCache, insert: insertSessionCache, search: map[string]searchIndex{}},
 	}
@@ -566,6 +708,33 @@ func (d *DB) LoadCustomerReviews(ctx context.Context, records []Customer) error 
 // Cond asks only that one exists. Not(WhereCustomerReviews(cond)) matches those with none.
 func WhereCustomerReviews(cond Cond) Cond {
 	return related([]string{"\"id\""}, "\"public\".\"reviews\"", []string{"\"customer_id\""}, cond)
+}
+
+// ReachCustomerFollowing returns the Customer records within `hops` steps (at most 8) of the
+// Customer with this primary key, walking Follows edges towards `followee`, nearest first.
+func (d *DB) ReachCustomerFollowing(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
+	if hops < 0 || hops > 8 {
+		return nil, errors.New("hops must be 0 to 8")
+	}
+	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"followee\", 1 FROM \"public\".\"follows\" e WHERE (e.\"follower\") = ($1) AND $2 >= 1 UNION SELECT e.\"followee\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"follower\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
+// ReachCustomerFollowers returns the Customer records within `hops` steps (at most 8) of the
+// Customer with this primary key, walking Follows edges towards `follower`, nearest first.
+func (d *DB) ReachCustomerFollowers(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
+	if hops < 0 || hops > 8 {
+		return nil, errors.New("hops must be 0 to 8")
+	}
+	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"follower\", 1 FROM \"public\".\"follows\" e WHERE (e.\"followee\") = ($1) AND $2 >= 1 UNION SELECT e.\"follower\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"followee\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
+// ReachCustomerWishlist returns the Product records within `hops` steps (at most 1) of the
+// Customer with this primary key, walking Wishes edges towards `product`, nearest first.
+func (d *DB) ReachCustomerWishlist(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if hops < 0 || hops > 1 {
+		return nil, errors.New("hops must be 0 to 1")
+	}
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"product_id\", 1 FROM \"public\".\"wishes\" e WHERE (e.\"customer_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"product_id\", r.depth + 1 FROM \"public\".\"wishes\" e JOIN reach r ON (e.\"customer_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // LoadCategoryParent fills Parent with the Category of every record, in one query.
@@ -682,6 +851,42 @@ func WhereProductReviews(cond Cond) Cond {
 	return related([]string{"\"id\""}, "\"public\".\"reviews\"", []string{"\"product_id\""}, cond)
 }
 
+// ReachProductWishedBy returns the Customer records within `hops` steps (at most 1) of the
+// Product with this primary key, walking Wishes edges towards `customer`, nearest first.
+func (d *DB) ReachProductWishedBy(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
+	if hops < 0 || hops > 1 {
+		return nil, errors.New("hops must be 0 to 1")
+	}
+	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"customer_id\", 1 FROM \"public\".\"wishes\" e WHERE (e.\"product_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"customer_id\", r.depth + 1 FROM \"public\".\"wishes\" e JOIN reach r ON (e.\"product_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
+// ReachProductAddOns returns the Product records within `hops` steps (at most 8) of the
+// Product with this primary key, walking Pairs edges towards `addOn`, nearest first.
+func (d *DB) ReachProductAddOns(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if hops < 0 || hops > 8 {
+		return nil, errors.New("hops must be 0 to 8")
+	}
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"add_on_id\", 1 FROM \"public\".\"pairs\" e WHERE (e.\"base_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"add_on_id\", r.depth + 1 FROM \"public\".\"pairs\" e JOIN reach r ON (e.\"base_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
+// ReachProductAddOnFor returns the Product records within `hops` steps (at most 8) of the
+// Product with this primary key, walking Pairs edges towards `base`, nearest first.
+func (d *DB) ReachProductAddOnFor(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if hops < 0 || hops > 8 {
+		return nil, errors.New("hops must be 0 to 8")
+	}
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"base_id\", 1 FROM \"public\".\"pairs\" e WHERE (e.\"add_on_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"base_id\", r.depth + 1 FROM \"public\".\"pairs\" e JOIN reach r ON (e.\"add_on_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
+// ReachProductSuppliers returns the Supplier records within `hops` steps (at most 1) of the
+// Product with this primary key, walking Supplies edges towards `supplier`, nearest first.
+func (d *DB) ReachProductSuppliers(ctx context.Context, key0 int64, hops int) ([]Supplier, error) {
+	if hops < 0 || hops > 1 {
+		return nil, errors.New("hops must be 0 to 1")
+	}
+	return queryAll(ctx, d.q, destsSupplier, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"supplier_id\", 1 FROM \"public\".\"supplies\" e WHERE (e.\"product_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"supplier_id\", r.depth + 1 FROM \"public\".\"supplies\" e JOIN reach r ON (e.\"product_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"name\" FROM \"public\".\"suppliers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
 // LoadOrderCustomer fills Customer with the Customer of every record, in one query.
 func (d *DB) LoadOrderCustomer(ctx context.Context, records []Order) error {
 	return load(ctx, d.Customer, records, []string{"\"id\""},
@@ -790,22 +995,13 @@ func WhereReviewCustomer(cond Cond) Cond {
 	return related([]string{"\"customer_id\""}, "\"public\".\"customers\"", []string{"\"id\""}, cond)
 }
 
-// ReachFollows returns the Customer records within `hops` steps (at most 8) of the
-// Customer record with this primary key, following Follows edges from it, nearest first.
-func (d *DB) ReachFollows(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
-	if hops < 0 || hops > 8 {
-		return nil, errors.New("hops must be 0 to 8")
+// ReachSupplierSupplies returns the Product records within `hops` steps (at most 1) of the
+// Supplier with this primary key, walking Supplies edges towards `product`, nearest first.
+func (d *DB) ReachSupplierSupplies(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if hops < 0 || hops > 1 {
+		return nil, errors.New("hops must be 0 to 1")
 	}
-	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"followee\", 1 FROM \"public\".\"follows\" e WHERE (e.\"follower\") = ($1) AND $2 >= 1 UNION SELECT e.\"followee\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"follower\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
-}
-
-// ReachFollowsInbound returns the Customer records within `hops` steps (at most 8) of the
-// Customer record with this primary key, following Follows edges to it, nearest first.
-func (d *DB) ReachFollowsInbound(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
-	if hops < 0 || hops > 8 {
-		return nil, errors.New("hops must be 0 to 8")
-	}
-	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"follower\", 1 FROM \"public\".\"follows\" e WHERE (e.\"followee\") = ($1) AND $2 >= 1 UNION SELECT e.\"follower\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"followee\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsProduct, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"product_id\", 1 FROM \"public\".\"supplies\" e WHERE (e.\"supplier_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"product_id\", r.depth + 1 FROM \"public\".\"supplies\" e JOIN reach r ON (e.\"supplier_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"category_id\", t.\"sku\", t.\"name\", t.\"description\", t.\"price\", t.\"stock\", t.\"specs\", t.\"embedding\", t.\"updated_at\" FROM \"public\".\"products\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // ObjectId runs the function objectId. The result is nil when it returns null.

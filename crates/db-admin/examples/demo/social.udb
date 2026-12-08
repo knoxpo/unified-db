@@ -9,6 +9,8 @@ model User {
   createdAt Timestamp @map("created_at")
   posts     Post[]
   likes     Like[]
+  following User[]    @edge(Follows.followee)
+  followers User[]    @edge(Follows.follower)
 
   @@map("users")
   @@index([handle], name: "users_handle")
@@ -35,12 +37,13 @@ model Post {
 
 // Graph edge: follower -> followee, both users.
 model Follows {
-  followerId Int @map("follower")
-  followeeId Int @map("followee")
+  followerId Int  @map("follower")
+  followeeId Int  @map("followee")
+  follower   User @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee   User @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
 
   @@id([followerId, followeeId])
   @@map("follows")
-  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
 }
 
 // Join of User and Post.

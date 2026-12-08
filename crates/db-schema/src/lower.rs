@@ -634,9 +634,14 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
                 .collect(),
             search,
             checks: Vec::new(),
+            traversals: Vec::new(),
             edge: match &t.edge {
                 Some(e) => match (model_of.get(&e.from_table), model_of.get(&e.to_table)) {
+                    // The engine keeps no end names; a pulled schema calls them `source`
+                    // and `target`.
                     (Some(from), Some(to)) => Some(Edge {
+                        from_name: "source".into(),
+                        to_name: "target".into(),
                         from_model: from.clone(),
                         from_fields: e.from_columns.clone(),
                         to_model: to.clone(),

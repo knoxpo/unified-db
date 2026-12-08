@@ -34,6 +34,7 @@ const fieldAttributes = [
   ["@map(", "column name"],
   ["@was(", "earlier column name: plans a rename"],
   ["@relation(", "foreign key on this model"],
+  ["@edge(", "graph edge end, or a traversal: Edge.end"],
   ["@min(", "JSON type member lower bound"],
   ["@max(", "JSON type member upper bound"],
 ].map(([label, detail]) => option("property")(label, detail));
@@ -43,7 +44,6 @@ const modelAttributes = [
   ["@@index([", "ordered index"],
   ["@@jsonIndex(", "JSON path index"],
   ["@@search(", "full-text index"],
-  ["@@edge(", "graph edge collection"],
   ["@@map(", "collection name"],
   ["@@namespace(", "namespace"],
   ["@@check(", "row condition"],

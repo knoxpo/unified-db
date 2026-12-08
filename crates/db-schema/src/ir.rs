@@ -145,6 +145,10 @@ pub struct Model {
     pub vector_indexes: Vec<VectorIndex>,
     pub search: Vec<Search>,
     pub edge: Option<Edge>,
+    /// Fields such as `following Customer[] @edge(Follows.followee)`: the records one
+    /// edge away, reached by walking edges of `edge` towards its end `end`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traversals: Vec<Traversal>,
     /// Conditions every row satisfies, as SQL over the collection's column names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
@@ -268,7 +272,31 @@ pub struct Search {
     pub settings: SearchSettings,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Traversal {
+    pub name: String,
+    /// The model reached: the model at `end`.
+    pub model: String,
+    /// The edge model walked.
+    pub edge: String,
+    /// The edge end walked towards: its `from_name` or `to_name`.
+    pub end: String,
+}
+impl Traversal {
+    /// Walking towards the `from` end, against the edge direction.
+    pub fn inbound(&self, edge: &Edge) -> bool {
+        self.end == edge.from_name
+    }
+}
+/// A model whose rows are graph edges. Its two ends are named like relation fields
+/// (`follower Customer @edge(from, …)`), and other models may declare traversals over it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
+    /// The field naming the `from` end.
+    #[serde(default)]
+    pub from_name: String,
+    /// The field naming the `to` end.
+    #[serde(default)]
+    pub to_name: String,
     pub from_model: String,
     pub from_fields: Vec<String>,
     pub to_model: String,
@@ -669,12 +697,17 @@ impl Schema {
                 e.on_delete,
                 ReferentialAction::Restrict | ReferentialAction::Cascade
             ) {
-                return Err(at("@@edge onDelete is Restrict or Cascade"));
+                return Err(at("@edge onDelete is Restrict or Cascade"));
+            }
+            for name in [&e.from_name, &e.to_name] {
+                if !valid_name(name) || !fields.insert(name) {
+                    return Err(at(&format!("edge end `{name}` is invalid or repeated")));
+                }
             }
             for (model, local) in [(&e.from_model, &e.from_fields), (&e.to_model, &e.to_fields)] {
                 let target = self.model(model).ok_or_else(|| {
                     at(&format!(
-                        "@@edge names an unknown model `{model}`; declare or import it"
+                        "@edge names an unknown model `{model}`; declare or import it"
                     ))
                 })?;
                 if !scalars(local)
@@ -682,17 +715,48 @@ impl Schema {
                     || target.storage != m.storage
                 {
                     return Err(at(
-                        "@@edge fields match the endpoint's primary key and storage",
+                        "@edge fields match the endpoint's primary key and storage",
                     ));
                 }
                 for (l, r) in local.iter().zip(&target.primary_key) {
                     let (l, r) = (m.scalar(l), target.scalar(r));
                     if l.map(|s| &s.ty) != r.map(|s| &s.ty) || l.is_some_and(|s| s.nullable) {
                         return Err(at(
-                            "@@edge fields are non-null and typed like the endpoint key",
+                            "@edge fields are non-null and typed like the endpoint key",
                         ));
                     }
                 }
+            }
+        }
+        for t in &m.traversals {
+            if !valid_name(&t.name) || !fields.insert(&t.name) {
+                return Err(at(&format!("field `{}` is invalid or repeated", t.name)));
+            }
+            let edge = self
+                .model(&t.edge)
+                .and_then(|e| e.edge.as_ref())
+                .ok_or_else(|| {
+                    at(&format!(
+                        "`{}`: `{}` is not an edge model; give it two @edge(from|to, …) fields",
+                        t.name, t.edge
+                    ))
+                })?;
+            // Walking towards one end starts from the other.
+            let (start, reached) = if t.end == edge.to_name {
+                (&edge.from_model, &edge.to_model)
+            } else if t.end == edge.from_name {
+                (&edge.to_model, &edge.from_model)
+            } else {
+                return Err(at(&format!(
+                    "`{}`: `{}` has ends `{}` and `{}`, not `{}`",
+                    t.name, t.edge, edge.from_name, edge.to_name, t.end
+                )));
+            };
+            if *start != m.name || *reached != t.model {
+                return Err(at(&format!(
+                    "`{}`: `{}.{}` leads from `{start}` to `{reached}`; declare it on `{start}` as `{reached}[]`",
+                    t.name, t.edge, t.end
+                )));
             }
         }
         Ok(())

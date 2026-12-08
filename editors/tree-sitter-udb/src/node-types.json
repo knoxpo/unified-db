@@ -34,6 +34,10 @@
             "named": true
           },
           {
+            "type": "member_expression",
+            "named": true
+          },
+          {
             "type": "number",
             "named": true
           },

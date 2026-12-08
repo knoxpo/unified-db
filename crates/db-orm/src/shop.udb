@@ -1,18 +1,24 @@
-enum Role { ADMIN MEMBER }
+enum Role {
+  ADMIN
+  MEMBER
+}
+
 type Geo {
   lat Float
   lon Float
 }
+
 type Contact {
-  phone Text?
-  tags  Text[]
-  role  Role?
-  spots Geo[]
+  phone  Text?
+  tags   Text[]
+  role   Role?
+  spots  Geo[]
   visits Int
-  extra Json?
-  home  Geo?
-  vip   Bool?
+  extra  Json?
+  home   Geo?
+  vip    Bool?
 }
+
 model User {
   id        Uuid      @id @default(uuid())
   email     Text      @unique
@@ -27,34 +33,41 @@ model User {
   profile   Profile?
   likes     Like[]
   meta      Json?
+  following User[]    @edge(Follows.followee)
+  followers User[]    @edge(Follows.follower)
 }
+
 model Profile {
-  id     Int  @id
-  userId Uuid @unique
-  bio    Text
+  id      Int      @id
+  userId  Uuid     @unique
+  bio     Text
   contact Contact?
-  places Geo[]?
-  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  places  Geo[]?
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
+
 model Post {
-  id        Int   @id
+  id        Int    @id
   authorId  Uuid
   editorId  Uuid?
   title     Text
-  views     Int   @default(0)
-  published Bool  @default(false)
-  author    User  @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  views     Int    @default(0)
+  published Bool   @default(false)
+  author    User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
   likes     Like[]
   @@namespace("blog")
   @@index([title])
   @@search(name: "post_text", fields: [title])
 }
+
 model Follows {
   followerId Uuid
   followeeId Uuid
+  follower   User @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee   User @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
   @@id([followerId, followeeId])
-  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
 }
+
 model Like {
   userId Uuid
   postId Int

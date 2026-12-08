@@ -1,7 +1,7 @@
 # Store example
 
 [schema.udb](schema.udb) and the files it imports define everything: tables, typed JSON,
-search, vectors, a follow graph, a cache table, database logic (a function, two procedures,
+search, vectors, a graph of four edges, a cache table, database logic (a function, two procedures,
 five triggers), identifiers made by the built-in crypto plugin, and which clients to
 generate. A TypeScript program and a Go program then run the
 same steps against the same database and print the same lines.
@@ -51,7 +51,13 @@ once, and runs both programs. It exits non-zero if either output differs from
   - `touchProduct`, `auditStock`, `keepOrderTotal`, `checkRating`, `promoteGold` (triggers):
     a stamp, an audit row per stock change, a total kept in step with items, a refused
     rating, and a customer promoted once paid orders reach 1000 cents.
-- **Search** (`ts_rank`), **nearest neighbours** (pgvector cosine), **graph reach** over `Follows`.
+- **A graph of four edges**, each an edge model with `@edge(from, …)` and `@edge(to, …)` ends:
+  `Follows` (customer to customer), `Wishes` (customer to product), `Pairs` (product to its
+  add-ons) and `Supplies` (supplier to product, with `leadDays`). The models at the ends
+  declare traversal fields such as `following Customer[] @edge(Follows.followee)`, and the
+  clients walk them: `db.customer.reach("following", [1], { hops: 2 })` /
+  `db.ReachCustomerFollowing(ctx, 1, 2)`. An edge between two models is walked one step.
+- **Search** (`ts_rank`) and **nearest neighbours** (pgvector cosine).
 - **Relations** in both directions, and a transaction that rolls back.
 
 ## Changing it

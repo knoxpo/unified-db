@@ -8,31 +8,33 @@ enum Role {
 
 // The shape of Post.meta. PostgreSQL refuses a row whose JSON does not match it.
 type PostMeta {
-  tags Text[]
-  minutes Int @min(1)
+  tags     Text[]
+  minutes  Int    @min(1)
   featured Bool?
 }
 
 model User {
-  id Uuid @id @default(uuid())
-  email Text @unique
-  name Text
-  role Role @default(MEMBER)
+  id        Uuid      @id @default(uuid())
+  email     Text      @unique
+  name      Text
+  role      Role      @default(MEMBER)
   createdAt Timestamp @default(now()) @map("created_at")
-  posts Post[]
+  posts     Post[]
+  following User[]    @edge(Follows.followee)
+  followers User[]    @edge(Follows.follower)
 
   @@map("users")
 }
 
 model Post {
-  id Int @id
-  authorId Uuid @map("author_id")
-  title Text
-  body Text
-  views Int @default(0)
-  meta PostMeta
+  id        Int        @id
+  authorId  Uuid       @map("author_id")
+  title     Text
+  body      Text
+  views     Int        @default(0)
+  meta      PostMeta
   embedding Vector(3)?
-  author User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  author    User       @relation(fields: [authorId], references: [id], onDelete: Cascade)
 
   @@map("posts")
   @@check("views >= 0")
@@ -46,15 +48,16 @@ model Post {
 model Follows {
   followerId Uuid @map("follower")
   followeeId Uuid @map("followee")
+  follower   User @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee   User @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
 
   @@id([followerId, followeeId])
   @@map("follows")
-  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
 }
 
 // A cache: an UNLOGGED table on PostgreSQL.
 model FeedCache {
-  userId Uuid @id @map("user_id")
+  userId  Uuid  @id @map("user_id")
   postIds Int[] @map("post_ids")
 
   @@map("feed_cache")

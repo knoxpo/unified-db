@@ -32,7 +32,8 @@ interface ModelDef {
   unique: string[][];
   indexes: { fields: string[]; unique: boolean }[];
   search: { name: string }[];
-  edge: { from_model: string; to_model: string } | null;
+  edge: { from_name?: string; to_name?: string; from_model: string; to_model: string } | null;
+  traversals?: { name: string; model: string; edge: string; end: string }[];
 }
 export interface Schema {
   enums: { name: string; values: string[] }[];
@@ -901,15 +902,19 @@ export class Orm {
     return Object.fromEntries(Object.entries(row).map(([name, value]) => [info.fields.get(name) ?? name, decode(value)]));
   }
   /**
-   * Records reachable from the record whose primary key is `start` over an `@@edge` model
+   * Records reachable from the record whose primary key is `start` over an edge model
    * within `hops` steps: records of the edge's `to` model, or of its `from` model when `inbound`.
    */
   traverse(edgeModel: string, start: unknown[], args: { hops: number; inbound?: boolean }): Promise<any[]> {
     return this.exclusive(async () => {
       const info = this.info(edgeModel);
       const edge = info.def.edge;
-      if (!edge) throw invalid(`\`${edgeModel}\` is not an @@edge model`);
+      if (!edge) throw invalid(`\`${edgeModel}\` is not an edge model`);
       const inbound = args.inbound ?? false;
+      // A second step would read one model's keys as the other's.
+      if (edge.from_model !== edge.to_model && args.hops > 1) {
+        throw invalid(`\`${edgeModel}\` joins two models, so it is walked one step: hops is 0 or 1`);
+      }
       const [from, reached] = [this.info(inbound ? edge.to_model : edge.from_model), this.info(inbound ? edge.from_model : edge.to_model)];
       const key = from.def.primary_key;
       if (!Array.isArray(start) || start.length !== key.length) throw invalid("start lists the primary key values of a record");
@@ -925,6 +930,17 @@ export class Orm {
       if (!Array.isArray(output?.Records)) throw invalid("unexpected response to traverse");
       return output.Records.map((row: Rec) => this.stored(reached, row));
     });
+  }
+  /**
+   * The records within `hops` steps of the `model` record whose primary key is `start`, over
+   * its traversal field `field` (such as `following Customer[] @edge(Follows.followee)`).
+   */
+  reach(model: string, field: string, start: unknown[], args: { hops: number }): Promise<any[]> {
+    const t = this.info(model).def.traversals?.find((t) => t.name === field);
+    if (!t) throw invalid(`\`${model}.${field}\` is not a traversal field`);
+    const edge = this.info(t.edge).def.edge;
+    if (!edge) throw invalid(`\`${t.edge}\` is not an edge model`);
+    return this.traverse(t.edge, start, { hops: args.hops, inbound: t.end === edge.from_name });
   }
   /** Full-text matches of `text` in a `@@search` index, best first, with their scores. */
   search(model: string, index: string, text: string, limit: number): Promise<{ record: any; score: number }[]> {
@@ -1042,6 +1058,8 @@ export interface ModelTypes {
   update: unknown;
   include: unknown;
   field: string;
+  /** Traversal fields, by name, to the model each reaches. */
+  reach: object;
 }
 export type OrderBy<F extends string> = { [K in F]?: "asc" | "desc" } | { [K in F]?: "asc" | "desc" }[];
 export interface FindArgs<T extends ModelTypes> {
@@ -1129,10 +1147,14 @@ export class Delegate<T extends ModelTypes> {
     return this.orm.patchJson(this.model, where, field, path, replacement);
   }
   /**
-   * For an `@@edge` model: the records reachable from the record whose primary key is `start`.
+   * For an edge model: the records reachable from the record whose primary key is `start`.
    * `R` is the edge's `to` model, or its `from` model when `inbound`.
    */
   traverse<R = unknown>(start: unknown[], args: { hops: number; inbound?: boolean }): Promise<R[]> {
     return this.orm.traverse(this.model, start, args);
+  }
+  /** The records within `hops` steps (at most 8) of the record with primary key `start`, over a traversal field. */
+  reach<K extends keyof T["reach"] & string>(field: K, start: unknown[], args: { hops: number }): Promise<T["reach"][K][]> {
+    return this.orm.reach(this.model, field, start, args);
   }
 }

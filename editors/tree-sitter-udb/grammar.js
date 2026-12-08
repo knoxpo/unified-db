@@ -204,7 +204,8 @@ export default grammar({
     arguments: ($) => seq("(", commaSep($.argument), ")"),
     argument: ($) =>
       seq(optional(seq(field("key", $.identifier), ":")), field("value", $._value)),
-    _value: ($) => choice($.string, $.number, $.boolean, $.call, $.identifier, $.list),
+    // `Model.field` names an edge end: `@edge(Follows.followee)`.
+    _value: ($) => choice($.string, $.number, $.boolean, $.call, $.member_expression, $.identifier, $.list),
     call: ($) => seq(field("function", $.identifier), "(", ")"),
     list: ($) => seq("[", commaSep($.argument), "]"),
 

@@ -2,7 +2,7 @@
 import * as rt from "unified-db-client";
 
 /** The schema model this client was generated from. */
-export const SCHEMA = "{\"enums\":[{\"name\":\"OrderStatus\",\"values\":[\"pending\",\"paid\",\"cancelled\"]},{\"name\":\"Tier\",\"values\":[\"standard\",\"gold\"]}],\"types\":[{\"name\":\"Address\",\"fields\":[{\"name\":\"street\",\"ty\":\"Text\",\"nullable\":false},{\"name\":\"city\",\"ty\":\"Text\",\"nullable\":false},{\"name\":\"country\",\"ty\":\"Text\",\"nullable\":false},{\"name\":\"zip\",\"ty\":\"Text\",\"nullable\":true}]},{\"name\":\"Specs\",\"fields\":[{\"name\":\"weightG\",\"ty\":\"Int\",\"nullable\":false,\"min\":1.0},{\"name\":\"color\",\"ty\":\"Text\",\"nullable\":true}],\"extra\":{\"name\":\"attribute\",\"ty\":\"Text\",\"nullable\":false}}],\"models\":[{\"name\":\"Customer\",\"table\":\"customers\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"email\",\"kind\":{\"Scalar\":{\"column\":\"email\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"tier\",\"kind\":{\"Scalar\":{\"column\":\"tier\",\"ty\":{\"Enum\":\"Tier\"},\"nullable\":false,\"default\":{\"Literal\":{\"Text\":\"standard\"}},\"was\":null}}},{\"name\":\"address\",\"kind\":{\"Scalar\":{\"column\":\"address\",\"ty\":{\"Composite\":\"Address\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"createdAt\",\"kind\":{\"Scalar\":{\"column\":\"created_at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}},{\"name\":\"orders\",\"kind\":{\"Relation\":{\"model\":\"Order\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}},{\"name\":\"reviews\",\"kind\":{\"Relation\":{\"model\":\"Review\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[[\"email\"]],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Category\",\"table\":\"categories\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"parentId\",\"kind\":{\"Scalar\":{\"column\":\"parent_id\",\"ty\":\"Int\",\"nullable\":true,\"default\":null,\"was\":null}}},{\"name\":\"parent\",\"kind\":{\"Relation\":{\"model\":\"Category\",\"arity\":\"Optional\",\"name\":\"tree\",\"fields\":[\"parentId\"],\"references\":[\"id\"],\"on_delete\":\"SetNull\"}}},{\"name\":\"children\",\"kind\":{\"Relation\":{\"model\":\"Category\",\"arity\":\"Many\",\"name\":\"tree\",\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}},{\"name\":\"products\",\"kind\":{\"Relation\":{\"model\":\"Product\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Product\",\"table\":\"products\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"categoryId\",\"kind\":{\"Scalar\":{\"column\":\"category_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"sku\",\"kind\":{\"Scalar\":{\"column\":\"sku\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"description\",\"kind\":{\"Scalar\":{\"column\":\"description\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"price\",\"kind\":{\"Scalar\":{\"column\":\"price\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"stock\",\"kind\":{\"Scalar\":{\"column\":\"stock\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"specs\",\"kind\":{\"Scalar\":{\"column\":\"specs\",\"ty\":{\"Composite\":\"Specs\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"embedding\",\"kind\":{\"Scalar\":{\"column\":\"embedding\",\"ty\":{\"Vector\":3},\"nullable\":true,\"default\":null,\"was\":null}}},{\"name\":\"updatedAt\",\"kind\":{\"Scalar\":{\"column\":\"updated_at\",\"ty\":\"Timestamp\",\"nullable\":true,\"default\":null,\"was\":null}}},{\"name\":\"category\",\"kind\":{\"Relation\":{\"model\":\"Category\",\"arity\":\"One\",\"name\":null,\"fields\":[\"categoryId\"],\"references\":[\"id\"],\"on_delete\":\"Restrict\"}}},{\"name\":\"items\",\"kind\":{\"Relation\":{\"model\":\"OrderItem\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}},{\"name\":\"reviews\",\"kind\":{\"Relation\":{\"model\":\"Review\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[[\"sku\"]],\"indexes\":[{\"name\":\"products_category\",\"fields\":[\"categoryId\"],\"unique\":false}],\"json_indexes\":[{\"name\":\"products_weight\",\"field\":\"specs\",\"path\":\"$.weightG\",\"ty\":\"Int\"}],\"vector_indexes\":[{\"name\":\"products_embedding\",\"field\":\"embedding\",\"metric\":\"cosine\"}],\"search\":[{\"name\":\"product_text\",\"fields\":[[\"description\",1.0],[\"name\",2.0]],\"k1\":1.2,\"b\":0.75,\"analyzer\":\"english_v1\",\"stop_words\":[],\"settings\":{\"facets\":[],\"typo\":{\"enabled\":false,\"min_len_one\":4,\"min_len_two\":8,\"disabled_fields\":[],\"exempt_words\":[]},\"prefix\":\"None\",\"ranking\":[],\"attribute_order\":[],\"custom_ranking\":[],\"distinct\":null,\"snippets\":{},\"default_limit\":null,\"default_highlight\":[],\"default_sort\":null}}],\"edge\":null,\"checks\":[\"price >= 0 AND stock >= 0\"]},{\"name\":\"Order\",\"table\":\"orders\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customer_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"status\",\"kind\":{\"Scalar\":{\"column\":\"status\",\"ty\":{\"Enum\":\"OrderStatus\"},\"nullable\":false,\"default\":{\"Literal\":{\"Text\":\"pending\"}},\"was\":null}}},{\"name\":\"total\",\"kind\":{\"Scalar\":{\"column\":\"total\",\"ty\":\"Int\",\"nullable\":false,\"default\":{\"Literal\":{\"Int\":0}},\"was\":null}}},{\"name\":\"ref\",\"kind\":{\"Scalar\":{\"column\":\"ref\",\"ty\":\"Text\",\"nullable\":false,\"default\":{\"Call\":\"objectId\"},\"was\":null}}},{\"name\":\"placedAt\",\"kind\":{\"Scalar\":{\"column\":\"placed_at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}},{\"name\":\"customer\",\"kind\":{\"Relation\":{\"model\":\"Customer\",\"arity\":\"One\",\"name\":null,\"fields\":[\"customerId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}},{\"name\":\"items\",\"kind\":{\"Relation\":{\"model\":\"OrderItem\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[{\"name\":\"orders_customer\",\"fields\":[\"customerId\"],\"unique\":false}],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"OrderItem\",\"table\":\"order_items\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"orderId\",\"kind\":{\"Scalar\":{\"column\":\"order_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"qty\",\"kind\":{\"Scalar\":{\"column\":\"qty\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"unitPrice\",\"kind\":{\"Scalar\":{\"column\":\"unit_price\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"order\",\"kind\":{\"Relation\":{\"model\":\"Order\",\"arity\":\"One\",\"name\":null,\"fields\":[\"orderId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}},{\"name\":\"product\",\"kind\":{\"Relation\":{\"model\":\"Product\",\"arity\":\"One\",\"name\":null,\"fields\":[\"productId\"],\"references\":[\"id\"],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"orderId\",\"productId\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Review\",\"table\":\"reviews\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customer_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"rating\",\"kind\":{\"Scalar\":{\"column\":\"rating\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"body\",\"kind\":{\"Scalar\":{\"column\":\"body\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"product\",\"kind\":{\"Relation\":{\"model\":\"Product\",\"arity\":\"One\",\"name\":null,\"fields\":[\"productId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}},{\"name\":\"customer\",\"kind\":{\"Relation\":{\"model\":\"Customer\",\"arity\":\"One\",\"name\":null,\"fields\":[\"customerId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Follows\",\"table\":\"follows\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"followerId\",\"kind\":{\"Scalar\":{\"column\":\"follower\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"followeeId\",\"kind\":{\"Scalar\":{\"column\":\"followee\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"followerId\",\"followeeId\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":{\"from_model\":\"Customer\",\"from_fields\":[\"followerId\"],\"to_model\":\"Customer\",\"to_fields\":[\"followeeId\"],\"on_delete\":\"Cascade\"}},{\"name\":\"StockEvent\",\"table\":\"stock_events\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Uuid\",\"nullable\":false,\"default\":\"Uuid\",\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"delta\",\"kind\":{\"Scalar\":{\"column\":\"delta\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"at\",\"kind\":{\"Scalar\":{\"column\":\"at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"SessionCache\",\"table\":\"session_cache\",\"namespace\":\"public\",\"storage\":\"MemoryOnly\",\"was\":null,\"fields\":[{\"name\":\"token\",\"kind\":{\"Scalar\":{\"column\":\"token\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customer_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"token\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null}]}";
+export const SCHEMA = "{\"enums\":[{\"name\":\"OrderStatus\",\"values\":[\"pending\",\"paid\",\"cancelled\"]},{\"name\":\"Tier\",\"values\":[\"standard\",\"gold\"]}],\"types\":[{\"name\":\"Address\",\"fields\":[{\"name\":\"street\",\"ty\":\"Text\",\"nullable\":false},{\"name\":\"city\",\"ty\":\"Text\",\"nullable\":false},{\"name\":\"country\",\"ty\":\"Text\",\"nullable\":false},{\"name\":\"zip\",\"ty\":\"Text\",\"nullable\":true}]},{\"name\":\"Specs\",\"fields\":[{\"name\":\"weightG\",\"ty\":\"Int\",\"nullable\":false,\"min\":1.0},{\"name\":\"color\",\"ty\":\"Text\",\"nullable\":true}],\"extra\":{\"name\":\"attribute\",\"ty\":\"Text\",\"nullable\":false}}],\"models\":[{\"name\":\"Customer\",\"table\":\"customers\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"email\",\"kind\":{\"Scalar\":{\"column\":\"email\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"tier\",\"kind\":{\"Scalar\":{\"column\":\"tier\",\"ty\":{\"Enum\":\"Tier\"},\"nullable\":false,\"default\":{\"Literal\":{\"Text\":\"standard\"}},\"was\":null}}},{\"name\":\"address\",\"kind\":{\"Scalar\":{\"column\":\"address\",\"ty\":{\"Composite\":\"Address\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"createdAt\",\"kind\":{\"Scalar\":{\"column\":\"created_at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}},{\"name\":\"orders\",\"kind\":{\"Relation\":{\"model\":\"Order\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}},{\"name\":\"reviews\",\"kind\":{\"Relation\":{\"model\":\"Review\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[[\"email\"]],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null,\"traversals\":[{\"name\":\"following\",\"model\":\"Customer\",\"edge\":\"Follows\",\"end\":\"followee\"},{\"name\":\"followers\",\"model\":\"Customer\",\"edge\":\"Follows\",\"end\":\"follower\"},{\"name\":\"wishlist\",\"model\":\"Product\",\"edge\":\"Wishes\",\"end\":\"product\"}]},{\"name\":\"Category\",\"table\":\"categories\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"parentId\",\"kind\":{\"Scalar\":{\"column\":\"parent_id\",\"ty\":\"Int\",\"nullable\":true,\"default\":null,\"was\":null}}},{\"name\":\"parent\",\"kind\":{\"Relation\":{\"model\":\"Category\",\"arity\":\"Optional\",\"name\":\"tree\",\"fields\":[\"parentId\"],\"references\":[\"id\"],\"on_delete\":\"SetNull\"}}},{\"name\":\"children\",\"kind\":{\"Relation\":{\"model\":\"Category\",\"arity\":\"Many\",\"name\":\"tree\",\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}},{\"name\":\"products\",\"kind\":{\"Relation\":{\"model\":\"Product\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Product\",\"table\":\"products\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"categoryId\",\"kind\":{\"Scalar\":{\"column\":\"category_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"sku\",\"kind\":{\"Scalar\":{\"column\":\"sku\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"description\",\"kind\":{\"Scalar\":{\"column\":\"description\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"price\",\"kind\":{\"Scalar\":{\"column\":\"price\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"stock\",\"kind\":{\"Scalar\":{\"column\":\"stock\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"specs\",\"kind\":{\"Scalar\":{\"column\":\"specs\",\"ty\":{\"Composite\":\"Specs\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"embedding\",\"kind\":{\"Scalar\":{\"column\":\"embedding\",\"ty\":{\"Vector\":3},\"nullable\":true,\"default\":null,\"was\":null}}},{\"name\":\"updatedAt\",\"kind\":{\"Scalar\":{\"column\":\"updated_at\",\"ty\":\"Timestamp\",\"nullable\":true,\"default\":null,\"was\":null}}},{\"name\":\"category\",\"kind\":{\"Relation\":{\"model\":\"Category\",\"arity\":\"One\",\"name\":null,\"fields\":[\"categoryId\"],\"references\":[\"id\"],\"on_delete\":\"Restrict\"}}},{\"name\":\"items\",\"kind\":{\"Relation\":{\"model\":\"OrderItem\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}},{\"name\":\"reviews\",\"kind\":{\"Relation\":{\"model\":\"Review\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[[\"sku\"]],\"indexes\":[{\"name\":\"products_category\",\"fields\":[\"categoryId\"],\"unique\":false}],\"json_indexes\":[{\"name\":\"products_weight\",\"field\":\"specs\",\"path\":\"$.weightG\",\"ty\":\"Int\"}],\"vector_indexes\":[{\"name\":\"products_embedding\",\"field\":\"embedding\",\"metric\":\"cosine\"}],\"search\":[{\"name\":\"product_text\",\"fields\":[[\"description\",1.0],[\"name\",2.0]],\"k1\":1.2,\"b\":0.75,\"analyzer\":\"english_v1\",\"stop_words\":[],\"settings\":{\"facets\":[],\"typo\":{\"enabled\":false,\"min_len_one\":4,\"min_len_two\":8,\"disabled_fields\":[],\"exempt_words\":[]},\"prefix\":\"None\",\"ranking\":[],\"attribute_order\":[],\"custom_ranking\":[],\"distinct\":null,\"snippets\":{},\"default_limit\":null,\"default_highlight\":[],\"default_sort\":null}}],\"edge\":null,\"traversals\":[{\"name\":\"wishedBy\",\"model\":\"Customer\",\"edge\":\"Wishes\",\"end\":\"customer\"},{\"name\":\"addOns\",\"model\":\"Product\",\"edge\":\"Pairs\",\"end\":\"addOn\"},{\"name\":\"addOnFor\",\"model\":\"Product\",\"edge\":\"Pairs\",\"end\":\"base\"},{\"name\":\"suppliers\",\"model\":\"Supplier\",\"edge\":\"Supplies\",\"end\":\"supplier\"}],\"checks\":[\"price >= 0 AND stock >= 0\"]},{\"name\":\"Order\",\"table\":\"orders\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customer_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"status\",\"kind\":{\"Scalar\":{\"column\":\"status\",\"ty\":{\"Enum\":\"OrderStatus\"},\"nullable\":false,\"default\":{\"Literal\":{\"Text\":\"pending\"}},\"was\":null}}},{\"name\":\"total\",\"kind\":{\"Scalar\":{\"column\":\"total\",\"ty\":\"Int\",\"nullable\":false,\"default\":{\"Literal\":{\"Int\":0}},\"was\":null}}},{\"name\":\"ref\",\"kind\":{\"Scalar\":{\"column\":\"ref\",\"ty\":\"Text\",\"nullable\":false,\"default\":{\"Call\":\"objectId\"},\"was\":null}}},{\"name\":\"placedAt\",\"kind\":{\"Scalar\":{\"column\":\"placed_at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}},{\"name\":\"customer\",\"kind\":{\"Relation\":{\"model\":\"Customer\",\"arity\":\"One\",\"name\":null,\"fields\":[\"customerId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}},{\"name\":\"items\",\"kind\":{\"Relation\":{\"model\":\"OrderItem\",\"arity\":\"Many\",\"name\":null,\"fields\":[],\"references\":[],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[{\"name\":\"orders_customer\",\"fields\":[\"customerId\"],\"unique\":false}],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"OrderItem\",\"table\":\"order_items\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"orderId\",\"kind\":{\"Scalar\":{\"column\":\"order_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"qty\",\"kind\":{\"Scalar\":{\"column\":\"qty\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"unitPrice\",\"kind\":{\"Scalar\":{\"column\":\"unit_price\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"order\",\"kind\":{\"Relation\":{\"model\":\"Order\",\"arity\":\"One\",\"name\":null,\"fields\":[\"orderId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}},{\"name\":\"product\",\"kind\":{\"Relation\":{\"model\":\"Product\",\"arity\":\"One\",\"name\":null,\"fields\":[\"productId\"],\"references\":[\"id\"],\"on_delete\":\"Restrict\"}}}],\"primary_key\":[\"orderId\",\"productId\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Review\",\"table\":\"reviews\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customer_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"rating\",\"kind\":{\"Scalar\":{\"column\":\"rating\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"body\",\"kind\":{\"Scalar\":{\"column\":\"body\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"product\",\"kind\":{\"Relation\":{\"model\":\"Product\",\"arity\":\"One\",\"name\":null,\"fields\":[\"productId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}},{\"name\":\"customer\",\"kind\":{\"Relation\":{\"model\":\"Customer\",\"arity\":\"One\",\"name\":null,\"fields\":[\"customerId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Supplier\",\"table\":\"suppliers\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null,\"traversals\":[{\"name\":\"supplies\",\"model\":\"Product\",\"edge\":\"Supplies\",\"end\":\"product\"}]},{\"name\":\"Follows\",\"table\":\"follows\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"followerId\",\"kind\":{\"Scalar\":{\"column\":\"follower\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"followeeId\",\"kind\":{\"Scalar\":{\"column\":\"followee\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"since\",\"kind\":{\"Scalar\":{\"column\":\"since\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}}],\"primary_key\":[\"followerId\",\"followeeId\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":{\"from_name\":\"follower\",\"to_name\":\"followee\",\"from_model\":\"Customer\",\"from_fields\":[\"followerId\"],\"to_model\":\"Customer\",\"to_fields\":[\"followeeId\"],\"on_delete\":\"Cascade\"}},{\"name\":\"Wishes\",\"table\":\"wishes\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customer_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"addedAt\",\"kind\":{\"Scalar\":{\"column\":\"added_at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}}],\"primary_key\":[\"customerId\",\"productId\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":{\"from_name\":\"customer\",\"to_name\":\"product\",\"from_model\":\"Customer\",\"from_fields\":[\"customerId\"],\"to_model\":\"Product\",\"to_fields\":[\"productId\"],\"on_delete\":\"Cascade\"}},{\"name\":\"Pairs\",\"table\":\"pairs\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"baseId\",\"kind\":{\"Scalar\":{\"column\":\"base_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"addOnId\",\"kind\":{\"Scalar\":{\"column\":\"add_on_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"baseId\",\"addOnId\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":{\"from_name\":\"base\",\"to_name\":\"addOn\",\"from_model\":\"Product\",\"from_fields\":[\"baseId\"],\"to_model\":\"Product\",\"to_fields\":[\"addOnId\"],\"on_delete\":\"Cascade\"}},{\"name\":\"Supplies\",\"table\":\"supplies\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"supplierId\",\"kind\":{\"Scalar\":{\"column\":\"supplier_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"leadDays\",\"kind\":{\"Scalar\":{\"column\":\"lead_days\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"supplierId\",\"productId\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":{\"from_name\":\"supplier\",\"to_name\":\"product\",\"from_model\":\"Supplier\",\"from_fields\":[\"supplierId\"],\"to_model\":\"Product\",\"to_fields\":[\"productId\"],\"on_delete\":\"Cascade\"},\"checks\":[\"lead_days > 0\"]},{\"name\":\"StockEvent\",\"table\":\"stock_events\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Uuid\",\"nullable\":false,\"default\":\"Uuid\",\"was\":null}}},{\"name\":\"productId\",\"kind\":{\"Scalar\":{\"column\":\"product_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"delta\",\"kind\":{\"Scalar\":{\"column\":\"delta\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"at\",\"kind\":{\"Scalar\":{\"column\":\"at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"SessionCache\",\"table\":\"session_cache\",\"namespace\":\"public\",\"storage\":\"MemoryOnly\",\"was\":null,\"fields\":[{\"name\":\"token\",\"kind\":{\"Scalar\":{\"column\":\"token\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customer_id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"token\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null}]}";
 
 export type OrderStatus = "pending" | "paid" | "cancelled";
 
@@ -91,6 +91,7 @@ export interface CustomerTypes {
   update: CustomerUpdate;
   include: CustomerInclude;
   field: "id" | "email" | "name" | "tier" | "address" | "createdAt";
+  reach: { following: Customer; followers: Customer; wishlist: Product };
 }
 
 export interface Category {
@@ -147,6 +148,7 @@ export interface CategoryTypes {
   update: CategoryUpdate;
   include: CategoryInclude;
   field: "id" | "name" | "parentId";
+  reach: {};
 }
 
 export interface Product {
@@ -231,6 +233,7 @@ export interface ProductTypes {
   update: ProductUpdate;
   include: ProductInclude;
   field: "id" | "categoryId" | "sku" | "name" | "description" | "price" | "stock" | "specs" | "embedding" | "updatedAt";
+  reach: { wishedBy: Customer; addOns: Product; addOnFor: Product; suppliers: Supplier };
 }
 
 export interface Order {
@@ -293,6 +296,7 @@ export interface OrderTypes {
   update: OrderUpdate;
   include: OrderInclude;
   field: "id" | "customerId" | "status" | "total" | "ref" | "placedAt";
+  reach: {};
 }
 
 export interface OrderItem {
@@ -346,6 +350,7 @@ export interface OrderItemTypes {
   update: OrderItemUpdate;
   include: OrderItemInclude;
   field: "orderId" | "productId" | "qty" | "unitPrice";
+  reach: {};
 }
 
 export interface Review {
@@ -404,11 +409,48 @@ export interface ReviewTypes {
   update: ReviewUpdate;
   include: ReviewInclude;
   field: "id" | "productId" | "customerId" | "rating" | "body";
+  reach: {};
+}
+
+export interface Supplier {
+  id: bigint;
+  name: string;
+}
+export interface SupplierWhere {
+  AND?: SupplierWhere[];
+  OR?: SupplierWhere[];
+  NOT?: SupplierWhere;
+  id?: rt.Filter<rt.IntInput>;
+  name?: rt.TextFilter<string>;
+}
+/** A key that identifies one record. */
+export type SupplierUnique = { id: rt.IntInput };
+/** A new record. Optional fields have a default, are nullable, or are set by a relation. */
+export interface SupplierCreate {
+  id: rt.IntInput;
+  name: string;
+}
+/** Fields to change; untouched fields keep their value. */
+export interface SupplierUpdate {
+  name?: string;
+}
+export interface SupplierInclude {
+}
+export interface SupplierTypes {
+  model: Supplier;
+  where: SupplierWhere;
+  unique: SupplierUnique;
+  create: SupplierCreate;
+  update: SupplierUpdate;
+  include: SupplierInclude;
+  field: "id" | "name";
+  reach: { supplies: Product };
 }
 
 export interface Follows {
   followerId: bigint;
   followeeId: bigint;
+  since: bigint;
 }
 export interface FollowsWhere {
   AND?: FollowsWhere[];
@@ -416,6 +458,7 @@ export interface FollowsWhere {
   NOT?: FollowsWhere;
   followerId?: rt.Filter<rt.IntInput>;
   followeeId?: rt.Filter<rt.IntInput>;
+  since?: rt.Filter<rt.TimestampInput>;
 }
 /** A key that identifies one record. */
 export type FollowsUnique = { followerId: rt.IntInput; followeeId: rt.IntInput };
@@ -423,9 +466,11 @@ export type FollowsUnique = { followerId: rt.IntInput; followeeId: rt.IntInput }
 export interface FollowsCreate {
   followerId: rt.IntInput;
   followeeId: rt.IntInput;
+  since?: rt.TimestampInput;
 }
 /** Fields to change; untouched fields keep their value. */
 export interface FollowsUpdate {
+  since?: rt.TimestampInput;
 }
 export interface FollowsInclude {
 }
@@ -436,7 +481,118 @@ export interface FollowsTypes {
   create: FollowsCreate;
   update: FollowsUpdate;
   include: FollowsInclude;
-  field: "followerId" | "followeeId";
+  field: "followerId" | "followeeId" | "since";
+  reach: {};
+}
+
+export interface Wishes {
+  customerId: bigint;
+  productId: bigint;
+  addedAt: bigint;
+}
+export interface WishesWhere {
+  AND?: WishesWhere[];
+  OR?: WishesWhere[];
+  NOT?: WishesWhere;
+  customerId?: rt.Filter<rt.IntInput>;
+  productId?: rt.Filter<rt.IntInput>;
+  addedAt?: rt.Filter<rt.TimestampInput>;
+}
+/** A key that identifies one record. */
+export type WishesUnique = { customerId: rt.IntInput; productId: rt.IntInput };
+/** A new record. Optional fields have a default, are nullable, or are set by a relation. */
+export interface WishesCreate {
+  customerId: rt.IntInput;
+  productId: rt.IntInput;
+  addedAt?: rt.TimestampInput;
+}
+/** Fields to change; untouched fields keep their value. */
+export interface WishesUpdate {
+  addedAt?: rt.TimestampInput;
+}
+export interface WishesInclude {
+}
+export interface WishesTypes {
+  model: Wishes;
+  where: WishesWhere;
+  unique: WishesUnique;
+  create: WishesCreate;
+  update: WishesUpdate;
+  include: WishesInclude;
+  field: "customerId" | "productId" | "addedAt";
+  reach: {};
+}
+
+export interface Pairs {
+  baseId: bigint;
+  addOnId: bigint;
+}
+export interface PairsWhere {
+  AND?: PairsWhere[];
+  OR?: PairsWhere[];
+  NOT?: PairsWhere;
+  baseId?: rt.Filter<rt.IntInput>;
+  addOnId?: rt.Filter<rt.IntInput>;
+}
+/** A key that identifies one record. */
+export type PairsUnique = { baseId: rt.IntInput; addOnId: rt.IntInput };
+/** A new record. Optional fields have a default, are nullable, or are set by a relation. */
+export interface PairsCreate {
+  baseId: rt.IntInput;
+  addOnId: rt.IntInput;
+}
+/** Fields to change; untouched fields keep their value. */
+export interface PairsUpdate {
+}
+export interface PairsInclude {
+}
+export interface PairsTypes {
+  model: Pairs;
+  where: PairsWhere;
+  unique: PairsUnique;
+  create: PairsCreate;
+  update: PairsUpdate;
+  include: PairsInclude;
+  field: "baseId" | "addOnId";
+  reach: {};
+}
+
+export interface Supplies {
+  supplierId: bigint;
+  productId: bigint;
+  leadDays: bigint;
+}
+export interface SuppliesWhere {
+  AND?: SuppliesWhere[];
+  OR?: SuppliesWhere[];
+  NOT?: SuppliesWhere;
+  supplierId?: rt.Filter<rt.IntInput>;
+  productId?: rt.Filter<rt.IntInput>;
+  leadDays?: rt.Filter<rt.IntInput>;
+}
+/** A key that identifies one record. */
+export type SuppliesUnique = { supplierId: rt.IntInput; productId: rt.IntInput };
+/** A new record. Optional fields have a default, are nullable, or are set by a relation. */
+export interface SuppliesCreate {
+  supplierId: rt.IntInput;
+  productId: rt.IntInput;
+  leadDays: rt.IntInput;
+}
+/** Fields to change; untouched fields keep their value. */
+export interface SuppliesUpdate {
+  leadDays?: rt.IntInput;
+}
+export interface SuppliesInclude {
+}
+export interface SuppliesTypes {
+  model: Supplies;
+  where: SuppliesWhere;
+  unique: SuppliesUnique;
+  create: SuppliesCreate;
+  update: SuppliesUpdate;
+  include: SuppliesInclude;
+  field: "supplierId" | "productId" | "leadDays";
+  reach: {};
 }
 
 export interface StockEvent {
@@ -479,6 +635,7 @@ export interface StockEventTypes {
   update: StockEventUpdate;
   include: StockEventInclude;
   field: "id" | "productId" | "delta" | "at";
+  reach: {};
 }
 
 export interface SessionCache {
@@ -513,6 +670,7 @@ export interface SessionCacheTypes {
   update: SessionCacheUpdate;
   include: SessionCacheInclude;
   field: "token" | "customerId";
+  reach: {};
 }
 
 /** The generated client: one delegate per model over a shared connection. */
@@ -524,7 +682,11 @@ export class UnifiedDb {
   readonly order: rt.Delegate<OrderTypes>;
   readonly orderItem: rt.Delegate<OrderItemTypes>;
   readonly review: rt.Delegate<ReviewTypes>;
+  readonly supplier: rt.Delegate<SupplierTypes>;
   readonly follows: rt.Delegate<FollowsTypes>;
+  readonly wishes: rt.Delegate<WishesTypes>;
+  readonly pairs: rt.Delegate<PairsTypes>;
+  readonly supplies: rt.Delegate<SuppliesTypes>;
   readonly stockEvent: rt.Delegate<StockEventTypes>;
   readonly sessionCache: rt.Delegate<SessionCacheTypes>;
   /** The schema's functions and procedures. PostgreSQL only; a function's result is null when it returns null. */
@@ -552,7 +714,11 @@ export class UnifiedDb {
     this.order = new rt.Delegate(orm, "Order");
     this.orderItem = new rt.Delegate(orm, "OrderItem");
     this.review = new rt.Delegate(orm, "Review");
+    this.supplier = new rt.Delegate(orm, "Supplier");
     this.follows = new rt.Delegate(orm, "Follows");
+    this.wishes = new rt.Delegate(orm, "Wishes");
+    this.pairs = new rt.Delegate(orm, "Pairs");
+    this.supplies = new rt.Delegate(orm, "Supplies");
     this.stockEvent = new rt.Delegate(orm, "StockEvent");
     this.sessionCache = new rt.Delegate(orm, "SessionCache");
   }

@@ -27,6 +27,7 @@ try {
   await db.customer.deleteMany();
   await db.product.deleteMany();
   await db.category.deleteMany();
+  await db.supplier.deleteMany();
 
   // A category tree.
   await db.category.create({ data: { id: 1, name: "Hardware" } });
@@ -52,7 +53,14 @@ try {
   for (const [id, name, city] of [[1, "Ann", "Pune"], [2, "Bob", "Lisbon"], [3, "Cy", "Austin"]] as const) {
     await db.customer.create({ data: { id, email: `${name.toLowerCase()}@example.com`, name, address: { street: "1 Main St", city, country: "XX" } } });
   }
+  // Edges: who follows whom, who wants what, what goes with what, who supplies what.
   await db.follows.createMany({ data: [{ followerId: 1, followeeId: 2 }, { followerId: 2, followeeId: 3 }] });
+  await db.wishes.createMany({ data: [{ customerId: 1, productId: 3 }, { customerId: 1, productId: 4 }, { customerId: 3, productId: 4 }] });
+  await db.pairs.createMany({ data: [{ baseId: 3, addOnId: 1 }, { baseId: 1, addOnId: 2 }] });
+  await db.supplier.createMany({ data: [{ id: 1, name: "Acme" }, { id: 2, name: "Forge" }] });
+  await db.supplies.createMany({
+    data: [{ supplierId: 1, productId: 1, leadDays: 7 }, { supplierId: 1, productId: 2, leadDays: 7 }, { supplierId: 2, productId: 1, leadDays: 3 }, { supplierId: 2, productId: 3, leadDays: 5 }],
+  });
   await db.sessionCache.create({ data: { token: "t-ann", customerId: 1 } });
   show("customers", ...(await db.customer.findMany({ orderBy: { id: "asc" } })).map((c) => `${c.name} ${c.tier}`));
   show("sessions", await db.sessionCache.count());
@@ -83,10 +91,23 @@ try {
   await db.review.create({ data: { id: 1, productId: 3, customerId: 1, rating: 5, body: "great" } });
   show("reviews", await db.review.count({ where: { product: { is: { name: "Claw hammer" } } } }));
 
-  // Search, similarity and the follow graph.
+  // Search and similarity.
   show("search", ...(await db.product.search("product_text", "hammer or bolt", 5)).map((hit) => hit.record.name));
   show("nearest", ...(await db.product.nearest("embedding", [1, 0, 0], { limit: 2 })).map((hit) => `${hit.record.name} ${hit.distance.toFixed(3)}`));
-  show("ann reaches", ...(await db.follows.traverse<{ name: string }>([1], { hops: 2 })).map((c) => c.name));
+  // The graph, through traversal fields: `reach(field, key, { hops })`, typed by the field.
+  const names = (found: { name: string }[]) => found.map((r) => r.name);
+  show("ann follows", ...names(await db.customer.reach("following", [1], { hops: 1 })));
+  show("ann reaches", ...names(await db.customer.reach("following", [1], { hops: 2 })));
+  show("cy followers within 2", ...names(await db.customer.reach("followers", [3], { hops: 2 })));
+  show("ann wishlist", ...names(await db.customer.reach("wishlist", [1], { hops: 1 })));
+  show("drill wished by", ...names(await db.product.reach("wishedBy", [4], { hops: 1 })));
+  show("wishlist 2 steps refused", (await refused(db.customer.reach("wishlist", [1], { hops: 2 }))) !== "accepted");
+  show("hammer add-ons within 2", ...names(await db.product.reach("addOns", [3], { hops: 2 })));
+  show("screw is an add-on for", ...names(await db.product.reach("addOnFor", [2], { hops: 1 })));
+  show("acme supplies", ...names(await db.supplier.reach("supplies", [1], { hops: 1 })));
+  show("bolt suppliers", ...names(await db.product.reach("suppliers", [1], { hops: 1 })));
+  // An edge is a table too: its own columns are read like any model's.
+  show("bolt lead days", ...(await db.supplies.findMany({ where: { productId: 1 }, orderBy: { leadDays: "asc" } })).map((s) => s.leadDays));
 
   // Relations both ways.
   const ann = await db.customer.findUnique({ where: { id: 1 }, include: { orders: { include: { items: true } } } });

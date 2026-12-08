@@ -69,6 +69,7 @@ func main() {
 		func() (int64, error) { return db.Customer.Delete(ctx, store.All()) },
 		func() (int64, error) { return db.Product.Delete(ctx, store.All()) },
 		func() (int64, error) { return db.Category.Delete(ctx, store.All()) },
+		func() (int64, error) { return db.Supplier.Delete(ctx, store.All()) },
 	} {
 		_, err := clear()
 		check(err)
@@ -119,8 +120,25 @@ func main() {
 		_, err := db.Customer.Create(ctx, store.CustomerCreate{Id: c.id, Email: strings.ToLower(c.name) + "@example.com", Name: c.name, Address: address})
 		check(err)
 	}
+	// Edges: who follows whom, who wants what, what goes with what, who supplies what.
 	for _, edge := range []store.FollowsCreate{{FollowerId: 1, FolloweeId: 2}, {FollowerId: 2, FolloweeId: 3}} {
 		_, err := db.Follows.Create(ctx, edge)
+		check(err)
+	}
+	for _, edge := range []store.WishesCreate{{CustomerId: 1, ProductId: 3}, {CustomerId: 1, ProductId: 4}, {CustomerId: 3, ProductId: 4}} {
+		_, err := db.Wishes.Create(ctx, edge)
+		check(err)
+	}
+	for _, edge := range []store.PairsCreate{{BaseId: 3, AddOnId: 1}, {BaseId: 1, AddOnId: 2}} {
+		_, err := db.Pairs.Create(ctx, edge)
+		check(err)
+	}
+	for _, supplier := range []store.SupplierCreate{{Id: 1, Name: "Acme"}, {Id: 2, Name: "Forge"}} {
+		_, err := db.Supplier.Create(ctx, supplier)
+		check(err)
+	}
+	for _, edge := range []store.SuppliesCreate{{SupplierId: 1, ProductId: 1, LeadDays: 7}, {SupplierId: 1, ProductId: 2, LeadDays: 7}, {SupplierId: 2, ProductId: 1, LeadDays: 3}, {SupplierId: 2, ProductId: 3, LeadDays: 5}} {
+		_, err := db.Supplies.Create(ctx, edge)
 		check(err)
 	}
 	_, err = db.SessionCache.Create(ctx, store.SessionCacheCreate{Token: "t-ann", CustomerId: 1})
@@ -179,16 +197,40 @@ func main() {
 	check(err)
 	show("reviews", reviews)
 
-	// Search, similarity and the follow graph.
+	// Search and similarity.
 	hits, err := db.Product.Search(ctx, "product_text", "hammer or bolt", 5)
 	check(err)
 	show("search", each(hits, func(h store.Hit[store.Product]) any { return h.Record.Name })...)
 	near, err := db.Product.Nearest(ctx, store.ProductCols.Embedding, store.Vector{1, 0, 0}, store.Cosine, 2, store.Cond{})
 	check(err)
 	show("nearest", each(near, func(n store.Near[store.Product]) any { return fmt.Sprintf("%s %.3f", n.Record.Name, n.Distance) })...)
-	reached, err := db.ReachFollows(ctx, 1, 2)
+
+	// The graph, through traversal fields: one method per field, a hop count each.
+	who := func(found []store.Customer, err error) []any {
+		check(err)
+		return each(found, func(c store.Customer) any { return c.Name })
+	}
+	what := func(found []store.Product, err error) []any {
+		check(err)
+		return each(found, func(p store.Product) any { return p.Name })
+	}
+	show("ann follows", who(db.ReachCustomerFollowing(ctx, 1, 1))...)
+	show("ann reaches", who(db.ReachCustomerFollowing(ctx, 1, 2))...)
+	show("cy followers within 2", who(db.ReachCustomerFollowers(ctx, 3, 2))...)
+	show("ann wishlist", what(db.ReachCustomerWishlist(ctx, 1, 1))...)
+	show("drill wished by", who(db.ReachProductWishedBy(ctx, 4, 1))...)
+	_, err = db.ReachCustomerWishlist(ctx, 1, 2)
+	show("wishlist 2 steps refused", err != nil)
+	show("hammer add-ons within 2", what(db.ReachProductAddOns(ctx, 3, 2))...)
+	show("screw is an add-on for", what(db.ReachProductAddOnFor(ctx, 2, 1))...)
+	show("acme supplies", what(db.ReachSupplierSupplies(ctx, 1, 1))...)
+	suppliers, err := db.ReachProductSuppliers(ctx, 1, 1)
 	check(err)
-	show("ann reaches", each(reached, func(c store.Customer) any { return c.Name })...)
+	show("bolt suppliers", each(suppliers, func(s store.Supplier) any { return s.Name })...)
+	// An edge is a table too: its own columns are read like any model's.
+	leads, err := db.Supplies.FindMany(ctx, store.Query{Where: store.SuppliesCols.ProductId.Eq(1), OrderBy: []store.OrderBy{store.SuppliesCols.LeadDays.Asc()}})
+	check(err)
+	show("bolt lead days", each(leads, func(s store.Supplies) any { return s.LeadDays })...)
 
 	// Relations both ways.
 	anns := []store.Customer{*ann}

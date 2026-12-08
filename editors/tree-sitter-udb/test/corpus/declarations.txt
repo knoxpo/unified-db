@@ -367,7 +367,6 @@ model M {
   @@index([a], name: "x", unique: true)
   @@jsonIndex(field, "$.path", type: Int, name: "j")
   @@search(name: "x", fields: [a: 2.0, b], k1: 1.2, b: 0.75, analyzer: "unicode_v1", stopWords: ["the", "a"])
-  @@edge(from: M, fromFields: [a], to: M, toFields: [b], onDelete: Cascade)
   @@map("ms")
   @@namespace("ns")
   @@storage(MemoryOnly)
@@ -460,28 +459,6 @@ model M {
             (argument
               (string
                 (string_content)))))))
-    (model_attribute
-      (identifier)
-      (arguments
-        (argument
-          (identifier)
-          (identifier))
-        (argument
-          (identifier)
-          (list
-            (argument
-              (identifier))))
-        (argument
-          (identifier)
-          (identifier))
-        (argument
-          (identifier)
-          (list
-            (argument
-              (identifier))))
-        (argument
-          (identifier)
-          (identifier))))
     (model_attribute
       (identifier)
       (arguments
@@ -647,3 +624,56 @@ type Labels {
         (arguments
           (argument
             (number)))))))
+
+==================
+Edge ends and traversals
+==================
+
+model Follows {
+  follower User @edge(from, fields: [a], references: [id], onDelete: Cascade)
+}
+model User {
+  following User[] @edge(Follows.followee)
+}
+
+---
+
+(source_file
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (identifier))
+          (argument
+            (identifier)
+            (list
+              (argument
+                (identifier))))
+          (argument
+            (identifier)
+            (list
+              (argument
+                (identifier))))
+          (argument
+            (identifier)
+            (identifier))))))
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (array_suffix))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (member_expression
+              (identifier)
+              (identifier))))))))

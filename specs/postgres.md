@@ -39,7 +39,7 @@ Go client is PostgreSQL only.
 | `T[]` | `T[]`; nested lists are the same PostgreSQL type |
 | `enum` | `CREATE TYPE ... AS ENUM` in `public` |
 | `@default(uuid())`, `@default(now())`, literal | column `DEFAULT` |
-| `@relation`, `@@edge` | foreign keys with `ON DELETE` |
+| `@relation`, `@edge` ends | foreign keys with `ON DELETE` |
 | `@unique`, `@@unique`, `@@index` | unique and plain indexes |
 | `@@check` | `CHECK`, text passed as written |
 | `@@jsonIndex` | index on `JSON_VALUE(column, path RETURNING type)` |
@@ -61,8 +61,9 @@ Go client is PostgreSQL only.
 - Search ranks with `ts_rank`, not BM25. Field weights become classes A to D, so at most four
   distinct weights. The analyzer `x_vN` is the text search configuration `x`; `unicode_v1`
   is `simple`. The query text is PostgreSQL's web search syntax.
-- Graph traversal is a recursive query over the edge table, at most eight hops, nearest
-  records first.
+- Graph traversal is a recursive query over the edge table, nearest records first: at most
+  eight hops when both ends are one model (never returning the start), one hop between two
+  models (a record whose key equals the start key is still returned).
 - A transaction is `REPEATABLE READ`; a write conflict is the error `Conflict`.
 - A sum over an `Int` field is read back as an integer although PostgreSQL computes a numeric.
 - Enum values can be added, in place. Removing or reordering them is refused.
@@ -72,7 +73,10 @@ Go client is PostgreSQL only.
 
 - `udb pull` (database to schema file) and migration files with a shadow database.
 - Property graphs. PostgreSQL 19.0 answers `CREATE PROPERTY GRAPH` and `GRAPH_TABLE` with a
-  syntax error, so traversal stays a recursive query on every version.
+  syntax error (checked again 2026-12-08), so traversal stays a recursive query on every
+  version. Edge models and traversal fields map onto vertex and edge tables if a later
+  release accepts them.
+- Traversal fields in the Rust client (`reach`); it still has `traverse` on the edge model.
 - Vector fields in the Rust client, in the editor grammars and `@@vectorIndex` completion, and in `unified-db` for the
   native engine, which refuses them.
 - The Rust client on PostgreSQL. MySQL. CockroachDB is untested.
@@ -129,7 +133,8 @@ installed.
   column with a default therefore cannot be created as NULL.
 - Conditions are typed per column (`PostCols.Views.Gte(5).And(…)`); values always travel as
   arguments. `Update` and `Delete` refuse the empty condition; `All()` means every row.
-- An `@@edge` model adds `Reach<Model>` and `Reach<Model>Inbound` to the client.
+- Each traversal field (`following Customer[] @edge(Follows.followee)` on Customer) adds
+  `ReachCustomerFollowing(ctx, key, hops)`. An edge between two models allows `hops` 0 or 1.
 - Each relation field is a field on the model struct (`*Target` or `[]Target`) that queries
   leave empty. `db.Load<Model><Relation>(ctx, records)` fills it on every record with one
   query per 500 distinct keys, in the target's primary key order; a record with no related

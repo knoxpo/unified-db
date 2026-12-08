@@ -233,6 +233,24 @@ func WhereUserPosts(cond Cond) Cond {
 	return related([]string{"\"id\""}, "\"public\".\"posts\"", []string{"\"author_id\""}, cond)
 }
 
+// ReachUserFollowing returns the User records within `hops` steps (at most 8) of the
+// User with this primary key, walking Follows edges towards `followee`, nearest first.
+func (d *DB) ReachUserFollowing(ctx context.Context, key0 string, hops int) ([]User, error) {
+	if hops < 0 || hops > 8 {
+		return nil, errors.New("hops must be 0 to 8")
+	}
+	return queryAll(ctx, d.q, destsUser, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"followee\", 1 FROM \"public\".\"follows\" e WHERE (e.\"follower\") = ($1) AND $2 >= 1 UNION SELECT e.\"followee\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"follower\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"role\", t.\"created_at\" FROM \"public\".\"users\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
+// ReachUserFollowers returns the User records within `hops` steps (at most 8) of the
+// User with this primary key, walking Follows edges towards `follower`, nearest first.
+func (d *DB) ReachUserFollowers(ctx context.Context, key0 string, hops int) ([]User, error) {
+	if hops < 0 || hops > 8 {
+		return nil, errors.New("hops must be 0 to 8")
+	}
+	return queryAll(ctx, d.q, destsUser, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"follower\", 1 FROM \"public\".\"follows\" e WHERE (e.\"followee\") = ($1) AND $2 >= 1 UNION SELECT e.\"follower\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"followee\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"role\", t.\"created_at\" FROM \"public\".\"users\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
 // LoadPostAuthor fills Author with the User of every record, in one query.
 func (d *DB) LoadPostAuthor(ctx context.Context, records []Post) error {
 	return load(ctx, d.User, records, []string{"\"id\""},
@@ -249,22 +267,4 @@ func (d *DB) LoadPostAuthor(ctx context.Context, records []Post) error {
 // Cond asks only that one exists. Not(WherePostAuthor(cond)) matches those with none.
 func WherePostAuthor(cond Cond) Cond {
 	return related([]string{"\"author_id\""}, "\"public\".\"users\"", []string{"\"id\""}, cond)
-}
-
-// ReachFollows returns the User records within `hops` steps (at most 8) of the
-// User record with this primary key, following Follows edges from it, nearest first.
-func (d *DB) ReachFollows(ctx context.Context, key0 string, hops int) ([]User, error) {
-	if hops < 0 || hops > 8 {
-		return nil, errors.New("hops must be 0 to 8")
-	}
-	return queryAll(ctx, d.q, destsUser, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"followee\", 1 FROM \"public\".\"follows\" e WHERE (e.\"follower\") = ($1) AND $2 >= 1 UNION SELECT e.\"followee\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"follower\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"role\", t.\"created_at\" FROM \"public\".\"users\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
-}
-
-// ReachFollowsInbound returns the User records within `hops` steps (at most 8) of the
-// User record with this primary key, following Follows edges to it, nearest first.
-func (d *DB) ReachFollowsInbound(ctx context.Context, key0 string, hops int) ([]User, error) {
-	if hops < 0 || hops > 8 {
-		return nil, errors.New("hops must be 0 to 8")
-	}
-	return queryAll(ctx, d.q, destsUser, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"follower\", 1 FROM \"public\".\"follows\" e WHERE (e.\"followee\") = ($1) AND $2 >= 1 UNION SELECT e.\"follower\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"followee\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"role\", t.\"created_at\" FROM \"public\".\"users\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
 }

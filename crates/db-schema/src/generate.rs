@@ -1069,9 +1069,19 @@ pub fn typescript(schema: &Schema) -> Result<String> {
             let _ = writeln!(w, "  {name}?: boolean | rt.IncludeArgs<{target}Types>;");
         }
         let fields: Vec<String> = scalars.iter().map(|(f, _)| format!("\"{f}\"")).collect();
+        // Traversal fields, by name, to the model each one reaches.
+        let reach = m
+            .traversals
+            .iter()
+            .map(|t| Ok(format!("{}: {}", t.name, lookup(&t.model)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let reach = match reach.is_empty() {
+            true => "{}".to_string(),
+            false => format!("{{ {} }}", reach.join("; ")),
+        };
         let _ = writeln!(
             w,
-            "}}\nexport interface {ty}Types {{\n  model: {ty};\n  where: {ty}Where;\n  unique: {ty}Unique;\n  create: {ty}Create;\n  update: {ty}Update;\n  include: {ty}Include;\n  field: {};\n}}\n",
+            "}}\nexport interface {ty}Types {{\n  model: {ty};\n  where: {ty}Where;\n  unique: {ty}Unique;\n  create: {ty}Create;\n  update: {ty}Update;\n  include: {ty}Include;\n  field: {};\n  reach: {reach};\n}}\n",
             fields.join(" | ")
         );
     }

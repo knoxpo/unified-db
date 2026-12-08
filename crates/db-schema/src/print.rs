@@ -207,6 +207,30 @@ pub fn print(schema: &Schema) -> String {
             }
             let _ = writeln!(out, "{line}");
         }
+        if let Some(e) = &m.edge {
+            for (end, name, model, fields) in [
+                ("from", &e.from_name, &e.from_model, &e.from_fields),
+                ("to", &e.to_name, &e.to_model, &e.to_fields),
+            ] {
+                let key = schema.model(model).map_or(&[][..], |t| &t.primary_key);
+                let mut line = format!(
+                    "  {name} {model} @edge({end}, fields: {}, references: {}",
+                    list(fields),
+                    list(key)
+                );
+                if e.on_delete != ReferentialAction::Restrict {
+                    let _ = write!(line, ", onDelete: {}", action(e.on_delete));
+                }
+                let _ = writeln!(out, "{line})");
+            }
+        }
+        for t in &m.traversals {
+            let _ = writeln!(
+                out,
+                "  {} {}[] @edge({}.{})",
+                t.name, t.model, t.edge, t.end
+            );
+        }
         let mut attrs = Vec::new();
         if single_key.is_none() {
             attrs.push(format!("@@id({})", list(&m.primary_key)));
@@ -264,19 +288,6 @@ pub fn print(schema: &Schema) -> String {
                 let _ = write!(attr, ", stopWords: [{}]", words.join(", "));
             }
             settings(&mut attr, &s.settings);
-            attrs.push(attr + ")");
-        }
-        if let Some(e) = &m.edge {
-            let mut attr = format!(
-                "@@edge(from: {}, fromFields: {}, to: {}, toFields: {}",
-                e.from_model,
-                list(&e.from_fields),
-                e.to_model,
-                list(&e.to_fields)
-            );
-            if e.on_delete != ReferentialAction::Restrict {
-                let _ = write!(attr, ", onDelete: {}", action(e.on_delete));
-            }
             attrs.push(attr + ")");
         }
         if m.table != m.name {

@@ -41,9 +41,10 @@ model Follows {
   followerId Uuid
   followeeId Uuid
   since      Timestamp
+  follower User @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee User @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
 
   @@id([followerId, followeeId])
-  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
 }
 
 model Session {

@@ -226,6 +226,10 @@ impl Parser {
                     if self.eat('(') {
                         self.expect(')')?;
                         Val::Call(name)
+                    } else if self.peek() == Some(&Tok::Op(".")) {
+                        // `Model.field`, as in `@edge(Follows.followee)`.
+                        self.i += 1;
+                        Val::Ident(format!("{name}.{}", self.ident()?))
                     } else {
                         Val::Ident(name)
                     }
@@ -598,12 +602,24 @@ fn default_value(arg: Arg) -> Result<DefaultValue> {
     })
 }
 
+/// An edge end's `references`, checked against the end's key once every model is known.
+type EndCheck = (String, Vec<String>, Pos);
+struct EdgeEnd {
+    from: bool,
+    name: String,
+    model: String,
+    fields: Vec<String>,
+    references: (Vec<String>, Pos),
+    on_delete: Option<ReferentialAction>,
+    pos: Pos,
+}
+
 fn build_model(
     raw: RawModel,
     models: &BTreeSet<String>,
     enums: &BTreeSet<String>,
     types: &BTreeSet<String>,
-) -> Result<Model> {
+) -> Result<(Model, Vec<EndCheck>)> {
     let mut model = Model {
         table: raw.name.clone(),
         name: raw.name,
@@ -619,11 +635,69 @@ fn build_model(
         search: Vec::new(),
         checks: Vec::new(),
         edge: None,
+        traversals: Vec::new(),
     };
     // Default index names need the mapped collection name.
     let mut pending_indexes = Vec::new();
+    let mut ends: Vec<EdgeEnd> = Vec::new();
     for field in raw.fields {
         let pos = field.pos;
+        if models.contains(&field.ty.name) && field.attrs.iter().any(|a| a.name == "edge") {
+            let mut attrs = field.attrs.into_iter();
+            let attr = attrs.next().filter(|a| a.name == "edge");
+            let (Some(attr), None) = (attr, attrs.next()) else {
+                return at(pos, "`@edge` is the only attribute of its field");
+            };
+            let attr_pos = attr.pos;
+            let mut args = Args::new(attr);
+            let first = args.need("end")?;
+            let first_pos = first.pos;
+            let first = name(first)?;
+            let ty = &field.ty;
+            if let Some((edge, end)) = first.split_once('.') {
+                if ty.arrays != 1 || ty.optional || !ty.args.is_empty() {
+                    return at(
+                        pos,
+                        "a traversal is `Model[]`, as in `following Customer[] @edge(Follows.followee)`",
+                    );
+                }
+                args.finish()?;
+                model.traversals.push(Traversal {
+                    name: field.name,
+                    model: field.ty.name,
+                    edge: edge.into(),
+                    end: end.into(),
+                });
+                continue;
+            }
+            if ty.arrays != 0 || ty.optional || !ty.args.is_empty() {
+                return at(
+                    pos,
+                    "an edge end is `Model`, as in `follower Customer @edge(from, fields: [followerId], references: [id])`",
+                );
+            }
+            let from = match first.as_str() {
+                "from" => true,
+                "to" => false,
+                _ => return at(first_pos, "an edge end is `from` or `to`"),
+            };
+            let fields = names(args.need("fields")?)?;
+            let references = args.need("references")?;
+            let references_pos = references.pos;
+            let references = names(references)?;
+            let on_delete = args.named("onDelete").map(action).transpose()?;
+            args.finish()?;
+            ends.push(EdgeEnd {
+                from,
+                name: field.name,
+                model: field.ty.name,
+                fields,
+                references: (references, references_pos),
+                on_delete,
+                pos: attr_pos,
+            });
+            continue;
+        }
         if models.contains(&field.ty.name) {
             if !field.ty.args.is_empty()
                 || field.ty.arrays > 1
@@ -706,6 +780,37 @@ fn build_model(
             name: field.name,
             kind: FieldKind::Scalar(scalar),
         });
+    }
+    let mut checks = Vec::new();
+    match ends.as_mut_slice() {
+        [] => {}
+        [a, b] if a.from != b.from => {
+            if !a.from {
+                std::mem::swap(a, b);
+            }
+            if a.on_delete != b.on_delete {
+                return at(b.pos, "both ends of an edge take the same onDelete");
+            }
+            model.edge = Some(Edge {
+                from_name: a.name.clone(),
+                to_name: b.name.clone(),
+                from_model: a.model.clone(),
+                from_fields: std::mem::take(&mut a.fields),
+                to_model: b.model.clone(),
+                to_fields: std::mem::take(&mut b.fields),
+                on_delete: a.on_delete.unwrap_or_default(),
+            });
+            for end in [a, b] {
+                let (references, pos) = std::mem::take(&mut end.references);
+                checks.push((end.model.clone(), references, pos));
+            }
+        }
+        _ => {
+            return at(
+                ends[0].pos,
+                "an edge model has one `@edge(from, …)` field and one `@edge(to, …)` field",
+            );
+        }
     }
     let mut seen = BTreeSet::new();
     for attr in raw.attrs {
@@ -816,17 +921,10 @@ fn build_model(
                 }
             }
             "edge" => {
-                model.edge = Some(Edge {
-                    from_model: name(args.need("from")?)?,
-                    from_fields: names(args.need("fromFields")?)?,
-                    to_model: name(args.need("to")?)?,
-                    to_fields: names(args.need("toFields")?)?,
-                    on_delete: args
-                        .named("onDelete")
-                        .map(action)
-                        .transpose()?
-                        .unwrap_or_default(),
-                });
+                return at(
+                    pos,
+                    "an edge's ends are fields: `follower Customer @edge(from, fields: [followerId], references: [id])` and one `@edge(to, …)`",
+                );
             }
             other => return at(pos, format!("unknown model attribute `@@{other}`")),
         }
@@ -840,7 +938,7 @@ fn build_model(
             unique,
         });
     }
-    Ok(model)
+    Ok((model, checks))
 }
 
 /// `<collection>_<columns>_idx`, the name an unnamed `@@index` gets.
@@ -1249,6 +1347,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         });
     }
     let mut models = Vec::new();
+    let mut end_checks = Vec::new();
     for raw in raw_models {
         positions.push((format!("model `{}`", raw.name), raw.pos));
         if let Some(field) = raw.fields.iter().find(|f| f.extra) {
@@ -1257,11 +1356,26 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 "only a `type` takes other keys; a model's columns are all named",
             );
         }
-        models.push(build_model(raw, &model_names, &enum_names, &type_names)?);
+        let (model, checks) = build_model(raw, &model_names, &enum_names, &type_names)?;
+        models.push(model);
+        end_checks.extend(checks);
     }
     imported.enums.extend(enums);
     imported.types.extend(types);
     imported.models.extend(models);
+    for (target, references, pos) in end_checks {
+        if let Some(m) = imported.models.iter().find(|m| m.name == target)
+            && references != m.primary_key
+        {
+            return at(
+                pos,
+                format!(
+                    "an edge end references `{target}`'s primary key: write references: [{}]",
+                    m.primary_key.join(", ")
+                ),
+            );
+        }
+    }
     let mut schema = Schema {
         generators,
         ..imported

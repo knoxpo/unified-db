@@ -71,8 +71,9 @@ model TreatedAt {
   patientId Uuid
   clinicId  Uuid
   diagnosis Text @sensitive("phi.dx")
+  patient   Patient @edge(from, fields: [patientId], references: [id])
+  clinic    Clinic  @edge(to, fields: [clinicId], references: [id])
   @@id([patientId, clinicId])
-  @@edge(from: Patient, fromFields: [patientId], to: Clinic, toFields: [clinicId])
   @@sensitive("phi.relation")   // the existence of the link is itself sensitive
 }
 ```

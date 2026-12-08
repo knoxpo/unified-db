@@ -35,8 +35,9 @@ model User {
 model Follows {
   a Uuid
   b Uuid
+  a_end User @edge(from, fields: [a], references: [id], onDelete: Cascade)
+  b_end User @edge(to, fields: [b], references: [id], onDelete: Cascade)
   @@id([a, b])
-  @@edge(from: User, fromFields: [a], to: User, toFields: [b], onDelete: Cascade)
 }
 model Cache {
   id Int @id
@@ -177,23 +178,15 @@ fn completion_follows_the_position_in_the_file() {
     let found = labels(&format!("{base}model User {{\n  id Uuid @|\n}}"));
     has(
         &found,
-        &["id", "unique", "default", "map", "was", "relation"],
+        &["id", "unique", "default", "map", "was", "relation", "edge"],
     );
-    assert!(!found.contains(&"edge".to_string()));
+    assert!(!found.contains(&"index".to_string()));
     let found = labels(&format!("{base}model User {{\n  id Uuid @id\n  @@|\n}}"));
     has(
         &found,
-        &[
-            "id",
-            "index",
-            "jsonIndex",
-            "search",
-            "edge",
-            "storage",
-            "namespace",
-        ],
+        &["id", "index", "jsonIndex", "search", "storage", "namespace"],
     );
-    assert!(!found.contains(&"default".to_string()));
+    assert!(!found.contains(&"default".to_string()) && !found.contains(&"edge".to_string()));
     let found = labels(&format!("{base}model User {{\n  id Uuid @id\n  |\n}}"));
     has(&found, &["@@index", "@@map"]);
 
@@ -234,20 +227,26 @@ fn completion_follows_the_position_in_the_file() {
     assert_eq!(found, ["id", "slug"]);
     let found = labels(&format!("{base}{own}\n  @@index([id, |])\n}}"));
     assert_eq!(found, ["id", "postId"]);
+    let pin = "model Pin {\n  postId Int\n  userId Int\n  post Post";
+    let found = labels(&format!("{base}{pin} @edge(to, fields: [|\n}}"));
+    assert_eq!(found, ["postId", "userId"]);
     let found = labels(&format!(
-        "{base}{own}\n  @@edge(from: User, fromFields: [|\n}}"
+        "{base}model User {{\n  id Int @id\n}}\n{pin} @edge(to, fields: [postId], references: [|])\n}}"
     ));
-    assert_eq!(found, ["id", "postId"]);
+    assert_eq!(found, ["id", "slug"]);
+    // An edge end or a traversal: other models' fields typed like this one.
+    let found = labels(&format!(
+        "{base}{pin} @edge(to, fields: [postId], references: [id])\n}}\nmodel User {{\n  id Int @id\n  pinned Post[] @edge(|)\n}}"
+    ));
+    assert_eq!(found, ["from", "to", "Pin.post"]);
 
     // Values.
     let found = labels(&format!(
         "{base}{own} @relation(fields: [postId], onDelete: |)\n}}"
     ));
     assert_eq!(found, ["Restrict", "Cascade", "SetNull"]);
-    let found = labels(&format!("{base}{own}\n  @@edge(from: |\n}}"));
-    assert_eq!(found, ["Post", "User"]);
     let found = labels(&format!(
-        "{base}{own}\n  @@edge(from: User, onDelete: |\n}}"
+        "{base}{pin} @edge(to, fields: [postId], references: [id], onDelete: |\n}}"
     ));
     assert_eq!(found, ["Restrict", "Cascade"]);
     let found = labels(&format!("{base}model User {{\n  role Role @default(|)\n}}"));
@@ -578,7 +577,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
     };
     // Fields, wherever they are named; the routine's own names; keywords; generator settings.
     let cases = [
-        ("  id        Int       @id", 3, "field of model `Customer`"),
+        ("  id        Int        @id", 3, "field of model `Customer`"),
         ("@@index([categoryId]", 10, "categoryId  Int"),
         ("sum(OrderItem.qty", 15, "field of model `OrderItem`"),
         ("new.stock - old.stock", 6, "field of model `Product`"),

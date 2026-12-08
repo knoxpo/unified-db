@@ -21,6 +21,8 @@ model User {
   manager   User?     @relation("management", fields: [managerId], references: [id], onDelete: SetNull)
   reports   User[]    @relation("management")
   posts     Post[]
+  following User[]    @edge(Follows.followee)
+  followers User[]    @edge(Follows.follower)
 
   @@map("users")
   @@index([role, createdAt])
@@ -45,9 +47,10 @@ model Follows {
   followerId Uuid
   followeeId Uuid
   since      Timestamp
+  follower User @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee User @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
 
   @@id([followerId, followeeId])
-  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
 }
 
 model Session {
@@ -1709,5 +1712,43 @@ fn function_defaults_ranges_and_byte_builtins_are_checked() {
         let source = format!("{base}procedure p() {{\n  {body}\n}}\n");
         let error = parse(&source).unwrap_err();
         assert!(error.message.contains(message), "{body}: {error}");
+    }
+}
+
+/// An edge model names its two ends as fields; other models walk it through traversal fields.
+/// Every way of getting either wrong is refused with a position.
+#[test]
+fn edge_ends_and_traversals_are_checked() {
+    let base = "model U { id Int @id\n following U[] @edge(F.b) followers U[] @edge(F.a) }\n";
+    let edge = |ends: &str| format!("{base}model F {{ x Int y Int {ends} @@id([x, y]) }}");
+    let good = edge(
+        "a U @edge(from, fields: [x], references: [id]) b U @edge(to, fields: [y], references: [id])",
+    );
+    let schema = parse(&good).unwrap();
+    let e = schema.model("F").unwrap().edge.clone().unwrap();
+    assert_eq!((e.from_name.as_str(), e.to_name.as_str()), ("a", "b"));
+    let following = &schema.model("U").unwrap().traversals[0];
+    assert!(!following.inbound(&e) && schema.model("U").unwrap().traversals[1].inbound(&e));
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+
+    let cases = [
+        (good.replace("references: [id])", "references: [x])"), "primary key"),
+        (good.replace("@edge(to,", "@edge(from,"), "one `@edge(from, …)` field"),
+        (good.replace(" b U @edge(to, fields: [y], references: [id])", ""), "one `@edge(from, …)` field"),
+        (good.replace("@edge(to, fields: [y], references: [id])", "@edge(to, fields: [y], references: [id], onDelete: Cascade)"), "same onDelete"),
+        (good.replace("@edge(from,", "@edge(out,"), "`from` or `to`"),
+        (good.replace("a U @edge", "a U? @edge"), "an edge end is `Model`"),
+        (good.replace("following U[]", "following U"), "a traversal is `Model[]`"),
+        (good.replace("@edge(F.b)", "@edge(F.c)"), "has ends `a` and `b`"),
+        (good.replace("@edge(F.b)", "@edge(U.b)"), "not an edge model"),
+        (good.replace("a U @edge(from, fields: [x], references: [id])", "a U @edge(from, fields: [x], references: [id]) @unique"), "only attribute"),
+        (format!("{good}\nmodel V {{ id Int @id us U[] @edge(F.b) }}"), "declare it on `U`"),
+        (good.replace("followers U[]", "following U[]"), "repeated"),
+        ("model U { id Int @id } model F { x Int y Int @@id([x, y]) @@edge(from: U, fromFields: [x], to: U, toFields: [y]) }".to_string(), "ends are fields"),
+    ];
+    for (source, expected) in cases {
+        let error = parse(&source).unwrap_err();
+        assert!(error.message.contains(expected), "{source}: {error}");
+        assert!(error.line >= 1, "{source}: {error}");
     }
 }

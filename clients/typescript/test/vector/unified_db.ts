@@ -44,6 +44,7 @@ export interface DocTypes {
   update: DocUpdate;
   include: DocInclude;
   field: "id" | "title" | "topic" | "embedding";
+  reach: {};
 }
 
 /** The generated client: one delegate per model over a shared connection. */

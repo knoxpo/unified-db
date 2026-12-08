@@ -116,8 +116,8 @@ fn join(tokens: &[Token]) -> String {
     for (i, token) in tokens.iter().enumerate() {
         if i > 0 {
             let previous = &tokens[i - 1];
-            let tight = matches!(token.text, "," | ")" | "]" | "?" | ":" | "(")
-                || matches!(previous.text, "(" | "[" | "@" | "@@")
+            let tight = matches!(token.text, "," | ")" | "]" | "?" | ":" | "(" | ".")
+                || matches!(previous.text, "(" | "[" | "@" | "@@" | ".")
                 || (token.text == "["
                     && (previous.kind == Kind::Ident || matches!(previous.text, "]" | ")")));
             if !tight {
@@ -593,6 +593,18 @@ const ATTRIBUTES: [Attribute; 18] = [
          must be its primary key or a unique set. An optional first string names the relation. \
          `onDelete` is `Restrict` (default), `Cascade` or `SetNull`.",
     ),
+    attribute(
+        "edge",
+        false,
+        "edge($1)",
+        &["fields", "references", "onDelete"],
+        "A graph edge, queried by traversal rather than by join. On an edge model, two fields name \
+         its ends: `follower Customer @edge(from, fields: [followerId], references: [id])` and \
+         one `@edge(to, …)`; `references` is the end's primary key, `onDelete` is `Restrict` \
+         (default) or `Cascade` and the same on both ends. On another model, \
+         `following Customer[] @edge(Follows.followee)` lists the records one edge away, \
+         walking towards that end; clients reach further with a hop count.",
+    ),
     attribute("id", true, "id([$1])", &[], "Composite primary key."),
     attribute(
         "unique",
@@ -643,14 +655,6 @@ const ATTRIBUTES: [Attribute; 18] = [
          `sort: [createdAt: Desc]`, `rank: [likes: Desc]`, `ranking: [Typo, Score]`, `typo: true`, \
          `prefix: Last`, `distinct: field`, `limit: 20`, `highlight: [title]`, \
          `attributeOrder: [title, body]`, `snippets: [body: 30]`.",
-    ),
-    attribute(
-        "edge",
-        true,
-        "edge(from: $1, fromFields: [$2], to: $3, toFields: [$4])",
-        &["from", "fromFields", "to", "toFields", "onDelete"],
-        "Makes the model a graph edge collection between two models. `onDelete` is `Restrict` \
-         (default) or `Cascade`.",
     ),
     attribute(
         "map",
@@ -1031,18 +1035,17 @@ fn complete_in(
             ""
         };
         return match (attr, key) {
-            ("relation", "references") => blocks
+            ("relation" | "edge", "references") => blocks
                 .iter()
                 .find(|b| b.model && b.name.text == field_type)
                 .map(fields)
                 .unwrap_or_default(),
-            ("relation", "fields")
+            ("relation" | "edge", "fields")
             | (
                 "search",
                 "fields" | "facets" | "sort" | "rank" | "highlight" | "attributeOrder" | "snippets",
             )
-            | ("id" | "unique" | "index", "")
-            | ("edge", "fromFields" | "toFields") => fields(block),
+            | ("id" | "unique" | "index", "") => fields(block),
             ("search", "ranking") => entries(
                 ["Typo", "Attribute", "Proximity", "Exactness", "Score"],
                 VALUE,
@@ -1054,7 +1057,6 @@ fn complete_in(
         return match (attr, before[before.len() - 2].text) {
             ("relation", "onDelete") => entries(["Restrict", "Cascade", "SetNull"], VALUE),
             ("edge", "onDelete") => entries(["Restrict", "Cascade"], VALUE),
-            ("edge", "from" | "to") => models(),
             ("jsonIndex", "type") => entries(["Int", "Text", "Bool"], KEYWORD),
             ("index", "unique") | ("search", "typo") => entries(["true", "false"], VALUE),
             ("search", "prefix") => entries(["None", "Last", "All"], VALUE),
@@ -1076,6 +1078,26 @@ fn complete_in(
                     found.fields.iter().map(|(name, _)| name.text),
                     ENUM_MEMBER,
                 ));
+            }
+            values
+        }
+        // An edge end, or a traversal: an end of another model typed like this field.
+        ("edge", false) if last == "(" => {
+            let mut values = entries(["from", "to"], KEYWORD);
+            for b in blocks
+                .iter()
+                .filter(|b| b.model && b.name.text != block.name.text)
+            {
+                for (name, ty) in &b.fields {
+                    if ty.is_some_and(|ty| ty.text == field_type) {
+                        values.push(Entry {
+                            label: format!("{}.{}", b.name.text, name.text),
+                            kind: FIELD,
+                            insert: None,
+                            doc: "",
+                        });
+                    }
+                }
             }
             values
         }

@@ -1080,7 +1080,7 @@ impl<E: Executor> Orm<E> {
             }
         }
     }
-    /// Records reachable from `start` over an `@@edge` model within `hops` steps. They are
+    /// Records reachable from `start` over an edge model within `hops` steps. They are
     /// records of the edge's `to` model, or of its `from` model when `inbound`.
     pub fn traverse(
         &mut self,
@@ -1092,8 +1092,14 @@ impl<E: Executor> Orm<E> {
         let schema = self.schema.clone();
         let model = find_model(&schema, edge_model)?;
         let Some(edge) = &model.edge else {
-            return invalid(format!("`{edge_model}` is not an @@edge model"));
+            return invalid(format!("`{edge_model}` is not an edge model"));
         };
+        // A second step would read one model's keys as the other's.
+        if edge.from_model != edge.to_model && hops > 1 {
+            return invalid(format!(
+                "`{edge_model}` joins two models, so it is walked one step: hops is 0 or 1"
+            ));
+        }
         let reached = find_model(
             &schema,
             if inbound {

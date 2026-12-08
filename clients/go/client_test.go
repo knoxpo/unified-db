@@ -153,13 +153,13 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 		}
 		return
 	}
-	if got := names(db.ReachFollows(ctx, ann.Id, 2)); !reflect.DeepEqual(got, []string{"Bob", "Cy"}) {
+	if got := names(db.ReachUserFollowing(ctx, ann.Id, 2)); !reflect.DeepEqual(got, []string{"Bob", "Cy"}) {
 		t.Fatalf("reach %v", got)
 	}
-	if got := names(db.ReachFollows(ctx, ann.Id, 1)); !reflect.DeepEqual(got, []string{"Bob"}) {
+	if got := names(db.ReachUserFollowing(ctx, ann.Id, 1)); !reflect.DeepEqual(got, []string{"Bob"}) {
 		t.Fatalf("one hop %v", got)
 	}
-	if got := names(db.ReachFollowsInbound(ctx, cy.Id, 2)); !reflect.DeepEqual(got, []string{"Bob", "Ann"}) {
+	if got := names(db.ReachUserFollowers(ctx, cy.Id, 2)); !reflect.DeepEqual(got, []string{"Bob", "Ann"}) {
 		t.Fatalf("inbound %v", got)
 	}
 	near, err := db.Post.Nearest(ctx, PostCols.Embedding, Vector{1, 0, 0}, Cosine, 10, Cond{})

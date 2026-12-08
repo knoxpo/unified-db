@@ -44,6 +44,8 @@ model User {
   manager   User?     @relation("management", fields: [managerId], references: [id], onDelete: SetNull)
   reports   User[]    @relation("management")
   posts     Post[]
+  following User[]    @edge(Follows.followee)
+  followers User[]    @edge(Follows.follower)
 
   @@map("users")
   @@index([role, createdAt])
@@ -68,11 +70,34 @@ model Session {
 model Follows {
   followerId Uuid
   followeeId Uuid
+  since      Timestamp @default(now())
+  follower   User      @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee   User      @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
 
   @@id([followerId, followeeId])
-  @@edge(from: User, fromFields: [followerId], to: User, toFields: [followeeId], onDelete: Cascade)
 }
 ```
+
+### Edges
+
+A relation is read by joining; an edge is walked, one step or several, as a graph. An edge
+model is a table whose rows are edges: two fields name its ends,
+`@edge(from, fields: […], references: […])` and `@edge(to, …)`, and it may carry columns of
+its own (`since` above). `references` is the end model's primary key, and `onDelete`
+(`Restrict` or `Cascade`) is the same on both ends. An edge model has exactly one `from` end
+and one `to` end.
+
+A model at an end declares traversal fields: `following User[] @edge(Follows.followee)` lists
+the users reached by walking `Follows` edges towards their `followee` end, so it is declared
+on the model at the other end (`follower`'s). Walking towards `follower` instead gives
+`followers`. Traversal fields are optional; each becomes a client method with a hop count
+(`ReachUserFollowing` in Go, `db.user.reach("following", …)` in TypeScript). An edge between
+one model and itself may be walked up to eight steps and never returns the start; an edge
+between two models is walked one step, since a second step would read one model's keys as
+the other's.
+
+The ends and traversals are not columns and do not appear in the schema's records; the edge
+model's own fields do.
 
 Comments start with `//`. Names are ASCII letters, digits and underscore, at most
 128 bytes. A source file is at most 1 MiB.
@@ -100,6 +125,8 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `@map("column")` | column name when it differs from the field name |
 | `@was("old_column")` | the column's earlier name; plans a rename instead of add and drop |
 | `@relation(["name",] fields: […], references: […], onDelete: Restrict \| Cascade \| SetNull)` | foreign key on this model |
+| `@edge(from \| to, fields: […], references: […], onDelete: Restrict \| Cascade)` | an end of an edge model (see Edges) |
+| `@edge(Edge.end)` on a `Model[]` field | a traversal: the records one edge away, walking towards that end |
 
 | Model attribute | Meaning |
 | --- | --- |
@@ -109,7 +136,6 @@ Comments start with `//`. Names are ASCII letters, digits and underscore, at mos
 | `@@jsonIndex(field, "$.path", type: Int \| Text \| Bool, name: "…")` | JSON path index |
 | `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | nearest-neighbor index over a `Vector` field; PostgreSQL only |
 | `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […], …)` | full-text index over `Text` fields; query-time arguments below |
-| `@@edge(from: M, fromFields: […], to: M, toFields: […], onDelete: Restrict \| Cascade)` | makes the model a graph edge collection |
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |
 | `@@check("age >= 0")` | a condition every row satisfies, as SQL over the column names; repeatable |
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |

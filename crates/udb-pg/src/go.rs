@@ -75,8 +75,8 @@ fn optional(ty: &Type) -> Result<String> {
     Ok(if nilable { name } else { format!("*{name}") })
 }
 
-/// The recursive query behind an `@@edge` model: records of `reached` within `$n` steps of the
-/// start key over the edge table, nearest first, never the start itself.
+/// The recursive query behind an edge model: records of `reached` within `$n` steps of the
+/// start key over the edge table, nearest first, never the start itself when both ends are one model.
 fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) -> Result<String> {
     let missing = || format!("{}: edge refers to an undeclared field", edge.name);
     let columns = |m: &Model, fields: &[String], alias: &str| -> Result<Vec<String>> {
@@ -100,6 +100,15 @@ fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) 
         qualified(&(edge.namespace.clone(), edge.table.clone())),
     );
     let list = |items: &[String]| items.join(", ");
+    // Between two models a reached key may equal the start key without being the start.
+    let same = edge
+        .edge
+        .as_ref()
+        .is_some_and(|e| e.from_model == e.to_model);
+    let skip_start = match same {
+        true => format!("WHERE ({}) <> ({}) ", list(&reach), list(&start)),
+        false => String::new(),
+    };
     Ok(format!(
         "WITH RECURSIVE reach({keys}, depth) AS (\
          SELECT {to}, 1 FROM {edge_table} e WHERE ({from}) = ({start}) AND ${hops} >= 1 \
@@ -107,7 +116,7 @@ fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) 
          WHERE r.depth < ${hops}) \
          SELECT {all} FROM {reached} t \
          JOIN (SELECT {keys}, min(depth) AS depth FROM reach GROUP BY {keys}) r ON ({key}) = ({reach}) \
-         WHERE ({reach}) <> ({start}) ORDER BY r.depth, {key}",
+         {skip_start}ORDER BY r.depth, {key}",
         keys = list(&keys),
         to = list(&to),
         from = list(&from),
@@ -461,41 +470,50 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             key.join(", "),
             search.trim_end_matches(", ")
         );
-        if let Some(edge) = &m.edge {
+        // One method per traversal field: `following Customer[] @edge(Follows.followee)` on
+        // Customer is ReachCustomerFollowing.
+        for t in &m.traversals {
             let model = |name: &str| {
                 schema
                     .model(name)
                     .ok_or_else(|| format!("unknown model {name}"))
             };
-            let (from, to) = (model(&edge.from_model)?, model(&edge.to_model)?);
-            for (suffix, start, reached, near, far, doc) in [
-                ("", from, to, &edge.from_fields, &edge.to_fields, "from"),
-                (
-                    "Inbound",
-                    to,
-                    from,
-                    &edge.to_fields,
-                    &edge.from_fields,
-                    "to",
-                ),
-            ] {
-                let (mut params, mut args) = (String::new(), String::new());
-                for (i, field) in start.primary_key.iter().enumerate() {
-                    let ty = &start
-                        .scalar(field)
-                        .ok_or_else(|| format!("unknown field {field}"))?
-                        .ty;
-                    let _ = write!(params, "key{i} {}, ", column_type(ty)?.0);
-                    let _ = write!(args, "key{i}, ");
-                }
-                let reached_name = exported(&reached.name);
-                let _ = writeln!(
-                    methods,
-                    "// Reach{name}{suffix} returns the {reached_name} records within `hops` steps (at most 8) of the\n// {} record with this primary key, following {name} edges {doc} it, nearest first.\nfunc (d *DB) Reach{name}{suffix}(ctx context.Context, {params}hops int) ([]{reached_name}, error) {{\n\tif hops < 0 || hops > 8 {{\n\t\treturn nil, errors.New(\"hops must be 0 to 8\")\n\t}}\n\treturn queryAll(ctx, d.q, dests{reached_name}, nil, {}, {args}hops)\n}}\n",
-                    exported(&start.name),
-                    quoted(&traverse_sql(m, near, far, reached)?)?
-                );
+            let edge_model = model(&t.edge)?;
+            let edge = edge_model
+                .edge
+                .as_ref()
+                .ok_or_else(|| format!("{} is not an edge model", t.edge))?;
+            let reached = model(&t.model)?;
+            let (near, far) = if t.inbound(edge) {
+                (&edge.to_fields, &edge.from_fields)
+            } else {
+                (&edge.from_fields, &edge.to_fields)
+            };
+            let (mut params, mut args) = (String::new(), String::new());
+            for (i, field) in m.primary_key.iter().enumerate() {
+                let ty = &m
+                    .scalar(field)
+                    .ok_or_else(|| format!("unknown field {field}"))?
+                    .ty;
+                let _ = write!(params, "key{i} {}, ", column_type(ty)?.0);
+                let _ = write!(args, "key{i}, ");
             }
+            let method = format!("Reach{name}{}", exported(&t.name));
+            let reached_name = exported(&reached.name);
+            // An edge between two models is one step: a second would read one model's keys as
+            // the other's.
+            let most = if edge.from_model == edge.to_model {
+                8
+            } else {
+                1
+            };
+            let _ = writeln!(
+                methods,
+                "// {method} returns the {reached_name} records within `hops` steps (at most {most}) of the\n// {name} with this primary key, walking {} edges towards `{}`, nearest first.\nfunc (d *DB) {method}(ctx context.Context, {params}hops int) ([]{reached_name}, error) {{\n\tif hops < 0 || hops > {most} {{\n\t\treturn nil, errors.New(\"hops must be 0 to {most}\")\n\t}}\n\treturn queryAll(ctx, d.q, dests{reached_name}, nil, {}, {args}hops)\n}}\n",
+                t.edge,
+                t.end,
+                quoted(&traverse_sql(edge_model, near, far, reached)?)?
+            );
         }
     }
     calls(schema, &mut methods)?;
@@ -580,6 +598,30 @@ mod tests {
         );
     }
 
+    /// Between two models a traversal is one step, and a reached record whose key equals the
+    /// start key is still returned: supplier 1 supplies product 1. Within one model the start
+    /// is left out and up to eight steps are allowed.
+    #[test]
+    fn traversals_between_two_models_take_one_step_and_keep_equal_keys() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/store/schema.udb");
+        let go = &generate(&db_schema::parse_file(&path).unwrap(), "store").unwrap()[0].1;
+        let method = |name: &str| {
+            let at = go.find(&format!("func (d *DB) {name}(")).unwrap();
+            go[at..at + go[at..].find("\n}\n").unwrap()].to_string()
+        };
+        let supplies = method("ReachSupplierSupplies");
+        assert!(
+            supplies.contains("hops > 1") && !supplies.contains("<>"),
+            "{supplies}"
+        );
+        let following = method("ReachCustomerFollowing");
+        assert!(
+            following.contains("hops > 8") && following.contains("<>"),
+            "{following}"
+        );
+    }
+
     #[test]
     fn the_store_example_clients_are_what_its_generator_blocks_produce() {
         // A file, so its import of ./types.udb resolves.
@@ -634,7 +676,11 @@ mod tests {
             models.contains("\tEmbedding Vector\n")
                 && models.contains("RoleADMIN Role = \"ADMIN\"")
         );
-        assert!(models.contains("func (d *DB) ReachFollowsInbound("));
+        assert!(
+            models.contains("func (d *DB) ReachUserFollowing(ctx context.Context, key0 string, hops int) ([]User, error)")
+                && models.contains("func (d *DB) ReachUserFollowers(")
+                && !models.contains("ReachFollows")
+        );
 
         // Each relation is a field, a loader and a condition. A nullable key relates to nothing.
         let relations = include_str!("../../../clients/go/relations/relations.udb");
