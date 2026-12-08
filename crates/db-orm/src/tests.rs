@@ -876,10 +876,27 @@ fn the_checked_in_client_is_current_generator_output() {
         std::fs::read_to_string(path).unwrap() == generated,
         "run with UPDATE_GENERATED=1"
     );
-    let generated = db_schema::generate::typescript(&db_schema::parse(SHOP).unwrap()).unwrap();
+    let generated =
+        db_schema::generate::typescript_at(&db_schema::parse(SHOP).unwrap(), "../runtime").unwrap();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../clients/typescript/test/unified_db.ts"
+    );
+    if std::env::var_os("UPDATE_GENERATED").is_some() {
+        std::fs::write(path, &generated).unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(path).unwrap() == generated,
+        "run with UPDATE_GENERATED=1"
+    );
+    // The pgvector test's client, over the same runtime.
+    let docs = include_str!("../../../clients/typescript/test/vector/docs.udb");
+    let generated =
+        db_schema::generate::typescript_at(&db_schema::parse(docs).unwrap(), "../../runtime")
+            .unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../clients/typescript/test/vector/unified_db.ts"
     );
     if std::env::var_os("UPDATE_GENERATED").is_some() {
         std::fs::write(path, &generated).unwrap();

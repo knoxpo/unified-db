@@ -521,16 +521,20 @@ Known costs, marked in the code:
 
 ## Generated TypeScript client
 
-`generate schema.udb --out src --lang typescript` writes `unified_db.ts`. It imports
-the runtime package `unified-db-client` ([clients/typescript](../clients/typescript)),
-which has no dependencies and is not published: depend on it by path. The runtime is
-TypeScript source that Node 22.18 or later runs directly; it needs `JSON.rawJSON` and
-`JSON.parse` source access for exact integers and refuses to load without them.
+`generate schema.udb --out src --lang typescript` writes `unified_db.ts`, regenerated each
+time, and the runtime it runs on, `runtime/` (with the native-engine client in
+`runtime/native.ts`), written once and then the project's own: nothing is installed, and the
+files may be read and changed (see "Clients the project owns" in
+[postgres.md](postgres.md)). Their source is [clients/typescript](../clients/typescript),
+where they are tested. The runtime is TypeScript source that Node 22.18 or later and Bun run
+directly; it needs `JSON.rawJSON` and `JSON.parse` source access for exact integers and
+refuses to load without them.
 
 ```ts
-import { UnifiedDb } from "./unified_db.ts";
+import { SCHEMA, UnifiedDb } from "./unified_db.ts";
+import { connect } from "./runtime/native.ts";
 
-const db = await UnifiedDb.connect("client.json");
+const db = new UnifiedDb(await connect("client.json", SCHEMA));
 const ann = await db.user.create({
   data: { email: "ann@example.com", name: "Ann", posts: { create: [{ id: 1, title: "Hello" }] } },
   include: { posts: true },

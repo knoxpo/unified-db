@@ -1,15 +1,130 @@
+// udb:owned 249c7d868e6d17a1 — written by `udb generate`; this file is yours to edit.
+// `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runs the ORM's operations on PostgreSQL 17 or later, whose tables `udb push` created from
-// the same schema file. One connection, one request at a time, like the native client.
-import pg from "pg";
-import { parse as parseArray } from "postgres-array";
+// the same schema file. Driver-free: every statement goes through an Adapter (see
+// ../adapters), which sends text and returns text, and this file reads PostgreSQL's text
+// forms itself, so 64-bit integers, decimals and microseconds stay exact on every driver.
+// One connection, one request at a time, like the native client.
 import { Orm } from "./orm.ts";
 import type { Schema } from "./orm.ts";
-import { UnifiedDbError, parse, stringify } from "./wire.ts";
-import type { Executor, Value } from "./wire.ts";
+import { UnifiedDbError, parse, stringify } from "./values.ts";
+import type { Executor, Value } from "./values.ts";
+
+/** A statement's result: column names and type OIDs, each value in PostgreSQL's text form. */
+export interface Result {
+  columns: { name: string; type: number }[];
+  rows: (string | null)[][];
+  /** Rows the statement inserted, updated or deleted, or returned. */
+  affected: number;
+}
+
+/**
+ * What a database driver provides: one connection that runs one statement at a time.
+ * Parameters arrive as PostgreSQL text (or null); every value comes back as text. A failed
+ * statement throws an error whose `code` is the five-character SQLSTATE.
+ */
+export interface Adapter {
+  query(sql: string, params: (string | null)[]): Promise<Result>;
+  close(): Promise<void>;
+}
 
 const invalid = (message: string) => new UnifiedDbError("Invalid", message);
 const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const pad = (n: number | bigint, width: number) => String(n).padStart(width, "0");
+const toHex = (bytes: ArrayLike<number>) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+function fromHex(hex: string): number[] {
+  if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) throw new UnifiedDbError("Protocol", `bad hex ${hex}`);
+  const out: number[] = [];
+  for (let i = 0; i < hex.length; i += 2) out.push(parseInt(hex.slice(i, i + 2), 16));
+  return out;
+}
+
+/** A PostgreSQL array literal such as `{1,"a b",NULL,{2,3}}`, as nested arrays of text. */
+export function parseArray(text: string): unknown[] {
+  let i = 0;
+  const fail = () => new UnifiedDbError("Protocol", `cannot read array ${text}`);
+  // `[1:2]={…}` names explicit bounds; the elements are what matter.
+  if (text.startsWith("[")) i = text.indexOf("=") + 1;
+  const list = (): unknown[] => {
+    if (text[i++] !== "{") throw fail();
+    const out: unknown[] = [];
+    if (text[i] === "}") return (i++, out);
+    for (;;) {
+      if (text[i] === "{") out.push(list());
+      else if (text[i] === '"') {
+        let item = "";
+        for (i++; text[i] !== '"'; i++) {
+          if (i >= text.length) throw fail();
+          if (text[i] === "\\") i++;
+          item += text[i];
+        }
+        i++;
+        out.push(item);
+      } else {
+        const end = text.slice(i).search(/[,}]/);
+        if (end < 0) throw fail();
+        const item = text.slice(i, i + end);
+        out.push(item === "NULL" ? null : item);
+        i += end;
+      }
+      const next = text[i++];
+      if (next === "}") return out;
+      if (next !== ",") throw fail();
+    }
+  };
+  const out = list();
+  if (i !== text.length) throw fail();
+  return out;
+}
+
+/** Nested arrays of text as a PostgreSQL array literal; every element quoted. */
+function arrayLiteral(items: unknown[]): string {
+  const item = (v: unknown): string =>
+    v === null ? "NULL" : Array.isArray(v) ? arrayLiteral(v) : `"${String(v).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+  return `{${items.map(item).join(",")}}`;
+}
+
+/**
+ * `statement` with each `$n` outside quotes and comments replaced by `values[n - 1]` as a
+ * quoted literal, for drivers that cannot bind parameters and still return text (Bun.SQL).
+ * Standard strings: a quote is doubled and nothing else is special.
+ */
+export function inlineParameters(statement: string, values: (string | null)[]): string {
+  const literal = (value: string | null) => (value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`);
+  // Sticky patterns tried at each position: what is copied as it is, then a placeholder.
+  const skips = [
+    /'(?:[^']|'')*'/y, // a string
+    /"(?:[^"]|"")*"/y, // a quoted name
+    /--[^\n]*/y, // a comment
+    /\/\*[\s\S]*?\*\//y, // a block comment
+    /\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/y, // a dollar-quoted string
+  ];
+  const placeholder = /\$(\d+)/y;
+  let out = "";
+  let i = 0;
+  scan: while (i < statement.length) {
+    for (const skip of skips) {
+      skip.lastIndex = i;
+      const found = skip.exec(statement);
+      if (found) {
+        out += found[0];
+        i += found[0].length;
+        continue scan;
+      }
+    }
+    placeholder.lastIndex = i;
+    const place = placeholder.exec(statement);
+    if (place && !/[\w$]/.test(statement[i - 1] ?? "")) {
+      const n = Number(place[1]);
+      if (n < 1 || n > values.length) throw invalid(`no value for $${n}`);
+      out += literal(values[n - 1]);
+      i += place[0].length;
+      continue;
+    }
+    out += statement[i++];
+  }
+  return out;
+}
 
 /** Built-in type OIDs by the wire value they become. Anything else is looked up once. */
 const KINDS: Record<number, string> = {
@@ -27,8 +142,8 @@ function clock(micros: bigint): string {
   return `${pad(seconds / 3600n, 2)}:${pad((seconds / 60n) % 60n, 2)}:${pad(seconds % 60n, 2)}.${pad(micros % 1_000_000n, 6)}`;
 }
 
-/** A wire value as a query parameter in PostgreSQL's text form. */
-function param(value: Value): unknown {
+/** A wire value in PostgreSQL's text form; an array as nested arrays of text. */
+function text(value: Value): unknown {
   if (value === "Null" || value === null || value === undefined) return null;
   const [tag, item] = Object.entries(value)[0] as [string, any];
   switch (tag) {
@@ -41,9 +156,9 @@ function param(value: Value): unknown {
       return `${coefficient < 0n ? "-" : ""}${digits.slice(0, at)}${at < digits.length ? "." + digits.slice(at) : ""}`;
     }
     case "Bytes":
-      return Buffer.from(item);
+      return `\\x${toHex(item)}`;
     case "Uuid":
-      return Buffer.from(item).toString("hex");
+      return toHex(item);
     case "Timestamp": {
       const micros = BigInt(item);
       const rest = ((micros % 1000n) + 1000n) % 1000n;
@@ -60,12 +175,18 @@ function param(value: Value): unknown {
     case "Json":
       return stringify(item);
     case "Array":
-      return (item as Value[]).map(param);
+      return (item as Value[]).map(text);
     case "File":
       throw invalid("File values are not supported on PostgreSQL");
     default:
-      return item;
+      return String(item);
   }
+}
+
+/** A wire value as a query parameter: PostgreSQL text, an array as an array literal. */
+function param(value: Value): string | null {
+  const out = text(value);
+  return Array.isArray(out) ? arrayLiteral(out) : (out as string | null);
 }
 
 /** PostgreSQL's text output as a wire value. The session runs in UTC with ISO styles. */
@@ -84,9 +205,9 @@ function value(kind: string, text: string): Value {
       return { Decimal: { coefficient: BigInt(`${match[1]}${match[2]}${match[3] ?? ""}`), scale: (match[3] ?? "").length } };
     }
     case "Bytes":
-      return { Bytes: [...Buffer.from(text.slice(2), "hex")] };
+      return { Bytes: fromHex(text.slice(2)) };
     case "Uuid":
-      return { Uuid: [...Buffer.from(text.replaceAll("-", ""), "hex")] };
+      return { Uuid: fromHex(text.replaceAll("-", "")) };
     case "Timestamp": {
       // ponytail: years before 0100 and BC dates are refused, not read.
       const m = /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(?:\.(\d+))?(?:\+00)?$/.exec(text);
@@ -140,8 +261,8 @@ function jsonPath(path: string): string[] {
   return steps.map((step) => step[1] ?? step[2]);
 }
 
-export class PgExecutor implements Executor {
-  private readonly client: pg.Client;
+export class PostgresExecutor implements Executor {
+  private readonly adapter: Adapter;
   private readonly models: any[];
   /** Wire kind by type OID for types looked up in `pg_type`; a trailing `[]` marks an array. */
   private readonly kinds = new Map<number, string>(
@@ -149,51 +270,68 @@ export class PgExecutor implements Executor {
   );
   private transactions = 0;
 
-  private constructor(client: pg.Client, schema: Schema) {
-    this.client = client;
+  private constructor(adapter: Adapter, schema: Schema) {
+    this.adapter = adapter;
     this.models = schema.models;
   }
   /**
-   * `url` is a PostgreSQL connection URL. `schema` is the generated client's `SCHEMA`. With
+   * Prepares the adapter's connection: UTC and ISO text forms, which `value` reads. With
    * `tenant`, the tables of `@@tenant` models are that tenant's (schema `t_<tenant>`).
    */
-  static async connect(url: string, schema: Schema | string, options: { tenant?: string } = {}): Promise<PgExecutor> {
-    const tenant = options.tenant;
+  static async connect(adapter: Adapter, schema: Schema | string, options: { tenant?: string } = {}): Promise<PostgresExecutor> {
+    try {
+      return await PostgresExecutor.prepare(adapter, schema, options.tenant);
+    } catch (error) {
+      // The connection is ours until we return it: a refused one must not stay open.
+      await adapter.close().catch(() => {});
+      throw error;
+    }
+  }
+  private static async prepare(adapter: Adapter, schema: Schema | string, tenant: string | undefined): Promise<PostgresExecutor> {
     if (tenant !== undefined && !/^[a-z][a-z0-9_]{0,39}$/.test(tenant)) {
       throw invalid("tenant: use 1 to 40 lowercase letters, digits and underscores, starting with a letter");
     }
-    // Every value arrives as text and is read here, so 64-bit integers stay exact.
-    const types = { getTypeParser: () => (text: string) => text };
-    const client = new pg.Client({ connectionString: url, types } as pg.ClientConfig);
-    client.on("error", () => {});
-    await client.connect();
-    await client.query("SET TIME ZONE 'UTC'; SET datestyle = 'ISO'; SET intervalstyle = 'iso_8601'; SET bytea_output = 'hex'");
-    if (tenant !== undefined) await client.query("SELECT set_config('search_path', $1, false)", [`"t_${tenant}", public`]);
-    return new PgExecutor(client, typeof schema === "string" ? parse(schema) : schema);
+    const executor = new PostgresExecutor(adapter, typeof schema === "string" ? parse(schema) : schema);
+    for (const setting of ["SET TIME ZONE 'UTC'", "SET datestyle = 'ISO'", "SET intervalstyle = 'iso_8601'", "SET bytea_output = 'hex'"]) {
+      await executor.query(setting);
+    }
+    if (tenant !== undefined) {
+      // PostgreSQL skips a search path schema that does not exist, which would send tenant
+      // tables to public: refuse a tenant without one.
+      const found = await executor.run("SELECT (to_regnamespace($1) IS NOT NULL)::text", [`t_${tenant}`]);
+      if (found.rows[0]?.[0] !== "true") {
+        throw invalid(`tenant ${tenant} has no schema; create it with udb push --tenant ${tenant}`);
+      }
+      // For the whole session: an adapter is one dedicated connection, never a shared pool.
+      await executor.query("SELECT set_config('search_path', $1, false)", [`"t_${tenant}", public`]);
+    }
+    return executor;
   }
   close(): void {
-    void this.client.end().catch(() => {});
+    void this.adapter.close().catch(() => {});
   }
 
-  private async query(text: string, values: unknown[] = []): Promise<{ columns: string[]; rows: Value[][]; affected: number }> {
-    let result: pg.QueryArrayResult<(string | null)[]>;
+  private async run(text: string, values: (string | null)[]): Promise<Result> {
     try {
-      result = await this.client.query({ text, values, rowMode: "array" });
+      return await this.adapter.query(text, values);
     } catch (error) {
+      if (error instanceof UnifiedDbError) throw error;
       const state = (error as { code?: unknown }).code;
       const message = (error as Error).message;
       if (typeof state !== "string" || !/^[0-9A-Z]{5}$/.test(state)) throw new UnifiedDbError("Transport", message);
       const code = state.startsWith("23") ? "Constraint" : state === "40001" || state === "40P01" ? "Conflict" : "Validation";
       throw new UnifiedDbError(code, `${message} (SQLSTATE ${state})`);
     }
-    const oids = result.fields.map((field) => field.dataTypeID);
+  }
+  private async query(text: string, values: (string | null)[] = []): Promise<{ columns: string[]; rows: Value[][]; affected: number }> {
+    const result = await this.run(text, values);
+    const oids = result.columns.map((column) => column.type);
     const unknown = [...new Set(oids.filter((oid) => !this.kinds.has(oid)))];
     if (unknown.length > 0) {
-      const found = await this.client.query({
-        text: "SELECT oid, typelem, typcategory, typname FROM pg_type WHERE oid = ANY($1::oid[])",
-        values: [unknown],
-        rowMode: "array",
-      });
+      const found = await this.run(
+        "SELECT oid::text, typelem::text, typcategory::text, typname::text FROM pg_type WHERE oid = ANY($1::oid[])",
+        [arrayLiteral(unknown.map(String))],
+      );
       const elements = found.rows.filter((row) => row[2] === "A").map((row) => Number(row[1]));
       const missing = elements.filter((oid) => !KINDS[oid]);
       // An array of enums or another text-like type reads as text elements.
@@ -211,9 +349,9 @@ export class PgExecutor implements Executor {
         return kind.endsWith("[]") ? nested(kind.slice(0, -2), parseArray(text)) : value(kind, text);
       }),
     );
-    return { columns: result.fields.map((field) => field.name), rows, affected: result.rowCount ?? 0 };
+    return { columns: result.columns.map((column) => column.name), rows, affected: result.affected };
   }
-  private async records(text: string, values: unknown[]): Promise<Record<string, Value>[]> {
+  private async records(text: string, values: (string | null)[]): Promise<Record<string, Value>[]> {
     const { columns, rows } = await this.query(text, values);
     return rows.map((row) => Object.fromEntries(row.map((item, i) => [columns[i], item])));
   }
@@ -281,7 +419,7 @@ SELECT t.* FROM ${this.table(reached)} t
 JOIN (SELECT ${keys.join(", ")}, min(depth) AS depth FROM reach GROUP BY ${keys.join(", ")}) r
   ON (${key.map((c) => `t.${c}`).join(", ")}) = (${keys.map((k) => `r.${k}`).join(", ")})
 ${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
-    return this.records(sql, [...args.start.map(param), args.hops]);
+    return this.records(sql, [...args.start.map(param), String(args.hops)]);
   }
 
   /**
@@ -306,7 +444,7 @@ ${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
 FROM ${this.table(model)} t, websearch_to_tsquery(${config}, $1) q
 WHERE (${document}) @@ q
 ORDER BY 1 DESC, ${this.columns(model, model.primary_key).join(", ")} LIMIT $2`;
-    const hits = await this.records(sql, [args.query, args.limit]);
+    const hits = await this.records(sql, [args.query, String(args.limit)]);
     return hits.map(({ __score, ...row }) => ({ row, score: (__score as { Float: number }).Float }));
   }
 
@@ -316,14 +454,17 @@ ORDER BY 1 DESC, ${this.columns(model, model.primary_key).join(", ")} LIMIT $2`;
     const where = this.columns(model, model.primary_key).map((c, i) => `${c} = $${i + 2}`).join(" AND ");
     const replaced = args.replacement === null || args.replacement === "Null";
     const set = replaced ? `${column} #- $1::text[]` : `jsonb_set(${column}, $1::text[], $${args.key.length + 2}::jsonb, true)`;
-    const values = [jsonPath(args.path), ...args.key.map(param), ...(replaced ? [] : [param(args.replacement!)])];
+    const values = [arrayLiteral(jsonPath(args.path)), ...args.key.map(param), ...(replaced ? [] : [param(args.replacement!)])];
     await this.query(`UPDATE ${this.table(model)} SET ${column} = ${set} WHERE ${where}`, values);
     return "Ok";
   }
 }
 
-/** An ORM over PostgreSQL: `new UnifiedDb(await connect(url, SCHEMA))` with a generated client. */
-/** A client over PostgreSQL. With `tenant`, `@@tenant` models read and write that tenant's tables. */
-export async function connect(url: string, schema: Schema | string, options: { tenant?: string } = {}): Promise<Orm> {
-  return new Orm(await PgExecutor.connect(url, schema, options), schema);
+/**
+ * An ORM over PostgreSQL through `adapter`. The generated client wraps it:
+ * `createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models read and write that
+ * tenant's tables.
+ */
+export async function connect(adapter: Adapter, schema: Schema | string, options: { tenant?: string } = {}): Promise<Orm> {
+  return new Orm(await PostgresExecutor.connect(adapter, schema, options), schema);
 }

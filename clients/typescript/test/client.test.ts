@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { test } from "node:test";
-import { Client, Orm, UnifiedDbError, decode, encode, parse, stringify } from "unified-db-client";
-import type { Executor } from "unified-db-client";
-import { SCHEMA, UnifiedDb } from "./unified_db.ts";
+import { Orm, UnifiedDbError, decode, encode, parse, stringify } from "../runtime/orm.ts";
+import type { Executor } from "../runtime/orm.ts";
+import { Client, connect as nativeConnect } from "../runtime/native.ts";
+import { SCHEMA, UnifiedDb, createClient } from "./unified_db.ts";
+import { adapter, adapterName } from "./adapter.ts";
 
 /** Answers like a server with no rows, and records what it was asked. */
 class Fake implements Executor {
@@ -214,9 +216,9 @@ const config = process.env.UNIFIED_DB_CLIENT;
 // gave crates/db-orm/src/shop.udb. The driver is loaded only then, so the native
 // protocol tests need no installed packages.
 const postgres = process.env.UDB_PG_URL;
-const backend = config ? "the native protocol" : "PostgreSQL";
+const backend = config ? "the native protocol" : `PostgreSQL through ${adapterName}`;
 test(`the generated client works over ${backend}`, { skip: !config && !postgres && "set UNIFIED_DB_CLIENT or UDB_PG_URL" }, async () => {
-  const db = config ? await UnifiedDb.connect(config) : new UnifiedDb(await (await import("unified-db-client/pg")).connect(postgres!, SCHEMA));
+  const db = config ? new UnifiedDb(await nativeConnect(config, SCHEMA)) : await createClient(adapter(postgres!));
   try {
     // Client-side defaults, nested creates and exact 64-bit integers.
     const big = 2n ** 53n + 1n;

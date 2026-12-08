@@ -116,8 +116,9 @@ The client sends parameterized SQL and native operations over the ordinary proto
 core authorization, constraints and index maintenance apply unchanged. Limits that
 matter: `@default` values are applied by generated clients because the catalog stores
 no column defaults; a field type change converts no values; there is no migration
-history. `generate --lang typescript` writes the same client for TypeScript over the
-dependency-free runtime in [clients/typescript](clients/typescript), which speaks the
+history. `generate --lang typescript` writes the same client for TypeScript, together with
+its runtime ([clients/typescript](clients/typescript) is the source), which is written once
+into the project and is then the project's own code: nothing to install. It speaks the
 protocol itself (Node 22.18 or later; one connection, no pool); Go is not built.
 `generate --emit-ir` writes the language-neutral schema model every generator
 consumes. See the
@@ -169,8 +170,8 @@ connection settings, and a server configuration editor through the Rust SDK.
 See the [terminal workbench controls](crates/db-admin/README.md#terminal-workbench).
 The database core (`db-core`), native server, SDK, terminal UI, and database tooling remain in Rust.
 The optional Studio web host and client use Bun/TypeScript and React; its database
-adapter remains Rust. The TypeScript client runtime in `clients/typescript` is
-necessarily TypeScript; its generator is Rust. Shell scripts orchestrate build and validation tools.
+adapter remains Rust. The TypeScript client runtime and adapters in `clients/typescript`,
+which generated clients copy, are necessarily TypeScript; their generator is Rust. Shell scripts orchestrate build and validation tools.
 
 Only the trusted host constructs identities. Ordinary sessions are default-deny and receive explicit table/routine grants. Tenant identity comes from the server's certificate mapping. Row policies, field/path denial, constraints, triggers, indexes, and provenance apply in the core across adapters. Filtered write policies and otherwise hidden constraint probes require explicit `constraint_probe` authority.
 

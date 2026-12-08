@@ -300,7 +300,7 @@ const WORDS: [(&str, &str); 50] = [
         "`epochSeconds()`: whole seconds since 1970-01-01 UTC, at the start of the transaction.",
     ),
 ];
-const SETTINGS: [(&str, &str); 3] = [
+const SETTINGS: [(&str, &str); 4] = [
     (
         "provider",
         "Generator setting: `typescript`, `go` or `rust`. The generator's name when absent.",
@@ -312,6 +312,10 @@ const SETTINGS: [(&str, &str); 3] = [
     (
         "package",
         "Generator setting for Go: the package name of the generated client. `db` when absent.",
+    ),
+    (
+        "adapters",
+        "Generator setting for TypeScript: the database adapters to write, comma-separated: `node-postgres`, `bun`, `postgres-js`, `native`. Default `node-postgres, bun, postgres-js`. Adapters and the runtime are written once and are then yours to edit.",
     ),
 ];
 const STATEMENTS: [&str; 8] = [

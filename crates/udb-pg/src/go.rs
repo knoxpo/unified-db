@@ -552,20 +552,22 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
     ))
 }
 
-/// The files of a Go client, by name. `package` is the Go package they declare.
+/// The generated files of a Go client, by name, rewritten on every run. `package` is the Go
+/// package they declare. The runtime they need is [`runtime`], which the user owns.
 pub fn generate(schema: &Schema, package: &str) -> Result<Vec<(&'static str, String)>> {
     schema.validate().map_err(|e| e.to_string())?;
+    // Checks the package name.
+    runtime(package)?;
+    Ok(vec![("unified_db.go", models(schema, package)?)])
+}
+
+/// The runtime a Go client runs on, as package `package`: written once as
+/// `unified_db_runtime.go` and then the user's (see `db_schema::owned`).
+pub fn runtime(package: &str) -> Result<String> {
     if !db_schema::valid_name(package) {
         return Err(format!("{package} is not a Go package name"));
     }
-    let runtime = RUNTIME.replacen("package runtime", &format!("package {package}"), 1);
-    Ok(vec![
-        ("unified_db.go", models(schema, package)?),
-        (
-            "unified_db_runtime.go",
-            format!("{MARKER} by udb. Do not edit.\n{runtime}"),
-        ),
-    ])
+    Ok(RUNTIME.replacen("package runtime", &format!("package {package}"), 1))
 }
 
 #[cfg(test)]
@@ -573,6 +575,15 @@ mod tests {
     use super::*;
 
     const BLOG: &str = include_str!("../../../clients/go/blog.udb");
+
+    /// The body `udb generate` writes for a TypeScript runtime or adapter file.
+    fn owned_body(path: &str) -> String {
+        let mut all = db_schema::owned::typescript_runtime();
+        all.extend(
+            db_schema::owned::typescript_adapters("node-postgres, bun, postgres-js").unwrap(),
+        );
+        all.into_iter().find(|f| f.path == path).unwrap().body
+    }
 
     fn files(source: &str) -> Result<Vec<(&'static str, String)>> {
         generate(
@@ -584,10 +595,11 @@ mod tests {
     #[test]
     fn the_checked_in_go_client_carries_the_current_runtime_and_models() {
         let files = files(BLOG).unwrap();
-        // gofmt leaves the runtime as written, so the checked-in copy is exactly this.
+        // The runtime is owned: written once with its header, and here never edited.
         assert_eq!(
-            files[1].1,
-            include_str!("../../../clients/go/unified_db_runtime.go")
+            db_schema::owned::with_header(&runtime("blog").unwrap()),
+            include_str!("../../../clients/go/unified_db_runtime.go"),
+            "regenerate: udb generate clients/go/blog.udb --out clients/go --package blog --upgrade-runtime --yes"
         );
         // gofmt realigns the models, so compare them without spacing.
         let dense = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -670,11 +682,33 @@ mod tests {
             )),
             "{regenerate}"
         );
-        assert_eq!(
-            go[1].1,
-            include_str!("../../../examples/store/go/store/unified_db_runtime.go"),
-            "{regenerate}"
-        );
+        // The example keeps the runtime and adapters exactly as written, so it runs on the
+        // current ones.
+        let owned = [
+            ("go/store/unified_db_runtime.go", runtime("store").unwrap()),
+            (
+                "typescript/runtime/values.ts",
+                owned_body("runtime/values.ts"),
+            ),
+            ("typescript/runtime/orm.ts", owned_body("runtime/orm.ts")),
+            (
+                "typescript/runtime/postgres.ts",
+                owned_body("runtime/postgres.ts"),
+            ),
+            (
+                "typescript/adapters/node-postgres.ts",
+                owned_body("adapters/node-postgres.ts"),
+            ),
+            ("typescript/adapters/bun.ts", owned_body("adapters/bun.ts")),
+        ];
+        let dir = path.parent().unwrap();
+        for (file, body) in owned {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(file)).unwrap(),
+                db_schema::owned::with_header(&body),
+                "{file}: {regenerate} --upgrade-runtime --yes"
+            );
+        }
         // Each function and procedure is a typed call; a trigger is not.
         for call in [
             "func (d *DB) OrderTotal(ctx context.Context, orderId int64) (*int64, error)",

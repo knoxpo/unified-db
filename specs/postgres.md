@@ -162,7 +162,9 @@ PostgreSQL 17 and 19.
 - The Rust client on PostgreSQL. MySQL. CockroachDB is untested.
 - In the Go client: nested writes (use `Tx`), conditions inside JSON (use `Raw`), ordering
   or limiting the records a loader returns per parent, and aggregates other than `Count`.
-- The TypeScript package is still private and unpublished.
+- Owned runtime files do not receive fixes by themselves: `udb generate --upgrade-runtime`
+  brings unedited ones up to date, and an edited one only with `--yes`. The Go runtime still
+  imports pgx.
 - Typed routine calls in the Rust client; routines in the native engine; formatting inside
   routine bodies.
 - pgcrypto installed in a schema other than `public`: routines call
@@ -275,10 +277,45 @@ routines, which covers routines declared in the same file.
 
 ## Generators and typed calls
 
-`udb generate FILE` runs each `generator` block: `go` writes `unified_db.go` and
-`unified_db_runtime.go`; `typescript` writes `unified_db.ts`; `rust` writes `unified_db.rs`.
+`udb generate FILE` runs each `generator` block: `go` writes `unified_db.go`; `typescript`
+writes `unified_db.ts`; `rust` writes `unified_db.rs`. These are regenerated on every run.
 Files without the `// @generated` marker are never replaced, and all are checked before any
 is written.
+
+### Clients the project owns
+
+No client package is installed. Beside the generated file, `udb generate` writes the runtime
+it runs on, and the database adapters, once; after that they belong to the project, to read,
+change or delete, like copied components:
+
+| Generator | Written once |
+| --- | --- |
+| `typescript` | `runtime/values.ts`, `runtime/orm.ts`, `runtime/postgres.ts`, and `adapters/<name>.ts` for each name in the block's `adapters` setting (default `node-postgres, bun, postgres-js`; also `native`, which writes `runtime/native.ts`, the client for the unified-db engine) |
+| `go` | `unified_db_runtime.go` |
+
+Each owned file starts with a `// udb:owned <hash>` line recording its body as written. Later
+runs leave owned files alone. `udb generate FILE --upgrade-runtime` replaces those whose body
+still matches the hash, and lists the edited ones; adding `--yes` replaces those too and keeps
+each edited copy beside it as `FILE.bak`.
+
+A TypeScript adapter is one function returning `{ query(sql, params), close() }`: parameters
+arrive as PostgreSQL text, and the adapter returns every value as text with its column's
+type OID, so the runtime decodes 64-bit integers, decimals and microseconds the same way on
+every driver. A statement that fails throws an error whose `code` is the SQLSTATE.
+
+```ts
+import { createClient } from "./db/unified_db.ts";
+import { nodePostgres } from "./db/adapters/node-postgres.ts"; // or bunSql, postgresJs
+const db = await createClient(nodePostgres(process.env.DATABASE_URL!), { tenant: "acme" });
+```
+
+- `node-postgres` needs `pg` installed; `postgres-js` needs `postgres`; `bun` needs nothing.
+- Bun.SQL sends results in binary and does not say which types they are, so the Bun adapter
+  runs statements over the simple query protocol (text results) with each parameter written
+  into the statement as a quoted standard string, describes each distinct statement once with
+  `PREPARE` for its result types, and wraps a statement that returns rows so each row also
+  carries its column names. That costs a round trip the first time a statement is seen.
+- An adapter for another driver is a new file in `adapters/` following the same shape.
 
 Functions and procedures become typed calls. Arguments are encoded as the schema types them
 and sent as parameters.
@@ -303,6 +340,11 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
 - `UDB_PG_URL=... node --test test/client.test.ts` in `clients/typescript`, on a database
   that `udb push crates/db-orm/src/shop.udb` created: the generated client's end-to-end test
   passes. CI does not start PostgreSQL, so neither runs there.
+- Run on 2026-12-09 against `postgres:17-alpine` and `pgvector/pgvector:pg17`: the client and
+  vector tests pass through each adapter, `UDB_TS_ADAPTER=node-postgres` and `postgres-js`
+  under Node 24.17 and `UDB_TS_ADAPTER=bun bun test …` under Bun 1.4.0 (11 passed, 1 skipped
+  each: the native-engine case), and `examples/store/run.sh` prints `expected.txt` on Node,
+  Bun and Go.
 
 Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:pg17` and
 `pgvector/pgvector:pg19` (pgvector 0.8.7):

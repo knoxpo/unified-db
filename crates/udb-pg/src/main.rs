@@ -24,7 +24,11 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
                     Propose partitions and tenant schemas from the schema file and, with a
                     URL, the database's own statistics. Only reads
   generate FILE     Write the clients the file's generator blocks name (go, typescript,
-                    rust), each into its output directory, relative to FILE
+                    rust), each into its output directory, relative to FILE. The runtime
+                    and adapter files beside them are written once and are then yours
+  generate FILE --upgrade-runtime [--yes]
+                    Also replace runtime and adapter files nobody edited; with --yes, the
+                    edited ones too, keeping each edited copy as FILE.bak
   generate FILE --out DIR [--package NAME]
                     Write only a typed Go client (package NAME, default db) into DIR
   diff, push and partitions take --tenant NAME (the shared tables and that tenant's
@@ -75,6 +79,34 @@ fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Res
                 .status();
         }
         println!("wrote {}", target.display());
+    }
+    Ok(())
+}
+
+/// Places the runtime and adapter files the user owns, saying what happened to each.
+fn place_owned(
+    dir: &Path,
+    files: &[db_schema::owned::File],
+    upgrade: bool,
+    replace: bool,
+) -> Result<()> {
+    use db_schema::owned::Placed;
+    let mut edited = false;
+    for (path, placed) in db_schema::owned::place(dir, files, upgrade, replace)? {
+        let what = match placed {
+            Placed::Written => "wrote",
+            Placed::Kept | Placed::Current => continue,
+            Placed::Upgraded => "upgraded",
+            Placed::Replaced => "replaced (your copy is beside it as .bak)",
+            Placed::Edited => {
+                edited = true;
+                "kept, edited since it was written"
+            }
+        };
+        println!("{what} {}", path.display());
+    }
+    if edited {
+        println!("rerun with --upgrade-runtime --yes to replace the edited files too");
     }
     Ok(())
 }
@@ -140,6 +172,7 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
         Some(&"diff") => &["--all-tenants"],
         Some(&"advise") => &["--json"],
+        Some(&"generate") => &["--upgrade-runtime", "--yes"],
         _ => &[],
     };
     let tenant_ok = matches!(words.first(), Some(&("push" | "partitions" | "diff")));
@@ -167,8 +200,8 @@ fn run(args: &[String]) -> Result<()> {
             let schema =
                 db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
             // --out picks one Go client by hand; otherwise every generator block runs.
-            let jobs: Vec<(String, PathBuf, String)> = match out {
-                Some(out) => vec![("go".into(), PathBuf::from(out), package)],
+            let jobs: Vec<(String, PathBuf, String, Option<String>)> = match out {
+                Some(out) => vec![("go".into(), PathBuf::from(out), package, None)],
                 None if schema.generators.is_empty() => {
                     return Err(format!(
                         "{file}: no generator block; add one, such as generator go {{ output \"./db\" }}, or pass --out"
@@ -190,12 +223,17 @@ fn run(args: &[String]) -> Result<()> {
                                 g.provider.clone(),
                                 base.join(g.output.trim_start_matches("./")),
                                 package,
+                                g.options.get("adapters").cloned(),
                             )
                         })
                         .collect()
                 }
             };
-            for (provider, dir, package) in jobs {
+            let (upgrade, replace) = (
+                flags.contains(&"--upgrade-runtime"),
+                flags.contains(&"--yes"),
+            );
+            for (provider, dir, package, adapters) in jobs {
                 let files: Vec<(String, String)> = match provider.as_str() {
                     "go" => udb_pg::go::generate(&schema, &package)
                         .map_err(|e| format!("{file}: {e}"))?
@@ -215,7 +253,26 @@ fn run(args: &[String]) -> Result<()> {
                         return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript or rust").into());
                     }
                 };
+                use db_schema::owned::{self, File};
+                let owned_files = match provider.as_str() {
+                    "go" => vec![File {
+                        path: "unified_db_runtime.go".into(),
+                        body: udb_pg::go::runtime(&package)?,
+                    }],
+                    "typescript" => {
+                        let names = adapters
+                            .unwrap_or_else(|| owned::DEFAULT_TYPESCRIPT_ADAPTERS.join(","));
+                        let mut all = owned::typescript_runtime();
+                        all.extend(
+                            owned::typescript_adapters(&names)
+                                .map_err(|e| format!("{file}: {e}"))?,
+                        );
+                        all
+                    }
+                    _ => Vec::new(),
+                };
                 write_generated(&dir, files, provider == "go")?;
+                place_owned(&dir, &owned_files, upgrade, replace)?;
             }
         }
         ["validate", file] => {

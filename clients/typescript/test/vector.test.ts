@@ -2,8 +2,9 @@
 // database that `udb push` gave test/vector/docs.udb.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { encode } from "unified-db-client";
-import { SCHEMA, UnifiedDb } from "./vector/unified_db.ts";
+import { encode } from "../runtime/orm.ts";
+import { createClient } from "./vector/unified_db.ts";
+import { adapter } from "./adapter.ts";
 
 test("a vector travels as the text pgvector reads, and a wrong length is rejected", () => {
   assert.deepEqual(encode({ Vector: 3 }, [1, 2.5, -3]), { Text: "[1,2.5,-3]" });
@@ -15,7 +16,7 @@ test("a vector travels as the text pgvector reads, and a wrong length is rejecte
 
 const url = process.env.UDB_PGVECTOR_URL;
 test("nearest returns the closest records first, with distances", { skip: !url && "set UDB_PGVECTOR_URL" }, async () => {
-  const db = new UnifiedDb(await (await import("unified-db-client/pg")).connect(url!, SCHEMA));
+  const db = await createClient(adapter(url!));
   try {
     await db.doc.createMany({
       data: [

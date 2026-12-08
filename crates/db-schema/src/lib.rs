@@ -6,6 +6,7 @@ mod ir;
 pub mod logic;
 mod lower;
 pub mod lsp;
+pub mod owned;
 mod parse;
 mod print;
 

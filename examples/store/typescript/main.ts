@@ -1,11 +1,17 @@
 // The store example in TypeScript. go/main.go does the same steps and prints the same lines.
-// Run: DATABASE_URL=postgres://... node main.ts   (README.md has the steps before it)
-import { connect } from "unified-db-client/pg";
-import { SCHEMA, UnifiedDb } from "./unified_db.ts";
+// Run: DATABASE_URL=postgres://... node main.ts, or with Bun's built-in driver:
+// UDB_ADAPTER=bun bun main.ts (README.md has the steps before it).
+// unified_db.ts is generated; runtime/ and adapters/ were written once by udb generate and
+// belong to this project: no client package is installed.
+import { createClient } from "./unified_db.ts";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("set DATABASE_URL");
-const db = new UnifiedDb(await connect(url, SCHEMA));
+const adapter =
+  process.env.UDB_ADAPTER === "bun"
+    ? (await import("./adapters/bun.ts")).bunSql(url)
+    : (await import("./adapters/node-postgres.ts")).nodePostgres(url);
+const db = await createClient(adapter);
 
 const show = (label: string, ...values: unknown[]) => console.log(`${label}: ${values.map(String).join(", ")}`);
 /** PostgreSQL's own message, as the Go client reports it. */

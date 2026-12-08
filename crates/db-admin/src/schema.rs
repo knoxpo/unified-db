@@ -335,8 +335,10 @@ pub fn run(args: &[String], connect: &dyn Fn() -> Result<Client>) -> Result<()> 
 pub const GENERATE_USAGE: &str =
     "usage: generate FILE --out DIR [--lang rust|typescript] [--emit-ir]
   Writes a typed client for the schema in FILE. Rust (the default): DIR/unified_db.rs, for a
-  crate that depends on db-orm (`mod unified_db;`). TypeScript: DIR/unified_db.ts, for a
-  project that depends on the unified-db-client package. --emit-ir also writes
+  crate that depends on db-orm (`mod unified_db;`). TypeScript: DIR/unified_db.ts and the
+  runtime it runs on (DIR/runtime/, the native client in runtime/native.ts), which is written
+  once and is then yours to edit; nothing to install. Connect with
+  new UnifiedDb(await connect(\"client.json\", SCHEMA)). --emit-ir also writes
   DIR/schema.json, the language-neutral schema model every generator consumes.";
 
 const MARKER: &str = "// @generated";
@@ -377,6 +379,16 @@ pub fn generate(args: &[String]) -> Result<()> {
     }
     fs::write(&target, source)?;
     println!("wrote {}: {} models", target.display(), schema.models.len());
+    if lang != "rust" {
+        // The runtime and the native-engine client, written once and then the user's.
+        let mut owned = db_schema::owned::typescript_runtime();
+        owned.extend(db_schema::owned::typescript_adapters("native")?);
+        for (path, placed) in db_schema::owned::place(out, &owned, false, false)? {
+            if placed == db_schema::owned::Placed::Written {
+                println!("wrote {}", path.display());
+            }
+        }
+    }
     if emit_ir {
         let ir = out.join("schema.json");
         fs::write(&ir, serde_json::to_string_pretty(&schema)?)?;

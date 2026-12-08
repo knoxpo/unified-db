@@ -6,6 +6,6 @@
     "node": ">=22.18"
   },
   "dependencies": {
-    "unified-db-client": "file:../../../clients/typescript"
+    "pg": "^8.23.1"
   }
 }

@@ -635,7 +635,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
         ),
         ("trigger auditStock", 2, "runs once per changed row"),
         (
-            "  output \"./typescript\"",
+            "  output   \"./typescript\"",
             3,
             "relative to this schema file",
         ),
@@ -684,8 +684,8 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
         ],
     );
     has(
-        &store_labels(&marked("  output \"./typescript\"", 2)),
-        &["provider", "output", "package"],
+        &store_labels(&marked("  output   \"./typescript\"", 2)),
+        &["provider", "output", "package", "adapters"],
     );
 
     let nothing = definition(

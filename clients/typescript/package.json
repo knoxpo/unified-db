@@ -2,26 +2,21 @@
   "name": "unified-db-client",
   "version": "0.0.0",
   "private": true,
-  "description": "Experimental TypeScript client and ORM runtime for Unified DB",
+  "description": "The TypeScript runtime and adapters udb generate copies into a project, and their tests. Not a package to install: generated clients carry their own copy.",
   "type": "module",
-  "exports": {
-    ".": "./src/orm.ts",
-    "./pg": "./src/pg.ts"
-  },
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/client.test.ts test/vector.test.ts",
+    "test": "node --test test/client.test.ts test/vector.test.ts test/adapters.test.ts test/tenant.test.ts",
     "check": "tsc --noEmit"
   },
   "devDependencies": {
+    "@types/bun": "^1.3.0",
     "@types/node": "26.6.6",
     "@types/pg": "^8.23.1",
-    "typescript": "5.9.3"
-  },
-  "dependencies": {
     "pg": "^8.23.1",
-    "postgres-array": "^3.0.4"
+    "postgres": "^4.2.0",
+    "typescript": "5.9.3"
   }
 }

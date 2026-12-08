@@ -2,11 +2,10 @@
 // server as parameterized SQL or a native operation, so authorization, policies, constraints
 // and index maintenance are the core's. Values only ever travel as parameters; names come
 // only from the schema model.
-import { Client, UnifiedDbError, decode, encode, parse, requestId, stringify } from "./wire.ts";
-import type { ClientConfig, Executor, Type, Value } from "./wire.ts";
-import { randomFillSync } from "node:crypto";
+import { UnifiedDbError, decode, encode, parse, requestId, stringify } from "./values.ts";
+import type { Executor, Type, Value } from "./values.ts";
 
-export * from "./wire.ts";
+export * from "./values.ts";
 
 // ---- schema model (the JSON `unified-db generate --emit-ir` writes) ----
 
@@ -159,7 +158,7 @@ function primaryKey(info: Info, row: Rec): Key {
   return info.def.primary_key.map((field) => [field, row[field] ?? "Null"]);
 }
 function randomUuid(): Value {
-  const bytes = randomFillSync(new Uint8Array(16));
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   return { Uuid: Array.from(bytes) };
@@ -203,9 +202,6 @@ export class Orm {
       }
       this.models.set(def.name, info);
     }
-  }
-  static async connect(config: ClientConfig | string, schema: Schema | string): Promise<Orm> {
-    return new Orm(await Client.connect(config), schema);
   }
 
   private info(name: string): Info {

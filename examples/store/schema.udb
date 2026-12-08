@@ -4,8 +4,11 @@
 import { OrderStatus, Tier, Address, Specs } from "./types.udb"
 import { objectId } from "udb:crypto"
 
+// adapters: which database drivers to write adapters for (default: node-postgres, bun,
+// postgres-js). They and runtime/ are written once and then belong to this project.
 generator typescript {
-  output "./typescript"
+  output   "./typescript"
+  adapters "node-postgres, bun"
 }
 
 generator go {
