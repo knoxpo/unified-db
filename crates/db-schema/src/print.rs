@@ -293,6 +293,21 @@ pub fn print(schema: &Schema) -> String {
         }
         out.push_str("}\n\n");
     }
+    for routine in &schema.routines {
+        out += &crate::logic::routine_text(routine);
+        out.push('\n');
+    }
+    for g in &schema.generators {
+        let _ = writeln!(out, "generator {} {{", g.name);
+        if g.provider != g.name {
+            let _ = writeln!(out, "  provider {}", quote(&g.provider));
+        }
+        let _ = writeln!(out, "  output {}", quote(&g.output));
+        for (key, value) in &g.options {
+            let _ = writeln!(out, "  {key} {}", quote(value));
+        }
+        out.push_str("}\n\n");
+    }
     out.truncate(out.trim_end().len());
     out.push('\n');
     out

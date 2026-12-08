@@ -11,18 +11,20 @@ pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 const MAX_TYPE_SUFFIXES: usize = 8;
 const MAX_LIST_DEPTH: usize = 4;
 
-type Pos = (usize, usize);
+pub(crate) type Pos = (usize, usize);
 
 #[derive(Debug, Clone, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     Ident(String),
     Str(String),
     Num(String),
     Sym(char),
     AtAt,
+    /// An operator of the routine language, such as `==` or `.`.
+    Op(&'static str),
 }
 
-fn at<T>(pos: Pos, message: impl Into<String>) -> Result<T> {
+pub(crate) fn at<T>(pos: Pos, message: impl Into<String>) -> Result<T> {
     Err(SchemaError {
         line: pos.0,
         column: pos.1,
@@ -108,6 +110,9 @@ fn tokenize(source: &str) -> Result<Vec<(Tok, Pos)>> {
         } else if "{}()[],:?@".contains(c) {
             i += 1;
             out.push((Tok::Sym(c), pos));
+        } else if let Some(op) = crate::logic::operator(&chars[i..]) {
+            i += op.len();
+            out.push((Tok::Op(op), pos));
         } else {
             return at(pos, format!("unexpected character `{c}`"));
         }
@@ -154,33 +159,33 @@ struct RawModel {
     pos: Pos,
 }
 
-struct Parser {
-    toks: Vec<(Tok, Pos)>,
-    i: usize,
+pub(crate) struct Parser {
+    pub(crate) toks: Vec<(Tok, Pos)>,
+    pub(crate) i: usize,
 }
 impl Parser {
-    fn pos(&self) -> Pos {
+    pub(crate) fn pos(&self) -> Pos {
         self.toks
             .get(self.i)
             .or(self.toks.last())
             .map_or((1, 1), |t| t.1)
     }
-    fn peek(&self) -> Option<&Tok> {
+    pub(crate) fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.i).map(|t| &t.0)
     }
-    fn eat(&mut self, c: char) -> bool {
+    pub(crate) fn eat(&mut self, c: char) -> bool {
         let hit = self.peek() == Some(&Tok::Sym(c));
         self.i += usize::from(hit);
         hit
     }
-    fn expect(&mut self, c: char) -> Result<()> {
+    pub(crate) fn expect(&mut self, c: char) -> Result<()> {
         if self.eat(c) {
             Ok(())
         } else {
             at(self.pos(), format!("expected `{c}`"))
         }
     }
-    fn ident(&mut self) -> Result<String> {
+    pub(crate) fn ident(&mut self) -> Result<String> {
         match self.peek() {
             Some(Tok::Ident(name)) => {
                 let name = name.clone();
@@ -838,6 +843,7 @@ pub fn parse(source: &str) -> Result<Schema> {
         i: 0,
     };
     let (mut enums, mut raw_models, mut raw_types) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
     let mut declared = BTreeSet::new();
     while parser.peek().is_some() {
         let pos = parser.pos();
@@ -862,10 +868,69 @@ pub fn parse(source: &str) -> Result<Schema> {
             }
             "model" => raw_models.push(parser.block()?),
             "type" => raw_types.push(parser.block()?),
+            // A routine is read after the models it refers to; here only its extent is found:
+            // from the keyword to the brace that closes its body.
+            "function" | "procedure" | "trigger" => {
+                routine_starts.push(parser.i - 1);
+                while parser.peek().is_some_and(|t| *t != Tok::Sym('{')) {
+                    parser.i += 1;
+                }
+                let mut depth = 0usize;
+                loop {
+                    match parser.peek() {
+                        Some(Tok::Sym('{')) => depth += 1,
+                        Some(Tok::Sym('}')) => depth -= 1,
+                        Some(_) => {}
+                        None => return at(pos, "this routine's body is not closed"),
+                    }
+                    parser.i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            "generator" => {
+                let name = parser.ident()?;
+                parser.expect('{')?;
+                let mut generator = Generator {
+                    provider: name.clone(),
+                    name,
+                    output: String::new(),
+                    options: Default::default(),
+                };
+                while !parser.eat('}') {
+                    let (key_pos, key) = (parser.pos(), parser.ident()?);
+                    let Some(Tok::Str(value)) = parser.peek().cloned() else {
+                        return at(parser.pos(), "expected a quoted string");
+                    };
+                    parser.i += 1;
+                    let seen = match key.as_str() {
+                        "provider" => generator.provider != generator.name,
+                        "output" => !generator.output.is_empty(),
+                        _ => generator.options.contains_key(&key),
+                    };
+                    if seen {
+                        return at(key_pos, format!("`{key}` is set twice"));
+                    }
+                    match key.as_str() {
+                        "provider" => generator.provider = value,
+                        "output" => generator.output = value,
+                        _ => {
+                            generator.options.insert(key, value);
+                        }
+                    }
+                }
+                if generator.output.is_empty() {
+                    return at(pos, "a generator needs `output \"directory\"`");
+                }
+                generators.push(generator);
+            }
             other => {
                 return at(
                     pos,
-                    format!("expected `model`, `type` or `enum`, found `{other}`"),
+                    format!(
+                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger` or `generator`, found `{other}`"
+                    ),
                 );
             }
         }
@@ -921,10 +986,12 @@ pub fn parse(source: &str) -> Result<Schema> {
         positions.push((format!("model `{}`", raw.name), raw.pos));
         models.push(build_model(raw, &model_names, &enum_names, &type_names)?);
     }
-    let schema = Schema {
+    let mut schema = Schema {
         enums,
         types,
         models,
+        generators,
+        routines: Vec::new(),
     };
     schema.validate().map_err(|mut e| {
         // Point at the model the message names; validation itself is position-free.
@@ -936,5 +1003,6 @@ pub fn parse(source: &str) -> Result<Schema> {
         }
         e
     })?;
+    schema.routines = crate::logic::routines(&parser.toks, &routine_starts, &schema)?;
     Ok(schema)
 }

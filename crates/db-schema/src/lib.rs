@@ -3,6 +3,7 @@
 pub mod diff;
 pub mod generate;
 mod ir;
+pub mod logic;
 mod lower;
 pub mod lsp;
 mod parse;

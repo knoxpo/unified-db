@@ -76,6 +76,23 @@ pub struct Schema {
     #[serde(default)]
     pub types: Vec<TypeDef>,
     pub models: Vec<Model>,
+    /// Which clients to generate and where. Tooling only: never part of the model that
+    /// generated clients embed.
+    #[serde(default, skip_serializing)]
+    pub generators: Vec<Generator>,
+    /// Functions, procedures and triggers. A backend compiles them; clients do not read them.
+    #[serde(default, skip_serializing)]
+    pub routines: Vec<crate::logic::Routine>,
+}
+/// `generator name { provider "…" output "…" key "value" }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Generator {
+    pub name: String,
+    /// `typescript`, `go` or `rust`; the generator's name unless given.
+    pub provider: String,
+    /// A directory, relative to the schema file.
+    pub output: String,
+    pub options: std::collections::BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnumDef {

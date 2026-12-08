@@ -197,6 +197,11 @@ pub fn data_type(schema: &Schema, ty: &Type) -> Result<DataType> {
 /// The collections a validated schema describes, in model order. Ids and versions are unset.
 pub fn lower(schema: &Schema) -> Result<Vec<Table>> {
     schema.validate()?;
+    if !schema.routines.is_empty() {
+        return Err(SchemaError::new(
+            "functions, procedures and triggers need PostgreSQL; the native engine does not run them yet",
+        ));
+    }
     let missing = || SchemaError::new("schema refers to an undeclared field");
     let columns = |m: &Model, fields: &[String]| m.columns(fields).ok_or_else(missing);
     let target = |name: &str| schema.model(name).ok_or_else(missing);
@@ -334,6 +339,7 @@ impl Enums<'_> {
                 enums: self.defs.clone(),
                 types: self.types.clone(),
                 models: Vec::new(),
+                ..Schema::default()
             };
             json_schema(&probe, ty, false).ok().as_ref() == Some(schema)
         });
@@ -712,6 +718,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
         enums: enums.defs,
         types: enums.types,
         models,
+        ..Schema::default()
     };
     schema.validate()?;
     Ok((schema, notes))

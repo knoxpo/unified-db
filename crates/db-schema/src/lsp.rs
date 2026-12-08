@@ -130,6 +130,67 @@ fn join(tokens: &[Token]) -> String {
 /// changes, so the result parses to the same schema. A file that does not parse is an error.
 pub fn format(source: &str) -> Result<String> {
     parse(source)?;
+    // A routine (function, procedure, trigger) is kept exactly as written: its body has
+    // nested blocks this layout does not know. Each is swapped for an empty stand-in
+    // declaration, the rest is laid out, and the routine's own text is put back.
+    let tokens: Vec<Token> = lex(source)
+        .into_iter()
+        .filter(|t| t.kind != Kind::Comment)
+        .collect();
+    let offset = |token: &Token| token.text.as_ptr() as usize - source.as_ptr() as usize;
+    let (mut spans, mut depth, mut i) = (Vec::new(), 0usize, 0);
+    while i < tokens.len() {
+        let token = &tokens[i];
+        let routine = depth == 0
+            && token.kind == Kind::Ident
+            && matches!(token.text, "function" | "procedure" | "trigger");
+        if routine {
+            let start = offset(token);
+            while i < tokens.len() && tokens[i].text != "{" {
+                i += 1;
+            }
+            let mut inner = 0usize;
+            while let Some(t) = tokens.get(i) {
+                inner = match t.text {
+                    "{" => inner + 1,
+                    "}" => inner - 1,
+                    _ => inner,
+                };
+                i += 1;
+                if inner == 0 {
+                    spans.push((start, offset(t) + 1));
+                    break;
+                }
+            }
+            continue;
+        }
+        depth = match token.text {
+            "{" => depth + 1,
+            "}" => depth.saturating_sub(1),
+            _ => depth,
+        };
+        i += 1;
+    }
+    if spans.is_empty() {
+        return Ok(layout(source));
+    }
+    let stand_in = |n: usize| format!("enum __udb_routine_{n} {{\n}}\n");
+    let (mut without, mut at) = (String::new(), 0);
+    for (n, (start, end)) in spans.iter().enumerate() {
+        without += &source[at..*start];
+        without += &stand_in(n);
+        at = *end;
+    }
+    without += &source[at..];
+    let mut out = layout(&without);
+    for (n, (start, end)) in spans.iter().enumerate() {
+        out = out.replace(&stand_in(n), &format!("{}\n", &source[*start..*end]));
+    }
+    Ok(out)
+}
+
+/// The layout of a file that holds no routines and is known to parse.
+fn layout(source: &str) -> String {
     let (mut code, mut comments) = (Vec::new(), Vec::new());
     for token in lex(source) {
         if token.kind == Kind::Comment {
@@ -255,7 +316,7 @@ pub fn format(source: &str) -> Result<String> {
         out.push('\n');
         previous = Some(item);
     }
-    Ok(out)
+    out
 }
 
 struct Attribute {

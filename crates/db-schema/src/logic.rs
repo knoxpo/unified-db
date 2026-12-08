@@ -1,0 +1,1582 @@
+//! Routines: functions, procedures and triggers written in the schema's own language.
+//!
+//! A routine is parsed and checked in one pass against the models, the routines' signatures
+//! and its own variables, so every mistake is an error with a position. What comes out is a
+//! tree without positions that a backend compiles; nothing in it is database text.
+//!
+//! Names are schema names: models and fields as the file spells them. Inside a query
+//! (`Model where …`, the values of an `update`) a bare name is a variable when one is
+//! declared and otherwise a field of the queried model; `Model.field` is always the field.
+use crate::{
+    ir::*,
+    parse::{Parser, Pos, Tok, at},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt::Write as _};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Routine {
+    pub name: String,
+    pub kind: RoutineKind,
+    pub params: Vec<Param>,
+    pub body: Vec<Stmt>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Param {
+    pub name: String,
+    pub ty: Type,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RoutineKind {
+    Function {
+        returns: Type,
+    },
+    Procedure,
+    /// Runs once per row. A `before` trigger may change `new`; an `after` trigger may not.
+    Trigger {
+        before: bool,
+        events: Vec<Event>,
+        model: String,
+        when: Option<Expr>,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    Insert,
+    Update,
+    Delete,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Stmt {
+    Let {
+        name: String,
+        ty: Type,
+        value: Expr,
+    },
+    /// `let name = one(Model where …)`: the first matching row, or a row of nulls.
+    LetRow {
+        name: String,
+        model: String,
+        filter: Option<Expr>,
+    },
+    Assign {
+        name: String,
+        value: Expr,
+    },
+    /// `new.field = value` in a `before` trigger.
+    SetNew {
+        field: String,
+        value: Expr,
+    },
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        otherwise: Vec<Stmt>,
+    },
+    For {
+        row: String,
+        model: String,
+        filter: Option<Expr>,
+        body: Vec<Stmt>,
+    },
+    Return(Option<Expr>),
+    Raise(String),
+    Insert {
+        model: String,
+        values: Vec<(String, Expr)>,
+    },
+    Update {
+        model: String,
+        values: Vec<(String, Expr)>,
+        filter: Expr,
+    },
+    Delete {
+        model: String,
+        filter: Expr,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Var(String),
+    /// A field of `new`, `old`, a loop row or a `one(…)` row.
+    Field {
+        row: String,
+        field: String,
+    },
+    /// A field of the model being queried.
+    Column {
+        model: String,
+        field: String,
+    },
+    Not(Box<Expr>),
+    Neg(Box<Expr>),
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// A declared function, or a built-in when `builtin`.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+        builtin: bool,
+    },
+    Query {
+        kind: QueryKind,
+        model: String,
+        /// What an aggregate is taken over; none for `count` and `exists`.
+        value: Option<Box<Expr>>,
+        filter: Option<Box<Expr>>,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueryKind {
+    Count,
+    Exists,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+const OPERATORS: [(&str, BinaryOp, u8); 13] = [
+    ("||", BinaryOp::Or, 1),
+    ("&&", BinaryOp::And, 2),
+    ("==", BinaryOp::Eq, 3),
+    ("!=", BinaryOp::Ne, 3),
+    ("<", BinaryOp::Lt, 3),
+    ("<=", BinaryOp::Le, 3),
+    (">", BinaryOp::Gt, 3),
+    (">=", BinaryOp::Ge, 3),
+    ("+", BinaryOp::Add, 4),
+    ("-", BinaryOp::Sub, 4),
+    ("*", BinaryOp::Mul, 5),
+    ("/", BinaryOp::Div, 5),
+    ("%", BinaryOp::Rem, 5),
+];
+const QUERIES: [(&str, QueryKind); 6] = [
+    ("count", QueryKind::Count),
+    ("exists", QueryKind::Exists),
+    ("sum", QueryKind::Sum),
+    ("min", QueryKind::Min),
+    ("max", QueryKind::Max),
+    ("avg", QueryKind::Avg),
+];
+/// Built-in functions. Every backend must give them these meanings.
+pub const BUILTINS: [&str; 8] = [
+    "now", "coalesce", "length", "lower", "upper", "abs", "round", "concat",
+];
+const KEYWORDS: [&str; 18] = [
+    "let", "if", "else", "for", "in", "return", "raise", "insert", "update", "delete", "set",
+    "where", "new", "old", "null", "true", "false", "one",
+];
+
+/// What the checker knows a value to be.
+#[derive(Debug, Clone, PartialEq)]
+enum Ty {
+    Null,
+    Bool,
+    /// `Int`, `Float` or `Decimal`; they mix freely.
+    Num(Type),
+    Text,
+    Enum(String),
+    /// A type that only matches itself: `Uuid`, `Timestamp`, `Json`, ….
+    Other(Type),
+    Row(String),
+}
+impl Ty {
+    fn of(ty: &Type) -> Ty {
+        match ty {
+            Type::Bool => Ty::Bool,
+            Type::Int | Type::Float | Type::Decimal { .. } => Ty::Num(ty.clone()),
+            Type::Text | Type::Varchar(_) => Ty::Text,
+            Type::Enum(name) => Ty::Enum(name.clone()),
+            Type::TimestampP(_) => Ty::Other(Type::Timestamp),
+            Type::TimeP(_) => Ty::Other(Type::Time),
+            other => Ty::Other(other.clone()),
+        }
+    }
+    fn fits(&self, other: &Ty) -> bool {
+        match (self, other) {
+            (Ty::Null, _) | (_, Ty::Null) | (Ty::Num(_), Ty::Num(_)) => true,
+            // A text literal's value is checked against the enum where the two meet.
+            (Ty::Text, Ty::Enum(_)) | (Ty::Enum(_), Ty::Text) => true,
+            _ => self == other,
+        }
+    }
+    fn name(&self) -> String {
+        match self {
+            Ty::Null => "null".into(),
+            Ty::Bool => "Bool".into(),
+            Ty::Text => "Text".into(),
+            Ty::Num(ty) | Ty::Other(ty) => crate::print::type_name(ty),
+            Ty::Enum(name) => name.clone(),
+            Ty::Row(model) => format!("a {model} row"),
+        }
+    }
+    /// The declared type a variable of this kind gets; none for null and rows.
+    fn declared(&self) -> Option<Type> {
+        match self {
+            Ty::Bool => Some(Type::Bool),
+            Ty::Text => Some(Type::Text),
+            Ty::Num(ty) | Ty::Other(ty) => Some(ty.clone()),
+            Ty::Enum(name) => Some(Type::Enum(name.clone())),
+            Ty::Null | Ty::Row(_) => None,
+        }
+    }
+}
+
+struct Signature {
+    params: Vec<Type>,
+    /// None for a procedure.
+    returns: Option<Type>,
+}
+struct Var {
+    name: String,
+    ty: Ty,
+    pos: Pos,
+    used: bool,
+    /// Parameters and loop rows cannot be assigned and need not be used.
+    variable: bool,
+}
+
+struct Checker<'a> {
+    p: Parser,
+    schema: &'a Schema,
+    signatures: &'a BTreeMap<String, Signature>,
+    vars: Vec<Var>,
+    /// The model, whether it is `before`, and the events, inside a trigger.
+    trigger: Option<(&'a Model, bool, Vec<Event>)>,
+    /// The model whose fields bare names may mean, and how many were used.
+    query: Option<&'a Model>,
+    columns: usize,
+    /// What a function returns; none in a procedure or trigger.
+    result: Option<Ty>,
+}
+
+type Result<T> = std::result::Result<T, SchemaError>;
+
+impl<'a> Checker<'a> {
+    fn word(&self, word: &str) -> bool {
+        matches!(self.p.peek(), Some(Tok::Ident(name)) if name == word)
+    }
+    fn eat_word(&mut self, word: &str) -> bool {
+        let hit = self.word(word);
+        self.p.i += usize::from(hit);
+        hit
+    }
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if self.eat_word(word) {
+            Ok(())
+        } else {
+            at(self.p.pos(), format!("expected `{word}`"))
+        }
+    }
+    fn eat_op(&mut self, op: &str) -> bool {
+        let hit = self.p.peek() == Some(&Tok::Op(op_name(op)));
+        self.p.i += usize::from(hit);
+        hit
+    }
+    fn next_is(&self, offset: usize, tok: &Tok) -> bool {
+        self.p.toks.get(self.p.i + offset).map(|t| &t.0) == Some(tok)
+    }
+    /// A name that is not a keyword of the language.
+    fn name(&mut self) -> Result<String> {
+        let pos = self.p.pos();
+        let name = self.p.ident()?;
+        if KEYWORDS.contains(&name.as_str()) {
+            return at(pos, format!("`{name}` is a keyword"));
+        }
+        Ok(name)
+    }
+    fn model(&mut self) -> Result<&'a Model> {
+        let pos = self.p.pos();
+        let name = self.p.ident()?;
+        self.schema
+            .model(&name)
+            .ok_or(())
+            .or_else(|()| at(pos, format!("unknown model `{name}`")))
+    }
+    fn field(&self, model: &Model, field: &str, pos: Pos) -> Result<Ty> {
+        match model.scalar(field) {
+            Some(scalar) => Ok(Ty::of(&scalar.ty)),
+            None => at(pos, format!("`{}` has no field `{field}`", model.name)),
+        }
+    }
+    fn declare(&mut self, name: &str, ty: Ty, pos: Pos, variable: bool) -> Result<()> {
+        if self.vars.iter().any(|v| v.name == name) {
+            return at(pos, format!("`{name}` is declared twice"));
+        }
+        self.vars.push(Var {
+            name: name.into(),
+            ty,
+            pos,
+            used: false,
+            variable,
+        });
+        Ok(())
+    }
+    /// A text literal standing where an enum is expected must be one of its values.
+    fn enum_value(&self, expected: &Ty, value: &Expr, pos: Pos) -> Result<()> {
+        if let (Ty::Enum(name), Expr::Text(text)) = (expected, value) {
+            let known = self
+                .schema
+                .enum_def(name)
+                .is_some_and(|e| e.values.contains(text));
+            if !known {
+                return at(pos, format!("`{text}` is not a value of `{name}`"));
+            }
+        }
+        Ok(())
+    }
+    fn fit(&self, expected: &Ty, found: &Ty, value: &Expr, pos: Pos, what: &str) -> Result<()> {
+        if !expected.fits(found) {
+            return at(
+                pos,
+                format!(
+                    "{what} is {}, but the value is {}",
+                    expected.name(),
+                    found.name()
+                ),
+            );
+        }
+        self.enum_value(expected, value, pos)
+    }
+
+    // ---- types ----
+
+    fn ty(&mut self) -> Result<Type> {
+        let pos = self.p.pos();
+        let name = self.p.ident()?;
+        let mut numbers = Vec::new();
+        if self.p.eat('(') {
+            while !self.p.eat(')') {
+                if !numbers.is_empty() {
+                    self.p.expect(',')?;
+                }
+                match self.p.peek().cloned() {
+                    Some(Tok::Num(n)) => {
+                        self.p.i += 1;
+                        numbers.push(
+                            n.parse::<i64>()
+                                .or_else(|_| at(pos, "expected a whole number"))?,
+                        );
+                    }
+                    _ => return at(self.p.pos(), "expected a number"),
+                }
+            }
+        }
+        let ty = match (name.as_str(), numbers.as_slice()) {
+            ("Bool", []) => Type::Bool,
+            ("Int", []) => Type::Int,
+            ("Float", []) => Type::Float,
+            ("Text", []) => Type::Text,
+            ("Uuid", []) => Type::Uuid,
+            ("Timestamp", []) => Type::Timestamp,
+            ("Date", []) => Type::Date,
+            ("Time", []) => Type::Time,
+            ("Interval", []) => Type::Interval,
+            ("Json", []) => Type::Json,
+            ("Decimal", [p, s]) if (1..=38).contains(p) && (0..=*p).contains(s) => Type::Decimal {
+                precision: *p as u8,
+                scale: *s as u8,
+            },
+            ("Varchar", [n]) if *n >= 1 => Type::Varchar(*n),
+            (name, []) if self.schema.enum_def(name).is_some() => Type::Enum(name.into()),
+            _ => return at(pos, format!("`{name}` is not a type a routine can use")),
+        };
+        Ok(ty)
+    }
+
+    // ---- expressions ----
+
+    fn expr(&mut self) -> Result<(Expr, Ty)> {
+        self.binary(1)
+    }
+    fn binary(&mut self, min: u8) -> Result<(Expr, Ty)> {
+        let (mut left, mut left_ty) = self.unary()?;
+        loop {
+            let pos = self.p.pos();
+            // `a -1` lexes as a name and the number -1: read it as a subtraction.
+            if let Some(Tok::Num(n)) = self.p.peek().cloned()
+                && let Some(rest) = n.strip_prefix('-')
+                && min <= 4
+            {
+                self.p.toks[self.p.i].0 = Tok::Num(rest.into());
+                let (right, right_ty) = self.binary(5)?;
+                (left, left_ty) =
+                    self.combine(BinaryOp::Sub, (left, left_ty), (right, right_ty), pos)?;
+                continue;
+            }
+            let Some(Tok::Op(symbol)) = self.p.peek().cloned() else {
+                break;
+            };
+            let Some(&(_, op, level)) = OPERATORS.iter().find(|(s, ..)| *s == symbol) else {
+                break;
+            };
+            if level < min {
+                break;
+            }
+            self.p.i += 1;
+            // Comparisons do not chain: `a < b < c` is refused rather than misread.
+            let right = self.binary(level + 1)?;
+            (left, left_ty) = self.combine(op, (left, left_ty), right, pos)?;
+            if level == 3
+                && matches!(self.p.peek(), Some(Tok::Op(s)) if OPERATORS.iter().any(|(o, _, l)| o == s && *l == 3))
+            {
+                return at(self.p.pos(), "comparisons cannot be chained; use &&");
+            }
+        }
+        Ok((left, left_ty))
+    }
+    fn combine(
+        &self,
+        op: BinaryOp,
+        left: (Expr, Ty),
+        right: (Expr, Ty),
+        pos: Pos,
+    ) -> Result<(Expr, Ty)> {
+        use BinaryOp::*;
+        let ((left, left_ty), (right, right_ty)) = (left, right);
+        let mismatch = |expected: &str| {
+            at(
+                pos,
+                format!(
+                    "this operator needs {expected}, found {} and {}",
+                    left_ty.name(),
+                    right_ty.name()
+                ),
+            )
+        };
+        let ty = match op {
+            Or | And => {
+                if left_ty != Ty::Bool || right_ty != Ty::Bool {
+                    return mismatch("Bool on both sides");
+                }
+                Ty::Bool
+            }
+            Eq | Ne | Lt | Le | Gt | Ge => {
+                let ordered = matches!(op, Lt | Le | Gt | Ge);
+                let orderable = |ty: &Ty| {
+                    !matches!(ty, Ty::Bool | Ty::Row(_) | Ty::Null | Ty::Other(Type::Json))
+                };
+                if !left_ty.fits(&right_ty)
+                    || (ordered && !(orderable(&left_ty) && orderable(&right_ty)))
+                {
+                    return mismatch("two values of one comparable type");
+                }
+                if matches!((&left_ty, &right_ty), (Ty::Row(_), other) | (other, Ty::Row(_)) if *other != Ty::Null)
+                {
+                    return mismatch("a row compared only with null");
+                }
+                self.enum_value(&left_ty, &right, pos)?;
+                self.enum_value(&right_ty, &left, pos)?;
+                Ty::Bool
+            }
+            Add | Sub | Mul | Div | Rem => match (&left_ty, &right_ty) {
+                (Ty::Num(a), Ty::Num(b)) => Ty::Num(match (a, b) {
+                    (Type::Float, _) | (_, Type::Float) => Type::Float,
+                    (Type::Int, other) | (other, Type::Int) => other.clone(),
+                    (a, _) => a.clone(),
+                }),
+                _ => return mismatch("numbers on both sides"),
+            },
+        };
+        let expr = Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+        Ok((expr, ty))
+    }
+    fn unary(&mut self) -> Result<(Expr, Ty)> {
+        let pos = self.p.pos();
+        if self.eat_op("!") {
+            let (value, ty) = self.unary()?;
+            if ty != Ty::Bool {
+                return at(pos, format!("`!` needs Bool, found {}", ty.name()));
+            }
+            return Ok((Expr::Not(Box::new(value)), Ty::Bool));
+        }
+        if self.eat_op("-") {
+            let (value, ty) = self.unary()?;
+            if !matches!(ty, Ty::Num(_)) {
+                return at(pos, format!("`-` needs a number, found {}", ty.name()));
+            }
+            // A negated literal is the negative literal, as the lexer reads `-1`.
+            let value = match value {
+                Expr::Int(n) => Expr::Int(-n),
+                Expr::Float(n) => Expr::Float(-n),
+                other => Expr::Neg(Box::new(other)),
+            };
+            return Ok((value, ty));
+        }
+        self.primary()
+    }
+    fn args(&mut self) -> Result<Vec<(Expr, Ty, Pos)>> {
+        let mut args = Vec::new();
+        while !self.p.eat(')') {
+            if !args.is_empty() {
+                self.p.expect(',')?;
+            }
+            let pos = self.p.pos();
+            let (value, ty) = self.expr()?;
+            args.push((value, ty, pos));
+        }
+        Ok(args)
+    }
+    fn primary(&mut self) -> Result<(Expr, Ty)> {
+        let pos = self.p.pos();
+        match self.p.peek().cloned() {
+            Some(Tok::Num(n)) => {
+                self.p.i += 1;
+                if n.contains(['.', 'e']) {
+                    let value = n.parse().or_else(|_| at(pos, "number is out of range"))?;
+                    Ok((Expr::Float(value), Ty::Num(Type::Float)))
+                } else {
+                    let value = n.parse().or_else(|_| at(pos, "number is out of range"))?;
+                    Ok((Expr::Int(value), Ty::Num(Type::Int)))
+                }
+            }
+            Some(Tok::Str(text)) => {
+                self.p.i += 1;
+                Ok((Expr::Text(text), Ty::Text))
+            }
+            Some(Tok::Sym('(')) => {
+                self.p.i += 1;
+                let inner = self.expr()?;
+                self.p.expect(')')?;
+                Ok(inner)
+            }
+            Some(Tok::Ident(name)) => {
+                self.p.i += 1;
+                self.named(name, pos)
+            }
+            _ => at(pos, "expected a value"),
+        }
+    }
+    fn named(&mut self, name: String, pos: Pos) -> Result<(Expr, Ty)> {
+        match name.as_str() {
+            "null" => return Ok((Expr::Null, Ty::Null)),
+            "true" | "false" => return Ok((Expr::Bool(name == "true"), Ty::Bool)),
+            "new" | "old" => {
+                let Some((model, _, events)) = self.trigger.clone() else {
+                    return at(pos, format!("`{name}` exists only in a trigger"));
+                };
+                let (absent, event) = match name.as_str() {
+                    "new" => (events == [Event::Delete], "delete"),
+                    _ => (events == [Event::Insert], "insert"),
+                };
+                if absent {
+                    return at(
+                        pos,
+                        format!("there is no `{name}` row in a trigger that runs only on {event}"),
+                    );
+                }
+                if !self.eat_op(".") {
+                    return at(self.p.pos(), format!("write `{name}.field`"));
+                }
+                let (field_pos, field) = (self.p.pos(), self.p.ident()?);
+                let ty = self.field(model, &field, field_pos)?;
+                return Ok((Expr::Field { row: name, field }, ty));
+            }
+            _ => {}
+        }
+        if self.p.eat('(') {
+            return self.call(name, pos);
+        }
+        if self.eat_op(".") {
+            let (field_pos, field) = (self.p.pos(), self.p.ident()?);
+            // `Model.field` inside a query over that model, else a row variable's field.
+            if let Some(model) = self.query.filter(|m| m.name == name) {
+                self.columns += 1;
+                let ty = self.field(model, &field, field_pos)?;
+                return Ok((Expr::Column { model: name, field }, ty));
+            }
+            let Some(var) = self.vars.iter_mut().find(|v| v.name == name) else {
+                return at(pos, format!("unknown row or model `{name}`"));
+            };
+            var.used = true;
+            let Ty::Row(model) = var.ty.clone() else {
+                return at(pos, format!("`{name}` is not a row"));
+            };
+            let model = self
+                .schema
+                .model(&model)
+                .expect("a row variable names a model");
+            let ty = self.field(model, &field, field_pos)?;
+            return Ok((Expr::Field { row: name, field }, ty));
+        }
+        // A variable wins over a field of the same name; `Model.field` reaches the field.
+        if let Some(var) = self.vars.iter_mut().find(|v| v.name == name) {
+            var.used = true;
+            return Ok((Expr::Var(name), var.ty.clone()));
+        }
+        if let Some(model) = self.query
+            && model.scalar(&name).is_some()
+        {
+            self.columns += 1;
+            let ty = self.field(model, &name, pos)?;
+            return Ok((
+                Expr::Column {
+                    model: model.name.clone(),
+                    field: name,
+                },
+                ty,
+            ));
+        }
+        at(pos, format!("unknown name `{name}`"))
+    }
+    /// After `name(`: a query, a built-in or a declared function.
+    fn call(&mut self, name: String, pos: Pos) -> Result<(Expr, Ty)> {
+        if let Some(&(_, kind)) = QUERIES.iter().find(|(n, _)| *n == name) {
+            return self.query(kind, pos);
+        }
+        let args = self.args()?;
+        let count = |n: usize| match args.len() == n {
+            true => Ok(()),
+            false => at(
+                pos,
+                format!("`{name}` takes {n} argument(s), found {}", args.len()),
+            ),
+        };
+        let need =
+            |index: usize, expected: fn(&Ty) -> bool, what: &str| match expected(&args[index].1) {
+                true => Ok(()),
+                false => at(
+                    args[index].2,
+                    format!("`{name}` needs {what}, found {}", args[index].1.name()),
+                ),
+            };
+        let number = |ty: &Ty| matches!(ty, Ty::Num(_) | Ty::Null);
+        let text = |ty: &Ty| matches!(ty, Ty::Text | Ty::Null);
+        let (ty, builtin) = match name.as_str() {
+            "now" => {
+                count(0)?;
+                (Ty::Other(Type::Timestamp), true)
+            }
+            "coalesce" => {
+                if args.len() < 2 {
+                    return at(pos, "`coalesce` takes two or more arguments");
+                }
+                let first = args
+                    .iter()
+                    .map(|a| &a.1)
+                    .find(|ty| **ty != Ty::Null)
+                    .cloned();
+                let ty = first.unwrap_or(Ty::Null);
+                for (value, found, arg_pos) in &args {
+                    self.fit(&ty, found, value, *arg_pos, "the first value")?;
+                }
+                (ty, true)
+            }
+            "length" => {
+                count(1)?;
+                need(0, text, "Text")?;
+                (Ty::Num(Type::Int), true)
+            }
+            "lower" | "upper" => {
+                count(1)?;
+                need(0, text, "Text")?;
+                (Ty::Text, true)
+            }
+            "abs" | "round" => {
+                count(1)?;
+                need(0, number, "a number")?;
+                (args[0].1.clone(), true)
+            }
+            "concat" => {
+                if args.is_empty() {
+                    return at(pos, "`concat` takes one or more arguments");
+                }
+                for index in 0..args.len() {
+                    need(index, text, "Text")?;
+                }
+                (Ty::Text, true)
+            }
+            _ => {
+                let Some(signature) = self.signatures.get(&name) else {
+                    return at(pos, format!("unknown function `{name}`"));
+                };
+                let Some(returns) = &signature.returns else {
+                    return at(pos, format!("`{name}` is a procedure and has no value"));
+                };
+                self.arguments(&name, signature, &args, pos)?;
+                (Ty::of(returns), false)
+            }
+        };
+        let args = args.into_iter().map(|a| a.0).collect();
+        Ok((
+            Expr::Call {
+                name,
+                args,
+                builtin,
+            },
+            ty,
+        ))
+    }
+    fn arguments(
+        &self,
+        name: &str,
+        signature: &Signature,
+        args: &[(Expr, Ty, Pos)],
+        pos: Pos,
+    ) -> Result<()> {
+        if args.len() != signature.params.len() {
+            return at(
+                pos,
+                format!(
+                    "`{name}` takes {} argument(s), found {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+            );
+        }
+        for ((value, found, arg_pos), param) in args.iter().zip(&signature.params) {
+            self.fit(&Ty::of(param), found, value, *arg_pos, "the parameter")?;
+        }
+        Ok(())
+    }
+    /// `where cond` over `model`: a Bool that uses at least one of the model's fields, so a
+    /// condition that only compares variables cannot silently match every row.
+    fn filter(&mut self, model: &'a Model) -> Result<Expr> {
+        let pos = self.p.pos();
+        let (outer, before) = (self.query.replace(model), self.columns);
+        let (cond, ty) = self.expr()?;
+        let used = self.columns > before;
+        (self.query, self.columns) = (outer, before);
+        if ty != Ty::Bool {
+            return at(pos, format!("a condition is Bool, found {}", ty.name()));
+        }
+        if !used {
+            return at(
+                pos,
+                format!(
+                    "the condition uses no field of `{0}`; write `{0}.field` for a field that shares a variable's name",
+                    model.name
+                ),
+            );
+        }
+        Ok(cond)
+    }
+    fn query(&mut self, kind: QueryKind, pos: Pos) -> Result<(Expr, Ty)> {
+        let counted = matches!(kind, QueryKind::Count | QueryKind::Exists);
+        let (model, value, ty) = if counted {
+            let ty = match kind {
+                QueryKind::Count => Ty::Num(Type::Int),
+                _ => Ty::Bool,
+            };
+            (self.model()?, None, ty)
+        } else {
+            // The model an aggregate runs over is the first `Model.` in its value.
+            let mut found = None;
+            let (mut at_token, mut depth) = (self.p.i, 0usize);
+            while let Some((tok, _)) = self.p.toks.get(at_token) {
+                match tok {
+                    Tok::Sym('(') => depth += 1,
+                    Tok::Sym(')') if depth == 0 => break,
+                    Tok::Sym(')') => depth -= 1,
+                    Tok::Ident(name)
+                        if self.p.toks.get(at_token + 1).map(|t| &t.0) == Some(&Tok::Op(".")) =>
+                    {
+                        if let Some(model) = self.schema.model(name) {
+                            found = Some(model);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                at_token += 1;
+            }
+            let Some(model) = found else {
+                return at(
+                    pos,
+                    "name the model in the value, as in `sum(Item.qty where …)`",
+                );
+            };
+            let (outer, before) = (self.query.replace(model), self.columns);
+            let value_pos = self.p.pos();
+            let (value, ty) = self.expr()?;
+            let used = self.columns > before;
+            (self.query, self.columns) = (outer, before);
+            if !used {
+                return at(
+                    value_pos,
+                    format!("the value uses no field of `{}`", model.name),
+                );
+            }
+            let ty = match (kind, ty) {
+                (QueryKind::Avg, Ty::Num(Type::Int)) => Ty::Num(Type::Float),
+                (QueryKind::Sum | QueryKind::Avg, Ty::Num(ty)) => Ty::Num(ty),
+                (QueryKind::Min | QueryKind::Max, ty)
+                    if !matches!(ty, Ty::Bool | Ty::Row(_) | Ty::Null) =>
+                {
+                    ty
+                }
+                (_, ty) => {
+                    return at(
+                        value_pos,
+                        format!("this aggregate cannot be taken over {}", ty.name()),
+                    );
+                }
+            };
+            (model, Some(Box::new(value)), ty)
+        };
+        let filter = match self.eat_word("where") {
+            true => Some(Box::new(self.filter(model)?)),
+            false => None,
+        };
+        self.p.expect(')')?;
+        let query = Expr::Query {
+            kind,
+            model: model.name.clone(),
+            value,
+            filter,
+        };
+        Ok((query, ty))
+    }
+
+    // ---- statements ----
+
+    fn block(&mut self) -> Result<Vec<Stmt>> {
+        self.p.expect('{')?;
+        let mut body = Vec::new();
+        while !self.p.eat('}') {
+            body.push(self.statement()?);
+            self.eat_op(";");
+        }
+        Ok(body)
+    }
+    fn condition(&mut self) -> Result<Expr> {
+        self.p.expect('(')?;
+        let pos = self.p.pos();
+        let (cond, ty) = self.expr()?;
+        self.p.expect(')')?;
+        if ty != Ty::Bool {
+            return at(pos, format!("a condition is Bool, found {}", ty.name()));
+        }
+        Ok(cond)
+    }
+    /// `{ field: value, … }` for a model. `own` lets values use the model's fields.
+    fn values(&mut self, model: &'a Model, own: bool) -> Result<Vec<(String, Expr)>> {
+        self.p.expect('{')?;
+        let mut values: Vec<(String, Expr)> = Vec::new();
+        while !self.p.eat('}') {
+            if !values.is_empty() {
+                self.p.expect(',')?;
+                if self.p.eat('}') {
+                    break;
+                }
+            }
+            let (pos, field) = (self.p.pos(), self.p.ident()?);
+            let expected = self.field(model, &field, pos)?;
+            if values.iter().any(|(name, _)| *name == field) {
+                return at(pos, format!("`{field}` is set twice"));
+            }
+            self.p.expect(':')?;
+            let value_pos = self.p.pos();
+            let outer = if own {
+                self.query.replace(model)
+            } else {
+                self.query.take()
+            };
+            let (value, found) = self.expr()?;
+            self.query = outer;
+            self.fit(&expected, &found, &value, value_pos, &format!("`{field}`"))?;
+            values.push((field, value));
+        }
+        Ok(values)
+    }
+    fn statement(&mut self) -> Result<Stmt> {
+        let pos = self.p.pos();
+        let word = self.p.ident()?;
+        match word.as_str() {
+            "let" => {
+                let (name_pos, name) = (self.p.pos(), self.name()?);
+                let declared = match self.p.eat(':') {
+                    true => Some(self.ty()?),
+                    false => None,
+                };
+                if !self.eat_op("=") {
+                    return at(self.p.pos(), "expected `=`");
+                }
+                if self.word("one") && self.next_is(1, &Tok::Sym('(')) {
+                    if declared.is_some() {
+                        return at(name_pos, "a row variable takes no type");
+                    }
+                    self.p.i += 2;
+                    let model = self.model()?;
+                    let filter = match self.eat_word("where") {
+                        true => Some(self.filter(model)?),
+                        false => None,
+                    };
+                    self.p.expect(')')?;
+                    self.declare(&name, Ty::Row(model.name.clone()), name_pos, true)?;
+                    return Ok(Stmt::LetRow {
+                        name,
+                        model: model.name.clone(),
+                        filter,
+                    });
+                }
+                let value_pos = self.p.pos();
+                let (value, found) = self.expr()?;
+                let ty = match declared {
+                    Some(ty) => {
+                        self.fit(
+                            &Ty::of(&ty),
+                            &found,
+                            &value,
+                            value_pos,
+                            &format!("`{name}`"),
+                        )?;
+                        ty
+                    }
+                    None => found.declared().ok_or(()).or_else(|()| {
+                        at(
+                            value_pos,
+                            format!("`{name}` needs a type: write `let {name}: Type = …`"),
+                        )
+                    })?,
+                };
+                self.declare(&name, Ty::of(&ty), name_pos, true)?;
+                Ok(Stmt::Let { name, ty, value })
+            }
+            "if" => {
+                let cond = self.condition()?;
+                let then = self.block()?;
+                let otherwise = if self.eat_word("else") {
+                    if self.word("if") {
+                        vec![self.statement()?]
+                    } else {
+                        self.block()?
+                    }
+                } else {
+                    Vec::new()
+                };
+                Ok(Stmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                })
+            }
+            "for" => {
+                self.p.expect('(')?;
+                let (row_pos, row) = (self.p.pos(), self.name()?);
+                self.expect_word("in")?;
+                let model = self.model()?;
+                let filter = match self.eat_word("where") {
+                    true => Some(self.filter(model)?),
+                    false => None,
+                };
+                self.p.expect(')')?;
+                self.declare(&row, Ty::Row(model.name.clone()), row_pos, false)?;
+                let body = self.block()?;
+                Ok(Stmt::For {
+                    row,
+                    model: model.name.clone(),
+                    filter,
+                    body,
+                })
+            }
+            "return" => {
+                let bare = matches!(self.p.peek(), Some(Tok::Sym('}')) | Some(Tok::Op(";")));
+                match (self.result.clone(), bare) {
+                    (Some(_), true) => at(pos, "`return` needs a value in a function"),
+                    (None, false) => at(pos, "only a function returns a value"),
+                    (None, true) => Ok(Stmt::Return(None)),
+                    (Some(expected), false) => {
+                        let value_pos = self.p.pos();
+                        let (value, found) = self.expr()?;
+                        self.fit(
+                            &expected,
+                            &found,
+                            &value,
+                            value_pos,
+                            "the function's result",
+                        )?;
+                        Ok(Stmt::Return(Some(value)))
+                    }
+                }
+            }
+            "raise" => match self.p.peek().cloned() {
+                Some(Tok::Str(text)) => {
+                    self.p.i += 1;
+                    Ok(Stmt::Raise(text))
+                }
+                _ => at(self.p.pos(), "expected the message as a quoted string"),
+            },
+            "insert" => {
+                let model = self.model()?;
+                let values = self.values(model, false)?;
+                for (field, scalar) in model.scalars() {
+                    let given = values.iter().any(|(name, _)| name == field);
+                    if !given && !scalar.nullable && scalar.default.is_none() {
+                        return at(
+                            pos,
+                            format!("`{}.{field}` is required and has no default", model.name),
+                        );
+                    }
+                }
+                Ok(Stmt::Insert {
+                    model: model.name.clone(),
+                    values,
+                })
+            }
+            "update" => {
+                let model = self.model()?;
+                self.expect_word("set")?;
+                let values = self.values(model, true)?;
+                if values.is_empty() {
+                    return at(pos, "nothing to set");
+                }
+                self.expect_word("where")?;
+                let filter = self.filter(model)?;
+                Ok(Stmt::Update {
+                    model: model.name.clone(),
+                    values,
+                    filter,
+                })
+            }
+            "delete" => {
+                let model = self.model()?;
+                self.expect_word("where")?;
+                let filter = self.filter(model)?;
+                Ok(Stmt::Delete {
+                    model: model.name.clone(),
+                    filter,
+                })
+            }
+            "new" | "old" => {
+                let Some((model, before, events)) = self.trigger.clone() else {
+                    return at(pos, format!("`{word}` exists only in a trigger"));
+                };
+                if word == "old" {
+                    return at(pos, "`old` cannot be changed");
+                }
+                if !before || events == [Event::Delete] {
+                    return at(
+                        pos,
+                        "`new` can be changed only in a `before` trigger on insert or update",
+                    );
+                }
+                if !self.eat_op(".") {
+                    return at(self.p.pos(), "write `new.field = value`");
+                }
+                let (field_pos, field) = (self.p.pos(), self.p.ident()?);
+                let expected = self.field(model, &field, field_pos)?;
+                if !self.eat_op("=") {
+                    return at(self.p.pos(), "expected `=`");
+                }
+                let value_pos = self.p.pos();
+                let (value, found) = self.expr()?;
+                self.fit(&expected, &found, &value, value_pos, &format!("`{field}`"))?;
+                Ok(Stmt::SetNew { field, value })
+            }
+            _ if self.p.eat('(') => {
+                let args = self.args()?;
+                let Some(signature) = self.signatures.get(&word) else {
+                    return at(pos, format!("unknown procedure `{word}`"));
+                };
+                if signature.returns.is_some() {
+                    return at(pos, format!("`{word}` is a function; use its value"));
+                }
+                self.arguments(&word, signature, &args, pos)?;
+                Ok(Stmt::Call {
+                    name: word,
+                    args: args.into_iter().map(|a| a.0).collect(),
+                })
+            }
+            _ if self.eat_op("=") => {
+                let Some(var) = self.vars.iter().find(|v| v.name == word) else {
+                    return at(pos, format!("unknown variable `{word}`"));
+                };
+                if !var.variable || matches!(var.ty, Ty::Row(_)) {
+                    return at(pos, format!("`{word}` cannot be assigned"));
+                }
+                let expected = var.ty.clone();
+                let value_pos = self.p.pos();
+                let (value, found) = self.expr()?;
+                self.fit(&expected, &found, &value, value_pos, &format!("`{word}`"))?;
+                Ok(Stmt::Assign { name: word, value })
+            }
+            _ => at(pos, format!("expected a statement, found `{word}`")),
+        }
+    }
+}
+
+/// Every operator, two-character ones first so the lexer takes the longest.
+const ALL_OPERATORS: [&str; 17] = [
+    "||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "!", ".", ";", "=",
+];
+
+/// The operator spelled `text`, as the lexer names it.
+fn op_name(text: &str) -> &'static str {
+    ALL_OPERATORS
+        .iter()
+        .find(|op| **op == text)
+        .copied()
+        .unwrap_or("")
+}
+
+/// The operator the source starts with, for the lexer.
+pub(crate) fn operator(rest: &[char]) -> Option<&'static str> {
+    let starts = |op: &&&str| op.len() <= rest.len() && op.chars().zip(rest).all(|(a, b)| a == *b);
+    ALL_OPERATORS.iter().find(starts).copied()
+}
+
+/// Whether every path through `body` ends in a `return` or a `raise`.
+fn returns(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Return(_) | Stmt::Raise(_)) => true,
+        Some(Stmt::If {
+            then, otherwise, ..
+        }) => returns(then) && returns(otherwise),
+        _ => false,
+    }
+}
+
+/// Parses the routines that start at each token index in `starts`. `schema` holds the
+/// enums and models they refer to.
+pub(crate) fn routines(
+    toks: &[(Tok, Pos)],
+    starts: &[usize],
+    schema: &Schema,
+) -> Result<Vec<Routine>> {
+    struct Header {
+        name: String,
+        pos: Pos,
+        kind: RoutineKind,
+        params: Vec<Param>,
+        /// Where the trigger's `when (` or the body's `{` begins.
+        rest: usize,
+    }
+    let empty = BTreeMap::new();
+    let mut headers = Vec::new();
+    for &start in starts {
+        let mut c = Checker {
+            p: Parser {
+                toks: toks.to_vec(),
+                i: start,
+            },
+            schema,
+            signatures: &empty,
+            vars: Vec::new(),
+            trigger: None,
+            query: None,
+            columns: 0,
+            result: None,
+        };
+        let keyword = c.p.ident()?;
+        let (pos, name) = (c.p.pos(), c.name()?);
+        if !valid_name(&name)
+            || BUILTINS.contains(&name.as_str())
+            || QUERIES.iter().any(|(q, _)| *q == name)
+        {
+            return at(pos, format!("`{name}` cannot name a routine"));
+        }
+        let mut params = Vec::new();
+        let kind = if keyword == "trigger" {
+            let before = match c.p.ident()?.as_str() {
+                "before" => true,
+                "after" => false,
+                _ => return at(c.p.pos(), "expected `before` or `after`"),
+            };
+            let mut events = Vec::new();
+            loop {
+                let event_pos = c.p.pos();
+                let event = match c.p.ident()?.as_str() {
+                    "insert" => Event::Insert,
+                    "update" => Event::Update,
+                    "delete" => Event::Delete,
+                    _ => return at(event_pos, "expected `insert`, `update` or `delete`"),
+                };
+                if events.contains(&event) {
+                    return at(event_pos, "an event is listed twice");
+                }
+                events.push(event);
+                if !c.p.eat(',') {
+                    break;
+                }
+            }
+            c.expect_word("on")?;
+            let model = c.model()?.name.clone();
+            RoutineKind::Trigger {
+                before,
+                events,
+                model,
+                when: None,
+            }
+        } else {
+            c.p.expect('(')?;
+            while !c.p.eat(')') {
+                if !params.is_empty() {
+                    c.p.expect(',')?;
+                }
+                let (param_pos, param) = (c.p.pos(), c.name()?);
+                if params.iter().any(|p: &Param| p.name == param) {
+                    return at(param_pos, format!("`{param}` is declared twice"));
+                }
+                c.p.expect(':')?;
+                params.push(Param {
+                    name: param,
+                    ty: c.ty()?,
+                });
+            }
+            if keyword == "function" {
+                c.p.expect(':')?;
+                RoutineKind::Function { returns: c.ty()? }
+            } else {
+                RoutineKind::Procedure
+            }
+        };
+        headers.push(Header {
+            name,
+            pos,
+            kind,
+            params,
+            rest: c.p.i,
+        });
+    }
+    let mut signatures = BTreeMap::new();
+    for header in &headers {
+        let returns = match &header.kind {
+            RoutineKind::Function { returns } => Some(returns.clone()),
+            RoutineKind::Procedure => None,
+            // A trigger is run by the database, never called.
+            RoutineKind::Trigger { .. } => {
+                if headers.iter().filter(|h| h.name == header.name).count() > 1 {
+                    return at(header.pos, format!("`{}` is declared twice", header.name));
+                }
+                continue;
+            }
+        };
+        let signature = Signature {
+            params: header.params.iter().map(|p| p.ty.clone()).collect(),
+            returns,
+        };
+        if signatures.insert(header.name.clone(), signature).is_some()
+            || headers.iter().filter(|h| h.name == header.name).count() > 1
+        {
+            return at(header.pos, format!("`{}` is declared twice", header.name));
+        }
+    }
+    let mut out = Vec::new();
+    for mut header in headers {
+        let mut c = Checker {
+            p: Parser {
+                toks: toks.to_vec(),
+                i: header.rest,
+            },
+            schema,
+            signatures: &signatures,
+            vars: Vec::new(),
+            trigger: None,
+            query: None,
+            columns: 0,
+            result: None,
+        };
+        for param in &header.params {
+            c.declare(&param.name, Ty::of(&param.ty), header.pos, false)?;
+        }
+        if let RoutineKind::Trigger {
+            before,
+            events,
+            model,
+            when,
+        } = &mut header.kind
+        {
+            let model = schema.model(model).expect("the header resolved the model");
+            c.trigger = Some((model, *before, events.clone()));
+            if c.eat_word("when") {
+                // The database evaluates this before the row exists or after it is gone.
+                let when_pos = c.p.pos();
+                let cond = c.condition()?;
+                let uses = |row: &str| mentions(&cond, row);
+                if (uses("old") && events.contains(&Event::Insert))
+                    || (uses("new") && events.contains(&Event::Delete))
+                {
+                    return at(
+                        when_pos,
+                        "`when` may use `old` only without insert, and `new` only without delete",
+                    );
+                }
+                *when = Some(cond);
+            }
+        }
+        if let RoutineKind::Function { returns } = &header.kind {
+            c.result = Some(Ty::of(returns));
+        }
+        let body = c.block()?;
+        if c.result.is_some() && !returns(&body) {
+            return at(
+                header.pos,
+                format!(
+                    "function `{}` can end without returning a value",
+                    header.name
+                ),
+            );
+        }
+        if let Some(unused) = c.vars.iter().find(|v| v.variable && !v.used) {
+            return at(unused.pos, format!("`{}` is never used", unused.name));
+        }
+        out.push(Routine {
+            name: header.name,
+            kind: header.kind,
+            params: header.params,
+            body,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether an expression reads a field of the row named `row`.
+fn mentions(expr: &Expr, row: &str) -> bool {
+    match expr {
+        Expr::Field { row: found, .. } => found == row,
+        Expr::Not(inner) | Expr::Neg(inner) => mentions(inner, row),
+        Expr::Binary { left, right, .. } => mentions(left, row) || mentions(right, row),
+        Expr::Call { args, .. } => args.iter().any(|arg| mentions(arg, row)),
+        Expr::Query { value, filter, .. } => [value, filter]
+            .into_iter()
+            .flatten()
+            .any(|e| mentions(e, row)),
+        _ => false,
+    }
+}
+
+// ---- printing ----
+
+fn quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn level(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Binary { op, .. } => OPERATORS
+            .iter()
+            .find(|(_, o, _)| o == op)
+            .map_or(0, |o| o.2),
+        Expr::Not(_) | Expr::Neg(_) => 6,
+        _ => 7,
+    }
+}
+
+/// An expression in source form. A child is parenthesised only where reading it back
+/// without would group differently.
+pub fn expr_text(expr: &Expr) -> String {
+    let child = |inner: &Expr, min: u8| match level(inner) < min {
+        true => format!("({})", expr_text(inner)),
+        false => expr_text(inner),
+    };
+    let query = |inner: &Option<Box<Expr>>| inner.as_ref().map(|e| expr_text(e));
+    match expr {
+        Expr::Null => "null".into(),
+        Expr::Bool(value) => value.to_string(),
+        Expr::Int(value) => value.to_string(),
+        Expr::Float(value) => format!("{value:?}"),
+        Expr::Text(value) => quote(value),
+        Expr::Var(name) => name.clone(),
+        Expr::Field { row, field } => format!("{row}.{field}"),
+        Expr::Column { model, field } => format!("{model}.{field}"),
+        Expr::Not(inner) => format!("!{}", child(inner, 6)),
+        Expr::Neg(inner) => format!("-{}", child(inner, 7)),
+        Expr::Binary { op, left, right } => {
+            let &(symbol, _, own) = OPERATORS
+                .iter()
+                .find(|(_, o, _)| o == op)
+                .expect("every operator is listed");
+            // Left-associative: the right side needs parentheses at the same level too.
+            format!("{} {symbol} {}", child(left, own), child(right, own + 1))
+        }
+        Expr::Call { name, args, .. } => {
+            let args: Vec<String> = args.iter().map(expr_text).collect();
+            format!("{name}({})", args.join(", "))
+        }
+        Expr::Query {
+            kind,
+            model,
+            value,
+            filter,
+        } => {
+            let name = QUERIES
+                .iter()
+                .find(|(_, k)| k == kind)
+                .expect("every query is listed")
+                .0;
+            let subject = query(value).unwrap_or_else(|| model.clone());
+            match query(filter) {
+                Some(filter) => format!("{name}({subject} where {filter})"),
+                None => format!("{name}({subject})"),
+            }
+        }
+    }
+}
+
+fn values_text(values: &[(String, Expr)]) -> String {
+    let pairs: Vec<String> = values
+        .iter()
+        .map(|(field, value)| format!("{field}: {}", expr_text(value)))
+        .collect();
+    format!("{{ {} }}", pairs.join(", "))
+}
+
+fn body_text(out: &mut String, body: &[Stmt], depth: usize) {
+    let pad = "  ".repeat(depth);
+    let over = |model: &str, filter: &Option<Expr>| match filter {
+        Some(filter) => format!("{model} where {}", expr_text(filter)),
+        None => model.to_string(),
+    };
+    for stmt in body {
+        match stmt {
+            Stmt::Let { name, ty, value } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}let {name}: {} = {}",
+                    crate::print::type_name(ty),
+                    expr_text(value)
+                );
+            }
+            Stmt::LetRow {
+                name,
+                model,
+                filter,
+            } => {
+                let _ = writeln!(out, "{pad}let {name} = one({})", over(model, filter));
+            }
+            Stmt::Assign { name, value } => {
+                let _ = writeln!(out, "{pad}{name} = {}", expr_text(value));
+            }
+            Stmt::SetNew { field, value } => {
+                let _ = writeln!(out, "{pad}new.{field} = {}", expr_text(value));
+            }
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let _ = writeln!(out, "{pad}if ({}) {{", expr_text(cond));
+                body_text(out, then, depth + 1);
+                if otherwise.is_empty() {
+                    let _ = writeln!(out, "{pad}}}");
+                } else {
+                    let _ = writeln!(out, "{pad}}} else {{");
+                    body_text(out, otherwise, depth + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+            }
+            Stmt::For {
+                row,
+                model,
+                filter,
+                body,
+            } => {
+                let _ = writeln!(out, "{pad}for ({row} in {}) {{", over(model, filter));
+                body_text(out, body, depth + 1);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            Stmt::Return(None) => {
+                let _ = writeln!(out, "{pad}return;");
+            }
+            Stmt::Return(Some(value)) => {
+                let _ = writeln!(out, "{pad}return {}", expr_text(value));
+            }
+            Stmt::Raise(message) => {
+                let _ = writeln!(out, "{pad}raise {}", quote(message));
+            }
+            Stmt::Insert { model, values } => {
+                let _ = writeln!(out, "{pad}insert {model} {}", values_text(values));
+            }
+            Stmt::Update {
+                model,
+                values,
+                filter,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}update {model} set {} where {}",
+                    values_text(values),
+                    expr_text(filter)
+                );
+            }
+            Stmt::Delete { model, filter } => {
+                let _ = writeln!(out, "{pad}delete {model} where {}", expr_text(filter));
+            }
+            Stmt::Call { name, args } => {
+                let args: Vec<String> = args.iter().map(expr_text).collect();
+                let _ = writeln!(out, "{pad}{name}({})", args.join(", "));
+            }
+        }
+    }
+}
+
+/// A routine in source form.
+pub fn routine_text(routine: &Routine) -> String {
+    let params: Vec<String> = routine
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, crate::print::type_name(&p.ty)))
+        .collect();
+    let params = params.join(", ");
+    let mut out = match &routine.kind {
+        RoutineKind::Function { returns } => {
+            format!(
+                "function {}({params}): {} {{\n",
+                routine.name,
+                crate::print::type_name(returns)
+            )
+        }
+        RoutineKind::Procedure => format!("procedure {}({params}) {{\n", routine.name),
+        RoutineKind::Trigger {
+            before,
+            events,
+            model,
+            when,
+        } => {
+            let events: Vec<&str> = events
+                .iter()
+                .map(|event| match event {
+                    Event::Insert => "insert",
+                    Event::Update => "update",
+                    Event::Delete => "delete",
+                })
+                .collect();
+            let timing = if *before { "before" } else { "after" };
+            let when = when
+                .as_ref()
+                .map(|w| format!(" when ({})", expr_text(w)))
+                .unwrap_or_default();
+            format!(
+                "trigger {} {timing} {} on {model}{when} {{\n",
+                routine.name,
+                events.join(", ")
+            )
+        }
+    };
+    body_text(&mut out, &routine.body, 1);
+    out + "}\n"
+}

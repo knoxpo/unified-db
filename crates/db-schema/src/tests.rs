@@ -134,7 +134,10 @@ fn unsupported_constructs_are_rejected_with_a_position() {
             "declared twice",
         ),
         ("model Int { id Int @id }", "not a usable type name"),
-        ("table A { }", "expected `model`, `type` or `enum`"),
+        (
+            "table A { }",
+            "expected `model`, `type`, `enum`, `function`",
+        ),
         ("model A { id Int @id @map(\"a\\n\") }", "string escapes"),
         (
             "model A { id Int @id name Text @@search(name: \"s\", fields: [id]) }",
@@ -1016,4 +1019,326 @@ fn vector_fields_round_trip_and_are_refused_by_the_native_engine() {
     // A schema without vector indexes serializes as before, so embedded schemas do not change.
     let plain = parse("model T {\n  id Int @id\n}\n").unwrap();
     assert!(!serde_json::to_string(&plain).unwrap().contains("vector"));
+}
+
+mod logic {
+    use crate::{logic::*, *};
+
+    const MODELS: &str = "enum Status {
+  pending
+  paid
+}
+model Product {
+  id Int @id
+  name Text
+  stock Int
+  updatedAt Timestamp
+}
+model StockEvent {
+  id Uuid @id @default(uuid())
+  productId Int
+  delta Int
+}
+model Order {
+  id Int @id
+  status Status @default(pending)
+  total Int @default(0)
+}
+model OrderItem {
+  orderId Int
+  productId Int
+  qty Int
+  unitPrice Int
+  @@id([orderId, productId])
+}
+";
+    const ROUTINES: &str = "function orderTotal(orderId: Int): Int {
+  // The sum is null when the order has no items.
+  let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+procedure restock(productId: Int, amount: Int) {
+  if (amount <= 0) {
+    raise \"amount must be positive\"
+  }
+  update Product set { stock: stock + amount } where id == productId
+}
+
+procedure settle(orderId: Int) {
+  let order = one(Order where id == orderId)
+  if (order == null || order.status == \"paid\") {
+    return;
+  }
+  let paid: Int = 0
+  for (item in OrderItem where OrderItem.orderId == orderId) {
+    paid = paid + item.qty * item.unitPrice
+    restock(item.productId, -1 * item.qty)
+  }
+  update Order set { status: \"paid\", total: paid } where id == orderId
+  delete StockEvent where delta == 0 && !exists(Product where Product.id == 0 - 1)
+}
+
+trigger touchProduct before insert, update on Product {
+  new.updatedAt = now()
+}
+
+trigger auditStock after update on Product when (old.stock != new.stock) {
+  insert StockEvent { productId: new.id, delta: new.stock - old.stock }
+}
+";
+
+    fn source(routines: &str) -> String {
+        format!("{MODELS}\n{routines}")
+    }
+
+    #[test]
+    fn routines_parse_to_a_tree_that_prints_and_parses_back_the_same() {
+        let schema = parse(&source(ROUTINES)).unwrap();
+        let names: Vec<&str> = schema.routines.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "orderTotal",
+                "restock",
+                "settle",
+                "touchProduct",
+                "auditStock"
+            ]
+        );
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+
+        // A bare field of the queried model and `Model.field` are the same column; a
+        // parameter of the same name is the parameter.
+        let Stmt::Let { ty, value, .. } = &schema.routines[0].body[0] else {
+            panic!("expected a let");
+        };
+        assert_eq!(*ty, Type::Int);
+        let Expr::Query {
+            filter: Some(filter),
+            ..
+        } = value
+        else {
+            panic!("expected a query");
+        };
+        let expected = Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(Expr::Column {
+                model: "OrderItem".into(),
+                field: "orderId".into(),
+            }),
+            right: Box::new(Expr::Var("orderId".into())),
+        };
+        assert_eq!(**filter, expected);
+        // `a - b * c` keeps its grouping, and `(a - b) * c` keeps its parentheses.
+        for (text, printed) in [
+            ("1 - 2 * 3", "1 - 2 * 3"),
+            ("(1 - 2) * 3", "(1 - 2) * 3"),
+            ("1 - (2 - 3)", "1 - (2 - 3)"),
+            ("1 -2", "1 - 2"),
+        ] {
+            let routine = format!("function f(): Int {{\n  return {text}\n}}");
+            let schema = parse(&source(&routine)).unwrap();
+            assert!(
+                print(&schema).contains(&format!("return {printed}\n")),
+                "{}",
+                print(&schema)
+            );
+        }
+    }
+
+    #[test]
+    fn every_mistake_is_an_error_at_its_place() {
+        // The routine starts on line 28 of the source, after the models.
+        let cases: [(&str, &str, usize); 26] = [
+            (
+                "function f(): Int {\n  return missing\n}",
+                "unknown name `missing`",
+                2,
+            ),
+            (
+                "function f(): Int {\n  return count(Nothing)\n}",
+                "unknown model `Nothing`",
+                2,
+            ),
+            (
+                "function f(): Int {\n  return count(Product where Product.price > 1)\n}",
+                "`Product` has no field `price`",
+                2,
+            ),
+            (
+                "function f(): Int {\n  return nope(1)\n}",
+                "unknown function `nope`",
+                2,
+            ),
+            (
+                "function f(a: Int): Int {\n  return f(1, 2)\n}",
+                "takes 1 argument(s), found 2",
+                2,
+            ),
+            (
+                "function f(a: Int): Int {\n  return f(\"x\")\n}",
+                "the parameter is Int, but the value is Text",
+                2,
+            ),
+            (
+                "function f(): Int {\n  return \"text\"\n}",
+                "the function's result is Int, but the value is Text",
+                2,
+            ),
+            (
+                "function f(): Int {\n  let x: Int = 1\n  x = true\n  return x\n}",
+                "`x` is Int, but the value is Bool",
+                3,
+            ),
+            (
+                "function f(): Bool {\n  return 1 == \"one\"\n}",
+                "two values of one comparable type",
+                2,
+            ),
+            (
+                "function f(): Int {\n  if (1) {\n    return 1\n  }\n  return 2\n}",
+                "a condition is Bool, found Int",
+                2,
+            ),
+            (
+                "procedure p() {\n  insert StockEvent { productId: 1 }\n}",
+                "`StockEvent.delta` is required and has no default",
+                2,
+            ),
+            (
+                "procedure p() {\n  insert StockEvent { productId: 1, delta: 2, extra: 3 }\n}",
+                "`StockEvent` has no field `extra`",
+                2,
+            ),
+            (
+                "function f(a: Int): Int {\n  if (a > 0) {\n    return 1\n  }\n}",
+                "can end without returning a value",
+                1,
+            ),
+            (
+                "function f(): Int {\n  return;\n}",
+                "`return` needs a value in a function",
+                2,
+            ),
+            (
+                "procedure p() {\n  return 1\n}",
+                "only a function returns a value",
+                2,
+            ),
+            (
+                "trigger t after delete on Product {\n  insert StockEvent { productId: new.id, delta: 0 }\n}",
+                "no `new` row in a trigger that runs only on delete",
+                2,
+            ),
+            (
+                "trigger t after insert on Product {\n  insert StockEvent { productId: old.id, delta: 0 }\n}",
+                "no `old` row in a trigger that runs only on insert",
+                2,
+            ),
+            (
+                "trigger t after update on Product {\n  new.stock = 1\n}",
+                "`new` can be changed only in a `before` trigger",
+                2,
+            ),
+            (
+                "trigger t before update on Product {\n  old.stock = 1\n}",
+                "`old` cannot be changed",
+                2,
+            ),
+            (
+                "procedure p(id: Int) {\n  delete Product where id == id\n}",
+                "the condition uses no field of `Product`",
+                2,
+            ),
+            ("procedure p() {\n  let x = 1\n}", "`x` is never used", 2),
+            (
+                "procedure p(a: Int) {\n  let a = 1\n}",
+                "`a` is declared twice",
+                2,
+            ),
+            (
+                "procedure p() {\n  update Order set { status: \"shipped\" } where id == 1\n}",
+                "`shipped` is not a value of `Status`",
+                2,
+            ),
+            (
+                "function f(): Int {\n  return 1 < 2 < 3\n}",
+                "comparisons cannot be chained",
+                2,
+            ),
+            ("procedure p() {\n  let x = null\n}", "`x` needs a type", 2),
+            (
+                "trigger t after insert, update on Product when (old.stock > 0) {\n  restock(new.id, 1)\n}",
+                "`when` may use `old` only without insert",
+                1,
+            ),
+        ];
+        let first = MODELS.lines().count() + 1;
+        for (routine, message, line) in cases {
+            let helper = "procedure restock(productId: Int, amount: Int) {\n  update Product set { stock: stock + amount } where id == productId\n}";
+            let error = parse(&format!("{MODELS}\n{routine}\n{helper}")).expect_err(routine);
+            assert!(error.message.contains(message), "{routine}\n-> {error}");
+            assert_eq!(error.line, first + line, "{routine}\n-> {error}");
+        }
+        // Two routines cannot share a name, and a keyword cannot be a variable.
+        let twice = "procedure p() {\n  return;\n}\nfunction p(): Int {\n  return 1\n}";
+        assert!(
+            parse(&source(twice))
+                .unwrap_err()
+                .message
+                .contains("declared twice")
+        );
+        let keyword = "procedure p() {\n  let where = 1\n}";
+        assert!(
+            parse(&source(keyword))
+                .unwrap_err()
+                .message
+                .contains("keyword")
+        );
+    }
+
+    #[test]
+    fn routines_and_generators_format_print_and_stay_out_of_the_engine_and_the_embedded_model() {
+        let generators = "generator typescript {\noutput   \"./ts\"\n}\ngenerator   backend { provider \"go\"\n output \"./go/store\"\n  package \"store\" }\n";
+        let text = format!("{}\n{generators}", source(ROUTINES));
+        let schema = parse(&text).unwrap();
+        assert_eq!(schema.generators.len(), 2);
+        let backend = &schema.generators[1];
+        assert_eq!(
+            (
+                backend.name.as_str(),
+                backend.provider.as_str(),
+                backend.output.as_str()
+            ),
+            ("backend", "go", "./go/store")
+        );
+        assert_eq!(backend.options["package"], "store");
+        assert_eq!(schema.generators[0].provider, "typescript");
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+        for wrong in [
+            "generator go {\n}",
+            "generator go {\n  output \"a\"\n  output \"b\"\n}",
+        ] {
+            assert!(parse(&format!("{MODELS}\n{wrong}")).is_err(), "{wrong}");
+        }
+
+        // Formatting keeps a routine's text, comment included, lays out the rest, and is stable.
+        let formatted = format(&text).unwrap();
+        assert!(formatted.contains(ROUTINES.trim_end()), "{formatted}");
+        assert!(formatted.contains("generator backend {\n  provider \"go\"\n  output \"./go/store\"\n  package \"store\"\n}"), "{formatted}");
+        assert_eq!(format(&formatted).unwrap(), formatted);
+        assert_eq!(parse(&formatted).unwrap(), schema);
+
+        assert!(lower(&schema).unwrap_err().message.contains("PostgreSQL"));
+        let json = serde_json::to_string(&schema).unwrap();
+        assert!(
+            !json.contains("routines")
+                && !json.contains("generators")
+                && !json.contains("orderTotal")
+        );
+    }
 }
