@@ -85,10 +85,12 @@ function arrayLiteral(items: unknown[]): string {
 /**
  * `statement` with each `$n` outside quotes and comments replaced by `values[n - 1]` as a
  * quoted literal, for drivers that cannot bind parameters and still return text (Bun.SQL).
- * Standard strings: a quote is doubled and nothing else is special.
+ * Each literal is an escape string, E'…', with every backslash and quote doubled, so it reads
+ * the same whatever `standard_conforming_strings` is.
  */
 export function inlineParameters(statement: string, values: (string | null)[]): string {
-  const literal = (value: string | null) => (value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`);
+  const literal = (value: string | null) =>
+    value === null ? "NULL" : `E'${value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
   // Sticky patterns tried at each position: what is copied as it is, then a placeholder.
   const skips = [
     /'(?:[^']|'')*'/y, // a string

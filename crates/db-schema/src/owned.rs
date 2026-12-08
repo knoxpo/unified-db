@@ -84,6 +84,23 @@ pub fn place(
             )));
         }
     }
+    // A checkout may hold symbolic links: none below `dir` is followed, so nothing is read or
+    // written outside it.
+    for file in files {
+        let mut at = dir.to_path_buf();
+        for part in Path::new(&file.path).components() {
+            at.push(part);
+            match std::fs::symlink_metadata(&at) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::other(format!(
+                        "{} is a symbolic link; refusing to write through it",
+                        at.display()
+                    )));
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
     let mut out = Vec::new();
     for file in files {
         let target = dir.join(&file.path);
@@ -98,7 +115,21 @@ pub fn place(
                 _ if replace_edited => {
                     let mut backup = target.clone().into_os_string();
                     backup.push(".bak");
-                    std::fs::write(backup, text)?;
+                    // A new file only: an existing path, or a link planted there, is refused.
+                    let mut copy = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&backup)
+                        .map_err(|e| {
+                            io::Error::new(
+                                e.kind(),
+                                format!(
+                                    "{}: {e}; move the earlier copy away first",
+                                    PathBuf::from(&backup).display()
+                                ),
+                            )
+                        })?;
+                    std::io::Write::write_all(&mut copy, text.as_bytes())?;
                     Placed::Replaced
                 }
                 _ => Placed::Edited,
@@ -262,6 +293,44 @@ mod tests {
             body: String::new(),
         }];
         assert!(place(&dir, &escape, false, false).is_err());
+        // A second replacement does not overwrite the first backup.
+        std::fs::write(&b, "mine again\n").unwrap();
+        let error = place(&dir, &v2, true, true).unwrap_err().to_string();
+        assert!(
+            error.contains("b.ts.bak") && error.contains("move the earlier copy"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("runtime/b.ts.bak")).unwrap(),
+            edited
+        );
+        // Links are never followed: not a linked file, nor a linked folder.
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("udb-owned-outside-{}", std::process::id()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let fresh = [File {
+                path: "linked/c.ts".into(),
+                body: "c\n".into(),
+            }];
+            std::os::unix::fs::symlink(&outside, dir.join("linked")).unwrap();
+            assert!(
+                place(&dir, &fresh, false, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("symbolic link")
+            );
+            std::fs::remove_file(dir.join("linked")).unwrap();
+            std::os::unix::fs::symlink(outside.join("c.ts"), dir.join("runtime/c.ts")).unwrap();
+            let file = [File {
+                path: "runtime/c.ts".into(),
+                body: "c\n".into(),
+            }];
+            assert!(place(&dir, &file, false, false).is_err());
+            assert!(!outside.join("c.ts").exists());
+            std::fs::remove_dir_all(&outside).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

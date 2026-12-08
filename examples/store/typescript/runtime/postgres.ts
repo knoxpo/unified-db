@@ -1,4 +1,4 @@
-// udb:owned 249c7d868e6d17a1 — written by `udb generate`; this file is yours to edit.
+// udb:owned 0b10677efb657245 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runs the ORM's operations on PostgreSQL 17 or later, whose tables `udb push` created from
 // the same schema file. Driver-free: every statement goes through an Adapter (see
@@ -87,10 +87,12 @@ function arrayLiteral(items: unknown[]): string {
 /**
  * `statement` with each `$n` outside quotes and comments replaced by `values[n - 1]` as a
  * quoted literal, for drivers that cannot bind parameters and still return text (Bun.SQL).
- * Standard strings: a quote is doubled and nothing else is special.
+ * Each literal is an escape string, E'…', with every backslash and quote doubled, so it reads
+ * the same whatever `standard_conforming_strings` is.
  */
 export function inlineParameters(statement: string, values: (string | null)[]): string {
-  const literal = (value: string | null) => (value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`);
+  const literal = (value: string | null) =>
+    value === null ? "NULL" : `E'${value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
   // Sticky patterns tried at each position: what is copied as it is, then a placeholder.
   const skips = [
     /'(?:[^']|'')*'/y, // a string

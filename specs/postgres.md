@@ -312,9 +312,16 @@ const db = await createClient(nodePostgres(process.env.DATABASE_URL!), { tenant:
 - `node-postgres` needs `pg` installed; `postgres-js` needs `postgres`; `bun` needs nothing.
 - Bun.SQL sends results in binary and does not say which types they are, so the Bun adapter
   runs statements over the simple query protocol (text results) with each parameter written
-  into the statement as a quoted standard string, describes each distinct statement once with
-  `PREPARE` for its result types, and wraps a statement that returns rows so each row also
-  carries its column names. That costs a round trip the first time a statement is seen.
+  into the statement as an escape string, `E'…'` with every backslash and quote doubled (so it
+  reads the same whatever `standard_conforming_strings` is), describes each distinct statement
+  once with `PREPARE` for its result types, and wraps a statement that returns rows so each
+  row also carries its column names. That costs a round trip the first time a statement is
+  seen.
+- An adapter keeps one connection for its whole life. The runtime sets the session up once
+  (time zone, text styles, a tenant's search path), and a pool that quietly reconnected would
+  lose that setup, a tenant's search path included. So the postgres.js and Bun adapters turn
+  off connection recycling, and once their connection closes they refuse every later query,
+  as a node-postgres client does: connect again with `createClient`.
 - An adapter for another driver is a new file in `adapters/` following the same shape.
 
 Functions and procedures become typed calls. Arguments are encoded as the schema types them
