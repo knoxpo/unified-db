@@ -1103,6 +1103,9 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     // again against the joined schema below.
     let mut imported = Schema::default();
     let mut imported_routines: Vec<Pending> = Vec::new();
+    // Routines taken already, by file and name: one reached again through another import
+    // of the same file is the same routine, not a second declaration.
+    let mut taken: BTreeSet<(String, String)> = BTreeSet::new();
     for (pos, names, path) in statements {
         let (key, source) = (imports.load)(file, &path).or_else(|e| at(pos, e))?;
         if imports.stack.contains(&key) {
@@ -1123,14 +1126,15 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     parse_unit(&source, &key, imports).map_err(|e| nested(e, pos, &path))?;
                 imports.stack.pop();
                 let parsed = std::rc::Rc::new(parsed);
-                imports.cache.insert(key, parsed.clone());
+                imports.cache.insert(key.clone(), parsed.clone());
                 parsed
             }
         };
         let (mut wanted, mut named) = (Vec::new(), BTreeSet::new());
         for (name_pos, name) in names {
             named.insert(name.clone());
-            if !declared.insert(name.clone()) {
+            let again = taken.contains(&(key.clone(), name.clone()));
+            if !declared.insert(name.clone()) && !again {
                 return at(name_pos, format!("`{name}` is declared twice"));
             }
             let s = &unit.schema;
@@ -1164,6 +1168,9 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 continue;
             };
             // A routine brought along unnamed must not clash with a name declared here.
+            if !taken.insert((key.clone(), name.clone())) {
+                continue;
+            }
             if !named.contains(name) && !declared.insert(name.clone()) {
                 return at(
                     pos,

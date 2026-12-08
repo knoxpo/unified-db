@@ -92,7 +92,7 @@ func main() {
 
 	// Products: typed JSON specs, an embedding for similarity, text for search.
 	for _, product := range []store.ProductCreate{
-		{Id: 1, CategoryId: 2, Sku: "B-M6", Name: "Steel bolt M6", Description: "Zinc plated hex bolt for wood and metal.", Price: 25, Stock: 100, Specs: store.Specs{WeightG: 12, Color: ptr("silver")}, Embedding: store.Vector{1, 0, 0}},
+		{Id: 1, CategoryId: 2, Sku: "B-M6", Name: "Steel bolt M6", Description: "Zinc plated hex bolt for wood and metal.", Price: 25, Stock: 100, Specs: store.Specs{WeightG: 12, Color: ptr("silver"), Attribute: map[string]string{"thread": "M6x1.0"}}, Embedding: store.Vector{1, 0, 0}},
 		{Id: 2, CategoryId: 2, Sku: "S-440", Name: "Wood screw 4x40", Description: "Countersunk screw for timber.", Price: 8, Stock: 500, Specs: store.Specs{WeightG: 4}, Embedding: store.Vector{0.9, 0.1, 0}},
 		{Id: 3, CategoryId: 3, Sku: "H-CLAW", Name: "Claw hammer", Description: "Steel hammer with a hickory handle.", Price: 1500, Stock: 10, Specs: store.Specs{WeightG: 600, Color: ptr("black")}, Embedding: store.Vector{0, 1, 0}},
 		{Id: 4, CategoryId: 3, Sku: "D-18V", Name: "Cordless drill", Description: "Drill with two batteries.", Price: 8900, Stock: 3, Specs: store.Specs{WeightG: 1500}},
@@ -103,6 +103,10 @@ func main() {
 	products, err := db.Product.Count(ctx, store.Cond{})
 	check(err)
 	show("products", products)
+	// `thread` is not a declared spec: the `[attribute] Text` line of Specs lets it in.
+	bolt, err := db.Product.FindFirst(ctx, store.Query{Where: store.ProductCols.Id.Eq(1)})
+	check(err)
+	show("bolt thread", bolt.Specs.Attribute["thread"])
 	_, err = db.Product.Create(ctx, store.ProductCreate{Id: 9, CategoryId: 2, Sku: "X", Name: "x", Description: "x", Price: 1, Stock: 1, Specs: store.Specs{WeightG: 0}})
 	show("bad specs", refused(err))
 
@@ -144,6 +148,9 @@ func main() {
 	total, err := db.OrderTotal(ctx, 100)
 	check(err)
 	show("order total from function", *total)
+	// Made by the database with objectId() from the crypto plugin: 24 hex digits.
+	ref := order().Ref
+	show("order ref", len(ref), strings.Trim(ref, "0123456789abcdef") == "")
 
 	// A procedure that refuses a bad amount; the auditStock trigger records each change.
 	check(db.Restock(ctx, 1, 50))
@@ -199,7 +206,7 @@ func main() {
 		}
 		return errors.New("changed my mind")
 	})
-	bolt, err := db.Product.FindFirst(ctx, store.Query{Where: store.ProductCols.Id.Eq(1)})
+	bolt, err = db.Product.FindFirst(ctx, store.Query{Where: store.ProductCols.Id.Eq(1)})
 	check(err)
 	show("price after rollback", bolt.Price)
 }

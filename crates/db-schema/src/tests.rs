@@ -1503,6 +1503,21 @@ mod imports {
             ),
             "{formatted}"
         );
+        // Consecutive imports stay together, with a blank line after them, and it is stable.
+        let two = format!("import {{ cents }} from \"./lib/billing.udb\"\n{main}");
+        let formatted = format_at(&two, &dir.path().join("main.udb")).unwrap();
+        assert!(
+            formatted.starts_with("import { cents } from \"./lib/billing.udb\"\nimport { Currency"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("priceOf } from \"./lib/billing.udb\"\n\nmodel Order {"),
+            "{formatted}"
+        );
+        assert_eq!(
+            format_at(&formatted, &dir.path().join("main.udb")).unwrap(),
+            formatted
+        );
     }
 
     #[test]

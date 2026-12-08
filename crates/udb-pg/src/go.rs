@@ -582,7 +582,10 @@ mod tests {
 
     #[test]
     fn the_store_example_clients_are_what_its_generator_blocks_produce() {
-        let schema = db_schema::parse(include_str!("../../../examples/store/schema.udb")).unwrap();
+        // A file, so its import of ./types.udb resolves.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/store/schema.udb");
+        let schema = db_schema::parse_file(&path).unwrap();
         let providers: Vec<(&str, &str)> = schema
             .generators
             .iter()

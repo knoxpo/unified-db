@@ -1,5 +1,8 @@
-// A small store: one schema file drives the PostgreSQL tables, the database logic and the
-// TypeScript and Go clients. See README.md to run it.
+// A small store: the PostgreSQL tables, the database logic and the TypeScript and Go
+// clients come from this file and the two it imports. See README.md to run it.
+
+import { OrderStatus, Tier, Address, Specs } from "./types.udb"
+import { nanoid, objectId } from "udb:crypto"
 
 generator typescript {
   output "./typescript"
@@ -8,30 +11,6 @@ generator typescript {
 generator go {
   output "./go/store"
   package "store"
-}
-
-enum OrderStatus {
-  pending
-  paid
-  cancelled
-}
-
-enum Tier {
-  standard
-  gold
-}
-
-// Shapes of JSON columns. PostgreSQL refuses a row whose JSON does not match.
-type Address {
-  street  Text
-  city    Text
-  country Text
-  zip     Text?
-}
-
-type Specs {
-  weightG Int @min(1)
-  color   Text?
 }
 
 model Customer {
@@ -88,6 +67,8 @@ model Order {
   customerId Int         @map("customer_id")
   status     OrderStatus @default(pending)
   total      Int         @default(0)
+  // A time-ordered public reference, made by the database with the crypto plugin.
+  ref        Text        @default(objectId())
   placedAt   Timestamp   @default(now()) @map("placed_at")
   customer   Customer    @relation(fields: [customerId], references: [id], onDelete: Cascade)
   items      OrderItem[]

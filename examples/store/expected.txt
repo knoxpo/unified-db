@@ -1,10 +1,12 @@
 categories: Hardware > Fasteners + Tools
 products: 4
-bad specs: new row for relation "products" violates check constraint "products_chk_b475e66b"
+bolt thread: M6x1.0
+bad specs: new row for relation "products" violates check constraint "products_chk_98c2304d"
 customers: Ann standard, Bob standard, Cy standard
 sessions: 1
 order total from trigger: 1750
 order total from function: 1750
+order ref: 24, true
 restock 0: restock amount must be positive
 order 100: paid
 stock: Steel bolt M6 140, Claw hammer 9

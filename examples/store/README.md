@@ -1,13 +1,15 @@
 # Store example
 
-One schema file, [schema.udb](schema.udb), defines everything: tables, typed JSON, search,
-vectors, a follow graph, a cache table, database logic (a function, two procedures, five
-triggers) and which clients to generate. A TypeScript program and a Go program then run the
+[schema.udb](schema.udb) and the files it imports define everything: tables, typed JSON,
+search, vectors, a follow graph, a cache table, database logic (a function, two procedures,
+five triggers), identifiers made by the built-in crypto plugin, and which clients to
+generate. A TypeScript program and a Go program then run the
 same steps against the same database and print the same lines.
 
 | File | What it is |
 | --- | --- |
-| `schema.udb` | The schema, the logic and the `generator` blocks |
+| `schema.udb` | The models, the logic and the `generator` blocks |
+| `types.udb` | Enums and JSON shapes, imported by `schema.udb` |
 | `typescript/main.ts`, `go/main.go` | The two programs |
 | `typescript/unified_db.ts`, `go/store/` | Generated clients, checked in |
 | `expected.txt` | What both programs print |
@@ -36,7 +38,13 @@ once, and runs both programs. It exits non-zero if either output differs from
 
 ## What it shows
 
+- **Imports**: `import { OrderStatus, Tier, Address, Specs } from "./types.udb"`, and the
+  built-in plugin `import { nanoid, objectId } from "udb:crypto"`.
 - **Typed JSON**: `Address` and `Specs` are checked by the database; `weightG: 0` is refused.
+  `Specs` ends with `[attribute] Text`, so a product may carry other text attributes, such as
+  the bolt's `thread`.
+- **Database-made identifiers**: an order's `ref` is `@default(objectId())`, filled by
+  PostgreSQL with a function the crypto plugin defines in the schema language.
 - **Logic in the schema language**, compiled to PL/pgSQL by `udb push`:
   - `orderTotal` (function), called from the clients as `db.fn.orderTotal(100)` / `db.OrderTotal(ctx, 100)`;
   - `restock` and `payOrder` (procedures), which raise a message the caller receives as written;

@@ -37,13 +37,15 @@ try {
   // Products: typed JSON specs, an embedding for similarity, text for search.
   await db.product.createMany({
     data: [
-      { id: 1, categoryId: 2, sku: "B-M6", name: "Steel bolt M6", description: "Zinc plated hex bolt for wood and metal.", price: 25, stock: 100, specs: { weightG: 12, color: "silver" }, embedding: [1, 0, 0] },
+      { id: 1, categoryId: 2, sku: "B-M6", name: "Steel bolt M6", description: "Zinc plated hex bolt for wood and metal.", price: 25, stock: 100, specs: { weightG: 12, color: "silver", thread: "M6x1.0" }, embedding: [1, 0, 0] },
       { id: 2, categoryId: 2, sku: "S-440", name: "Wood screw 4x40", description: "Countersunk screw for timber.", price: 8, stock: 500, specs: { weightG: 4 }, embedding: [0.9, 0.1, 0] },
       { id: 3, categoryId: 3, sku: "H-CLAW", name: "Claw hammer", description: "Steel hammer with a hickory handle.", price: 1500, stock: 10, specs: { weightG: 600, color: "black" }, embedding: [0, 1, 0] },
       { id: 4, categoryId: 3, sku: "D-18V", name: "Cordless drill", description: "Drill with two batteries.", price: 8900, stock: 3, specs: { weightG: 1500 } },
     ],
   });
   show("products", await db.product.count());
+  // `thread` is not a declared spec: the `[attribute] Text` line of Specs lets it in.
+  show("bolt thread", (await db.product.findUnique({ where: { id: 1 } }))?.specs.thread);
   show("bad specs", await refused(db.product.create({ data: { id: 9, categoryId: 2, sku: "X", name: "x", description: "x", price: 1, stock: 1, specs: { weightG: 0 } } })));
 
   // Customers with a typed JSON address; tier and created_at are database defaults.
@@ -60,6 +62,9 @@ try {
   await db.orderItem.createMany({ data: [{ orderId: 100, productId: 1, qty: 10, unitPrice: 25 }, { orderId: 100, productId: 3, qty: 1, unitPrice: 1500 }] });
   show("order total from trigger", (await db.order.findUnique({ where: { id: 100 } }))?.total);
   show("order total from function", await db.fn.orderTotal(100));
+  // Made by the database with objectId() from the crypto plugin: 24 hex digits.
+  const ref = (await db.order.findUnique({ where: { id: 100 } }))?.ref ?? "";
+  show("order ref", ref.length, /^[0-9a-f]+$/.test(ref));
 
   // A procedure that refuses a bad amount; the auditStock trigger records each change.
   await db.fn.restock(1, 50);

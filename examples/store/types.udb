@@ -1,0 +1,27 @@
+// Enums and JSON shapes the store's models use, kept apart and imported by schema.udb.
+
+enum OrderStatus {
+  pending
+  paid
+  cancelled
+}
+
+enum Tier {
+  standard
+  gold
+}
+
+// Shapes of JSON columns. PostgreSQL refuses a row whose JSON does not match.
+type Address {
+  street  Text
+  city    Text
+  country Text
+  zip     Text?
+}
+
+// A product's fixed specs, and any number of other attributes, each a Text.
+type Specs {
+  weightG     Int @min(1)
+  color       Text?
+  [attribute] Text
+}

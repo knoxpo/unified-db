@@ -213,7 +213,17 @@ fn laid_out(source: &str) -> String {
     for (n, (start, end)) in spans.iter().enumerate() {
         out = out.replace(&stand_in(n), &format!("{}\n", &source[*start..*end]));
     }
-    out
+    // The stand-ins are blocks, which get a blank line between them; imports stay together.
+    let lines: Vec<&str> = out.split('\n').collect();
+    let mut kept = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        let import = |l: Option<&&str>| l.is_some_and(|l| l.starts_with("import "));
+        if line.is_empty() && i > 0 && import(lines.get(i - 1)) && import(lines.get(i + 1)) {
+            continue;
+        }
+        kept.push(*line);
+    }
+    kept.join("\n")
 }
 
 /// The layout of a file that holds no routines and is known to parse.

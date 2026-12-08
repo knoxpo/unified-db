@@ -79,9 +79,25 @@ Go client is PostgreSQL only.
 - In the Go client: nested writes (use `Tx`), conditions inside JSON (use `Raw`), ordering
   or limiting the records a loader returns per parent, and aggregates other than `Count`.
 - The TypeScript package is still private and unpublished.
-- Typed routine calls in the Rust client; routines in the native engine; editor grammars,
-  highlighting and completion for routines and generator blocks (diagnostics work);
-  formatting inside routine bodies.
+- Typed routine calls in the Rust client; routines in the native engine; formatting inside
+  routine bodies.
+- pgcrypto installed in a schema other than `public`: routines call
+  `public.gen_random_bytes`, so they fail when it is elsewhere.
+
+## Plugins, function defaults and other keys
+
+- A routine that calls `randomBytes` needs pgcrypto: the push runs
+  `CREATE EXTENSION IF NOT EXISTS "pgcrypto" WITH SCHEMA "public"` and routines call
+  `public.gen_random_bytes`. The built-in `udb:crypto` plugin is such a routine set.
+- `@default(name())` is a column `DEFAULT "public"."name"()`. Those functions are created
+  before the table work of a push, since a default must name an existing function. PostgreSQL
+  resolves a row variable's table when it makes a function, so a default function that
+  declares rows of a table the same push creates is refused with a message; push the table
+  first. Defaults are compared without the `public.` and quotes PostgreSQL leaves out when it
+  reports them, so a pushed default plans nothing afterwards.
+- A type's `[key] Type` line becomes part of its `CHECK`: every key the type does not
+  declare must hold a value of that type.
+- `for (i in a..b)` is PostgreSQL's integer `FOR` up to `b - 1`.
 
 ## Vectors
 
@@ -242,3 +258,11 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
   `pgvector/pgvector:pg17` it pushes 60 statements (the extension included) with the same
   result, and regenerating leaves the checked-in clients unchanged. A Rust test fails when the checked-in store clients
   drift from the generators. CI runs neither Node nor Go nor PostgreSQL.
+- Imports, plugins and other keys, 2026-12-08, on 17.10 and 19.0: `cargo test -p udb-pg`
+  pushes a schema importing `udb:crypto` with `@default(nanoid())` and
+  `@default(objectId())`: pgcrypto is enabled first, the default functions are created
+  before the table, inserted rows get a 21-character nanoid and a 24-digit objectId whose
+  first 8 digits are the current second, a range loop sums correctly, and a re-push plans
+  nothing. A `[key] Text` type admits other text keys and refuses six wrong documents.
+  `examples/store` (now importing `types.udb` and `udb:crypto`) pushes 67 statements to a
+  new database on pgvector 17 and on pgvector 19 and both programs print `expected.txt`.

@@ -3,6 +3,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -34,6 +35,47 @@ type Address struct {
 type Specs struct {
 	WeightG int64   `json:"weightG"`
 	Color   *string `json:"color,omitempty"`
+	// Keys beyond the declared ones.
+	Attribute map[string]string `json:"-"`
+}
+
+// MarshalJSON writes the declared members and every key in Attribute.
+func (v Specs) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(v.Attribute)+2)
+	for key, value := range v.Attribute {
+		out[key] = value
+	}
+	out["weightG"] = v.WeightG
+	if v.Color != nil {
+		out["color"] = v.Color
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON reads each declared member from its exact key, and every other key into Attribute.
+func (v *Specs) UnmarshalJSON(data []byte) error {
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	*v = Specs{Attribute: map[string]string{}}
+	for key, raw := range all {
+		var err error
+		switch key {
+		case "weightG":
+			err = json.Unmarshal(raw, &v.WeightG)
+		case "color":
+			err = json.Unmarshal(raw, &v.Color)
+		default:
+			var value string
+			err = json.Unmarshal(raw, &value)
+			v.Attribute[key] = value
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type Customer struct {
@@ -211,6 +253,7 @@ type Order struct {
 	CustomerId int64       `json:"customerId"`
 	Status     OrderStatus `json:"status"`
 	Total      int64       `json:"total"`
+	Ref        string      `json:"ref"`
 	PlacedAt   time.Time   `json:"placedAt"`
 	// Filled by LoadOrderCustomer, never by a query.
 	Customer *Customer `json:"customer,omitempty"`
@@ -224,6 +267,7 @@ type OrderCreate struct {
 	CustomerId int64
 	Status     *OrderStatus
 	Total      *int64
+	Ref        *string
 	PlacedAt   *time.Time
 }
 
@@ -233,17 +277,19 @@ var OrderCols = struct {
 	CustomerId Col[int64]
 	Status     Col[OrderStatus]
 	Total      Col[int64]
+	Ref        TextCol
 	PlacedAt   Col[time.Time]
 }{
 	Id:         Col[int64]{"\"id\""},
 	CustomerId: Col[int64]{"\"customer_id\""},
 	Status:     Col[OrderStatus]{"\"status\""},
 	Total:      Col[int64]{"\"total\""},
+	Ref:        TextCol{Col[string]{"\"ref\""}},
 	PlacedAt:   Col[time.Time]{"\"placed_at\""},
 }
 
 func destsOrder(m *Order) []any {
-	return []any{&m.Id, &m.CustomerId, &m.Status, &m.Total, &m.PlacedAt}
+	return []any{&m.Id, &m.CustomerId, &m.Status, &m.Total, &m.Ref, &m.PlacedAt}
 }
 
 func insertOrder(in OrderCreate) ([]string, []any) {
@@ -253,6 +299,9 @@ func insertOrder(in OrderCreate) ([]string, []any) {
 	}
 	if in.Total != nil {
 		columns, values = append(columns, "\"total\""), append(values, *in.Total)
+	}
+	if in.Ref != nil {
+		columns, values = append(columns, "\"ref\""), append(values, *in.Ref)
 	}
 	if in.PlacedAt != nil {
 		columns, values = append(columns, "\"placed_at\""), append(values, *in.PlacedAt)
@@ -468,7 +517,7 @@ func New(q Querier) *DB {
 		Customer:     Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}},
 		Category:     Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}},
 		Product:      Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}},
-		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}},
+		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}},
 		OrderItem:    Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}},
 		Review:       Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}},
 		Follows:      Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}},
@@ -757,6 +806,33 @@ func (d *DB) ReachFollowsInbound(ctx context.Context, key0 int64, hops int) ([]C
 		return nil, errors.New("hops must be 0 to 8")
 	}
 	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"follower\", 1 FROM \"public\".\"follows\" e WHERE (e.\"followee\") = ($1) AND $2 >= 1 UNION SELECT e.\"follower\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"followee\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+}
+
+// ObjectId runs the function objectId. The result is nil when it returns null.
+func (d *DB) ObjectId(ctx context.Context) (*string, error) {
+	rows, err := d.q.Query(ctx, "SELECT \"public\".\"objectId\"()")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*string])
+}
+
+// Nanoid runs the function nanoid. The result is nil when it returns null.
+func (d *DB) Nanoid(ctx context.Context) (*string, error) {
+	rows, err := d.q.Query(ctx, "SELECT \"public\".\"nanoid\"()")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*string])
+}
+
+// NanoidOf runs the function nanoidOf. The result is nil when it returns null.
+func (d *DB) NanoidOf(ctx context.Context, size int64) (*string, error) {
+	rows, err := d.q.Query(ctx, "SELECT \"public\".\"nanoidOf\"($1)", size)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*string])
 }
 
 // OrderTotal runs the function orderTotal. The result is nil when it returns null.

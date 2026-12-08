@@ -247,9 +247,9 @@ trigger auditStock after update on Product when (old.stock != new.stock) {
 | Part | Forms |
 | --- | --- |
 | Declarations | `function name(p: Type, …): Type { … }`, `procedure name(p: Type, …) { … }`, `trigger name before \| after insert, update, delete on Model [when (cond)] { … }` |
-| Statements | `let x = e`, `let x: Type = e`, `let r = one(Model where c)`, `x = e`, `new.field = e`, `if (c) { } else if (c) { } else { }`, `for (r in Model where c) { }`, `return e`, `return`, `raise "message"`, `insert Model { f: e, … }`, `update Model set { f: e, … } where c`, `delete Model where c`, `procedure(args)` |
-| Expressions | literals, `null`, `true`, `false`, variables, `new.f`, `old.f`, `r.f`, `Model.f`, `+ - * / %`, `== != < <= > >=`, `&& \|\| !`, parentheses, calls to declared functions, `now()`, `coalesce(…)`, `length`, `lower`, `upper`, `abs`, `round`, `concat`, `count(Model where c)`, `exists(Model where c)`, `sum \| min \| max \| avg(expr where c)` |
-| Types | `Bool`, `Int`, `Float`, `Decimal(p, s)`, `Text`, `Varchar(n)`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval`, `Json`, and the file's enums |
+| Statements | `let x = e`, `let x: Type = e`, `let r = one(Model where c)`, `x = e`, `new.field = e`, `if (c) { } else if (c) { } else { }`, `for (r in Model where c) { }`, `for (i in a..b) { }` (Int from `a` up to, not including, `b`), `return e`, `return`, `raise "message"`, `insert Model { f: e, … }`, `update Model set { f: e, … } where c`, `delete Model where c`, `procedure(args)` |
+| Expressions | literals, `null`, `true`, `false`, variables, `new.f`, `old.f`, `r.f`, `Model.f`, `+ - * / %`, `== != < <= > >=`, `&& \|\| !`, parentheses, calls to declared functions, `now()`, `coalesce(…)`, `length`, `lower`, `upper`, `abs`, `round`, `concat`, `substring(t, start, length)` (start counted from 0), `padStart(t, width, fill)`, `toHex(int)`, `hex(bytes)`, `byteAt(bytes, i)`, `randomBytes(n)`, `epochSeconds()`, `count(Model where c)`, `exists(Model where c)`, `sum \| min \| max \| avg(expr where c)` |
+| Types | `Bool`, `Int`, `Float`, `Decimal(p, s)`, `Text`, `Varchar(n)`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval`, `Json`, `Bytes`, and the schema's enums |
 
 Names inside a query (`where`, the values of `update`, the value of an aggregate): a bare name
 is a variable when one is declared, otherwise a field of the queried model; `Model.field` is
@@ -266,11 +266,64 @@ on insert; changing `new` in an `after` trigger, changing `old`; `when` that use
 insert or `new` with delete, or that queries a model; an unused variable; a name declared
 twice; a keyword as a name.
 
-Not in the language: exceptions and handlers, loops other than over rows, dynamic SQL, raw
+Not in the language: exceptions and handlers, loops other than over rows and Int ranges, dynamic SQL, raw
 SQL, overloads, statement-level triggers. Semantics are PostgreSQL's, including null
 handling and integer division.
 
 Formatting keeps a routine's text exactly as written, comments included.
+
+## Function defaults
+
+A field may default to a function of the schema that takes no parameters and returns the
+field's type: `id Text @id @default(nanoid())`. The database runs it for each new row; the
+clients leave the column out. PostgreSQL only, like routines.
+
+## Other keys in a type
+
+A `type` may end with one `[name] Type` line: keys beyond its fields are allowed, and each
+must hold a `Type` value, with `?` and bounds as for a field. Without the line no other key
+is allowed. A type may consist of the line alone, which makes it a map.
+
+```
+type Labels {
+  env   Text
+  owner Text?
+  [key] Text
+}
+```
+
+Both engines check it. Clients: TypeScript `[key: string]: …` (the union of the line's
+type and the fields' types, as TypeScript requires), Go a `Key map[string]string` field
+whose JSON methods merge it with the fields and read each field from its exact key, Rust a
+`key: BTreeMap<String, String>` field.
+
+## Imports and plugins
+
+```
+import { Money, Account, cents } from "./billing.udb"
+import { nanoid, objectId } from "udb:crypto"
+```
+
+An import brings named models, types, enums and routines from another file, found relative
+to the importing file, or from a plugin built into the tools (`"udb:…"`). Each file is
+parsed on its own, so it must be valid alone: a model whose relation points at a model left
+behind is refused when checked. An imported routine brings the routines it calls from its
+file. A name may be declared once across the files. Imports form no cycles, and one parse
+reads at most 256 files and 16 MiB, each file at most 1 MiB. Errors inside an imported file
+are reported at the import with the file's own line and column. Generator blocks of
+imported files are ignored. Schema text without a file location can import only built-in
+plugins.
+
+A plugin is an ordinary schema file of routines and types. The one built in today:
+
+| `udb:crypto` | |
+| --- | --- |
+| `nanoid(): Text` | 21 characters from `A-Z a-z 0-9 _ -`, from cryptographically random bytes |
+| `nanoidOf(size: Int): Text` | the same with `size` characters, 1 to 255 |
+| `objectId(): Text` | 24 hexadecimal digits: 4 bytes of seconds since 1970, then 8 random bytes |
+
+`objectId` differs from MongoDB's ObjectId: it has 8 random bytes where MongoDB has 5 random
+bytes and a 3-byte counter. Random bytes on PostgreSQL come from the pgcrypto extension.
 
 ## Generators
 
