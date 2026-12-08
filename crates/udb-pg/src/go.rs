@@ -75,6 +75,15 @@ fn optional(ty: &Type) -> Result<String> {
     Ok(if nilable { name } else { format!("*{name}") })
 }
 
+/// How SQL names a model's table. A tenant table has no schema: the connection's search path,
+/// set by `UseTenant`, picks the tenant.
+fn table_ref(m: &Model) -> String {
+    match m.tenant {
+        true => ident(&m.table),
+        false => qualified(&(m.namespace.clone(), m.table.clone())),
+    }
+}
+
 /// The recursive query behind an edge model: records of `reached` within `$n` steps of the
 /// start key over the edge table, nearest first, never the start itself when both ends are one model.
 fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) -> Result<String> {
@@ -95,10 +104,7 @@ fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) 
     let keys: Vec<String> = (0..to.len()).map(|i| format!("k{i}")).collect();
     let reach: Vec<String> = keys.iter().map(|k| format!("r.{k}")).collect();
     let start: Vec<String> = (1..=to.len()).map(|i| format!("${i}")).collect();
-    let (hops, edge_table) = (
-        to.len() + 1,
-        qualified(&(edge.namespace.clone(), edge.table.clone())),
-    );
+    let (hops, edge_table) = (to.len() + 1, table_ref(edge));
     let list = |items: &[String]| items.join(", ");
     // Between two models a reached key may equal the start key without being the start.
     let same = edge
@@ -124,7 +130,7 @@ fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) 
         reach = list(&reach),
         all = list(&all),
         key = list(&key),
-        reached = qualified(&(reached.namespace.clone(), reached.table.clone())),
+        reached = table_ref(reached),
     ))
 }
 
@@ -170,13 +176,7 @@ fn relations(schema: &Schema, m: &Model, record: &mut String, methods: &mut Stri
             Ok(format!("{guard}return []any{{{}}}", values.join(", ")))
         };
         let (go, other) = (exported(field), exported(&target.name));
-        let (remote_columns, table) = (
-            columns(target, &remote)?,
-            quoted(&qualified(&(
-                target.namespace.clone(),
-                target.table.clone(),
-            )))?,
-        );
+        let (remote_columns, table) = (columns(target, &remote)?, quoted(&table_ref(target))?);
         let (ty, set, what) = match many {
             true => (
                 format!("[]{other}"),
@@ -465,7 +465,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         let _ = writeln!(
             tables,
             "\t\t{name}: Table[{name}, {name}Create]{{q: q, name: {}, columns: []string{{{}}}, key: []string{{{}}}, dests: dests{name}, insert: insert{name}, search: map[string]searchIndex{{{}}}}},",
-            quoted(&qualified(&(m.namespace.clone(), m.table.clone())))?,
+            quoted(&table_ref(m))?,
             columns.join(", "),
             key.join(", "),
             search.trim_end_matches(", ")
@@ -596,6 +596,19 @@ mod tests {
             dense(include_str!("../../../clients/go/unified_db.go")),
             "regenerate: udb generate clients/go/blog.udb --out clients/go --package blog"
         );
+    }
+
+    /// A tenant table is named without a schema everywhere the client writes SQL, so the
+    /// connection's search path picks the tenant; a shared table keeps its schema.
+    #[test]
+    fn tenant_tables_are_named_without_a_schema() {
+        let source = "model Plan { id Int @id orders Order[] }\n\
+            model Order { id Int @id planId Int plan Plan @relation(fields: [planId], references: [id]) @@tenant }";
+        let go = &generate(&db_schema::parse(source).unwrap(), "app").unwrap()[0].1;
+        assert!(go.contains(r#"name: "\"Order\"""#), "{go}");
+        assert!(go.contains(r#"name: "\"public\".\"Plan\"""#), "{go}");
+        assert!(!go.contains(r#"\"public\".\"Order\""#), "{go}");
+        assert!(include_str!("runtime.go").contains("func UseTenant("));
     }
 
     /// Between two models a traversal is one step, and a reached record whose key equals the

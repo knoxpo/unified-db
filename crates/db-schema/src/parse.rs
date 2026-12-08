@@ -706,6 +706,7 @@ fn build_model(
         edge: None,
         traversals: Vec::new(),
         partition: None,
+        tenant: false,
     };
     // Default index names need the mapped collection name.
     let mut pending_indexes = Vec::new();
@@ -991,6 +992,7 @@ fn build_model(
                 }
             }
             "partition" => model.partition = Some(partition(&mut args, pos)?),
+            "tenant" => model.tenant = true,
             "edge" => {
                 return at(
                     pos,

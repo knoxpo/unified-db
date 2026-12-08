@@ -153,14 +153,22 @@ export class PgExecutor implements Executor {
     this.client = client;
     this.models = schema.models;
   }
-  /** `url` is a PostgreSQL connection URL. `schema` is the generated client's `SCHEMA`. */
-  static async connect(url: string, schema: Schema | string): Promise<PgExecutor> {
+  /**
+   * `url` is a PostgreSQL connection URL. `schema` is the generated client's `SCHEMA`. With
+   * `tenant`, the tables of `@@tenant` models are that tenant's (schema `t_<tenant>`).
+   */
+  static async connect(url: string, schema: Schema | string, options: { tenant?: string } = {}): Promise<PgExecutor> {
+    const tenant = options.tenant;
+    if (tenant !== undefined && !/^[a-z][a-z0-9_]{0,39}$/.test(tenant)) {
+      throw invalid("tenant: use 1 to 40 lowercase letters, digits and underscores, starting with a letter");
+    }
     // Every value arrives as text and is read here, so 64-bit integers stay exact.
     const types = { getTypeParser: () => (text: string) => text };
     const client = new pg.Client({ connectionString: url, types } as pg.ClientConfig);
     client.on("error", () => {});
     await client.connect();
     await client.query("SET TIME ZONE 'UTC'; SET datestyle = 'ISO'; SET intervalstyle = 'iso_8601'; SET bytea_output = 'hex'");
+    if (tenant !== undefined) await client.query("SELECT set_config('search_path', $1, false)", [`"t_${tenant}", public`]);
     return new PgExecutor(client, typeof schema === "string" ? parse(schema) : schema);
   }
   close(): void {
@@ -218,8 +226,9 @@ export class PgExecutor implements Executor {
   private named(name: string): any {
     return this.models.find((m) => m.name === name);
   }
+  /** A tenant table has no schema: the search path set by `connect`'s `tenant` picks it. */
   private table(model: any): string {
-    return `${ident(model.namespace)}.${ident(model.table)}`;
+    return model.tenant ? ident(model.table) : `${ident(model.namespace)}.${ident(model.table)}`;
   }
   private columns(model: any, fields: string[]): string[] {
     return fields.map((name) => ident(model.fields.find((f: any) => f.name === name).kind.Scalar.column));
@@ -314,6 +323,7 @@ ORDER BY 1 DESC, ${this.columns(model, model.primary_key).join(", ")} LIMIT $2`;
 }
 
 /** An ORM over PostgreSQL: `new UnifiedDb(await connect(url, SCHEMA))` with a generated client. */
-export async function connect(url: string, schema: Schema | string): Promise<Orm> {
-  return new Orm(await PgExecutor.connect(url, schema), schema);
+/** A client over PostgreSQL. With `tenant`, `@@tenant` models read and write that tenant's tables. */
+export async function connect(url: string, schema: Schema | string, options: { tenant?: string } = {}): Promise<Orm> {
+  return new Orm(await PgExecutor.connect(url, schema, options), schema);
 }

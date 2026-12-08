@@ -63,7 +63,7 @@ pub fn caps(client: &mut Client) -> Result<Caps> {
     Ok(caps)
 }
 
-pub fn state(client: &mut Client) -> Result<State> {
+pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
     let mut state = State::default();
     for row in sql(client.query("SELECT nspname::text FROM pg_namespace", &[]))? {
         state.schemas.insert(row.get(0));

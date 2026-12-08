@@ -43,8 +43,16 @@ fn var(name: &str) -> String {
     ident(&format!("_v_{name}"))
 }
 
-fn table(model: &Model) -> Name {
-    (model.namespace.clone(), model.table.clone())
+/// A routine runs in `public` with a pinned search path, so it names one table per model; a
+/// tenant model has one per tenant and is refused.
+fn table(model: &Model) -> Result<Name> {
+    if model.tenant {
+        return Err(format!(
+            "`{}` is @@tenant; a routine cannot use a tenant model yet",
+            model.name
+        ));
+    }
+    Ok((model.namespace.clone(), model.table.clone()))
 }
 
 /// What a variable holds: a value of a schema type, or a row of a model.
@@ -250,7 +258,7 @@ impl<'a> Compiler<'a> {
                 filter,
             } => {
                 let model = self.model(model)?;
-                let from = qualified(&table(model));
+                let from = qualified(&table(model)?);
                 self.scoped(model, |c, alias| {
                     let filter = c.filter(filter)?;
                     let value = match value {
@@ -316,7 +324,7 @@ impl<'a> Compiler<'a> {
                     filter,
                 } => {
                     let model = self.model(model)?;
-                    let (from, order) = (qualified(&table(model)), self.order(model)?);
+                    let (from, order) = (qualified(&table(model)?), self.order(model)?);
                     let filter = filter.clone().map(Box::new);
                     let select = self.scoped(model, |c, alias| {
                         let filter = c.filter(&filter)?;
@@ -357,7 +365,7 @@ impl<'a> Compiler<'a> {
                     body,
                 } => {
                     let model = self.model(model)?;
-                    let (from, order) = (qualified(&table(model)), self.order(model)?);
+                    let (from, order) = (qualified(&table(model)?), self.order(model)?);
                     let filter = filter.clone().map(Box::new);
                     let select = self.scoped(model, |c, alias| {
                         let filter = c.filter(&filter)?;
@@ -405,7 +413,7 @@ impl<'a> Compiler<'a> {
                     let pairs = self.values(model, values)?;
                     let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
                     let exprs: Vec<&str> = pairs.iter().map(|(_, e)| e.as_str()).collect();
-                    let into = qualified(&table(model));
+                    let into = qualified(&table(model)?);
                     let _ = match pairs.is_empty() {
                         true => writeln!(out, "{pad}INSERT INTO {into} DEFAULT VALUES;"),
                         false => writeln!(
@@ -422,7 +430,7 @@ impl<'a> Compiler<'a> {
                     filter,
                 } => {
                     let model = self.model(model)?;
-                    let into = qualified(&table(model));
+                    let into = qualified(&table(model)?);
                     let filter = Some(Box::new(filter.clone()));
                     let statement = self.scoped(model, |c, alias| {
                         let set: Vec<String> = c
@@ -440,7 +448,7 @@ impl<'a> Compiler<'a> {
                 }
                 Stmt::Delete { model, filter } => {
                     let model = self.model(model)?;
-                    let from = qualified(&table(model));
+                    let from = qualified(&table(model)?);
                     let filter = Some(Box::new(filter.clone()));
                     let statement = self.scoped(model, |c, alias| {
                         Ok(format!(
@@ -557,7 +565,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         let ty = match holds {
             Holds::Value(ty) => routine_type(ty).map_err(context)?,
             Holds::Row(model) => {
-                let on = table(c.model(model).map_err(context)?);
+                let on = table(c.model(model).map_err(context)?).map_err(context)?;
                 let ty = format!("{}%ROWTYPE", qualified(&on));
                 rows.push(on);
                 ty
@@ -621,7 +629,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
                 None => String::new(),
             };
             let timing = if *before { "BEFORE" } else { "AFTER" };
-            let on = table(model);
+            let on = table(model)?;
             let create = format!(
                 "CREATE TRIGGER {} {timing} {} ON {} FOR EACH ROW{when} EXECUTE FUNCTION {name}()",
                 ident(&routine.name),

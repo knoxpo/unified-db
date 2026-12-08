@@ -152,6 +152,9 @@ pub struct Model {
     /// How the collection is split into pieces. PostgreSQL only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<Partition>,
+    /// `@@tenant`: one copy of the table per tenant, in schema `t_<tenant>`. PostgreSQL only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tenant: bool,
     /// Conditions every row satisfies, as SQL over the collection's column names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
@@ -800,6 +803,7 @@ impl Schema {
         if let Some(p) = &m.partition {
             self.validate_partition(m, p).map_err(|e| at(&e.message))?;
         }
+        self.validate_tenancy(m).map_err(|e| at(&e.message))?;
         Ok(())
     }
 
@@ -889,6 +893,49 @@ impl Schema {
                     return err(format!("@@partition(hash: …) cannot hash `{field}`"));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A tenant model has one table per tenant schema, so a shared table cannot hold a key
+    /// into it, and its name must not also be a shared table's: clients name tenant tables
+    /// without a schema and let the connection's search path pick the tenant.
+    fn validate_tenancy(&self, m: &Model) -> Result<()> {
+        if m.tenant && m.namespace != "public" {
+            return err("@@tenant tables live in each tenant's schema; remove @@namespace");
+        }
+        if !m.tenant && m.namespace.starts_with("t_") {
+            return err("namespaces starting with t_ are reserved for tenant schemas");
+        }
+        if m.tenant {
+            if let Some(shared) = self
+                .models
+                .iter()
+                .find(|o| !o.tenant && o.namespace == "public" && o.table == m.table)
+            {
+                return err(format!(
+                    "@@tenant table `{}` has the name of shared model `{}`'s table",
+                    m.table, shared.name
+                ));
+            }
+            return Ok(());
+        }
+        let tenant = |name: &str| self.model(name).is_some_and(|t| t.tenant);
+        if let Some((field, r)) = m
+            .relations()
+            .find(|(_, r)| r.owns_key() && tenant(&r.model))
+        {
+            return err(format!(
+                "`{field}`: a shared model cannot hold a key into tenant model `{}`; mark this model @@tenant too",
+                r.model
+            ));
+        }
+        if let Some(e) = &m.edge
+            && let Some(end) = [&e.from_model, &e.to_model].into_iter().find(|n| tenant(n))
+        {
+            return err(format!(
+                "a shared edge cannot end at tenant model `{end}`; mark this model @@tenant too"
+            ));
         }
         Ok(())
     }

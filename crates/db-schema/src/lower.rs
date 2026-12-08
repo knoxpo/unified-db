@@ -210,6 +210,12 @@ pub fn lower(schema: &Schema) -> Result<Vec<Table>> {
             "functions, procedures and triggers need PostgreSQL; the native engine does not run them yet",
         ));
     }
+    if let Some(m) = schema.models.iter().find(|m| m.tenant) {
+        return Err(SchemaError::new(format!(
+            "model `{}`: @@tenant needs PostgreSQL; the native engine has one namespace per table",
+            m.name
+        )));
+    }
     if let Some(m) = schema.models.iter().find(|m| m.partition.is_some()) {
         return Err(SchemaError::new(format!(
             "model `{}`: @@partition needs PostgreSQL; the native engine stores a table in one piece",
@@ -642,6 +648,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
             checks: Vec::new(),
             traversals: Vec::new(),
             partition: None,
+            tenant: false,
             edge: match &t.edge {
                 Some(e) => match (model_of.get(&e.from_table), model_of.get(&e.to_table)) {
                     // The engine keeps no end names; a pulled schema calls them `source`

@@ -118,6 +118,24 @@ PostgreSQL keeps keys unique within a piece. A `MemoryOnly` model cannot be part
 native engine refuses the attribute. Changing how a pushed table is split, or changing or
 removing a list or hash piece, would move rows, and a push refuses it.
 
+
+### Tenants
+
+`@@tenant` marks a model whose table is copied once per tenant, into schema `t_<tenant>` on
+PostgreSQL; models without it are shared. A tenant name is 1 to 40 lowercase letters, digits
+and underscores, starting with a letter.
+
+- A tenant model may hold keys into shared models and into other tenant models (its own
+  tenant's copy). A shared model cannot hold a key into a tenant model, and a shared edge
+  cannot end at one.
+- A tenant model takes no `@@namespace`, its table name must differ from every shared table
+  in `public`, and shared namespaces cannot start with `t_`.
+- Routines cannot use tenant models yet: a routine names one table per model.
+- Generated clients name tenant tables without a schema, so the connection picks the tenant:
+  `connect(url, SCHEMA, { tenant: "acme" })` in TypeScript, `store.UseTenant(ctx, conn,
+  "acme")` in Go. A connection without a tenant fails on tenant tables rather than reading
+  another tenant's rows.
+- The native engine refuses the attribute.
 Comments start with `//`. A `///` comment documents what it sits on: `///` lines right
 above a model, type, enum, field, enum value or routine, or a `///` comment at the end of
 its line. Editors show it on hover; it does not change the schema. Names are ASCII letters,
@@ -161,6 +179,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@check("age >= 0")` | a condition every row satisfies, as SQL over the column names; repeatable |
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |
 | `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
+| `@@tenant` | one copy of the collection per tenant; PostgreSQL only (see Tenants) |
 | `@@was("old_collection")` | the collection's earlier name in the same namespace |
 
 A relation field holds no column. The side with `fields` owns the foreign key and is

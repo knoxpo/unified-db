@@ -19,20 +19,32 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
   partitions FILE [--accept-data-loss]
                     Make the range partitions the date now needs; with the flag, also drop
                     those older than keep. Safe to run from cron
+  tenants           List the tenants: schemas t_<tenant> made by push --tenant
   generate FILE     Write the clients the file's generator blocks name (go, typescript,
                     rust), each into its output directory, relative to FILE
   generate FILE --out DIR [--package NAME]
                     Write only a typed Go client (package NAME, default db) into DIR
+  diff, push and partitions take --tenant NAME (the shared tables and that tenant's
+  @@tenant tables) or --all-tenants (the shared tables and every tenant, one transaction);
+  without either they cover the shared tables only.
 The connection URL comes from --url or the DATABASE_URL environment variable.";
 
-fn load(path: &str) -> Result<(String, udb_pg::State)> {
+fn load(path: &str) -> Result<(String, db_schema::Schema)> {
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let schema =
         db_schema::parse_at(&source, Path::new(path)).map_err(|e| format!("{path}:{e}"))?;
-    Ok((
-        source,
-        desired(&schema).map_err(|e| format!("{path}: {e}"))?,
-    ))
+    desired(&schema).map_err(|e| format!("{path}: {e}"))?;
+    Ok((source, schema))
+}
+
+/// Tenant schemas the database has, as tenant names.
+fn tenants(client: &mut impl postgres::GenericClient) -> Result<Vec<String>> {
+    let state = introspect::state(client)?;
+    Ok(state
+        .schemas
+        .iter()
+        .filter_map(|s| s.strip_prefix("t_").map(str::to_string))
+        .collect())
 }
 
 /// Writes generated files into `dir`. Only a file this tool wrote, which starts with the
@@ -64,16 +76,30 @@ fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Res
     Ok(())
 }
 
-/// Runs `plan` in one transaction and records it, with the schema file it came from, in the
-/// migration history.
-fn commit(client: &mut postgres::Client, plan: &diff::Plan, source: &str) -> Result<()> {
-    if plan.statements.is_empty() {
+/// Plans and applies, in one transaction, each target in turn: the shared tables (`None`) or a
+/// tenant. Each plan is made against the database as the earlier ones left it, so shared
+/// changes run once. The whole run is recorded, with the schema file, in the migration history.
+fn commit(
+    client: &mut postgres::Client,
+    schema: &db_schema::Schema,
+    source: &str,
+    targets: &[Option<String>],
+    mut make: impl FnMut(&udb_pg::State, &udb_pg::State) -> Result<diff::Plan>,
+) -> Result<()> {
+    let mut transaction = client.transaction()?;
+    let mut applied = Vec::new();
+    for target in targets {
+        let wanted = udb_pg::desired_for(schema, target.as_deref())?;
+        let plan = make(&wanted, &introspect::state(&mut transaction)?)?;
+        introspect::apply(&mut transaction, &plan)?;
+        applied.extend(plan.statements);
+    }
+    if applied.is_empty() {
         println!("already up to date");
         return Ok(());
     }
-    let applied = plan.statements.join(";\n");
-    let mut transaction = client.transaction()?;
-    introspect::apply(&mut transaction, plan)?;
+    let count = applied.len();
+    let applied = applied.join(";\n");
     transaction.batch_execute(&format!(
         "CREATE TABLE IF NOT EXISTS public.{LEDGER} (id bigserial PRIMARY KEY, \
          applied_at timestamptz NOT NULL DEFAULT now(), sql text NOT NULL, schema text NOT NULL)"
@@ -83,19 +109,20 @@ fn commit(client: &mut postgres::Client, plan: &diff::Plan, source: &str) -> Res
         &[&applied, &source],
     )?;
     transaction.commit()?;
-    println!("applied {} statements", plan.statements.len());
+    println!("applied {count} statements");
     Ok(())
 }
 
 fn run(args: &[String]) -> Result<()> {
     let (mut url, mut flags, mut words) = (env::var("DATABASE_URL").ok(), Vec::new(), Vec::new());
-    let (mut out, mut package) = (None, "db".to_string());
+    let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--url" => url = Some(args.next().ok_or(USAGE)?.clone()),
             "--out" => out = Some(args.next().ok_or(USAGE)?.clone()),
             "--package" => package = args.next().ok_or(USAGE)?.clone(),
+            "--tenant" => tenant = Some(args.next().ok_or(USAGE)?.clone()),
             flag if flag.starts_with("--") => flags.push(flag),
             word => words.push(word),
         }
@@ -106,13 +133,30 @@ fn run(args: &[String]) -> Result<()> {
         Ok(client)
     };
     let allowed: &[&str] = match words.first() {
-        Some(&"push") => &["--accept-data-loss", "--prune"],
-        Some(&"partitions") => &["--accept-data-loss"],
+        Some(&"push") => &["--accept-data-loss", "--prune", "--all-tenants"],
+        Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
+        Some(&"diff") => &["--all-tenants"],
         _ => &[],
     };
-    if flags.iter().any(|flag| !allowed.contains(flag)) {
+    let tenant_ok = matches!(words.first(), Some(&("push" | "partitions" | "diff")));
+    let all = flags.contains(&"--all-tenants");
+    if flags.iter().any(|flag| !allowed.contains(flag)) || (tenant.is_some() && (!tenant_ok || all))
+    {
         return Err(USAGE.into());
     }
+    if let Some(tenant) = &tenant {
+        udb_pg::tenant_schema(tenant)?;
+    }
+    // Which plans a command makes: the shared tables, one tenant, or all of them.
+    let targets = |client: &mut postgres::Client| -> Result<Vec<Option<String>>> {
+        Ok(match (all, &tenant) {
+            (true, _) => std::iter::once(None)
+                .chain(tenants(client)?.into_iter().map(Some))
+                .collect(),
+            (false, Some(t)) => vec![Some(t.clone())],
+            (false, None) => vec![None],
+        })
+    };
     match words.as_slice() {
         ["generate", file] => {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
@@ -171,10 +215,10 @@ fn run(args: &[String]) -> Result<()> {
             }
         }
         ["validate", file] => {
-            let (_, state) = load(file)?;
+            let (_, schema) = load(file)?;
             println!(
                 "{file}: valid for PostgreSQL, {} tables",
-                state.tables.len()
+                schema.models.len()
             );
         }
         ["format", file] => {
@@ -198,46 +242,68 @@ fn run(args: &[String]) -> Result<()> {
             println!("vector extension available: {}", caps.vector);
         }
         ["diff", file] => {
-            let (_, state) = load(file)?;
-            let plan = diff::plan(&state, &introspect::state(&mut connect()?)?, false)?;
-            for statement in &plan.statements {
-                println!("{statement};");
+            let (_, schema) = load(file)?;
+            let mut client = connect()?;
+            let live = introspect::state(&mut client)?;
+            for target in targets(&mut client)? {
+                if let Some(t) = &target {
+                    println!("-- tenant {t}");
+                }
+                let wanted = udb_pg::desired_for(&schema, target.as_deref())?;
+                let plan = diff::plan(&wanted, &live, false)?;
+                for statement in &plan.statements {
+                    println!("{statement};");
+                }
+                for line in plan.destructive {
+                    eprintln!("data loss: {line}");
+                }
+                for note in plan.notes {
+                    eprintln!("note: {note}");
+                }
             }
-            for line in plan.destructive {
-                eprintln!("data loss: {line}");
-            }
-            for note in plan.notes {
-                eprintln!("note: {note}");
+        }
+        ["tenants"] => {
+            for tenant in tenants(&mut connect()?)? {
+                println!("{tenant}");
             }
         }
         ["push", file] => {
-            let (source, state) = load(file)?;
+            let (source, schema) = load(file)?;
             let mut client = connect()?;
-            let prune = flags.contains(&"--prune");
-            let plan = diff::plan(&state, &introspect::state(&mut client)?, prune)?;
-            if !plan.destructive.is_empty() && !flags.contains(&"--accept-data-loss") {
-                return Err(format!(
-                    "this push can lose data; pass --accept-data-loss to run it:\n  {}",
-                    plan.destructive.join("\n  ")
-                )
-                .into());
-            }
-            commit(&mut client, &plan, &source)?;
+            let targets = targets(&mut client)?;
+            let (prune, accept) = (
+                flags.contains(&"--prune"),
+                flags.contains(&"--accept-data-loss"),
+            );
+            commit(&mut client, &schema, &source, &targets, |wanted, live| {
+                let plan = diff::plan(wanted, live, prune)?;
+                if !plan.destructive.is_empty() && !accept {
+                    return Err(format!(
+                        "this push can lose data; pass --accept-data-loss to run it:\n  {}",
+                        plan.destructive.join("\n  ")
+                    )
+                    .into());
+                }
+                Ok(plan)
+            })?;
         }
         ["partitions", file] => {
-            let (source, state) = load(file)?;
+            let (source, schema) = load(file)?;
             let mut client = connect()?;
+            let targets = targets(&mut client)?;
             let drop = flags.contains(&"--accept-data-loss");
-            let plan = diff::upkeep(&state, &introspect::state(&mut client)?, drop)?;
-            for note in &plan.notes {
-                eprintln!("note: {note}");
-            }
-            if !drop {
-                for line in &plan.destructive {
-                    eprintln!("kept until --accept-data-loss: {line}");
+            commit(&mut client, &schema, &source, &targets, |wanted, live| {
+                let plan = diff::upkeep(wanted, live, drop)?;
+                for note in &plan.notes {
+                    eprintln!("note: {note}");
                 }
-            }
-            commit(&mut client, &plan, &source)?;
+                if !drop {
+                    for line in &plan.destructive {
+                        eprintln!("kept until --accept-data-loss: {line}");
+                    }
+                }
+                Ok(plan)
+            })?;
         }
         _ => return Err(USAGE.into()),
     }

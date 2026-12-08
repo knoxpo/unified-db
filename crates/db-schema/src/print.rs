@@ -297,6 +297,9 @@ pub fn print(schema: &Schema) -> String {
             attrs.push(format!("@@namespace({})", quote(&m.namespace)));
         }
         attrs.extend(m.checks.iter().map(|c| format!("@@check({})", quote(c))));
+        if m.tenant {
+            attrs.push("@@tenant".into());
+        }
         if let Some(p) = &m.partition {
             let rest = match &p.by {
                 PartitionBy::Range { every, ahead, keep } => {

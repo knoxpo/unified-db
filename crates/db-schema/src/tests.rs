@@ -1867,3 +1867,52 @@ fn partitions_are_checked_before_they_reach_postgresql() {
         assert!(error.line >= 1, "{source}: {error}");
     }
 }
+
+/// `@@tenant` round-trips, and every way a shared table could reach into one tenant's table
+/// is refused, as are names that would make a tenant table resolve to a shared one.
+#[test]
+fn tenant_models_stay_out_of_shared_tables() {
+    let good = "model Plan { id Int @id orders Order[] }\n\
+        model Order { id Int @id planId Int plan Plan @relation(fields: [planId], references: [id]) @@tenant }";
+    let schema = parse(good).unwrap();
+    assert!(schema.model("Order").unwrap().tenant && !schema.model("Plan").unwrap().tenant);
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    assert!(
+        !serde_json::to_string(schema.model("Plan").unwrap())
+            .unwrap()
+            .contains("tenant")
+    );
+    assert!(
+        crate::lower::lower(&schema)
+            .unwrap_err()
+            .message
+            .contains("@@tenant needs PostgreSQL")
+    );
+    let cases = [
+        (
+            "model A { id Int @id @@tenant @@namespace(\"x\") }",
+            "remove @@namespace",
+        ),
+        (
+            "model A { id Int @id @@namespace(\"t_acme\") }",
+            "reserved for tenant schemas",
+        ),
+        ("model A { id Int @id @@tenant(1) }", "unexpected argument"),
+        (
+            "model A { id Int @id } model B { id Int @id @@map(\"A\") @@tenant }",
+            "has the name of shared model `A`",
+        ),
+        (
+            "model T { id Int @id s S[] @@tenant } model S { id Int @id tId Int t T @relation(fields: [tId], references: [id]) }",
+            "cannot hold a key into tenant model `T`",
+        ),
+        (
+            "model T { id Int @id @@tenant } model U { id Int @id } model E { a Int b Int x T @edge(from, fields: [a], references: [id]) y U @edge(to, fields: [b], references: [id]) @@id([a, b]) }",
+            "shared edge cannot end at tenant model `T`",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse(source).unwrap_err();
+        assert!(error.message.contains(expected), "{source}: {error}");
+    }
+}

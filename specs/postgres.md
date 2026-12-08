@@ -49,6 +49,7 @@ Go client is PostgreSQL only.
 | `@@namespace` | schema |
 | `@@storage(MemoryOnly)` | `UNLOGGED` table |
 | `@@partition(range \| list \| hash: f, …)` | `PARTITION BY RANGE \| LIST \| HASH`, pieces named `<table>_p2026_12` (range), `<table>_<group>` (list), `<table>_h0`… (hash), and `<table>_default` for range and list |
+| `@@tenant` | the table in each tenant's schema `t_<tenant>`; clients name it without a schema |
 | `@was`, `@@was` | `RENAME COLUMN`, `RENAME TO` |
 
 ## Differences from the native engine
@@ -93,11 +94,33 @@ that keys stay unique across pieces, that upkeep drops an old piece only with co
 then plans nothing, and that each refused change is refused. `examples/store` partitions
 `StockEvent` by month.
 
+## Tenants
+
+- `udb push FILE` covers the shared tables only. `--tenant acme` covers them and acme's
+  `@@tenant` tables, making schema `t_acme` on first use. `--all-tenants` covers the shared
+  tables and every existing `t_*` schema in one transaction: each plan is made against the
+  database as the earlier ones left it, so a shared change runs once and a tenant change runs
+  in every tenant. `diff` and `partitions` take the same options; `udb tenants` lists them.
+- A plan never looks at a tenant schema it was not asked about, so `--prune` for one tenant
+  leaves the others alone.
+- Keys from a tenant table to a shared one point at `public`; keys between tenant tables stay
+  inside the tenant's schema.
+- Clients set the session `search_path` to `"t_<tenant>", public` with `set_config` and a
+  bound parameter, after checking the name. With a connection pool this is per connection
+  (Go: pgxpool `AfterConnect`).
+- Refused: routines over tenant models; a tenant table whose name a shared table has.
+
+Evidence: `tenant_tables_are_copied_per_tenant_and_kept_apart` in `crates/udb-pg/tests/pg.rs`
+(two tenants, keys across schemas, isolation under the search path, pruning per tenant, a
+change pushed to every tenant in one transaction, refusals) and
+`tenant_tables_are_named_without_a_schema` in `crates/udb-pg/src/go.rs`. The commands were also
+run by hand on PostgreSQL 19 with a tenant model that is also range partitioned.
+
 ## Not built
 
 - `udb pull` (database to schema file) and migration files with a shadow database.
 - Turning an existing table into a partitioned one (a copy and swap), sharding (planned:
-  distribution keys on Citus), schema-per-tenant pushes, and a `udb advise` command that
+  distribution keys on Citus), and a `udb advise` command that
   proposes partition and shard keys from table statistics.
 - Property graphs. PostgreSQL 19.0 answers `CREATE PROPERTY GRAPH` and `GRAPH_TABLE` with a
   syntax error (checked again 2026-12-08), so traversal stays a recursive query on every

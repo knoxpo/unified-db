@@ -229,6 +229,12 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     let mut live = live.clone();
     live.tables
         .remove(&("public".to_string(), LEDGER.to_string()));
+    // Another tenant's schema is not this plan's business: a push for one tenant, or for the
+    // shared tables only, never touches it.
+    let other_tenant =
+        |schema: &String| schema.starts_with("t_") && !desired.schemas.contains(schema);
+    live.tables.retain(|(schema, _), _| !other_tenant(schema));
+    live.schemas.retain(|schema| !other_tenant(schema));
     let sql = &mut plan.statements;
 
     for schema in desired.schemas.difference(&live.schemas) {

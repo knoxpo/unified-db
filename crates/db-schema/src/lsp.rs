@@ -553,7 +553,7 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 19] = [
+const ATTRIBUTES: [Attribute; 20] = [
     attribute("id", false, "id", &[], "Single-field primary key."),
     attribute(
         "unique",
@@ -606,6 +606,17 @@ const ATTRIBUTES: [Attribute; 19] = [
          walking towards that end; clients reach further with a hop count.",
     ),
     attribute("id", true, "id([$1])", &[], "Composite primary key."),
+    attribute(
+        "tenant",
+        true,
+        "tenant",
+        &[],
+        "One copy of this table per tenant, in schema `t_<tenant>`; PostgreSQL only. \
+         `udb push FILE --tenant acme` makes or updates tenant acme, `--all-tenants` every tenant. \
+         Clients name tenant tables without a schema, so a connection set to a tenant \
+         (`search_path` `t_acme, public`) reads and writes that tenant only. A tenant model may \
+         refer to shared models; a shared model cannot hold a key into a tenant model.",
+    ),
     attribute(
         "partition",
         true,

@@ -22,6 +22,22 @@ type Querier interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
+// UseTenant points q's connection at one tenant: from then on the tables of @@tenant models
+// are that tenant's (schema t_<tenant>), and shared tables are unchanged. It sets the
+// session's search path, so with a pool call it for each connection, for example in
+// pgxpool's AfterConnect, or inside each transaction.
+func UseTenant(ctx context.Context, q Querier, tenant string) error {
+	valid := len(tenant) >= 1 && len(tenant) <= 40 && tenant[0] >= 'a' && tenant[0] <= 'z'
+	for _, c := range tenant {
+		valid = valid && (c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_')
+	}
+	if !valid {
+		return errors.New("tenant: use 1 to 40 lowercase letters, digits and underscores, starting with a letter")
+	}
+	_, err := q.Exec(ctx, "SELECT set_config('search_path', $1, false)", `"t_`+tenant+`", public`)
+	return err
+}
+
 // mark stands for one argument inside a Cond until the statement is numbered.
 const mark = "\x00"
 

@@ -64,6 +64,10 @@ model Hit {
   id Int @id
   @@partition(hash: id, count: 4)
 }
+model Note {
+  id Int @id
+  @@tenant
+}
 "#;
 
 #[test]

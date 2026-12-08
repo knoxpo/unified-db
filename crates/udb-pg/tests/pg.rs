@@ -874,3 +874,151 @@ model Shop {
     }
     drop();
 }
+
+/// Each tenant gets its own copy of the `@@tenant` tables, keyed into the shared ones. A push
+/// for one tenant never touches another's schema, even with pruning; a change pushed to every
+/// tenant in one transaction reaches all of them; a connection set to a tenant sees only its
+/// rows; routines over tenant models and bad tenant names are refused.
+#[test]
+fn tenant_tables_are_copied_per_tenant_and_kept_apart() {
+    let Some((mut client, drop)) = database("tenants") else {
+        return;
+    };
+    let source = r#"
+model Plan {
+  id     Int @id
+  name   Text
+  orders Order[]
+}
+model Order {
+  id     Int @id
+  planId Int
+  plan   Plan @relation(fields: [planId], references: [id])
+  items  Item[]
+  @@tenant
+}
+model Item {
+  id      Int @id
+  orderId Int
+  order   Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  @@tenant
+}
+"#;
+    let schema = db_schema::parse(source).unwrap();
+    let shared = udb_pg::desired_for(&schema, None).unwrap();
+    assert_eq!(
+        shared.tables.keys().cloned().collect::<Vec<_>>(),
+        [("public".to_string(), "Plan".to_string())]
+    );
+    push(&mut client, &shared);
+    for tenant in ["acme", "bob"] {
+        push(
+            &mut client,
+            &udb_pg::desired_for(&schema, Some(tenant)).unwrap(),
+        );
+    }
+    let live = introspect::state(&mut client).unwrap();
+    let order = live
+        .tables
+        .get(&("t_acme".to_string(), "Order".to_string()))
+        .unwrap();
+    assert_eq!(
+        order.foreign_keys[0].parent,
+        ("public".to_string(), "Plan".to_string())
+    );
+    let item = live
+        .tables
+        .get(&("t_bob".to_string(), "Item".to_string()))
+        .unwrap();
+    assert_eq!(
+        item.foreign_keys[0].parent,
+        ("t_bob".to_string(), "Order".to_string())
+    );
+    // The shared-only push and each tenant's push, with pruning, plan nothing for the others.
+    for target in [None, Some("acme"), Some("bob")] {
+        let wanted = udb_pg::desired_for(&schema, target).unwrap();
+        assert!(
+            diff::plan(&wanted, &live, true)
+                .unwrap()
+                .statements
+                .is_empty()
+        );
+    }
+
+    // Unqualified tenant tables follow the search path, as the generated clients name them.
+    let use_tenant = |client: &mut Client, tenant: &str| {
+        client
+            .execute(
+                "SELECT set_config('search_path', $1, false)",
+                &[&format!("\"t_{tenant}\", public")],
+            )
+            .unwrap();
+    };
+    client
+        .batch_execute("INSERT INTO public.\"Plan\" VALUES (1, 'gold')")
+        .unwrap();
+    use_tenant(&mut client, "acme");
+    client
+        .batch_execute(
+            "INSERT INTO \"Order\" VALUES (10, 1); INSERT INTO \"Item\" VALUES (100, 10)",
+        )
+        .unwrap();
+    let count = |client: &mut Client, table: &str| -> i64 {
+        client
+            .query_one(&format!("SELECT count(*) FROM \"{table}\""), &[])
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(
+        (count(&mut client, "Order"), count(&mut client, "Item")),
+        (1, 1)
+    );
+    use_tenant(&mut client, "bob");
+    assert_eq!(
+        (count(&mut client, "Order"), count(&mut client, "Item")),
+        (0, 0)
+    );
+    client.batch_execute("RESET search_path").unwrap();
+
+    // A new column pushed to every tenant in one transaction, as push --all-tenants does.
+    let changed =
+        db_schema::parse(&source.replace("  planId Int\n", "  planId Int\n  note   Text?\n"))
+            .unwrap();
+    let mut transaction = client.transaction().unwrap();
+    let mut statements = 0;
+    for target in [None, Some("acme"), Some("bob")] {
+        let wanted = udb_pg::desired_for(&changed, target).unwrap();
+        let plan =
+            diff::plan(&wanted, &introspect::state(&mut transaction).unwrap(), true).unwrap();
+        statements += plan.statements.len();
+        introspect::apply(&mut transaction, &plan).unwrap();
+    }
+    transaction.commit().unwrap();
+    assert_eq!(
+        statements, 2,
+        "one ADD COLUMN per tenant, none for the shared tables"
+    );
+    let live = introspect::state(&mut client).unwrap();
+    for tenant in ["acme", "bob"] {
+        let wanted = udb_pg::desired_for(&changed, Some(tenant)).unwrap();
+        assert!(
+            diff::plan(&wanted, &live, true)
+                .unwrap()
+                .statements
+                .is_empty()
+        );
+    }
+
+    let routine =
+        format!("{source}\nprocedure close(id: Int) {{\n  delete Order where Order.id == id\n}}\n");
+    let error =
+        udb_pg::desired_for(&db_schema::parse(&routine).unwrap(), Some("acme")).unwrap_err();
+    assert!(
+        error.contains("a routine cannot use a tenant model"),
+        "{error}"
+    );
+    for bad in ["Acme", "", "a-b", "x".repeat(41).as_str()] {
+        assert!(udb_pg::desired_for(&schema, Some(bad)).is_err(), "{bad}");
+    }
+    drop();
+}

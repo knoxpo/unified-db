@@ -773,18 +773,46 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
 
 /// The PostgreSQL objects a schema file describes.
 pub fn desired(schema: &Schema) -> Result<State> {
+    desired_for(schema, None)
+}
+
+/// The schema a tenant's tables live in: `t_<tenant>`.
+pub fn tenant_schema(tenant: &str) -> Result<String> {
+    let valid = (1..=40).contains(&tenant.len())
+        && tenant.starts_with(|c: char| c.is_ascii_lowercase())
+        && tenant
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    match valid {
+        true => Ok(format!("t_{tenant}")),
+        false => Err(format!(
+            "tenant `{tenant}`: use 1 to 40 lowercase letters, digits and underscores, starting with a letter"
+        )),
+    }
+}
+
+/// The PostgreSQL objects a schema file describes for one tenant: the shared tables, and the
+/// `@@tenant` tables in that tenant's schema. Without a tenant, only the shared tables.
+pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     schema.validate().map_err(|e| e.to_string())?;
+    let tenant = tenant.map(tenant_schema).transpose()?;
+    // Tenant models placed in the tenant's schema, or left out, so keys between them follow.
+    let mut placed = schema.clone();
+    placed.models.retain(|m| !m.tenant || tenant.is_some());
+    for m in placed.models.iter_mut().filter(|m| m.tenant) {
+        m.namespace = tenant.clone().unwrap_or_default();
+    }
     let mut state = State::default();
     for e in &schema.enums {
         state.enums.insert(e.name.clone(), e.values.clone());
     }
-    for model in &schema.models {
+    for model in &placed.models {
         state.schemas.insert(model.namespace.clone());
         let name = (model.namespace.clone(), model.table.clone());
         if name.1 == LEDGER {
             return Err(format!("{LEDGER} is reserved for the migration history"));
         }
-        state.tables.insert(name, table(schema, model)?);
+        state.tables.insert(name, table(&placed, model)?);
     }
     let vector = |c: &Column| c.ty.starts_with("vector(");
     if state.tables.values().flat_map(|t| &t.columns).any(vector) {

@@ -49,6 +49,7 @@ const modelAttributes = [
   ["@@check(", "row condition"],
   ["@@storage(MemoryOnly)", "memory-only collection"],
   ["@@partition(", "stored in pieces by one field: range, list or hash"],
+  ["@@tenant", "one copy of the table per tenant"],
   ["@@was(", "earlier collection name"],
 ].map(([label, detail]) => option("property")(label, detail));
 const argumentsAndValues = [

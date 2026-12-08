@@ -33,6 +33,8 @@ interface ModelDef {
   indexes: { fields: string[]; unique: boolean }[];
   search: { name: string }[];
   edge: { from_name?: string; to_name?: string; from_model: string; to_model: string } | null;
+  /** `@@tenant`: one table per tenant, named without a schema. */
+  tenant?: boolean;
   traversals?: { name: string; model: string; edge: string; end: string }[];
 }
 export interface Schema {
