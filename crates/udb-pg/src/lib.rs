@@ -3,6 +3,7 @@
 //! A schema file lowers to a [`State`]; the live database introspects into the same shape;
 //! [`diff::plan`] turns the difference into SQL that runs in one transaction. Constructs
 //! PostgreSQL cannot honor exactly are rejected, never approximated.
+pub mod access;
 pub mod advise;
 pub mod diff;
 pub mod go;
@@ -39,6 +40,8 @@ pub struct State {
     /// Desired only: the table names of `@@tenant` models. Clients name them without a schema,
     /// so a table of that name in `public` would answer a connection without a tenant.
     pub tenant_tables: BTreeSet<String>,
+    /// Roles, privileges and row-level security.
+    pub access: access::Access,
 }
 /// A function, procedure or trigger function compiled from a routine.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -889,6 +892,7 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
             }
         }
     }
+    state.access = access::desired(&placed)?;
     Ok(state)
 }
 

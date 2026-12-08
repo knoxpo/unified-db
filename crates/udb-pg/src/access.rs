@@ -1,0 +1,429 @@
+//! Roles, grants and row-level security from a schema's `role` declarations, `@@allow`
+//! rules, `policy` blocks and `@deny` columns.
+//!
+//! Each role becomes a PostgreSQL role without login, commented `udb:` so that only roles
+//! this tool made are ever changed. A rule becomes table privileges for its roles and one
+//! permissive policy per command; `@deny` narrows a role's privilege to the other columns.
+//! Row security is enabled on a table with rules but not forced, so the table's owner (the
+//! login that pushes, and the app's login when it is the same) is not restricted: requests
+//! are restricted by switching to a role for the transaction, as the clients' `as` does.
+use crate::{MAX_IDENT, Name, Result, State, hash, ident, literal, logic, qualified};
+use db_schema::{Model, Op, Rule, Schema, logic::Expr};
+use postgres::GenericClient;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Access {
+    /// Roles this tool manages, with their parents. Live: the roles commented `udb:`.
+    pub roles: BTreeMap<String, BTreeSet<String>>,
+    /// Live only: every role on the server, to refuse taking over one this tool did not make.
+    pub existing: BTreeSet<String>,
+    pub tables: BTreeMap<Name, TableAccess>,
+    /// `USAGE` on a schema other than `public`: (schema, role).
+    pub usage: BTreeSet<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableAccess {
+    /// Row-level security is enabled.
+    pub rls: bool,
+    /// Policies this tool manages, by name: the hash of the statement that makes it, and
+    /// (desired only) the statement.
+    pub policies: BTreeMap<String, (String, String)>,
+    /// (role, privilege, column), the column empty for the whole table. Live: managed roles.
+    pub grants: BTreeSet<(String, String, String)>,
+}
+
+fn command(op: Op) -> &'static str {
+    match op {
+        Op::Read => "SELECT",
+        Op::Create => "INSERT",
+        Op::Update => "UPDATE",
+        Op::Delete => "DELETE",
+    }
+}
+
+/// A name PostgreSQL keeps whole: past 63 bytes, a prefix and a hash of the rest.
+fn fit(name: String) -> String {
+    if name.len() <= MAX_IDENT {
+        return name;
+    }
+    let mut cut = 54;
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}_{}", &name[..cut], hash(&name))
+}
+
+/// The policies one rule becomes: `FOR ALL` when it allows everything, else one per
+/// operation, named after the rule (or, unnamed, after what it allows and to whom).
+fn policies(schema: &Schema, model: &Model, rule: &Rule) -> Result<Vec<(String, String)>> {
+    let table = (model.namespace.clone(), model.table.clone());
+    let base = rule.name.clone().unwrap_or_else(|| {
+        let ops: Vec<&str> = match rule.ops.len() == Op::ALL.len() {
+            true => vec!["all"],
+            false => rule.ops.iter().map(|o| o.name()).collect(),
+        };
+        format!("allow_{}_{}", ops.join("_"), rule.roles.join("_"))
+    });
+    let sql = |e: &Option<Expr>| {
+        e.as_ref()
+            .map(|e| logic::condition(schema, model, &model.table, e))
+            .transpose()
+    };
+    let (using, check) = (sql(&rule.using)?, sql(&rule.check)?);
+    let roles: Vec<String> = rule.roles.iter().map(|r| ident(r)).collect();
+    let commands: Vec<Option<Op>> = match rule.ops.len() == Op::ALL.len() {
+        true => vec![None],
+        false => rule.ops.iter().copied().map(Some).collect(),
+    };
+    let mut out = Vec::new();
+    for op in &commands {
+        let name = match (commands.len(), op) {
+            (1, _) | (_, None) => base.clone(),
+            (_, Some(op)) => format!("{base}_{}", op.name()),
+        };
+        // `where` limits the rows a command finds, `check` the rows it writes. Without a
+        // `check`, an update's new row must still pass `where`, PostgreSQL's default.
+        let (find, write) = match op {
+            Some(Op::Read | Op::Delete) => (Some(using.as_deref().unwrap_or("TRUE")), None),
+            Some(Op::Create) => (None, Some(check.as_deref().unwrap_or("TRUE"))),
+            Some(Op::Update) | None => (Some(using.as_deref().unwrap_or("TRUE")), check.as_deref()),
+        };
+        let mut create = format!(
+            "CREATE POLICY {} ON {} AS PERMISSIVE FOR {} TO {}",
+            ident(&fit(name.clone())),
+            qualified(&table),
+            op.map_or("ALL", command),
+            roles.join(", ")
+        );
+        if let Some(find) = find {
+            create += &format!(" USING ({find})");
+        }
+        if let Some(write) = write {
+            create += &format!(" WITH CHECK ({write})");
+        }
+        out.push((fit(name), create));
+    }
+    Ok(out)
+}
+
+/// What a schema asks for. `schema` has its models placed in the namespaces their tables
+/// live in, tenant models in the tenant's schema.
+pub fn desired(schema: &Schema) -> Result<Access> {
+    let mut access = Access::default();
+    for role in &schema.roles {
+        if role.name.len() > MAX_IDENT {
+            return Err(format!(
+                "role {} is longer than PostgreSQL's {MAX_IDENT} bytes",
+                role.name
+            ));
+        }
+        let parents = role.parents.iter().cloned().collect();
+        access.roles.insert(role.name.clone(), parents);
+    }
+    for model in &schema.models {
+        let mut table = TableAccess {
+            rls: !model.rules.is_empty(),
+            ..TableAccess::default()
+        };
+        for rule in &model.rules {
+            for (name, create) in policies(schema, model, rule)? {
+                // Two unnamed rules allowing the same to the same roles: number the second.
+                let mut unique = name.clone();
+                let mut n = 2;
+                while table.policies.contains_key(&unique) {
+                    unique = fit(format!("{name}_{n}"));
+                    n += 1;
+                }
+                let create = match unique == name {
+                    true => create,
+                    false => create.replacen(&ident(&name), &ident(&unique), 1),
+                };
+                table.policies.insert(unique, (hash(&create), create));
+            }
+        }
+        // Each role's operations, from every rule naming it.
+        let mut ops: BTreeMap<&str, BTreeSet<Op>> = BTreeMap::new();
+        for rule in &model.rules {
+            for role in &rule.roles {
+                ops.entry(role)
+                    .or_default()
+                    .extend(rule.ops.iter().copied());
+            }
+        }
+        for (role, ops) in ops {
+            for op in ops {
+                let denied: Vec<&str> = model
+                    .scalars()
+                    .filter(|(_, s)| {
+                        s.deny
+                            .iter()
+                            .any(|d| d.ops.contains(&op) && d.roles.iter().any(|r| r == role))
+                    })
+                    .map(|(_, s)| s.column.as_str())
+                    .collect();
+                let privilege = command(op).to_string();
+                if denied.is_empty() {
+                    table.grants.insert((role.into(), privilege, String::new()));
+                    continue;
+                }
+                // Every column but the denied ones; only reading and updating are denied.
+                for (_, s) in model
+                    .scalars()
+                    .filter(|(_, s)| !denied.contains(&s.column.as_str()))
+                {
+                    table
+                        .grants
+                        .insert((role.into(), privilege.clone(), s.column.clone()));
+                }
+            }
+            if model.namespace != "public" {
+                access.usage.insert((model.namespace.clone(), role.into()));
+            }
+        }
+        if table != TableAccess::default() {
+            let name = (model.namespace.clone(), model.table.clone());
+            access.tables.insert(name, table);
+        }
+    }
+    Ok(access)
+}
+
+fn sql<T>(result: std::result::Result<T, postgres::Error>) -> Result<T> {
+    result.map_err(|e| match e.as_db_error() {
+        Some(db) => format!("PostgreSQL: {}", db.message()),
+        None => format!("PostgreSQL: {e}"),
+    })
+}
+
+const TABLES: &str = "c.relkind IN ('r', 'p') AND NOT c.relispartition \
+     AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'";
+
+/// What the database holds: managed roles, row security, managed policies, and the
+/// privileges managed roles hold on tables and schemas.
+pub fn live(client: &mut impl GenericClient) -> Result<Access> {
+    let mut access = Access::default();
+    let roles = "SELECT r.rolname::text, d.description FROM pg_roles r \
+                 LEFT JOIN pg_shdescription d ON d.objoid = r.oid \
+                 AND d.classoid = 'pg_authid'::regclass";
+    for row in sql(client.query(roles, &[]))? {
+        let (name, comment): (String, Option<String>) = (row.get(0), row.get(1));
+        if comment.is_some_and(|c| c.starts_with("udb:")) {
+            access.roles.insert(name.clone(), BTreeSet::new());
+        }
+        access.existing.insert(name);
+    }
+    let members = "SELECT p.rolname::text, c.rolname::text FROM pg_auth_members m \
+                   JOIN pg_roles p ON p.oid = m.roleid JOIN pg_roles c ON c.oid = m.member";
+    for row in sql(client.query(members, &[]))? {
+        let (parent, child): (String, String) = (row.get(0), row.get(1));
+        if access.roles.contains_key(&parent)
+            && let Some(parents) = access.roles.get_mut(&child)
+        {
+            parents.insert(parent);
+        }
+    }
+    let managed = |role: &str| access.roles.contains_key(role);
+    let mut tables: BTreeMap<Name, TableAccess> = BTreeMap::new();
+    let rls = format!(
+        "SELECT n.nspname::text, c.relname::text FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relrowsecurity AND {TABLES}"
+    );
+    for row in sql(client.query(rls.as_str(), &[]))? {
+        tables.entry((row.get(0), row.get(1))).or_default().rls = true;
+    }
+    let policies = format!(
+        "SELECT n.nspname::text, c.relname::text, p.polname::text, d.description \
+         FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_description d ON d.objoid = p.oid AND d.classoid = 'pg_policy'::regclass \
+         WHERE d.description LIKE 'udb:%' AND {TABLES}"
+    );
+    for row in sql(client.query(policies.as_str(), &[]))? {
+        let comment: String = row.get(3);
+        let hash = comment.trim_start_matches("udb:").to_string();
+        let table = tables.entry((row.get(0), row.get(1))).or_default();
+        table.policies.insert(row.get(2), (hash, String::new()));
+    }
+    let grants = format!(
+        "SELECT n.nspname::text, c.relname::text, g.rolname::text, a.privilege_type::text, '' \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles g ON g.oid = a.grantee \
+         WHERE {TABLES} \
+         UNION ALL \
+         SELECT n.nspname::text, c.relname::text, g.rolname::text, a.privilege_type::text, \
+         t.attname::text FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         CROSS JOIN LATERAL aclexplode(t.attacl) a JOIN pg_roles g ON g.oid = a.grantee \
+         WHERE t.attnum > 0 AND NOT t.attisdropped AND {TABLES}"
+    );
+    for row in sql(client.query(grants.as_str(), &[]))? {
+        let role: String = row.get(2);
+        if managed(&role) {
+            let table = tables.entry((row.get(0), row.get(1))).or_default();
+            table.grants.insert((role, row.get(3), row.get(4)));
+        }
+    }
+    let usage = "SELECT n.nspname::text, g.rolname::text FROM pg_namespace n \
+                 CROSS JOIN LATERAL aclexplode(n.nspacl) a JOIN pg_roles g ON g.oid = a.grantee \
+                 WHERE a.privilege_type = 'USAGE'";
+    for row in sql(client.query(usage, &[]))? {
+        let role: String = row.get(1);
+        if managed(&role) {
+            access.usage.insert((row.get(0), role));
+        }
+    }
+    access.tables = tables;
+    Ok(access)
+}
+
+/// Statements to run before the rest of a push, and after it.
+///
+/// Before: dropping managed policies that changed, or every one when the rest of the push
+/// changes anything, since a policy can stand in the way of altering a column or replacing
+/// a function it uses. After: roles and memberships, privileges, row security, policies.
+// ponytail: dropping every policy when anything else changes trades a few statements for
+// not tracking which columns and functions each policy uses.
+pub fn plan(
+    desired: &State,
+    live: &State,
+    rebuild: bool,
+    notes: &mut Vec<String>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (want, have) = (&desired.access, &live.access);
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    for role in want.roles.keys() {
+        if have.roles.contains_key(role) {
+            continue;
+        }
+        if have.existing.contains(role) {
+            return Err(format!(
+                "role {role} already exists and was not made by udb push: rename the role in the schema file, \
+                 or let this schema manage it with COMMENT ON ROLE {} IS 'udb:'",
+                ident(role)
+            ));
+        }
+        let name = ident(role);
+        after.push(format!("CREATE ROLE {name} NOLOGIN"));
+        after.push(format!("COMMENT ON ROLE {name} IS 'udb:'"));
+        // The pushing login may switch to it; it does not take on the role's privileges or
+        // policies itself.
+        after.push(format!(
+            "GRANT {name} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE"
+        ));
+    }
+    let none = BTreeSet::new();
+    for (role, parents) in &want.roles {
+        let held = have.roles.get(role).unwrap_or(&none);
+        for parent in parents.difference(held) {
+            after.push(format!("GRANT {} TO {}", ident(parent), ident(role)));
+        }
+        for parent in held.difference(parents) {
+            after.push(format!("REVOKE {} FROM {}", ident(parent), ident(role)));
+        }
+    }
+    for role in have.roles.keys().filter(|r| !want.roles.contains_key(*r)) {
+        notes.push(format!(
+            "role {role} is not in the schema file; its privileges here are revoked, and the role is kept \
+             because roles belong to the whole server: DROP ROLE {} when no database uses it",
+            ident(role)
+        ));
+    }
+    let empty = TableAccess::default();
+    let (mut privileges, mut security, mut made) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, table) in &desired.tables {
+        let want_table = want.tables.get(name).unwrap_or(&empty);
+        // A renamed table keeps its policies and privileges under the new name.
+        let was = table.was.as_ref().map(|w| (name.0.clone(), w.clone()));
+        let (live_name, have_table) = match (have.tables.get(name), &was) {
+            (Some(t), _) => (name, t),
+            (None, Some(was)) if live.tables.contains_key(was) => {
+                (was, have.tables.get(was).unwrap_or(&empty))
+            }
+            _ => (name, &empty),
+        };
+        let mut kept = BTreeSet::new();
+        for (policy, (hash, _)) in &have_table.policies {
+            let same = want_table
+                .policies
+                .get(policy)
+                .is_some_and(|w| &w.0 == hash);
+            if same && !rebuild {
+                kept.insert(policy);
+                continue;
+            }
+            before.push(format!(
+                "DROP POLICY {} ON {}",
+                ident(policy),
+                qualified(live_name)
+            ));
+        }
+        for (policy, (hash, create)) in &want_table.policies {
+            if kept.contains(policy) {
+                continue;
+            }
+            made.push(create.clone());
+            made.push(format!(
+                "COMMENT ON POLICY {} ON {} IS {}",
+                ident(policy),
+                qualified(name),
+                literal(&format!("udb:{hash}"))
+            ));
+        }
+        match (want_table.rls, have_table.rls) {
+            (true, false) => security.push(format!(
+                "ALTER TABLE {} ENABLE ROW LEVEL SECURITY",
+                qualified(name)
+            )),
+            // Only where this tool's policies were: row security someone else turned on stays.
+            (false, true) if !have_table.policies.is_empty() => security.push(format!(
+                "ALTER TABLE {} DISABLE ROW LEVEL SECURITY",
+                qualified(name)
+            )),
+            _ => {}
+        }
+        let on = |privilege: &str, column: &str| match column.is_empty() {
+            true => format!("{privilege} ON {}", qualified(name)),
+            false => format!("{privilege} ({}) ON {}", ident(column), qualified(name)),
+        };
+        for (role, privilege, column) in want_table.grants.difference(&have_table.grants) {
+            privileges.push(format!(
+                "GRANT {} TO {}",
+                on(privilege, column),
+                ident(role)
+            ));
+        }
+        let columns: BTreeSet<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        for (role, privilege, column) in have_table.grants.difference(&want_table.grants) {
+            // A dropped column took its privileges along; a renamed one keeps them.
+            if column.is_empty() || columns.contains(column.as_str()) {
+                privileges.push(format!(
+                    "REVOKE {} FROM {}",
+                    on(privilege, column),
+                    ident(role)
+                ));
+            }
+        }
+    }
+    for (schema, role) in want.usage.difference(&have.usage) {
+        privileges.push(format!(
+            "GRANT USAGE ON SCHEMA {} TO {}",
+            ident(schema),
+            ident(role)
+        ));
+    }
+    for (schema, role) in have.usage.difference(&want.usage) {
+        if desired.schemas.contains(schema) {
+            privileges.push(format!(
+                "REVOKE USAGE ON SCHEMA {} FROM {}",
+                ident(schema),
+                ident(role)
+            ));
+        }
+    }
+    after.extend(privileges);
+    after.extend(security);
+    after.extend(made);
+    Ok((before, after))
+}

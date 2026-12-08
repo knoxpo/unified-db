@@ -110,6 +110,12 @@ impl<'a> Compiler<'a> {
             },
             Expr::Column { model, field } => scalar(self.schema.model(model)?, field),
             Expr::Field { row, field } => match row.as_str() {
+                "auth" => self
+                    .schema
+                    .auth
+                    .iter()
+                    .find(|a| &a.name == field)
+                    .map(|a| a.ty.clone()),
                 "new" | "old" => scalar(self.trigger?, field),
                 _ => match self.vars.get(row) {
                     Some(Holds::Row(model)) => scalar(self.schema.model(model)?, field),
@@ -139,6 +145,20 @@ impl<'a> Compiler<'a> {
             Expr::Text(value) => literal(value),
             Expr::Var(name) => var(name),
             Expr::Field { row, field } => match row.as_str() {
+                "auth" => {
+                    let value = self
+                        .schema
+                        .auth
+                        .iter()
+                        .find(|a| &a.name == field)
+                        .ok_or_else(|| format!("`auth` has no value `{field}`"))?;
+                    // Unset, or set to the empty string, it is null.
+                    format!(
+                        "NULLIF(pg_catalog.current_setting({}, TRUE), '')::{}",
+                        literal(&setting(field)),
+                        routine_type(&value.ty)?
+                    )
+                }
                 "new" | "old" => {
                     let model = self
                         .trigger
@@ -654,4 +674,25 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         extensions: c.extensions.into_iter().collect(),
         rows,
     })
+}
+
+/// The transaction setting an `auth` value is read from: `udb.` and its name in lower case,
+/// as PostgreSQL folds setting names. Clients set it with `set_config(name, value, true)`.
+pub fn setting(name: &str) -> String {
+    format!("udb.{}", name.to_lowercase())
+}
+
+/// A rule's condition as SQL for `CREATE POLICY` on `model`'s table `table`: its columns
+/// qualified by the table's name, `auth.x` read from the transaction's settings. A query
+/// inside gets its own alias, so the protected row's columns are never captured.
+pub fn condition(schema: &Schema, model: &Model, table: &str, expr: &Expr) -> Result<String> {
+    let mut c = Compiler {
+        schema,
+        trigger: None,
+        vars: BTreeMap::new(),
+        scopes: vec![(model.name.clone(), ident(table))],
+        aliases: 0,
+        extensions: Default::default(),
+    };
+    c.expr(expr)
 }

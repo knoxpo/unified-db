@@ -625,6 +625,10 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
             ));
         }
     }
+    let rebuild = !plan.statements.is_empty();
+    let (before, after) = crate::access::plan(desired, &live, rebuild, &mut plan.notes)?;
+    plan.statements.splice(0..0, before);
+    plan.statements.extend(after);
     Ok(plan)
 }
 

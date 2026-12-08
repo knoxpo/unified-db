@@ -254,6 +254,7 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
             .triggers
             .insert(row.get(2), (definition, String::new()));
     }
+    state.access = crate::access::live(client)?;
     Ok(state)
 }
 
