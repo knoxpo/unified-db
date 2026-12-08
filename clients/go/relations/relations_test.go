@@ -8,8 +8,6 @@ import (
 	"os"
 	"reflect"
 	"testing"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -20,11 +18,7 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 		t.Skip("set UDB_PG_RELATIONS_URL")
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
+	conn := open(t, url)
 	db := New(conn)
 	must := func(err error) {
 		t.Helper()

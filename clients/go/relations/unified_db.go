@@ -3,8 +3,6 @@ package relations
 
 import (
 	"context"
-
-	"github.com/jackc/pgx/v5"
 )
 
 type Person struct {
@@ -136,7 +134,7 @@ type DB struct {
 	Seat   Table[Seat, SeatCreate]
 }
 
-// New returns a client on a *pgxpool.Pool, a *pgx.Conn or a pgx.Tx.
+// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.
 func New(q Querier) *DB {
 	return &DB{
 		q:      q,
@@ -149,7 +147,7 @@ func New(q Querier) *DB {
 // Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.
 // Use tx, not the outer client, inside.
 func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
-	return pgx.BeginFunc(ctx, d.q, func(tx pgx.Tx) error { return work(New(tx)) })
+	return inTx(ctx, d.q, func(tx Querier) error { return work(New(tx)) })
 }
 
 // LoadPersonManager fills Manager with the Person of every record, in one query.

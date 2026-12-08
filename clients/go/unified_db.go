@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 type Role string
@@ -117,7 +115,7 @@ var PostCols = struct {
 }
 
 func destsPost(m *Post) []any {
-	return []any{&m.Id, &m.AuthorId, &m.Title, &m.Body, &m.Views, &m.Meta, &m.Embedding}
+	return []any{&m.Id, &m.AuthorId, &m.Title, &m.Body, &m.Views, scanJSON(&m.Meta), &m.Embedding}
 }
 
 func insertPost(in PostCreate) ([]string, []any) {
@@ -181,7 +179,7 @@ var FeedCacheCols = struct {
 }
 
 func destsFeedCache(m *FeedCache) []any {
-	return []any{&m.UserId, &m.PostIds}
+	return []any{&m.UserId, scanArray(&m.PostIds)}
 }
 
 func insertFeedCache(in FeedCacheCreate) ([]string, []any) {
@@ -198,7 +196,7 @@ type DB struct {
 	FeedCache Table[FeedCache, FeedCacheCreate]
 }
 
-// New returns a client on a *pgxpool.Pool, a *pgx.Conn or a pgx.Tx.
+// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.
 func New(q Querier) *DB {
 	return &DB{
 		q:         q,
@@ -212,7 +210,7 @@ func New(q Querier) *DB {
 // Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.
 // Use tx, not the outer client, inside.
 func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
-	return pgx.BeginFunc(ctx, d.q, func(tx pgx.Tx) error { return work(New(tx)) })
+	return inTx(ctx, d.q, func(tx Querier) error { return work(New(tx)) })
 }
 
 // LoadUserPosts fills Posts with the Post records of every record, in one query.

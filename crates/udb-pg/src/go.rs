@@ -1,5 +1,5 @@
 //! Generates a typed Go client for PostgreSQL: one file of models and one of runtime, in the
-//! caller's package, depending only on pgx.
+//! caller's package, over database/sql: it imports only the standard library.
 use crate::{Result, ident, qualified, search_parts};
 use db_schema::{Arity, Model, Schema, Type};
 use std::fmt::Write as _;
@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 pub const MARKER: &str = "// @generated";
 const RUNTIME: &str = include_str!("runtime.go");
 /// Names the runtime declares; a model, enum or type with one of them would not compile.
-const RESERVED: [&str; 17] = [
+const RESERVED: [&str; 22] = [
     "DB",
     "New",
     "Querier",
@@ -25,6 +25,11 @@ const RESERVED: [&str; 17] = [
     "Query",
     "Hit",
     "Near",
+    "Decimal",
+    "TimeOfDay",
+    "Interval",
+    "InTenant",
+    "SQLState",
 ];
 
 /// An exported Go name: the schema name with its first letter in upper case.
@@ -54,11 +59,11 @@ fn column_type(ty: &Type) -> Result<(String, bool)> {
         Type::Int => ("int64".into(), false),
         Type::Float => ("float64".into(), false),
         Type::Text | Type::Varchar(_) | Type::Uuid => ("string".into(), false),
-        Type::Decimal { .. } => ("pgtype.Numeric".into(), false),
+        Type::Decimal { .. } => ("Decimal".into(), false),
         Type::Bytes => ("[]byte".into(), true),
         Type::Timestamp | Type::TimestampP(_) | Type::Date => ("time.Time".into(), false),
-        Type::Time | Type::TimeP(_) => ("pgtype.Time".into(), false),
-        Type::Interval => ("pgtype.Interval".into(), false),
+        Type::Time | Type::TimeP(_) => ("TimeOfDay".into(), false),
+        Type::Interval => ("Interval".into(), false),
         Type::Json => ("json.RawMessage".into(), true),
         Type::Enum(name) | Type::Composite(name) => (exported(name), false),
         Type::Vector(_) => ("Vector".into(), true),
@@ -67,6 +72,20 @@ fn column_type(ty: &Type) -> Result<(String, bool)> {
             return Err("File and Unsupported(...) fields have no Go type".into());
         }
     })
+}
+
+/// How a column is read when database/sql cannot scan its Go type itself: a declared type
+/// (JSON, also in a list) or a PostgreSQL array.
+fn scanner(ty: &Type) -> Option<&'static str> {
+    let mut inner = ty;
+    while let Type::Array(element) = inner {
+        inner = element;
+    }
+    match (ty, inner) {
+        (_, Type::Composite(_)) => Some("scanJSON"),
+        (Type::Array(_), _) => Some("scanArray"),
+        _ => None,
+    }
 }
 
 /// A column that may be absent: a pointer, unless `nil` already says so.
@@ -280,7 +299,7 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
                 let sql = quoted(&format!("SELECT {name}({})", marks.join(", ")))?;
                 writeln!(
                     methods,
-                    "// {method} runs the function {}. The result is nil when it returns null.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nrows, err := d.q.Query(ctx, {sql}{args})\nif err != nil {{\nreturn nil, err\n}}\nreturn pgx.CollectExactlyOneRow(rows, pgx.RowTo[*{ty}])\n}}\n",
+                    "// {method} runs the function {}. The result is nil when it returns null.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nreturn queryOne[{ty}](ctx, d.q, {sql}{args})\n}}\n",
                     routine.name
                 )
             }
@@ -288,7 +307,7 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
                 let sql = quoted(&format!("CALL {name}({})", marks.join(", ")))?;
                 writeln!(
                     methods,
-                    "// {method} runs the procedure {}.\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\n_, err := d.q.Exec(ctx, {sql}{args})\nreturn err\n}}\n",
+                    "// {method} runs the procedure {}.\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\nreturn exec(ctx, d.q, {sql}{args})\n}}\n",
                     routine.name
                 )
             }
@@ -385,7 +404,10 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             let column = quoted(&ident(&s.column))?;
             let stored = if s.nullable { &maybe } else { &base };
             let _ = writeln!(record, "\t{go} {stored} `json:\"{field}\"`");
-            let _ = write!(dests, "&m.{go}, ");
+            let _ = match scanner(&s.ty) {
+                Some(wrap) => write!(dests, "{wrap}(&m.{go}), "),
+                None => write!(dests, "&m.{go}, "),
+            };
             columns.push(column.clone());
             let (col, value) = match &s.ty {
                 Type::Text | Type::Varchar(_) => (
@@ -523,9 +545,9 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
     );
     let _ = writeln!(
         w,
-        "// New returns a client on a *pgxpool.Pool, a *pgx.Conn or a pgx.Tx.\nfunc New(q Querier) *DB {{\n\treturn &DB{{\n\t\tq: q,\n{tables}\t}}\n}}\n"
+        "// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.\nfunc New(q Querier) *DB {{\n\treturn &DB{{\n\t\tq: q,\n{tables}\t}}\n}}\n"
     );
-    w += "// Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.\n// Use tx, not the outer client, inside.\nfunc (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {\n\treturn pgx.BeginFunc(ctx, d.q, func(tx pgx.Tx) error { return work(New(tx)) })\n}\n";
+    w += "// Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.\n// Use tx, not the outer client, inside.\nfunc (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {\n\treturn inTx(ctx, d.q, func(tx Querier) error { return work(New(tx)) })\n}\n";
     if !methods.is_empty() {
         w += "\n";
         w += methods.trim_end();
@@ -541,10 +563,6 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         if w.contains(package) {
             imports.push(import);
         }
-    }
-    imports.push("\n\t\"github.com/jackc/pgx/v5\"");
-    if w.contains("pgtype.") {
-        imports.push("\"github.com/jackc/pgx/v5/pgtype\"");
     }
     Ok(format!(
         "{MARKER} by udb from a schema file. Do not edit.\npackage {package}\n\nimport (\n\t{}\n)\n\n{w}",

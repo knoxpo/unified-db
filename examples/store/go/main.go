@@ -1,9 +1,12 @@
 // The store example in Go. typescript/main.ts does the same steps and prints the same lines.
 // Run from this directory: DATABASE_URL=postgres://... go run .   (README.md has the steps before it)
+// The generated package store imports only the standard library; this program picks the
+// driver: pgx through database/sql.
 package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -12,8 +15,8 @@ import (
 
 	"store-example/store"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -49,11 +52,11 @@ func each[T any](items []T, text func(T) any) []any {
 
 func main() {
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	conn, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer conn.Close(ctx)
+	defer conn.Close()
 	db := store.New(conn)
 	check := func(err error) {
 		if err != nil {

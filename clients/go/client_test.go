@@ -10,9 +10,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestConditionsNumberTheirArgumentsAndKeepValuesOutOfTheText(t *testing.T) {
@@ -57,11 +54,7 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 		t.Skip("set UDB_PGVECTOR_URL")
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
+	conn := open(t, url)
 	db := New(conn)
 	must := func(err error) {
 		t.Helper()
@@ -83,7 +76,7 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 	if _, err := db.Post.Update(ctx, Cond{}, PostCols.Views.Set(1)); err == nil {
 		t.Fatal("updated without a condition")
 	}
-	_, err = db.User.Delete(ctx, All())
+	_, err := db.User.Delete(ctx, All())
 	must(err)
 
 	// Defaults come from the database: id, role, created_at.
@@ -132,8 +125,7 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 		t.Fatalf("updated %+v", updated)
 	}
 	_, err = db.Post.Create(ctx, PostCreate{Id: 9, AuthorId: ann.Id, Title: "bad", Body: "bad", Meta: PostMeta{Tags: []string{}, Minutes: 0}})
-	var refused *pgconn.PgError
-	if !errors.As(err, &refused) || refused.Code != "23514" {
+	if SQLState(err) != "23514" {
 		t.Fatalf("minutes 0: %v", err)
 	}
 
@@ -255,13 +247,9 @@ func TestInTenantIsTransactionScopedAndNeedsTheSchema(t *testing.T) {
 		t.Skip("set UDB_PGVECTOR_URL")
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
+	conn := open(t, url)
 	path := func(q Querier) (out string) {
-		rows, err := q.Query(ctx, "SELECT current_setting('search_path')")
+		rows, err := q.QueryContext(ctx, "SELECT current_setting('search_path')")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -280,10 +268,10 @@ func TestInTenantIsTransactionScopedAndNeedsTheSchema(t *testing.T) {
 	if err := InTenant(ctx, conn, "Bad-Name", func(*DB) error { return nil }); err == nil {
 		t.Fatal("bad tenant name accepted")
 	}
-	if _, err := conn.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS t_gotest`); err != nil {
+	if _, err := conn.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS t_gotest`); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Exec(ctx, `DROP SCHEMA t_gotest`)
+	defer conn.ExecContext(ctx, `DROP SCHEMA t_gotest`)
 	inside := ""
 	if err := InTenant(ctx, conn, "gotest", func(db *DB) error { inside = path(db.q); return nil }); err != nil {
 		t.Fatal(err)

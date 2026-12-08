@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 type OrderStatus string
@@ -119,7 +117,7 @@ var CustomerCols = struct {
 }
 
 func destsCustomer(m *Customer) []any {
-	return []any{&m.Id, &m.Email, &m.Name, &m.Tier, &m.Address, &m.CreatedAt}
+	return []any{&m.Id, &m.Email, &m.Name, &m.Tier, scanJSON(&m.Address), &m.CreatedAt}
 }
 
 func insertCustomer(in CustomerCreate) ([]string, []any) {
@@ -234,7 +232,7 @@ var ProductCols = struct {
 }
 
 func destsProduct(m *Product) []any {
-	return []any{&m.Id, &m.CategoryId, &m.Sku, &m.Name, &m.Description, &m.Price, &m.Stock, &m.Specs, &m.Embedding, &m.UpdatedAt}
+	return []any{&m.Id, &m.CategoryId, &m.Sku, &m.Name, &m.Description, &m.Price, &m.Stock, scanJSON(&m.Specs), &m.Embedding, &m.UpdatedAt}
 }
 
 func insertProduct(in ProductCreate) ([]string, []any) {
@@ -648,7 +646,7 @@ type DB struct {
 	SessionCache Table[SessionCache, SessionCacheCreate]
 }
 
-// New returns a client on a *pgxpool.Pool, a *pgx.Conn or a pgx.Tx.
+// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.
 func New(q Querier) *DB {
 	return &DB{
 		q:            q,
@@ -671,7 +669,7 @@ func New(q Querier) *DB {
 // Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.
 // Use tx, not the outer client, inside.
 func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
-	return pgx.BeginFunc(ctx, d.q, func(tx pgx.Tx) error { return work(New(tx)) })
+	return inTx(ctx, d.q, func(tx Querier) error { return work(New(tx)) })
 }
 
 // LoadCustomerOrders fills Orders with the Order records of every record, in one query.
@@ -1006,30 +1004,20 @@ func (d *DB) ReachSupplierSupplies(ctx context.Context, key0 int64, hops int) ([
 
 // ObjectId runs the function objectId. The result is nil when it returns null.
 func (d *DB) ObjectId(ctx context.Context) (*string, error) {
-	rows, err := d.q.Query(ctx, "SELECT \"public\".\"objectId\"()")
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*string])
+	return queryOne[string](ctx, d.q, "SELECT \"public\".\"objectId\"()")
 }
 
 // OrderTotal runs the function orderTotal. The result is nil when it returns null.
 func (d *DB) OrderTotal(ctx context.Context, orderId int64) (*int64, error) {
-	rows, err := d.q.Query(ctx, "SELECT \"public\".\"orderTotal\"($1)", orderId)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[*int64])
+	return queryOne[int64](ctx, d.q, "SELECT \"public\".\"orderTotal\"($1)", orderId)
 }
 
 // Restock runs the procedure restock.
 func (d *DB) Restock(ctx context.Context, productId int64, amount int64) error {
-	_, err := d.q.Exec(ctx, "CALL \"public\".\"restock\"($1, $2)", productId, amount)
-	return err
+	return exec(ctx, d.q, "CALL \"public\".\"restock\"($1, $2)", productId, amount)
 }
 
 // PayOrder runs the procedure payOrder.
 func (d *DB) PayOrder(ctx context.Context, orderId int64) error {
-	_, err := d.q.Exec(ctx, "CALL \"public\".\"payOrder\"($1)", orderId)
-	return err
+	return exec(ctx, d.q, "CALL \"public\".\"payOrder\"($1)", orderId)
 }

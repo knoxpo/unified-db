@@ -163,8 +163,7 @@ PostgreSQL 17 and 19.
 - In the Go client: nested writes (use `Tx`), conditions inside JSON (use `Raw`), ordering
   or limiting the records a loader returns per parent, and aggregates other than `Count`.
 - Owned runtime files do not receive fixes by themselves: `udb generate --upgrade-runtime`
-  brings unedited ones up to date, and an edited one only with `--yes`. The Go runtime still
-  imports pgx.
+  brings unedited ones up to date, and an edited one only with `--yes`.
 - Typed routine calls in the Rust client; routines in the native engine; formatting inside
   routine bodies.
 - pgcrypto installed in a schema other than `public`: routines call
@@ -200,15 +199,19 @@ Records without a vector are never returned.
 
 ## Go client
 
-`udb generate FILE --out DIR --package NAME` writes two files into `DIR`: `unified_db.go`
-(models) and `unified_db_runtime.go` (the runtime, the same for every schema). They form one
-package that depends only on `github.com/jackc/pgx/v5`; there is no runtime module to install.
-Only files carrying the `// @generated` marker are replaced. `gofmt` formats them when it is
-installed.
+`udb generate FILE --out DIR --package NAME` writes `unified_db.go` (models, rewritten each
+run) and, once, `unified_db_runtime.go` (the runtime, the same for every schema, then the
+project's own). They form one package over `database/sql` that imports only the standard
+library; there is no runtime module to install. The program that uses it picks the driver:
+`github.com/jackc/pgx/v5/stdlib` (`sql.Open("pgx", url)`) or `github.com/lib/pq`
+(`sql.Open("postgres", url)`). Both drivers hand values over in PostgreSQL's text form, which
+the runtime reads itself. Only files carrying the `// @generated` marker are replaced. `gofmt`
+formats them when it is installed.
 
-- `New(q)` takes a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx`. `db.Tx(ctx, func(tx *DB) error)`
-  commits when the function returns nil. It is PostgreSQL's default isolation, not the
-  `REPEATABLE READ` the TypeScript client uses.
+- `New(q)` takes a `*sql.DB`, a `*sql.Conn` or a `*sql.Tx`. `db.Tx(ctx, func(tx *DB) error)`
+  commits when the function returns nil, at `REPEATABLE READ` like the TypeScript client;
+  inside a transaction already, it runs in a savepoint. `SQLState(err)` gives a database
+  error's SQLSTATE on either driver.
 - Each model has a struct, a `…Create` input and a `Table` with `Create`, `FindMany`,
   `FindFirst`, `Count`, `Update`, `Delete`, `Search` and `Nearest`. In the create input a
   defaulted or nullable column is nil-able; nil leaves the column to the database. A nullable
@@ -226,9 +229,11 @@ installed.
   `Not(...)` of it means no related record matches; a record whose own key is NULL matches
   neither form.
 - Types: `Int` `int64`, `Uuid` `string`, `Timestamp` and `Date` `time.Time`, `Decimal`
-  `pgtype.Numeric`, `Time` `pgtype.Time`, `Interval` `pgtype.Interval`, `Json`
-  `json.RawMessage`, a declared `type` a struct stored as JSON, `Vector(n)` `Vector`
-  (`[]float32`). `File` and `Unsupported(...)` fields are refused.
+  `Decimal` (PostgreSQL's text, such as `"12.50"`, never a float), `Time` `TimeOfDay`
+  (`"15:04:05.999999"`), `Interval` `Interval` (PostgreSQL's text), `Json`
+  `json.RawMessage`, a declared `type` a struct stored as JSON, `T[]` a Go slice (sent and read
+  as array text), `Vector(n)` `Vector` (`[]float32`). `File` and `Unsupported(...)` fields are
+  refused.
 
 `clients/go` holds the client generated from `clients/go/blog.udb` and its tests, and
 `clients/go/relations` a second fixture for relations. The runnable example is
@@ -352,6 +357,10 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   under Node 24.17 and `UDB_TS_ADAPTER=bun bun test …` under Bun 1.4.0 (11 passed, 1 skipped
   each: the native-engine case), and `examples/store/run.sh` prints `expected.txt` on Node,
   Bun and Go.
+- Same day, after the Go client moved to `database/sql`: `go test ./...` in `clients/go` passes
+  with `UDB_GO_DRIVER=pgx` (pgx v5.13 stdlib) and `UDB_GO_DRIVER=postgres` (lib/pq v1.12.3),
+  including round trips of decimals, times of day, intervals, nested and NULL-holding arrays,
+  timestamp, bytea and jsonb arrays, and declared types.
 
 Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:pg17` and
 `pgvector/pgvector:pg19` (pgvector 0.8.7):

@@ -1,24 +1,56 @@
-// The runtime every generated Go client carries: typed tables, conditions and queries over
-// pgx. `udb generate --lang go` writes it next to the generated models under their package name.
+// The runtime every generated Go client runs on: typed tables, conditions and queries over
+// database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
+// in your own main package, such as github.com/jackc/pgx/v5/stdlib ("pgx") or
+// github.com/lib/pq ("postgres"), and pass the *sql.DB to New.
 package runtime
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+	"time"
 )
 
-// Querier is what a client runs on: *pgxpool.Pool, *pgx.Conn and pgx.Tx all satisfy it.
+// Querier is what a client runs on: *sql.DB, *sql.Conn and *sql.Tx all satisfy it.
 type Querier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-	Begin(ctx context.Context) (pgx.Tx, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// beginner is a Querier that can start a transaction: *sql.DB and *sql.Conn.
+type beginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
+// inTx runs fn in a transaction at REPEATABLE READ: committed if it returns nil, rolled back
+// otherwise. Inside a transaction already, fn runs in a savepoint of it.
+func inTx(ctx context.Context, q Querier, fn func(Querier) error) error {
+	if b, ok := q.(beginner); ok {
+		tx, err := b.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return err
+		}
+		if err := fn(tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return tx.Commit()
+	}
+	if _, err := q.ExecContext(ctx, "SAVEPOINT udb_tx"); err != nil {
+		return err
+	}
+	if err := fn(q); err != nil {
+		_, _ = q.ExecContext(ctx, "ROLLBACK TO SAVEPOINT udb_tx")
+		return err
+	}
+	_, err := q.ExecContext(ctx, "RELEASE SAVEPOINT udb_tx")
+	return err
 }
 
 // InTenant runs fn in a transaction in which the tables of @@tenant models are that tenant's
@@ -33,25 +65,424 @@ func InTenant(ctx context.Context, q Querier, tenant string, fn func(*DB) error)
 	if !valid {
 		return errors.New("tenant: use 1 to 40 lowercase letters, digits and underscores, starting with a letter")
 	}
-	tx, err := q.Begin(ctx)
+	return inTx(ctx, q, func(tx Querier) error {
+		exists, err := queryOne[bool](ctx, tx, "SELECT to_regnamespace($1) IS NOT NULL", "t_"+tenant)
+		if err != nil {
+			return err
+		}
+		if exists == nil || !*exists {
+			return fmt.Errorf("tenant %s has no schema; create it with udb push --tenant %s", tenant, tenant)
+		}
+		if err := exec(ctx, tx, "SELECT set_config('search_path', $1, true)", `"t_`+tenant+`", public`); err != nil {
+			return err
+		}
+		return fn(New(tx))
+	})
+}
+
+// SQLState is the five-character SQLSTATE of a database error, such as 23505 for a unique
+// violation, or "" when err is not one. Both pgx and lib/pq errors carry it.
+func SQLState(err error) string {
+	var coded interface{ SQLState() string }
+	if errors.As(err, &coded) {
+		return coded.SQLState()
+	}
+	return ""
+}
+
+// text reads a value a driver returns in PostgreSQL's text form.
+func text(src any, what string) (string, error) {
+	switch s := src.(type) {
+	case string:
+		return s, nil
+	case []byte:
+		return string(s), nil
+	}
+	return "", fmt.Errorf("cannot read %s from %T", what, src)
+}
+
+// Decimal is a numeric value as PostgreSQL writes it, such as "12.50": exact, never a float.
+type Decimal string
+
+func (d *Decimal) Scan(src any) error {
+	s, err := text(src, "a decimal")
+	*d = Decimal(s)
+	return err
+}
+func (d Decimal) Value() (driver.Value, error) { return string(d), nil }
+
+// TimeOfDay is a time without a date, as PostgreSQL writes it: "15:04:05.999999".
+type TimeOfDay string
+
+func (t *TimeOfDay) Scan(src any) error {
+	if at, ok := src.(time.Time); ok {
+		*t = TimeOfDay(at.Format("15:04:05.999999"))
+		return nil
+	}
+	s, err := text(src, "a time of day")
+	*t = TimeOfDay(s)
+	return err
+}
+func (t TimeOfDay) Value() (driver.Value, error) { return string(t), nil }
+
+// Interval is a duration as PostgreSQL writes it in the session's interval style, such as
+// "1 day 02:00:00"; written back, PostgreSQL reads any of its styles.
+type Interval string
+
+func (i *Interval) Scan(src any) error {
+	s, err := text(src, "an interval")
+	*i = Interval(s)
+	return err
+}
+func (i Interval) Value() (driver.Value, error) { return string(i), nil }
+
+// jsonScanner reads a JSON column into the value p points at; NULL leaves its zero value.
+type jsonScanner struct{ p any }
+
+func (j jsonScanner) Scan(src any) error {
+	if src == nil {
+		v := reflect.ValueOf(j.p).Elem()
+		v.Set(reflect.Zero(v.Type()))
+		return nil
+	}
+	s, err := text(src, "JSON")
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
-	var exists bool
-	if err := tx.QueryRow(ctx, "SELECT to_regnamespace($1) IS NOT NULL", "t_"+tenant).Scan(&exists); err != nil {
+	return json.Unmarshal([]byte(s), j.p)
+}
+
+// scanJSON reads a JSON column, such as one of a declared type, into *p.
+func scanJSON[T any](p *T) sql.Scanner { return jsonScanner{p} }
+
+// arrayScanner reads a PostgreSQL array into the slice p points at; NULL is a nil slice.
+type arrayScanner struct{ p reflect.Value }
+
+func (a arrayScanner) Scan(src any) error {
+	slice := a.p.Elem()
+	if src == nil {
+		slice.Set(reflect.Zero(slice.Type()))
+		return nil
+	}
+	s, err := text(src, "an array")
+	if err != nil {
 		return err
 	}
-	if !exists {
-		return fmt.Errorf("tenant %s has no schema; create it with udb push --tenant %s", tenant, tenant)
-	}
-	if _, err := tx.Exec(ctx, "SELECT set_config('search_path', $1, true)", `"t_`+tenant+`", public`); err != nil {
+	items, err := parseArray(s)
+	if err != nil {
 		return err
 	}
-	if err := fn(New(tx)); err != nil {
+	return setElements(slice, items)
+}
+
+// scanArray reads an array column into *p.
+func scanArray[T any](p *[]T) sql.Scanner { return arrayScanner{reflect.ValueOf(p)} }
+
+// parseArray reads a PostgreSQL array literal such as {1,"a b",NULL,{2,3}}: each element is
+// a string, nil for NULL, or a nested []any.
+func parseArray(s string) ([]any, error) {
+	bad := fmt.Errorf("cannot read array %q", s)
+	if strings.HasPrefix(s, "[") { // [1:2]={...} names explicit bounds
+		s = s[strings.IndexByte(s, '=')+1:]
+	}
+	i := 0
+	var list func() ([]any, error)
+	list = func() ([]any, error) {
+		if i >= len(s) || s[i] != '{' {
+			return nil, bad
+		}
+		i++
+		out := []any{}
+		if i < len(s) && s[i] == '}' {
+			i++
+			return out, nil
+		}
+		for {
+			switch {
+			case i < len(s) && s[i] == '{':
+				inner, err := list()
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, inner)
+			case i < len(s) && s[i] == '"':
+				var b strings.Builder
+				for i++; ; i++ {
+					if i >= len(s) {
+						return nil, bad
+					}
+					if s[i] == '"' {
+						break
+					}
+					if s[i] == '\\' {
+						i++
+						if i >= len(s) {
+							return nil, bad
+						}
+					}
+					b.WriteByte(s[i])
+				}
+				i++
+				out = append(out, b.String())
+			default:
+				end := strings.IndexAny(s[i:], ",}")
+				if end < 0 {
+					return nil, bad
+				}
+				if item := s[i : i+end]; item == "NULL" {
+					out = append(out, nil)
+				} else {
+					out = append(out, item)
+				}
+				i += end
+			}
+			if i >= len(s) {
+				return nil, bad
+			}
+			i++
+			if s[i-1] == '}' {
+				return out, nil
+			}
+			if s[i-1] != ',' {
+				return nil, bad
+			}
+		}
+	}
+	out, err := list()
+	if err == nil && i != len(s) {
+		err = bad
+	}
+	return out, err
+}
+
+var timeType = reflect.TypeOf(time.Time{})
+
+// setElements fills a slice from array elements in PostgreSQL's text form.
+func setElements(slice reflect.Value, items []any) error {
+	out := reflect.MakeSlice(slice.Type(), len(items), len(items))
+	for i, item := range items {
+		if err := setElement(out.Index(i), item); err != nil {
+			return err
+		}
+	}
+	slice.Set(out)
+	return nil
+}
+
+func setElement(v reflect.Value, item any) error {
+	if item == nil {
+		v.Set(reflect.Zero(v.Type()))
+		return nil
+	}
+	if v.Kind() == reflect.Pointer {
+		v.Set(reflect.New(v.Type().Elem()))
+		return setElement(v.Elem(), item)
+	}
+	if nested, ok := item.([]any); ok {
+		if v.Kind() != reflect.Slice {
+			return fmt.Errorf("a nested array cannot be read into %s", v.Type())
+		}
+		return setElements(v, nested)
+	}
+	s := item.(string)
+	if scanner, ok := v.Addr().Interface().(sql.Scanner); ok {
+		return scanner.Scan(s)
+	}
+	switch {
+	case v.Type() == rawJSON:
+		v.SetBytes([]byte(s))
+		return nil
+	case v.Type() == timeType:
+		for _, layout := range []string{"2006-01-02 15:04:05.999999Z07", "2006-01-02 15:04:05.999999Z07:00", "2006-01-02 15:04:05.999999", "2006-01-02"} {
+			if at, err := time.Parse(layout, s); err == nil {
+				v.Set(reflect.ValueOf(at))
+				return nil
+			}
+		}
+		return fmt.Errorf("cannot read time %q", s)
+	case v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8: // bytea, \x hex
+		b, err := hexBytes(s)
+		v.SetBytes(b)
 		return err
 	}
-	return tx.Commit(ctx)
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString(s)
+	case reflect.Bool:
+		v.SetBool(s == "t" || s == "true")
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		v.SetInt(n)
+	case reflect.Float32, reflect.Float64:
+		n, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return err
+		}
+		v.SetFloat(n)
+	default:
+		return fmt.Errorf("cannot read an array element into %s", v.Type())
+	}
+	return nil
+}
+
+func hexBytes(s string) ([]byte, error) {
+	if !strings.HasPrefix(s, `\x`) || len(s)%2 != 0 {
+		return nil, fmt.Errorf("cannot read bytes %q", s)
+	}
+	out := make([]byte, (len(s)-2)/2)
+	for i := range out {
+		n, err := strconv.ParseUint(s[2+2*i:4+2*i], 16, 8)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read bytes %q", s)
+		}
+		out[i] = byte(n)
+	}
+	return out, nil
+}
+
+var rawJSON = reflect.TypeOf(json.RawMessage{})
+
+// arg makes a value something every driver sends the same way: a declared type (a struct or
+// map) as its JSON text, a slice other than bytes as a PostgreSQL array literal (or JSON when
+// its elements are declared types), json.RawMessage as text. Anything else is left alone.
+func arg(value any) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if _, ok := value.(driver.Valuer); ok {
+		return value, nil
+	}
+	v := reflect.ValueOf(value)
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil, nil
+		}
+		v = v.Elem()
+	}
+	if valuer, ok := v.Interface().(driver.Valuer); ok {
+		return valuer, nil
+	}
+	switch {
+	case v.Type() == rawJSON:
+		return string(v.Bytes()), nil
+	case v.Type() == timeType:
+		return v.Interface(), nil
+	case v.Kind() == reflect.Struct || v.Kind() == reflect.Map || (v.Kind() == reflect.Slice && jsonElements(v.Type())):
+		out, err := json.Marshal(v.Interface())
+		return string(out), err
+	case v.Kind() == reflect.Slice && v.Type().Elem().Kind() != reflect.Uint8:
+		if v.IsNil() {
+			return nil, nil
+		}
+		return arrayLiteral(v)
+	}
+	return v.Interface(), nil
+}
+
+// jsonElements reports whether a slice type's elements, at any depth, are declared types.
+func jsonElements(t reflect.Type) bool {
+	for t.Kind() == reflect.Slice || t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return (t.Kind() == reflect.Struct && t != timeType) || t.Kind() == reflect.Map
+}
+
+func arrayLiteral(v reflect.Value) (string, error) {
+	parts := make([]string, v.Len())
+	for i := range parts {
+		item := v.Index(i)
+		for item.Kind() == reflect.Pointer && !item.IsNil() {
+			item = item.Elem()
+		}
+		switch {
+		case item.Kind() == reflect.Pointer || (item.Kind() == reflect.Slice && item.IsNil() && item.Type().Elem().Kind() != reflect.Uint8):
+			parts[i] = "NULL"
+		case item.Kind() == reflect.Slice && item.Type().Elem().Kind() != reflect.Uint8:
+			inner, err := arrayLiteral(item)
+			if err != nil {
+				return "", err
+			}
+			parts[i] = inner
+		default:
+			var s string
+			switch x := item.Interface().(type) {
+			case json.RawMessage:
+				s = string(x)
+			case time.Time:
+				s = x.UTC().Format("2006-01-02 15:04:05.999999Z07:00")
+			case []byte:
+				s = fmt.Sprintf(`\x%x`, x)
+			case driver.Valuer:
+				value, err := x.Value()
+				if err != nil {
+					return "", err
+				}
+				s = fmt.Sprint(value)
+			default:
+				s = fmt.Sprint(x)
+			}
+			parts[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+		}
+	}
+	return "{" + strings.Join(parts, ",") + "}", nil
+}
+
+func args(values []any) ([]any, error) {
+	out := make([]any, len(values))
+	for i, value := range values {
+		converted, err := arg(value)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = converted
+	}
+	return out, nil
+}
+
+// query runs a statement with its arguments made portable by arg.
+func query(ctx context.Context, q Querier, sql string, values ...any) (*sql.Rows, error) {
+	values, err := args(values)
+	if err != nil {
+		return nil, err
+	}
+	return q.QueryContext(ctx, sql, values...)
+}
+
+// exec runs a statement that returns no rows.
+func exec(ctx context.Context, q Querier, sql string, values ...any) error {
+	_, err := execResult(ctx, q, sql, values...)
+	return err
+}
+
+func execResult(ctx context.Context, q Querier, sql string, values ...any) (sql.Result, error) {
+	values, err := args(values)
+	if err != nil {
+		return nil, err
+	}
+	return q.ExecContext(ctx, sql, values...)
+}
+
+// queryOne reads the single value of a statement that returns one row; nil when it is NULL.
+func queryOne[T any](ctx context.Context, q Querier, sql string, values ...any) (*T, error) {
+	rows, err := query(ctx, q, sql, values...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("the statement returned no row")
+	}
+	var out *T
+	if err := rows.Scan(&out); err != nil {
+		return nil, err
+	}
+	return out, rows.Close()
 }
 
 // mark stands for one argument inside a Cond until the statement is numbered.
@@ -264,7 +695,7 @@ type Table[M any, C any] struct {
 func (t Table[M, C]) list() string { return strings.Join(t.columns, ", ") }
 
 // scanAll reads every row; with lead, the first output column is read into it per row.
-func scanAll[M any](rows pgx.Rows, dests func(*M) []any, lead *[]float64) ([]M, error) {
+func scanAll[M any](rows *sql.Rows, dests func(*M) []any, lead *[]float64) ([]M, error) {
 	defer rows.Close()
 	out := []M{}
 	for rows.Next() {
@@ -286,7 +717,7 @@ func scanAll[M any](rows pgx.Rows, dests func(*M) []any, lead *[]float64) ([]M, 
 }
 
 func queryAll[M any](ctx context.Context, q Querier, dests func(*M) []any, lead *[]float64, sql string, args ...any) ([]M, error) {
-	rows, err := q.Query(ctx, sql, args...)
+	rows, err := query(ctx, q, sql, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +734,7 @@ func (t Table[M, C]) Create(ctx context.Context, input C) (M, error) {
 	}
 	rows, err := queryAll(ctx, t.q, t.dests, nil, sql+" RETURNING "+t.list(), values...)
 	if err == nil && len(rows) != 1 {
-		err = pgx.ErrNoRows
+		err = errNoRows
 	}
 	if err != nil {
 		var zero M
@@ -353,12 +784,15 @@ func (t Table[M, C]) Count(ctx context.Context, where Cond) (int64, error) {
 	if where.sql != "" {
 		sql += " WHERE " + number(where.sql, 0)
 	}
-	rows, err := t.q.Query(ctx, sql, where.args...)
+	n, err := queryOne[int64](ctx, t.q, sql, where.args...)
 	if err != nil {
 		return 0, err
 	}
-	return pgx.CollectExactlyOneRow(rows, pgx.RowTo[int64])
+	return *n, nil
 }
+
+// errNoRows is sql.ErrNoRows, named here because statements are held in variables called sql.
+var errNoRows = sql.ErrNoRows
 
 var errNoCondition = errors.New("a condition is required; use All() to mean every row")
 
@@ -386,8 +820,11 @@ func (t Table[M, C]) Delete(ctx context.Context, where Cond) (int64, error) {
 	if where.sql == "" {
 		return 0, errNoCondition
 	}
-	tag, err := t.q.Exec(ctx, "DELETE FROM "+t.name+" WHERE "+number(where.sql, 0), where.args...)
-	return tag.RowsAffected(), err
+	result, err := execResult(ctx, t.q, "DELETE FROM "+t.name+" WHERE "+number(where.sql, 0), where.args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 // Search returns full-text matches in one of the model's @@search indexes, best first. The
