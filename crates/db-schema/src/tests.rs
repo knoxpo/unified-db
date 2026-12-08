@@ -1431,6 +1431,15 @@ fn a_key_line_lets_a_type_take_other_keys_of_one_type() {
             "type T {\n}\nmodel M {\n  id Int @id\n  t T\n}",
             "needs a field or a `[key] Type` line",
         ),
+        // A type reached again through its own `[key]` line would never end.
+        (
+            "type T {\n  [k] T\n}\nmodel M {\n  id Int @id\n  t T\n}",
+            "refer to themselves",
+        ),
+        (
+            "type A {\n  [k] B[]\n}\ntype B {\n  a A?\n}\nmodel M {\n  id Int @id\n  t A\n}",
+            "refer to themselves",
+        ),
     ] {
         let error = parse(wrong).unwrap_err();
         assert!(error.message.contains(message), "{wrong}: {error}");

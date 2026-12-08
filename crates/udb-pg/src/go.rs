@@ -343,22 +343,19 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             "\t// Keys beyond the declared ones.\n\t{label} map[string]{value} `json:\"-\"`\n}}\n"
         );
         let mut put = String::new();
-        let mut keys = Vec::new();
+        let mut cases = String::new();
         for f in &t.fields {
             let (member, key) = (exported(&f.name), quoted(&f.name)?);
-            keys.push(key.clone());
+            // Exact keys only: encoding/json would also match `ENV` to a field named `env`.
+            let _ = writeln!(cases, "case {key}:\nerr = json.Unmarshal(raw, &v.{member})");
             let _ = match f.nullable {
                 true => writeln!(put, "if v.{member} != nil {{\nout[{key}] = v.{member}\n}}"),
                 false => writeln!(put, "out[{key}] = v.{member}"),
             };
         }
-        let skip = match keys.is_empty() {
-            true => String::new(),
-            false => format!("switch key {{\ncase {}:\ncontinue\n}}\n", keys.join(", ")),
-        };
         let _ = writeln!(
             w,
-            "// MarshalJSON writes the declared members and every key in {label}.\nfunc (v {name}) MarshalJSON() ([]byte, error) {{\nout := make(map[string]any, len(v.{label})+{})\nfor key, value := range v.{label} {{\nout[key] = value\n}}\n{put}return json.Marshal(out)\n}}\n\n// UnmarshalJSON reads the declared members, and every other key into {label}.\nfunc (v *{name}) UnmarshalJSON(data []byte) error {{\ntype declared {name}\nif err := json.Unmarshal(data, (*declared)(v)); err != nil {{\nreturn err\n}}\nvar all map[string]json.RawMessage\nif err := json.Unmarshal(data, &all); err != nil {{\nreturn err\n}}\nv.{label} = map[string]{value}{{}}\nfor key, raw := range all {{\n{skip}var value {value}\nif err := json.Unmarshal(raw, &value); err != nil {{\nreturn err\n}}\nv.{label}[key] = value\n}}\nreturn nil\n}}\n",
+            "// MarshalJSON writes the declared members and every key in {label}.\nfunc (v {name}) MarshalJSON() ([]byte, error) {{\nout := make(map[string]any, len(v.{label})+{})\nfor key, value := range v.{label} {{\nout[key] = value\n}}\n{put}return json.Marshal(out)\n}}\n\n// UnmarshalJSON reads each declared member from its exact key, and every other key into {label}.\nfunc (v *{name}) UnmarshalJSON(data []byte) error {{\nvar all map[string]json.RawMessage\nif err := json.Unmarshal(data, &all); err != nil {{\nreturn err\n}}\n*v = {name}{{{label}: map[string]{value}{{}}}}\nfor key, raw := range all {{\nvar err error\nswitch key {{\n{cases}default:\nvar value {value}\nerr = json.Unmarshal(raw, &value)\nv.{label}[key] = value\n}}\nif err != nil {{\nreturn err\n}}\n}}\nreturn nil\n}}\n",
             t.fields.len()
         );
     }

@@ -730,7 +730,7 @@ impl Schema {
             Type::Composite(name) => self
                 .type_def(name)
                 .into_iter()
-                .flat_map(|t| &t.fields)
+                .flat_map(|t| t.fields.iter().chain(&t.extra))
                 .try_for_each(|f| self.validate_json_member(&f.ty, depth + 1)),
             other => err(format!(
                 "`{}` cannot be checked inside JSON; a type holds Bool, Int, Float, Text, Json, enums and other types",
