@@ -27,7 +27,7 @@ pub const USAGE: &str = "schema commands:
 
 fn load(path: &str) -> Result<Schema> {
     let source = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    Ok(parse(&source).map_err(|error| format!("{path}:{error}"))?)
+    Ok(db_schema::parse_at(&source, Path::new(path)).map_err(|error| format!("{path}:{error}"))?)
 }
 
 fn catalog(client: &mut Client) -> Result<AdminCatalog> {
@@ -223,7 +223,8 @@ pub fn run(args: &[String], connect: &dyn Fn() -> Result<Client>) -> Result<()> 
         }
         ("format", [file]) => {
             let source = fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))?;
-            let text = db_schema::format(&source).map_err(|error| format!("{file}:{error}"))?;
+            let text = db_schema::format_at(&source, Path::new(file))
+                .map_err(|error| format!("{file}:{error}"))?;
             if source != text {
                 fs::write(file, text)?;
                 println!("formatted {file}");

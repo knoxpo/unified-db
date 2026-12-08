@@ -134,6 +134,17 @@ fn join(tokens: &[Token]) -> String {
 /// changes, so the result parses to the same schema. A file that does not parse is an error.
 pub fn format(source: &str) -> Result<String> {
     parse(source)?;
+    Ok(laid_out(source))
+}
+
+/// [`format`] for the text of the file at `path`, whose imports are read relative to it.
+pub fn format_at(source: &str, path: &std::path::Path) -> Result<String> {
+    crate::parse_at(source, path)?;
+    Ok(laid_out(source))
+}
+
+/// The layout of a file known to parse.
+fn laid_out(source: &str) -> String {
     // A routine (function, procedure, trigger) is kept exactly as written: its body has
     // nested blocks this layout does not know. Each is swapped for an empty stand-in
     // declaration, the rest is laid out, and the routine's own text is put back.
@@ -145,6 +156,18 @@ pub fn format(source: &str) -> Result<String> {
     let (mut spans, mut depth, mut i) = (Vec::new(), 0usize, 0);
     while i < tokens.len() {
         let token = &tokens[i];
+        // `import { … } from "path"` is kept as written too, up to its path.
+        if depth == 0 && token.kind == Kind::Ident && token.text == "import" {
+            let start = offset(token);
+            while i < tokens.len() && tokens[i].kind != Kind::Str {
+                i += 1;
+            }
+            if let Some(path) = tokens.get(i) {
+                spans.push((start, offset(path) + path.text.len()));
+            }
+            i += 1;
+            continue;
+        }
         let routine = depth == 0
             && token.kind == Kind::Ident
             && matches!(token.text, "function" | "procedure" | "trigger");
@@ -176,7 +199,7 @@ pub fn format(source: &str) -> Result<String> {
         i += 1;
     }
     if spans.is_empty() {
-        return Ok(layout(source));
+        return layout(source);
     }
     let stand_in = |n: usize| format!("enum __udb_routine_{n} {{\n}}\n");
     let (mut without, mut at) = (String::new(), 0);
@@ -190,7 +213,7 @@ pub fn format(source: &str) -> Result<String> {
     for (n, (start, end)) in spans.iter().enumerate() {
         out = out.replace(&stand_in(n), &format!("{}\n", &source[*start..*end]));
     }
-    Ok(out)
+    out
 }
 
 /// The layout of a file that holds no routines and is known to parse.
@@ -960,8 +983,33 @@ impl<'a> Document<'a> {
     }
 }
 
-fn diagnostics(source: &str) -> Json {
-    let Err(error) = parse(source) else {
+/// The local path a `file://` URI names, with `%XX` escapes decoded.
+pub(crate) fn file_path(uri: &str) -> Option<std::path::PathBuf> {
+    let encoded = uri.strip_prefix("file://")?;
+    let (mut bytes, mut rest) = (Vec::new(), encoded.as_bytes());
+    while let Some((&first, tail)) = rest.split_first() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (first, tail) {
+            (b'%', [a, b, more @ ..]) if hex(*a).is_some() && hex(*b).is_some() => {
+                bytes.push((hex(*a)? * 16 + hex(*b)?) as u8);
+                rest = more;
+            }
+            _ => {
+                bytes.push(first);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8(bytes).ok().map(std::path::PathBuf::from)
+}
+
+/// The file's first error. A file the editor names by path resolves its imports from disk.
+fn diagnostics(source: &str, uri: Option<&str>) -> Json {
+    let parsed = match uri.and_then(file_path) {
+        Some(path) => crate::parse_at(source, &path),
+        None => parse(source),
+    };
+    let Err(error) = parsed else {
         return json!([]);
     };
     let document = Document::new(source);
@@ -1093,8 +1141,12 @@ fn symbols(source: &str) -> Json {
     Json::Array(all)
 }
 
-fn formatting(source: &str) -> Json {
-    let Ok(formatted) = format(source) else {
+fn formatting(source: &str, uri: Option<&str>) -> Json {
+    let formatted = match uri.and_then(file_path) {
+        Some(path) => format_at(source, &path),
+        None => format(source),
+    };
+    let Ok(formatted) = formatted else {
         return Json::Null;
     };
     if formatted == source {
@@ -1222,7 +1274,7 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
                     let found = match text {
                         Some(text) => {
                             documents.insert(uri.to_string(), text.to_string());
-                            diagnostics(text)
+                            diagnostics(text, Some(uri))
                         }
                         None => {
                             documents.remove(uri);
@@ -1245,7 +1297,7 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
                 source.map_or(Json::Null, |s| definition(s, uri, position))
             }
             "textDocument/documentSymbol" => source.map_or(Json::Null, |s| symbols(s)),
-            "textDocument/formatting" => source.map_or(Json::Null, |s| formatting(s)),
+            "textDocument/formatting" => source.map_or(Json::Null, |s| formatting(s, uri.as_str())),
             // Notifications are never answered; unknown requests are refused.
             _ if id.is_null() => continue,
             _ => {

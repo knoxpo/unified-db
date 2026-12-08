@@ -1445,3 +1445,148 @@ fn a_key_line_lets_a_type_take_other_keys_of_one_type() {
         assert!(error.message.contains(message), "{wrong}: {error}");
     }
 }
+
+mod imports {
+    use crate::*;
+    use std::fs;
+
+    fn write(dir: &std::path::Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    const BILLING: &str = "enum Currency {\n  EUR\n  USD\n}\ntype Money {\n  amount Int\n  currency Currency\n}\nmodel Account {\n  id Int @id\n  balance Money\n}\nmodel Secret {\n  id Int @id\n}\ngenerator go {\n  output \"./ignored\"\n}\nfunction cents(amount: Int): Int {\n  return amount * 100\n}\nfunction priceOf(amount: Int): Int {\n  return cents(amount) + 1\n}\n";
+
+    #[test]
+    fn named_declarations_join_the_schema_and_routines_bring_what_they_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = "import { Currency, Money, Account, priceOf } from \"./lib/billing.udb\"\n\nmodel Order {\n  id Int @id\n  total Money\n  currency Currency\n  accountId Int\n  account Account @relation(fields: [accountId], references: [id], onDelete: Restrict)\n}\n\nfunction charge(amount: Int): Int {\n  return priceOf(amount) * 2\n}\n";
+        write(
+            dir.path(),
+            &[("lib/billing.udb", BILLING), ("main.udb", main)],
+        );
+        let schema = parse_file(&dir.path().join("main.udb")).unwrap();
+        let names = |items: Vec<&str>| items.join(",");
+        assert_eq!(
+            names(schema.models.iter().map(|m| m.name.as_str()).collect()),
+            "Account,Order"
+        );
+        assert_eq!(
+            names(schema.types.iter().map(|t| t.name.as_str()).collect()),
+            "Money"
+        );
+        assert_eq!(
+            names(schema.enums.iter().map(|e| e.name.as_str()).collect()),
+            "Currency"
+        );
+        // `cents` comes with `priceOf`, which calls it; only the importing file's generators count.
+        let mut routines: Vec<&str> = schema.routines.iter().map(|r| r.name.as_str()).collect();
+        routines.sort_unstable();
+        assert_eq!(routines, ["cents", "charge", "priceOf"]);
+        assert!(schema.generators.is_empty());
+
+        // The same file read as text has no location to find the import from.
+        assert!(
+            parse(main)
+                .unwrap_err()
+                .message
+                .contains("without a file location")
+        );
+        // Formatting keeps the import as written and is stable.
+        let formatted = format_at(main, &dir.path().join("main.udb")).unwrap();
+        assert!(
+            formatted.starts_with(
+                "import { Currency, Money, Account, priceOf } from \"./lib/billing.udb\"\n"
+            ),
+            "{formatted}"
+        );
+    }
+
+    #[test]
+    fn import_mistakes_are_errors_at_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            &[
+                ("billing.udb", BILLING),
+                ("broken.udb", "model A {\n  id Int @id\n  b Nope\n}\n"),
+                (
+                    "a.udb",
+                    "import { B } from \"./b.udb\"\nmodel A {\n  id Int @id\n}\n",
+                ),
+                (
+                    "b.udb",
+                    "import { A } from \"./a.udb\"\nmodel B {\n  id Int @id\n}\n",
+                ),
+            ],
+        );
+        let cases = [
+            (
+                "import { Missing } from \"./billing.udb\"\n",
+                "`Missing` is not declared in \"./billing.udb\"",
+                1,
+                10,
+            ),
+            (
+                "import { Account } from \"./nowhere.udb\"\n",
+                "\"./nowhere.udb\"",
+                1,
+                1,
+            ),
+            (
+                "\nimport { A } from \"./broken.udb\"\n",
+                "in \"./broken.udb\": 3:3: unknown type `Nope`",
+                2,
+                1,
+            ),
+            ("import { A } from \"./a.udb\"\n", "import cycle", 1, 1),
+            (
+                "import { Account } from \"./billing.udb\"\nmodel Account {\n  id Int @id\n}\n",
+                "`Account` is declared twice",
+                1,
+                10,
+            ),
+            (
+                "import { Account, Account } from \"./billing.udb\"\n",
+                "`Account` is declared twice",
+                1,
+                19,
+            ),
+            (
+                "import { cents } from \"udb:nothing\"\n",
+                "no built-in plugin",
+                1,
+                1,
+            ),
+            (
+                "import {} from \"./billing.udb\"\n",
+                "name what to import",
+                1,
+                1,
+            ),
+        ];
+        for (main, message, line, column) in cases {
+            fs::write(dir.path().join("main.udb"), main).unwrap();
+            let error = parse_file(&dir.path().join("main.udb")).unwrap_err();
+            assert!(error.message.contains(message), "{main}-> {error}");
+            assert_eq!(
+                (error.line, error.column),
+                (line, column),
+                "{main}-> {error}"
+            );
+        }
+        // An imported model whose relation target stays behind is refused when checked.
+        let alone = "import { Order } from \"./orders.udb\"\n";
+        let orders = "model Customer {\n  id Int @id\n  orders Order[]\n}\nmodel Order {\n  id Int @id\n  customerId Int\n  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)\n}\n";
+        write(dir.path(), &[("orders.udb", orders), ("main.udb", alone)]);
+        assert!(
+            parse_file(&dir.path().join("main.udb"))
+                .unwrap_err()
+                .message
+                .contains("Customer")
+        );
+    }
+}

@@ -11,8 +11,8 @@ mod print;
 
 pub use ir::*;
 pub use lower::{data_type, introspect, lower};
-pub use lsp::format;
-pub use parse::{MAX_SOURCE_BYTES, default_index_name, parse};
+pub use lsp::{format, format_at};
+pub use parse::{MAX_SOURCE_BYTES, builtin, default_index_name, parse, parse_at, parse_file};
 pub use print::print;
 
 #[cfg(test)]

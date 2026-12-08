@@ -24,7 +24,8 @@ The connection URL comes from --url or the DATABASE_URL environment variable.";
 
 fn load(path: &str) -> Result<(String, udb_pg::State)> {
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let schema = db_schema::parse(&source).map_err(|e| format!("{path}:{e}"))?;
+    let schema =
+        db_schema::parse_at(&source, Path::new(path)).map_err(|e| format!("{path}:{e}"))?;
     Ok((
         source,
         desired(&schema).map_err(|e| format!("{path}: {e}"))?,
@@ -88,7 +89,8 @@ fn run(args: &[String]) -> Result<()> {
     match words.as_slice() {
         ["generate", file] => {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            let schema = db_schema::parse(&source).map_err(|e| format!("{file}:{e}"))?;
+            let schema =
+                db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
             // --out picks one Go client by hand; otherwise every generator block runs.
             let jobs: Vec<(String, PathBuf, String)> = match out {
                 Some(out) => vec![("go".into(), PathBuf::from(out), package)],
@@ -152,7 +154,8 @@ fn run(args: &[String]) -> Result<()> {
             let source = fs::read_to_string(file)?;
             fs::write(
                 file,
-                db_schema::lsp::format(&source).map_err(|e| format!("{file}:{e}"))?,
+                db_schema::format_at(&source, Path::new(file))
+                    .map_err(|e| format!("{file}:{e}"))?,
             )?;
         }
         ["lsp"] => db_schema::lsp::serve(io::stdin().lock(), io::stdout().lock())?,

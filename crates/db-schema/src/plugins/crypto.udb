@@ -1,0 +1,38 @@
+// udb:crypto, built into udb. Identifier generators written in the schema language.
+//
+//   import { nanoid, objectId } from "udb:crypto"
+//
+//   model Post {
+//     id Text @id @default(nanoid())
+//   }
+//
+// Random bytes come from PostgreSQL's pgcrypto extension, which ships with PostgreSQL;
+// udb push enables it.
+
+// 21 characters from A-Z, a-z, 0-9, _ and -: the nanoid library's default size and
+// alphabet, about as unlikely to collide as a random UUID.
+function nanoid(): Text {
+  return nanoidOf(21)
+}
+
+// A nanoid of `size` characters, 1 to 255. Each character takes 6 bits of one random
+// byte; 256 is a multiple of 64, so every character is equally likely.
+function nanoidOf(size: Int): Text {
+  if (size < 1 || size > 255) {
+    raise "nanoid size must be 1 to 255"
+  }
+  let alphabet = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+  let bytes = randomBytes(size)
+  let id = ""
+  for (i in 0..size) {
+    id = concat(id, substring(alphabet, byteAt(bytes, i) % 64, 1))
+  }
+  return id
+}
+
+// 24 hexadecimal characters in MongoDB's ObjectId layout: 4 bytes of seconds since 1970,
+// so ids sort by the second they were made, then 8 random bytes. MongoDB uses 5 random
+// bytes and a 3-byte counter; random bytes need no counter shared between sessions.
+function objectId(): Text {
+  return concat(padStart(toHex(epochSeconds()), 8, "0"), hex(randomBytes(8)))
+}

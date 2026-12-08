@@ -585,7 +585,8 @@ impl Schema {
         let mut backs = BTreeSet::new();
         for (name, r) in m.relations() {
             let rel = |what: &str| at(&format!("relation `{name}`: {what}"));
-            let target = self.model(&r.model).ok_or_else(|| rel("unknown model"))?;
+            let unknown = format!("unknown model `{}`; declare or import it", r.model);
+            let target = self.model(&r.model).ok_or_else(|| rel(&unknown))?;
             if r.name.as_ref().is_some_and(|n| n.is_empty()) {
                 return Err(rel("name is empty"));
             }
@@ -668,9 +669,11 @@ impl Schema {
                 return Err(at("@@edge onDelete is Restrict or Cascade"));
             }
             for (model, local) in [(&e.from_model, &e.from_fields), (&e.to_model, &e.to_fields)] {
-                let target = self
-                    .model(model)
-                    .ok_or_else(|| at("@@edge names an unknown model"))?;
+                let target = self.model(model).ok_or_else(|| {
+                    at(&format!(
+                        "@@edge names an unknown model `{model}`; declare or import it"
+                    ))
+                })?;
                 if !scalars(local)
                     || local.len() != target.primary_key.len()
                     || target.storage != m.storage

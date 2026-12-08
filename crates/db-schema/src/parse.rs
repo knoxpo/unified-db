@@ -848,17 +848,124 @@ pub fn default_index_name(model: &Model, fields: &[String]) -> String {
     format!("{}_{}_idx", model.table, columns.join("_"))
 }
 
+/// Finds the source an `import` names: the importing file's key and the path as written, to
+/// the imported file's key (unique per file, for cycles) and its text.
+type Load<'a> = dyn FnMut(&str, &str) -> std::result::Result<(String, String), String> + 'a;
+
+/// Plugins that come with the schema language, imported as `"udb:name"`.
+pub fn builtin(path: &str) -> Option<&'static str> {
+    match path {
+        "udb:crypto" => Some(include_str!("plugins/crypto.udb")),
+        _ => None,
+    }
+}
+
+/// Parses schema text. Built-in plugins can be imported; another file cannot, since the
+/// text has no location to find it from: use [`parse_file`] or [`parse_at`].
 pub fn parse(source: &str) -> Result<Schema> {
+    let mut load = |_: &str, path: &str| match builtin(path) {
+        Some(source) => Ok((path.to_string(), source.to_string())),
+        None => Err(format!(
+            "cannot import \"{path}\" from text without a file location; built-in plugins are \"udb:…\""
+        )),
+    };
+    Ok(parse_unit(source, "", &mut load, &mut Vec::new())?.schema)
+}
+
+/// Parses the schema file at `path`, with its imports.
+pub fn parse_file(path: &std::path::Path) -> Result<Schema> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| SchemaError::new(format!("{}: {e}", path.display())))?;
+    parse_at(&source, path)
+}
+
+/// Parses `source` as the text of the file at `path`, which may not be saved yet; imports
+/// are read from disk relative to it.
+pub fn parse_at(source: &str, path: &std::path::Path) -> Result<Schema> {
+    let mut load = |from: &str, import: &str| {
+        if let Some(source) = builtin(import) {
+            return Ok((import.to_string(), source.to_string()));
+        }
+        if import.starts_with("udb:") {
+            return Err(format!("there is no built-in plugin \"{import}\""));
+        }
+        let base = std::path::Path::new(from)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        let target = base.join(import);
+        let key = target
+            .canonicalize()
+            .map_err(|e| format!("\"{import}\": {e}"))?;
+        let source = std::fs::read_to_string(&key).map_err(|e| format!("\"{import}\": {e}"))?;
+        Ok((key.display().to_string(), source))
+    };
+    let root = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let root = root.display().to_string();
+    Ok(parse_unit(source, &root, &mut load, &mut vec![root.clone()])?.schema)
+}
+
+/// An error inside an imported file, reported at the `import` that brought it in.
+fn nested(error: SchemaError, pos: Pos, path: &str) -> SchemaError {
+    let place = match error.line {
+        0 => String::new(),
+        line => format!("{line}:{}: ", error.column),
+    };
+    SchemaError {
+        line: pos.0,
+        column: pos.1,
+        message: format!("in \"{path}\": {place}{}", error.message),
+    }
+}
+
+/// `import { names } from "path"`: where it is, each name with its place, and the path.
+type Import = (Pos, Vec<(Pos, String)>, String);
+/// An imported file's tokens, the starts of the routines taken from it, and its import.
+type Pending = (Vec<(Tok, Pos)>, Vec<usize>, Pos, String);
+
+/// One parsed file: its schema with imports merged, and what re-checking its routines in
+/// an importing file needs.
+struct Unit {
+    schema: Schema,
+    toks: Vec<(Tok, Pos)>,
+    /// Token index of each of the file's own routines, by name.
+    starts: std::collections::BTreeMap<String, usize>,
+}
+
+fn parse_unit(source: &str, file: &str, load: &mut Load, stack: &mut Vec<String>) -> Result<Unit> {
     let mut parser = Parser {
         toks: tokenize(source)?,
         i: 0,
     };
     let (mut enums, mut raw_models, mut raw_types) = (Vec::new(), Vec::new(), Vec::new());
     let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
+    let mut imports: Vec<Import> = Vec::new();
     let mut declared = BTreeSet::new();
     while parser.peek().is_some() {
         let pos = parser.pos();
         let keyword = parser.ident()?;
+        // `import { a, b } from "path"`
+        if keyword == "import" {
+            parser.expect('{')?;
+            let mut names = Vec::new();
+            while !parser.eat('}') {
+                if !names.is_empty() {
+                    parser.expect(',')?;
+                }
+                names.push((parser.pos(), parser.ident()?));
+            }
+            if names.is_empty() {
+                return at(pos, "name what to import: import { Name } from \"path\"");
+            }
+            if parser.ident().ok().as_deref() != Some("from") {
+                return at(parser.pos(), "expected `from \"path\"`");
+            }
+            let Some(Tok::Str(path)) = parser.peek().cloned() else {
+                return at(parser.pos(), "expected the path as a quoted string");
+            };
+            parser.i += 1;
+            imports.push((pos, names, path));
+            continue;
+        }
         if let Some(Tok::Ident(name)) = parser.peek() {
             if SCALARS.contains(&name.as_str()) {
                 return at(parser.pos(), format!("`{name}` is not a usable type name"));
@@ -940,15 +1047,90 @@ pub fn parse(source: &str) -> Result<Schema> {
                 return at(
                     pos,
                     format!(
-                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger` or `generator`, found `{other}`"
+                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger`, `generator` or `import`, found `{other}`"
                     ),
                 );
             }
         }
     }
-    let model_names: BTreeSet<String> = raw_models.iter().map(|m| m.name.clone()).collect();
-    let enum_names: BTreeSet<String> = enums.iter().map(|e| e.name.clone()).collect();
-    let type_names: BTreeSet<String> = raw_types.iter().map(|t| t.name.clone()).collect();
+    // Imports: each file is parsed on its own; the declarations it is asked for join this
+    // schema. An imported routine brings the routines it calls from its file, and is checked
+    // again against the joined schema below.
+    let mut imported = Schema::default();
+    let mut imported_routines: Vec<Pending> = Vec::new();
+    for (pos, names, path) in imports {
+        let (key, source) = load(file, &path).or_else(|e| at(pos, e))?;
+        if stack.contains(&key) {
+            return at(
+                pos,
+                format!("\"{path}\" imports this file back: an import cycle"),
+            );
+        }
+        stack.push(key.clone());
+        let unit = parse_unit(&source, &key, load, stack).map_err(|e| nested(e, pos, &path))?;
+        stack.pop();
+        let (mut wanted, mut named) = (Vec::new(), BTreeSet::new());
+        for (name_pos, name) in names {
+            named.insert(name.clone());
+            if !declared.insert(name.clone()) {
+                return at(name_pos, format!("`{name}` is declared twice"));
+            }
+            let s = &unit.schema;
+            if let Some(found) = s.enum_def(&name) {
+                imported.enums.push(found.clone());
+            } else if let Some(found) = s.type_def(&name) {
+                imported.types.push(found.clone());
+            } else if let Some(found) = s.model(&name) {
+                imported.models.push(found.clone());
+            } else if s.routines.iter().any(|r| r.name == name) {
+                wanted.push(name);
+            } else {
+                return at(name_pos, format!("`{name}` is not declared in \"{path}\""));
+            }
+        }
+        // The named routines and, transitively, what they call.
+        let mut needed: Vec<String> = Vec::new();
+        while let Some(name) = wanted.pop() {
+            if needed.contains(&name) {
+                continue;
+            }
+            if let Some(routine) = unit.schema.routines.iter().find(|r| r.name == name) {
+                wanted.extend(crate::logic::calls(routine));
+            }
+            needed.push(name);
+        }
+        let mut starts = Vec::new();
+        for name in &needed {
+            // A routine of an imported file's own imports is already in its schema.
+            let Some(&start) = unit.starts.get(name) else {
+                continue;
+            };
+            // A routine brought along unnamed must not clash with a name declared here.
+            if !named.contains(name) && !declared.insert(name.clone()) {
+                return at(
+                    pos,
+                    format!("`{name}` comes with this import and is declared here too"),
+                );
+            }
+            starts.push(start);
+        }
+        imported_routines.push((unit.toks, starts, pos, path));
+    }
+    let model_names: BTreeSet<String> = raw_models
+        .iter()
+        .map(|m| m.name.clone())
+        .chain(imported.models.iter().map(|m| m.name.clone()))
+        .collect();
+    let enum_names: BTreeSet<String> = enums
+        .iter()
+        .map(|e| e.name.clone())
+        .chain(imported.enums.iter().map(|e| e.name.clone()))
+        .collect();
+    let type_names: BTreeSet<String> = raw_types
+        .iter()
+        .map(|t| t.name.clone())
+        .chain(imported.types.iter().map(|t| t.name.clone()))
+        .collect();
     let mut positions = Vec::new();
     let mut types = Vec::new();
     for raw in raw_types {
@@ -1012,12 +1194,12 @@ pub fn parse(source: &str) -> Result<Schema> {
         }
         models.push(build_model(raw, &model_names, &enum_names, &type_names)?);
     }
+    imported.enums.extend(enums);
+    imported.types.extend(types);
+    imported.models.extend(models);
     let mut schema = Schema {
-        enums,
-        types,
-        models,
         generators,
-        routines: Vec::new(),
+        ..imported
     };
     schema.validate().map_err(|mut e| {
         // Point at the model the message names; validation itself is position-free.
@@ -1029,6 +1211,25 @@ pub fn parse(source: &str) -> Result<Schema> {
         }
         e
     })?;
-    schema.routines = crate::logic::routines(&parser.toks, &routine_starts, &schema)?;
-    Ok(schema)
+    let mut known = Vec::new();
+    for (toks, starts, pos, path) in &imported_routines {
+        let checked = crate::logic::routines(toks, starts, &schema, &known)
+            .map_err(|e| nested(e, *pos, path))?;
+        known.extend(checked);
+    }
+    let own = crate::logic::routines(&parser.toks, &routine_starts, &schema, &known)?;
+    let starts = routine_starts
+        .iter()
+        .filter_map(|&i| match parser.toks.get(i + 1) {
+            Some((Tok::Ident(name), _)) => Some((name.clone(), i)),
+            _ => None,
+        })
+        .collect();
+    known.extend(own);
+    schema.routines = known;
+    Ok(Unit {
+        schema,
+        toks: parser.toks,
+        starts,
+    })
 }

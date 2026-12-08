@@ -1162,10 +1162,12 @@ fn returns(body: &[Stmt]) -> bool {
 
 /// Parses the routines that start at each token index in `starts`. `schema` holds the
 /// enums and models they refer to.
+/// `known` are routines checked already, from imported files: callable, not checked again.
 pub(crate) fn routines(
     toks: &[(Tok, Pos)],
     starts: &[usize],
     schema: &Schema,
+    known: &[Routine],
 ) -> Result<Vec<Routine>> {
     struct Header {
         name: String,
@@ -1263,6 +1265,15 @@ pub(crate) fn routines(
         });
     }
     let mut signatures = BTreeMap::new();
+    for routine in known {
+        let returns = match &routine.kind {
+            RoutineKind::Function { returns } => Some(returns.clone()),
+            RoutineKind::Procedure => None,
+            RoutineKind::Trigger { .. } => continue,
+        };
+        let params = routine.params.iter().map(|p| p.ty.clone()).collect();
+        signatures.insert(routine.name.clone(), Signature { params, returns });
+    }
     for header in &headers {
         let returns = match &header.kind {
             RoutineKind::Function { returns } => Some(returns.clone()),
@@ -1593,4 +1604,80 @@ pub fn routine_text(routine: &Routine) -> String {
     };
     body_text(&mut out, &routine.body, 1);
     out + "}\n"
+}
+
+/// The routines `routine` calls by name, built-ins aside.
+pub(crate) fn calls(routine: &Routine) -> std::collections::BTreeSet<String> {
+    fn expr(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+        match e {
+            Expr::Call {
+                name,
+                args,
+                builtin,
+            } => {
+                if !builtin {
+                    out.insert(name.clone());
+                }
+                args.iter().for_each(|a| expr(a, out));
+            }
+            Expr::Not(inner) | Expr::Neg(inner) => expr(inner, out),
+            Expr::Binary { left, right, .. } => {
+                expr(left, out);
+                expr(right, out);
+            }
+            Expr::Query { value, filter, .. } => [value, filter]
+                .into_iter()
+                .flatten()
+                .for_each(|e| expr(e, out)),
+            _ => {}
+        }
+    }
+    fn body(stmts: &[Stmt], out: &mut std::collections::BTreeSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::SetNew { value, .. } => expr(value, out),
+                Stmt::LetRow { filter, .. } => filter.iter().for_each(|f| expr(f, out)),
+                Stmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    expr(cond, out);
+                    body(then, out);
+                    body(otherwise, out);
+                }
+                Stmt::For {
+                    filter,
+                    body: inner,
+                    ..
+                } => {
+                    filter.iter().for_each(|f| expr(f, out));
+                    body(inner, out);
+                }
+                Stmt::Return(value) => value.iter().for_each(|v| expr(v, out)),
+                Stmt::Raise(_) => {}
+                Stmt::Insert { values, .. } => values.iter().for_each(|(_, v)| expr(v, out)),
+                Stmt::Update { values, filter, .. } => {
+                    values.iter().for_each(|(_, v)| expr(v, out));
+                    expr(filter, out);
+                }
+                Stmt::Delete { filter, .. } => expr(filter, out),
+                Stmt::Call { name, args } => {
+                    out.insert(name.clone());
+                    args.iter().for_each(|a| expr(a, out));
+                }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    if let RoutineKind::Trigger {
+        when: Some(when), ..
+    } = &routine.kind
+    {
+        expr(when, &mut out);
+    }
+    body(&routine.body, &mut out);
+    out
 }

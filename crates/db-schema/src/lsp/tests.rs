@@ -401,7 +401,7 @@ fn a_session_lints_formats_and_navigates() {
 fn positions_count_utf16_units_and_survive_being_out_of_range() {
     // A character outside the Basic Multilingual Plane is two units.
     let source = "// 😀\nmodel User {\n  id Int @id // 😀😀\n  name Text @map(\"😀\") @bad\n}\n";
-    let found = diagnostics(source);
+    let found = diagnostics(source, None);
     assert_eq!(
         found[0]["range"]["start"],
         json!({"line": 3, "character": 24})
@@ -494,7 +494,7 @@ fn damaged_frames_and_sources_never_panic() {
             }
         }
         let source: String = chars.into_iter().collect();
-        let _ = diagnostics(&source);
+        let _ = diagnostics(&source, None);
         let _ = symbols(&source);
         if let Ok(text) = format(&source) {
             formatted += 1;
