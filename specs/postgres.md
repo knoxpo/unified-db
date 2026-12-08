@@ -13,7 +13,8 @@ udb lsp                    language server
 udb info --url URL         server version; whether the vector extension is available
 udb diff FILE --url URL    print the SQL push would run
 udb push FILE --url URL [--accept-data-loss] [--prune]
-udb generate FILE --out DIR [--package NAME]    typed Go client
+udb generate FILE          every client the file's generator blocks name
+udb generate FILE --out DIR [--package NAME]    one Go client, by hand
 ```
 
 The URL may also come from `DATABASE_URL`. A push runs in one transaction and records the
@@ -21,8 +22,9 @@ SQL and the schema text in `public._udb_migrations`. Each statement is sent alon
 from a schema file cannot add a second command. Servers older than 17 are refused. TLS is
 used when the server offers it, verified against the system's root certificates.
 
-TypeScript and Rust clients come from the existing `unified-db generate`; the output is the
-same for both targets. The Go client comes from `udb generate` and is PostgreSQL only.
+`udb generate FILE` runs each `generator` block in the file (see Generators below). The
+TypeScript and Rust output is what `unified-db generate` writes for the native engine; the
+Go client is PostgreSQL only.
 
 ## Mapping
 
@@ -77,6 +79,9 @@ same for both targets. The Go client comes from `udb generate` and is PostgreSQL
 - In the Go client: nested writes (use `Tx`), conditions inside JSON (use `Raw`), ordering
   or limiting the records a loader returns per parent, and aggregates other than `Count`.
 - The TypeScript package is still private and unpublished.
+- Typed routine calls in the Rust client; routines in the native engine; editor grammars,
+  highlighting and completion for routines and generator blocks (diagnostics work);
+  formatting inside routine bodies.
 
 ## Vectors
 
@@ -122,8 +127,69 @@ installed.
   `json.RawMessage`, a declared `type` a struct stored as JSON, `Vector(n)` `Vector`
   (`[]float32`). `File` and `Unsupported(...)` fields are refused.
 
-`clients/go` holds the client generated from the blog example, its tests and
-`cmd/example`. Its module is named `blog` and is not meant to be imported from elsewhere.
+`clients/go` holds the client generated from `clients/go/blog.udb` and its tests, and
+`clients/go/relations` a second fixture for relations. The runnable example is
+`examples/store`.
+
+## Routines on PostgreSQL
+
+`udb push` compiles each routine ([schema-language.md](schema-language.md), Routines) to
+PL/pgSQL in `public`:
+
+| Routine | PostgreSQL |
+| --- | --- |
+| `function f(…): T` | `CREATE OR REPLACE FUNCTION "public"."f"(…) RETURNS t LANGUAGE plpgsql` |
+| `procedure p(…)` | `CREATE OR REPLACE PROCEDURE "public"."p"(…)` |
+| `trigger t … on M` | a function `"public"."t"()` returning `trigger`, and `CREATE TRIGGER "t" … ON table FOR EACH ROW [WHEN (…)]` |
+
+- Every name comes from the schema through quoting and every text value through a literal;
+  no schema-file text is pasted into SQL. Parameters and variables are `"_v_name"` and every
+  column is qualified by an alias, so a variable is never read as a column.
+- Every routine has `SET search_path = pg_catalog, pg_temp` and names everything else with
+  its schema, so a closer-typed overload on the caller's path (such as `upper(varchar)` in a
+  schema they control) cannot take the place of a built-in inside it. Enum types are created
+  in `public` by name for the same reason.
+- A `before` trigger returns `NEW` (or `OLD` on delete); an `after` trigger returns `NULL`.
+  `raise` is `RAISE EXCEPTION USING MESSAGE`, so the caller receives the text as written.
+- `one(…)` and `for` read rows in primary key order.
+- Names keep their case: call `orderTotal` from SQL as `"orderTotal"`. The generated clients
+  quote it.
+
+Migration. A function or trigger is managed only when its comment starts with `udb:`;
+every other function and trigger (an extension's, one made by hand) is never touched. The
+comment records a hash of the signature (kind, parameter types, result) and of the
+definition.
+
+- A body change: `CREATE OR REPLACE`, in place; its triggers stay.
+- A signature change: the old function is dropped first (`CREATE OR REPLACE` would add an
+  overload), then created.
+- A trigger removed from the file: the trigger and its function are dropped.
+- A function or procedure removed from the file: dropped with `--prune`, otherwise a note.
+- None of this is reported as data loss: `--accept-data-loss` covers schema changes only and
+  cannot see what a routine does when it runs.
+
+PL/pgSQL does not record what a function calls, so dropping a function another one calls
+succeeds and the caller fails when it runs. The checker refuses calls to undeclared
+routines, which covers routines declared in the same file.
+
+## Generators and typed calls
+
+`udb generate FILE` runs each `generator` block: `go` writes `unified_db.go` and
+`unified_db_runtime.go`; `typescript` writes `unified_db.ts`; `rust` writes `unified_db.rs`.
+Files without the `// @generated` marker are never replaced, and all are checked before any
+is written.
+
+Functions and procedures become typed calls. Arguments are encoded as the schema types them
+and sent as parameters.
+
+- Go: `db.OrderTotal(ctx, orderID) (*int64, error)`, nil when the function returns null;
+  `db.Restock(ctx, productID, amount) error`.
+- TypeScript: `db.fn.orderTotal(orderId): Promise<bigint | null>`,
+  `db.fn.restock(productId, amount): Promise<void>`.
+- A name the target language cannot use (a Go or JavaScript keyword, `ctx`, a method the Go
+  client already has) is refused with a message. Triggers get no call.
+
+`examples/store` runs the same program in both languages against one schema.
 
 ## Evidence
 
@@ -150,7 +216,7 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
   sizes.
 - Go client, 2026-12-08: `UDB_PGVECTOR_URL=... go test ./...` in `clients/go` passes on
   pgvector 17 and 19 against a database `udb push` gave the blog example; `go vet` and
-  `gofmt -l` report nothing; `go run ./cmd/example` prints the expected rows. A Rust test
+  `gofmt -l` report nothing. A Rust test
   fails when the checked-in Go files no longer match the generator. CI runs no Go.
 - Go relations, 2026-12-08: `UDB_PG_RELATIONS_URL=... go test ./relations/` passes on 17 and
   19 against a database `udb push` gave `clients/go/relations/relations.udb`: loaders over a
@@ -160,3 +226,19 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
   every integer above 1,114,111 alike, so records with large ids received another record's
   related rows. Fixed on 2026-12-08; the relations test fails on the old runtime
   (`managers Eve Eve`) and passes on the fixed one, with a unit test over colliding shapes.
+- Routines, 2026-12-08, on 17.10 and 19.0: `UDB_PG_URL=... cargo test -p udb-pg` pushes a
+  schema with a function, three procedures and three triggers and then plans nothing;
+  triggers are observed firing on insert, update and delete; a raised message arrives as
+  written (with a `%` in it); a parameter named like a column is the parameter; a body change
+  plans two statements and no trigger change; a signature change drops the old function and
+  leaves one; removing a trigger drops it with its function; removing a procedure needs
+  `--prune`; a hand-made function is untouched. A further test puts `evil.upper(varchar)`
+  first on the session's path: an unpinned query returns `pwned`, the generated function
+  the built-in result; with the pin removed the same test fails.
+- Store example, 2026-12-08: `examples/store/run.sh` on the default database of
+  `pgvector/pgvector:pg19` (which already held the vector extension and an unrelated table
+  from an earlier test) pushes 59 statements, generates both clients from the generator
+  blocks, and both programs print `expected.txt`. On a new, empty database of
+  `pgvector/pgvector:pg17` it pushes 60 statements (the extension included) with the same
+  result, and regenerating leaves the checked-in clients unchanged. A Rust test fails when the checked-in store clients
+  drift from the generators. CI runs neither Node nor Go nor PostgreSQL.

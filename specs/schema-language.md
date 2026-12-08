@@ -212,7 +212,83 @@ switches have no syntax; a push keeps whatever the database holds for them.
   are not in the record.
 - **Blocking.** Schema changes rewrite and revalidate affected rows inside the
   transaction. There are no online builds.
-- Routines, triggers, grants, roles and policies are outside the language.
+- Grants, roles and policies are outside the language. Routines and triggers are in it
+  (see Routines), for PostgreSQL only.
+
+## Routines
+
+Functions, procedures and triggers are written in the schema file in a small typed language
+with braces. It is not SQL: names are the file's model and field names, values are checked
+against the schema, and every mistake is a parse error with a line and column, so the editor
+shows it through the language server. `udb push` compiles routines to PL/pgSQL
+([postgres.md](postgres.md)); the native engine refuses a schema that has any.
+
+```
+function orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+procedure restock(productId: Int, amount: Int) {
+  if (amount <= 0) {
+    raise "restock amount must be positive"
+  }
+  update Product set { stock: stock + amount } where id == productId
+}
+
+trigger auditStock after update on Product when (old.stock != new.stock) {
+  insert StockEvent { productId: new.id, delta: new.stock - old.stock }
+}
+```
+
+| Part | Forms |
+| --- | --- |
+| Declarations | `function name(p: Type, …): Type { … }`, `procedure name(p: Type, …) { … }`, `trigger name before \| after insert, update, delete on Model [when (cond)] { … }` |
+| Statements | `let x = e`, `let x: Type = e`, `let r = one(Model where c)`, `x = e`, `new.field = e`, `if (c) { } else if (c) { } else { }`, `for (r in Model where c) { }`, `return e`, `return`, `raise "message"`, `insert Model { f: e, … }`, `update Model set { f: e, … } where c`, `delete Model where c`, `procedure(args)` |
+| Expressions | literals, `null`, `true`, `false`, variables, `new.f`, `old.f`, `r.f`, `Model.f`, `+ - * / %`, `== != < <= > >=`, `&& \|\| !`, parentheses, calls to declared functions, `now()`, `coalesce(…)`, `length`, `lower`, `upper`, `abs`, `round`, `concat`, `count(Model where c)`, `exists(Model where c)`, `sum \| min \| max \| avg(expr where c)` |
+| Types | `Bool`, `Int`, `Float`, `Decimal(p, s)`, `Text`, `Varchar(n)`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval`, `Json`, and the file's enums |
+
+Names inside a query (`where`, the values of `update`, the value of an aggregate): a bare name
+is a variable when one is declared, otherwise a field of the queried model; `Model.field` is
+always the field. A condition that uses no field of its model is refused, so `where id == id`
+cannot silently match every row. A text literal compared with or stored in an enum must be
+one of its values.
+
+Refused, with the reason: unknown models, fields, variables and functions; wrong argument
+counts and types; a value of the wrong type for a variable, field, parameter or result;
+chained comparisons (`a < b < c`); a non-Bool condition; an `insert` missing a required
+field that has no default; a function that can end without `return`; `return` with a value
+outside a function; `new` in a trigger that runs only on delete, `old` in one that runs only
+on insert; changing `new` in an `after` trigger, changing `old`; `when` that uses `old` with
+insert or `new` with delete, or that queries a model; an unused variable; a name declared
+twice; a keyword as a name.
+
+Not in the language: exceptions and handlers, loops other than over rows, dynamic SQL, raw
+SQL, overloads, statement-level triggers. Semantics are PostgreSQL's, including null
+handling and integer division.
+
+Formatting keeps a routine's text exactly as written, comments included.
+
+## Generators
+
+```
+generator typescript {
+  output "./typescript"
+}
+
+generator go {
+  output  "./go/store"
+  package "store"
+}
+```
+
+`provider` defaults to the block's name: `typescript`, `go` or `rust`. `output` is a
+directory relative to the schema file. Other keys are options; `package` names the Go
+package (default `db`). `udb generate FILE` runs every block. Generators and routines are
+not part of the schema model that generated clients embed.
 
 ## Commands
 
@@ -404,6 +480,6 @@ an editor shows one problem per file at a time.
 
 ## Other languages
 
-Go is not built. It needs the wire protocol ([wire-protocol.md](wire-protocol.md)), a
-port of the runtime (about 1,400 lines in TypeScript) and a generator backend in
-`db-schema` reading the same schema model.
+A Go client exists for PostgreSQL only (`udb generate`, see [postgres.md](postgres.md)). A
+Go client for the native engine would need the wire protocol
+([wire-protocol.md](wire-protocol.md)) and a port of the runtime.
