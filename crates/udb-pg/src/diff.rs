@@ -234,6 +234,14 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     let other_tenant =
         |schema: &String| schema.starts_with("t_") && !desired.schemas.contains(schema);
     live.tables.retain(|(schema, _), _| !other_tenant(schema));
+    if let Some(stray) = desired.tenant_tables.iter().find(|t| {
+        live.tables
+            .contains_key(&("public".to_string(), (*t).clone()))
+    }) {
+        return Err(format!(
+            "public.{stray} has the name of a @@tenant table; a client without a tenant would read it, so rename or drop it first"
+        ));
+    }
     live.schemas.retain(|schema| !other_tenant(schema));
     let sql = &mut plan.statements;
 

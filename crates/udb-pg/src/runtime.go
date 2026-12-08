@@ -21,11 +21,11 @@ type Querier interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
-// UseTenant points q's connection at one tenant: from then on the tables of @@tenant models
-// are that tenant's (schema t_<tenant>), and shared tables are unchanged. It sets the
-// session's search path, so with a pool call it for each connection, for example in
-// pgxpool's AfterConnect, or inside each transaction.
-func UseTenant(ctx context.Context, q Querier, tenant string) error {
+// InTenant runs fn in a transaction in which the tables of @@tenant models are that tenant's
+// (schema t_<tenant>); shared tables are unchanged. The search path is set for that
+// transaction only, so a pooled connection goes back to the pool without it. It fails when
+// the tenant has no schema rather than letting PostgreSQL skip it and read shared tables.
+func InTenant(ctx context.Context, q Querier, tenant string, fn func(*DB) error) error {
 	valid := len(tenant) >= 1 && len(tenant) <= 40 && tenant[0] >= 'a' && tenant[0] <= 'z'
 	for _, c := range tenant {
 		valid = valid && (c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_')
@@ -33,8 +33,25 @@ func UseTenant(ctx context.Context, q Querier, tenant string) error {
 	if !valid {
 		return errors.New("tenant: use 1 to 40 lowercase letters, digits and underscores, starting with a letter")
 	}
-	_, err := q.Exec(ctx, "SELECT set_config('search_path', $1, false)", `"t_`+tenant+`", public`)
-	return err
+	tx, err := q.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err := tx.QueryRow(ctx, "SELECT to_regnamespace($1) IS NOT NULL", "t_"+tenant).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("tenant %s has no schema; create it with udb push --tenant %s", tenant, tenant)
+	}
+	if _, err := tx.Exec(ctx, "SELECT set_config('search_path', $1, true)", `"t_`+tenant+`", public`); err != nil {
+		return err
+	}
+	if err := fn(New(tx)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // mark stands for one argument inside a Cond until the statement is numbered.

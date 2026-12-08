@@ -132,9 +132,10 @@ and underscores, starting with a letter.
   in `public`, and shared namespaces cannot start with `t_`.
 - Routines cannot use tenant models yet: a routine names one table per model.
 - Generated clients name tenant tables without a schema, so the connection picks the tenant:
-  `connect(url, SCHEMA, { tenant: "acme" })` in TypeScript, `store.UseTenant(ctx, conn,
-  "acme")` in Go. A connection without a tenant fails on tenant tables rather than reading
-  another tenant's rows.
+  `connect(url, SCHEMA, { tenant: "acme" })` in TypeScript, `store.InTenant(ctx, pool,
+  "acme", func(db *store.DB) error { … })` in Go, which sets the tenant for one transaction.
+  Both refuse a tenant without a schema, and a push refuses while `public` holds a table
+  with a tenant table's name, so a connection never falls through to shared rows.
 - The native engine refuses the attribute.
 Comments start with `//`. A `///` comment documents what it sits on: `///` lines right
 above a model, type, enum, field, enum value or routine, or a `///` comment at the end of

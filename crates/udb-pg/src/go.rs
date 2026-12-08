@@ -76,7 +76,7 @@ fn optional(ty: &Type) -> Result<String> {
 }
 
 /// How SQL names a model's table. A tenant table has no schema: the connection's search path,
-/// set by `UseTenant`, picks the tenant.
+/// set by `InTenant` for one transaction, picks the tenant.
 fn table_ref(m: &Model) -> String {
     match m.tenant {
         true => ident(&m.table),
@@ -608,7 +608,12 @@ mod tests {
         assert!(go.contains(r#"name: "\"Order\"""#), "{go}");
         assert!(go.contains(r#"name: "\"public\".\"Plan\"""#), "{go}");
         assert!(!go.contains(r#"\"public\".\"Order\""#), "{go}");
-        assert!(include_str!("runtime.go").contains("func UseTenant("));
+        // The tenant is set for one transaction only, and a missing schema is refused.
+        let runtime = include_str!("runtime.go");
+        assert!(runtime.contains("func InTenant("));
+        assert!(runtime.contains("set_config('search_path', $1, true)"));
+        assert!(runtime.contains("to_regnamespace($1) IS NOT NULL"));
+        assert!(!runtime.contains("set_config('search_path', $1, false)"));
     }
 
     /// Between two models a traversal is one step, and a reached record whose key equals the

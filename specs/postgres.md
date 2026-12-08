@@ -105,9 +105,13 @@ then plans nothing, and that each refused change is refused. `examples/store` pa
   leaves the others alone.
 - Keys from a tenant table to a shared one point at `public`; keys between tenant tables stay
   inside the tenant's schema.
-- Clients set the session `search_path` to `"t_<tenant>", public` with `set_config` and a
-  bound parameter, after checking the name. With a connection pool this is per connection
-  (Go: pgxpool `AfterConnect`).
+- Clients set `search_path` to `"t_<tenant>", public` with `set_config` and a bound
+  parameter, after checking the name and that the schema exists (PostgreSQL silently skips
+  a missing one). Go `InTenant` sets it for one transaction (`is_local`), so a pooled
+  connection returns without it; the TypeScript executor owns its connection, so it sets it
+  for the session.
+- A push refuses while `public` has a table with a tenant table's name, since a connection
+  without a tenant would resolve to it.
 - Refused: routines over tenant models; a tenant table whose name a shared table has.
 
 Evidence: `tenant_tables_are_copied_per_tenant_and_kept_apart` in `crates/udb-pg/tests/pg.rs`

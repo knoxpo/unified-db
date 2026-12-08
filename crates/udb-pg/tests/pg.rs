@@ -1009,6 +1009,21 @@ model Item {
         );
     }
 
+    // A shared table named like a tenant table would answer a connection without a tenant.
+    client
+        .batch_execute("CREATE TABLE public.\"Item\" (id bigint)")
+        .unwrap();
+    let live = introspect::state(&mut client).unwrap();
+    for target in [None, Some("acme")] {
+        let wanted = udb_pg::desired_for(&changed, target).unwrap();
+        let error = diff::plan(&wanted, &live, false).unwrap_err();
+        assert!(
+            error.contains("public.Item has the name of a @@tenant table"),
+            "{error}"
+        );
+    }
+    client.batch_execute("DROP TABLE public.\"Item\"").unwrap();
+
     let routine =
         format!("{source}\nprocedure close(id: Int) {{\n  delete Order where Order.id == id\n}}\n");
     let error =

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -243,5 +244,54 @@ func TestRelationKeysNeverRunTogether(t *testing.T) {
 	}
 	if keyText([]any{int64(7), "x"}) != keyText([]any{int64(7), "x"}) {
 		t.Fatal("equal keys differ")
+	}
+}
+
+// InTenant sets the tenant for one transaction only, and refuses a tenant without a schema
+// instead of letting PostgreSQL skip it and read shared tables.
+func TestInTenantIsTransactionScopedAndNeedsTheSchema(t *testing.T) {
+	url := os.Getenv("UDB_PGVECTOR_URL")
+	if url == "" {
+		t.Skip("set UDB_PGVECTOR_URL")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	path := func(q Querier) (out string) {
+		rows, err := q.Query(ctx, "SELECT current_setting('search_path')")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if err := rows.Scan(&out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	before := path(conn)
+	if err := InTenant(ctx, conn, "nosuch", func(*DB) error { return nil }); err == nil || !strings.Contains(err.Error(), "has no schema") {
+		t.Fatalf("missing tenant: %v", err)
+	}
+	if err := InTenant(ctx, conn, "Bad-Name", func(*DB) error { return nil }); err == nil {
+		t.Fatal("bad tenant name accepted")
+	}
+	if _, err := conn.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS t_gotest`); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, `DROP SCHEMA t_gotest`)
+	inside := ""
+	if err := InTenant(ctx, conn, "gotest", func(db *DB) error { inside = path(db.q); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if inside != `t_gotest, public` && inside != `"t_gotest", public` {
+		t.Fatalf("inside: %q", inside)
+	}
+	if after := path(conn); after != before {
+		t.Fatalf("search path leaked past the transaction: %q, was %q", after, before)
 	}
 }

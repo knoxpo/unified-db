@@ -35,6 +35,9 @@ pub struct State {
     pub functions: BTreeMap<String, Function>,
     /// Live only: the server's date in UTC, `YYYY-MM-DD`, which places range partitions.
     pub today: Option<String>,
+    /// Desired only: the table names of `@@tenant` models. Clients name them without a schema,
+    /// so a table of that name in `public` would answer a connection without a tenant.
+    pub tenant_tables: BTreeSet<String>,
 }
 /// A function, procedure or trigger function compiled from a routine.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -802,7 +805,15 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     for m in placed.models.iter_mut().filter(|m| m.tenant) {
         m.namespace = tenant.clone().unwrap_or_default();
     }
-    let mut state = State::default();
+    let mut state = State {
+        tenant_tables: schema
+            .models
+            .iter()
+            .filter(|m| m.tenant)
+            .map(|m| m.table.clone())
+            .collect(),
+        ..State::default()
+    };
     for e in &schema.enums {
         state.enums.insert(e.name.clone(), e.values.clone());
     }
