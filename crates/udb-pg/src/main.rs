@@ -12,6 +12,9 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
   diff FILE         Print the SQL that push would run
   push FILE [--accept-data-loss] [--prune]
                     Make the database match FILE in one transaction
+  generate FILE --out DIR [--package NAME]
+                    Write a typed Go client (package NAME, default db) into DIR; it needs
+                    github.com/jackc/pgx/v5. TypeScript and Rust clients: unified-db generate
 The connection URL comes from --url or the DATABASE_URL environment variable.";
 
 fn load(path: &str) -> Result<(String, udb_pg::State)> {
@@ -25,10 +28,13 @@ fn load(path: &str) -> Result<(String, udb_pg::State)> {
 
 fn run(args: &[String]) -> Result<()> {
     let (mut url, mut flags, mut words) = (env::var("DATABASE_URL").ok(), Vec::new(), Vec::new());
+    let (mut out, mut package) = (None, "db".to_string());
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--url" => url = Some(args.next().ok_or(USAGE)?.clone()),
+            "--out" => out = Some(args.next().ok_or(USAGE)?.clone()),
+            "--package" => package = args.next().ok_or(USAGE)?.clone(),
             flag if flag.starts_with("--") => flags.push(flag),
             word => words.push(word),
         }
@@ -46,6 +52,35 @@ fn run(args: &[String]) -> Result<()> {
         return Err(USAGE.into());
     }
     match words.as_slice() {
+        ["generate", file] => {
+            let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            let schema = db_schema::parse(&source).map_err(|e| format!("{file}:{e}"))?;
+            let out = std::path::PathBuf::from(out.ok_or(USAGE)?);
+            let files =
+                udb_pg::go::generate(&schema, &package).map_err(|e| format!("{file}: {e}"))?;
+            fs::create_dir_all(&out)?;
+            for (name, _) in &files {
+                // Only a file this command wrote is replaced.
+                let target = out.join(name);
+                if target.exists() && !fs::read_to_string(&target)?.starts_with(udb_pg::go::MARKER)
+                {
+                    return Err(format!(
+                        "{} exists and was not generated; refusing to replace it",
+                        target.display()
+                    )
+                    .into());
+                }
+            }
+            for (name, content) in files {
+                fs::write(out.join(name), content)?;
+                // Standard formatting when gofmt is installed; the code compiles either way.
+                let _ = std::process::Command::new("gofmt")
+                    .arg("-w")
+                    .arg(out.join(name))
+                    .status();
+                println!("wrote {}", out.join(name).display());
+            }
+        }
         ["validate", file] => {
             let (_, state) = load(file)?;
             println!(

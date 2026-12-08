@@ -54,3 +54,16 @@ To change the schema, edit `blog.udb`, then repeat steps 2 and 3. A rename needs
 or the column is dropped and added; a change that can lose data needs `--accept-data-loss`.
 
 What differs from the native engine is listed in [specs/postgres.md](../../../../specs/postgres.md).
+
+## The same in Go
+
+The Go client for this schema is checked in at `clients/go`. To regenerate it and run its
+example against the database from step 2:
+
+```bash
+target/debug/udb generate clients/typescript/examples/postgres/blog.udb --out clients/go --package blog
+```
+
+```bash
+cd clients/go && DATABASE_URL=postgres://postgres:example@127.0.0.1:55450/postgres go run ./cmd/example
+```

@@ -4,6 +4,7 @@
 //! [`diff::plan`] turns the difference into SQL that runs in one transaction. Constructs
 //! PostgreSQL cannot honor exactly are rejected, never approximated.
 pub mod diff;
+pub mod go;
 pub mod introspect;
 
 use db_core::{ReferentialAction, SearchSettings, StoragePolicy, Value};
@@ -289,6 +290,12 @@ fn on_delete(action: ReferentialAction) -> char {
 /// `@@search` as a GIN expression index. Field weights become the classes A to D in
 /// descending order; a query passes the real weights to `ts_rank`.
 fn search_def(model: &Model, search: &Search) -> Result<String> {
+    Ok(format!("USING gin (({}))", search_parts(model, search)?.1))
+}
+
+/// The text search configuration as a literal, the indexed `tsvector` expression, and the
+/// distinct field weights in descending order (classes A to D).
+pub(crate) fn search_parts(model: &Model, search: &Search) -> Result<(String, String, Vec<f64>)> {
     let what = format!("@@search {} on {}", search.name, model.name);
     if (search.k1, search.b) != (1.2, 0.75) {
         return Err(format!(
@@ -345,7 +352,7 @@ fn search_def(model: &Model, search: &Search) -> Result<String> {
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(format!("USING gin (({}))", parts.join(" || ")))
+    Ok((literal(config), parts.join(" || "), weights))
 }
 
 fn table(schema: &Schema, model: &Model) -> Result<Table> {

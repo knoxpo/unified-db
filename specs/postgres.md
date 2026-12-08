@@ -13,6 +13,7 @@ udb lsp                    language server
 udb info --url URL         server version; whether the vector extension is available
 udb diff FILE --url URL    print the SQL push would run
 udb push FILE --url URL [--accept-data-loss] [--prune]
+udb generate FILE --out DIR [--package NAME]    typed Go client
 ```
 
 The URL may also come from `DATABASE_URL`. A push runs in one transaction and records the
@@ -20,8 +21,8 @@ SQL and the schema text in `public._udb_migrations`. Each statement is sent alon
 from a schema file cannot add a second command. Servers older than 17 are refused. TLS is
 used when the server offers it, verified against the system's root certificates.
 
-Generated clients come from the existing `unified-db generate`; the output is the same for
-both targets.
+TypeScript and Rust clients come from the existing `unified-db generate`; the output is the
+same for both targets. The Go client comes from `udb generate` and is PostgreSQL only.
 
 ## Mapping
 
@@ -72,7 +73,9 @@ both targets.
   syntax error, so traversal stays a recursive query on every version.
 - Vector fields in the Rust client, in the editor grammars and `@@vectorIndex` completion, and in `unified-db` for the
   native engine, which refuses them.
-- Go and Rust clients on PostgreSQL. MySQL. CockroachDB is untested.
+- The Rust client on PostgreSQL. MySQL. CockroachDB is untested.
+- In the Go client: relation includes, nested writes, conditions across relations or inside
+  JSON (use `Raw`), and aggregates other than `Count`.
 - The TypeScript package is still private and unpublished.
 
 ## Vectors
@@ -87,6 +90,32 @@ The TypeScript client reads and writes a vector as `number[]` and adds
 `db.model.nearest(field, vector, { limit, metric?, where? })`, which returns records nearest
 first with their distance (`cosine` by default, `l2`, or `ip` as negative inner product).
 Records without a vector are never returned.
+
+## Go client
+
+`udb generate FILE --out DIR --package NAME` writes two files into `DIR`: `unified_db.go`
+(models) and `unified_db_runtime.go` (the runtime, the same for every schema). They form one
+package that depends only on `github.com/jackc/pgx/v5`; there is no runtime module to install.
+Only files carrying the `// @generated` marker are replaced. `gofmt` formats them when it is
+installed.
+
+- `New(q)` takes a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx`. `db.Tx(ctx, func(tx *DB) error)`
+  commits when the function returns nil. It is PostgreSQL's default isolation, not the
+  `REPEATABLE READ` the TypeScript client uses.
+- Each model has a struct, a `…Create` input and a `Table` with `Create`, `FindMany`,
+  `FindFirst`, `Count`, `Update`, `Delete`, `Search` and `Nearest`. In the create input a
+  defaulted or nullable column is nil-able; nil leaves the column to the database. A nullable
+  column with a default therefore cannot be created as NULL.
+- Conditions are typed per column (`PostCols.Views.Gte(5).And(…)`); values always travel as
+  arguments. `Update` and `Delete` refuse the empty condition; `All()` means every row.
+- An `@@edge` model adds `Reach<Model>` and `Reach<Model>Inbound` to the client.
+- Types: `Int` `int64`, `Uuid` `string`, `Timestamp` and `Date` `time.Time`, `Decimal`
+  `pgtype.Numeric`, `Time` `pgtype.Time`, `Interval` `pgtype.Interval`, `Json`
+  `json.RawMessage`, a declared `type` a struct stored as JSON, `Vector(n)` `Vector`
+  (`[]float32`). `File` and `Unsupported(...)` fields are refused.
+
+`clients/go` holds the client generated from the blog example, its tests and
+`cmd/example`. Its module is named `blog` and is not meant to be imported from elsewhere.
 
 ## Evidence
 
@@ -111,3 +140,7 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
 - `UDB_PGVECTOR_URL=... node --test test/vector.test.ts` passes on pgvector 17 and 19.
 - Not run: PostgreSQL 18, a remote server over TLS, CockroachDB, an index over real data
   sizes.
+- Go client, 2026-12-08: `UDB_PGVECTOR_URL=... go test ./...` in `clients/go` passes on
+  pgvector 17 and 19 against a database `udb push` gave the blog example; `go vet` and
+  `gofmt -l` report nothing; `go run ./cmd/example` prints the expected rows. A Rust test
+  fails when the checked-in Go files no longer match the generator. CI runs no Go.
