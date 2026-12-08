@@ -23,9 +23,11 @@ line. The packages here only colour text and start that command.
 
 - **Diagnostics**: the parser's error, at its position. The parser stops at the first
   error, so a file shows one problem at a time.
-- **Formatting**: one declaration per line, two-space indentation, single spaces, at most
-  one blank line; comments and declaration order are kept. A file that does not parse is
-  left untouched.
+- **Formatting**: one declaration per line, two-space indentation, at most one blank line;
+  comments and declaration order are kept. Field names, types and attributes line up in
+  columns within each run of fields (a blank line or an `@@` line starts a new run), as do
+  `[key]` lines and generator settings. Routine bodies are re-indented and spaced around
+  operators; their line breaks are kept. A file that does not parse is left untouched.
 - **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`;
   types (scalars, models, enums); `@` and `@@` attributes; argument names not yet written;
   field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index`, `@@search` and

@@ -71,7 +71,9 @@ fn the_attribute_table_names_only_what_the_parser_accepts() {
 #[test]
 fn formatting_keeps_comments_order_and_meaning() {
     let source = "// shop schema\n\n\n// roles\nenum Role { ADMIN // boss\n MEMBER }\nmodel   User{ // people\n\n  id   Uuid   @id   @default( uuid( ) )\n\n\n  // contact\n  email Text @unique // login\n  tags Text [ ] ?\n  price Decimal( 10 ,2 )\n  posts Post[]\n  @@index( [ email ] , name : \"e\" )\n  // tail\n}\nmodel Post { id Int @id\n authorId Uuid\n author User @relation(fields:[authorId],\n   // owner\n   references:[id],onDelete:Cascade) }\n// end";
-    let expected = "// shop schema\n\n// roles\nenum Role {\n  ADMIN // boss\n  MEMBER\n}\n\nmodel User { // people\n  id Uuid @id @default(uuid())\n\n  // contact\n  email Text @unique // login\n  tags Text[]?\n  price Decimal(10, 2)\n  posts Post[]\n  @@index([email], name: \"e\")\n  // tail\n}\n\nmodel Post {\n  id Int @id\n  authorId Uuid\n  // owner\n  author User @relation(fields: [authorId], references: [id], onDelete: Cascade)\n}\n\n// end\n";
+    // Columns: names and types padded within each run of fields; a blank line starts a new
+    // run, a comment does not.
+    let expected = "// shop schema\n\n// roles\nenum Role {\n  ADMIN // boss\n  MEMBER\n}\n\nmodel User { // people\n  id Uuid @id @default(uuid())\n\n  // contact\n  email Text           @unique // login\n  tags  Text[]?\n  price Decimal(10, 2)\n  posts Post[]\n  @@index([email], name: \"e\")\n  // tail\n}\n\nmodel Post {\n  id       Int  @id\n  authorId Uuid\n  // owner\n  author   User @relation(fields: [authorId], references: [id], onDelete: Cascade)\n}\n\n// end\n";
     assert_eq!(format(source).unwrap(), expected);
 
     for source in [source, SHOP, EVERYTHING, SEEDS[0], SEEDS[1], ""] {

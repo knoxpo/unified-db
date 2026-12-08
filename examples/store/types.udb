@@ -21,7 +21,7 @@ type Address {
 
 // A product's fixed specs, and any number of other attributes, each a Text.
 type Specs {
-  weightG     Int @min(1)
+  weightG     Int   @min(1)
   color       Text?
   [attribute] Text
 }

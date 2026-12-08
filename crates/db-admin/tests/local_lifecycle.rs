@@ -616,7 +616,7 @@ fn schema_push_diff_and_pull_work_over_the_native_protocol() {
         session.exchange(serde_json::json!({"request_id":request_id(),"action":"schema_pull"}));
     assert_eq!(pulled["kind"], "Schema", "{pulled}");
     let live = pulled["source"].as_str().unwrap().to_string();
-    let wider = live.replacen("  mail Text\n", "  mail Text\n  extra Text?\n", 1);
+    let wider = live.replacen("  mail  Text\n", "  mail  Text\n  extra Text?\n", 1);
     assert_ne!(wider, live, "{live}");
     let diff = |source: &str| serde_json::json!({"request_id":request_id(),"action":"schema_diff","source":source,"prune":false});
     let same = session.exchange(diff(&live));

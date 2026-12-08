@@ -317,5 +317,6 @@ pub fn print(schema: &Schema) -> String {
     }
     out.truncate(out.trim_end().len());
     out.push('\n');
-    out
+    // Laid out as the formatter would: columns aligned, routines indented.
+    crate::lsp::format(&out).unwrap_or(out)
 }

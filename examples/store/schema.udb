@@ -9,7 +9,7 @@ generator typescript {
 }
 
 generator go {
-  output "./go/store"
+  output  "./go/store"
   package "store"
 }
 
@@ -40,17 +40,17 @@ model Category {
 
 // Prices are whole cents.
 model Product {
-  id          Int        @id
-  categoryId  Int        @map("category_id")
-  sku         Text       @unique
+  id          Int         @id
+  categoryId  Int         @map("category_id")
+  sku         Text        @unique
   name        Text
   description Text
   price       Int
   stock       Int
   specs       Specs
   embedding   Vector(3)?
-  updatedAt   Timestamp? @map("updated_at")
-  category    Category   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  updatedAt   Timestamp?  @map("updated_at")
+  category    Category    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   items       OrderItem[]
   reviews     Review[]
 

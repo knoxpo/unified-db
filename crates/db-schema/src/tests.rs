@@ -218,18 +218,18 @@ type Geo {
 
 type Address {
   street Text
-  kind Kind?
-  geo Geo?
-  lines Text[] @minItems(1) @maxItems(4)
-  extra Json
-  floor Int? @min(-2) @max(40)
-  score Float @min(0.5)
+  kind   Kind?
+  geo    Geo?
+  lines  Text[] @minItems(1) @maxItems(4)
+  extra  Json
+  floor  Int?   @min(-2) @max(40)
+  score  Float  @min(0.5)
 }
 
 model Person {
-  id Int @id
-  name Text
-  joined Timestamp
+  id      Int       @id
+  name    Text
+  joined  Timestamp
   address Address
   history Address[]
 
@@ -615,13 +615,15 @@ mod planning {
         let catalog = tx.admin_catalog().unwrap();
         let (pulled, _) = crate::introspect(&catalog).unwrap();
         let text = crate::print(&pulled);
+        // Columns are padded, so compare with single spaces.
+        let dense = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            text.contains("type CustomerAddress {")
-                && text.contains("tags Text[] @maxItems(2)")
-                && text.contains("lat Float? @min(-90.0) @max(90.0)")
-                && text.contains("geo CustomerAddressGeo?")
-                && text.contains("previous CustomerAddress[]")
-                && !text.contains("Unsupported"),
+            dense.contains("type CustomerAddress {")
+                && dense.contains("tags Text[] @maxItems(2)")
+                && dense.contains("lat Float? @min(-90.0) @max(90.0)")
+                && dense.contains("geo CustomerAddressGeo?")
+                && dense.contains("previous CustomerAddress[]")
+                && !dense.contains("Unsupported"),
             "{text}"
         );
         let again = plan(&parse(&text).unwrap(), &catalog, Options::default()).unwrap();
@@ -906,8 +908,8 @@ fn declared_checks_are_enforced_and_replaced() {
     use db_core::{Row, Value};
     let source = r#"
 model Person {
-  id Int @id
-  age Int
+  id       Int   @id
+  age      Int
   nickName Text? @map("nick")
 
   @@check("age >= 0 AND age < 150")
@@ -1340,7 +1342,7 @@ trigger auditStock after update on Product when (old.stock != new.stock) {
         // Formatting keeps a routine's text, comment included, lays out the rest, and is stable.
         let formatted = format(&text).unwrap();
         assert!(formatted.contains(ROUTINES.trim_end()), "{formatted}");
-        assert!(formatted.contains("generator backend {\n  provider \"go\"\n  output \"./go/store\"\n  package \"store\"\n}"), "{formatted}");
+        assert!(formatted.contains("generator backend {\n  provider \"go\"\n  output   \"./go/store\"\n  package  \"store\"\n}"), "{formatted}");
         assert_eq!(format(&formatted).unwrap(), formatted);
         assert_eq!(parse(&formatted).unwrap(), schema);
 

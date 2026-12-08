@@ -133,21 +133,114 @@ fn join(tokens: &[Token]) -> String {
 /// comments, declaration order and at most one blank line between neighbours. Only spacing
 /// changes, so the result parses to the same schema. A file that does not parse is an error.
 pub fn format(source: &str) -> Result<String> {
-    parse(source)?;
-    Ok(laid_out(source))
+    checked(source, &parse)
 }
 
 /// [`format`] for the text of the file at `path`, whose imports are read relative to it.
 pub fn format_at(source: &str, path: &std::path::Path) -> Result<String> {
-    crate::parse_at(source, path)?;
-    Ok(laid_out(source))
+    checked(source, &|text| crate::parse_at(text, path))
 }
 
-/// The layout of a file known to parse.
-fn laid_out(source: &str) -> String {
-    // A routine (function, procedure, trigger) is kept exactly as written: its body has
-    // nested blocks this layout does not know. Each is swapped for an empty stand-in
-    // declaration, the rest is laid out, and the routine's own text is put back.
+/// The layout of a file that parses with `parse`. Routines are re-indented and re-spaced;
+/// should that ever give a file that parses to anything else, they are kept as written.
+fn checked(source: &str, parse: &dyn Fn(&str) -> Result<crate::Schema>) -> Result<String> {
+    let schema = parse(source)?;
+    let formatted = laid_out(source, true);
+    if parse(&formatted).ok().as_ref() == Some(&schema) {
+        return Ok(formatted);
+    }
+    Ok(laid_out(source, false))
+}
+
+/// A routine with each line indented two spaces per open brace and its tokens spaced the
+/// usual way. Line breaks and comments stay where they are.
+fn format_routine(text: &str) -> String {
+    let tokens = lex(text);
+    let keyword = |t: &str| matches!(t, "if" | "for" | "when" | "while" | "return");
+    let mut out = Vec::new();
+    let (mut depth, mut blank) = (0usize, false);
+    let last_line = tokens.last().map_or(0, |t| t.line);
+    for line in 0..=last_line {
+        let on_line: Vec<&Token> = tokens.iter().filter(|t| t.line == line).collect();
+        let Some(first) = on_line.first() else {
+            // At most one empty line in a row, and none right after an opening brace.
+            blank = !out.is_empty() && !out.last().is_some_and(|l: &String| l.ends_with('{'));
+            continue;
+        };
+        let code: Vec<&Token> = on_line
+            .iter()
+            .copied()
+            .filter(|t| t.kind != Kind::Comment)
+            .collect();
+        let indent = depth.saturating_sub(usize::from(first.text == "}"));
+        let mut text = String::new();
+        for (i, token) in code.iter().enumerate() {
+            let previous = i.checked_sub(1).map(|j| code[j]);
+            let before = i.checked_sub(2).map(|j| code[j]);
+            let space = match (previous, token.text) {
+                (None, _) => false,
+                (_, "," | ")" | "]" | ";" | "." | ":" | "..") => false,
+                (Some(p), _) if matches!(p.text, "(" | "[" | "." | ".." | "!") => false,
+                // A unary minus: after an operator, an opening bracket, a comma or `return`.
+                (Some(p), _)
+                    if p.text == "-"
+                        && before.is_none_or(|b| {
+                            matches!(b.kind, Kind::Op)
+                                || matches!(b.text, "(" | "[" | "," | ":" | "return" | "{")
+                        }) =>
+                {
+                    false
+                }
+                // A call: no space between the name and its arguments.
+                (Some(p), "(" | "[") => p.kind != Kind::Ident || keyword(p.text),
+                _ => true,
+            };
+            if space {
+                text.push(' ');
+            }
+            // `a-1` lexes as `a` and the number `-1`; after a value it is a subtraction.
+            let value = previous.is_some_and(|p| {
+                matches!(p.kind, Kind::Ident | Kind::Num) || matches!(p.text, ")" | "]")
+            });
+            match token.text.strip_prefix('-') {
+                Some(rest)
+                    if token.kind == Kind::Num
+                        && value
+                        && !keyword(previous.map_or("", |p| p.text)) =>
+                {
+                    text += "- ";
+                    text += rest;
+                }
+                _ => text += token.text,
+            }
+        }
+        for token in on_line.iter().filter(|t| t.kind == Kind::Comment) {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text += token.text.trim_end();
+        }
+        if blank && first.text != "}" {
+            out.push(String::new());
+        }
+        blank = false;
+        out.push(format!("{}{text}", "  ".repeat(indent)));
+        for token in &code {
+            match token.text {
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// The layout of a file known to parse. With `routines`, routine bodies are formatted too.
+fn laid_out(source: &str, routines: bool) -> String {
+    // A routine (function, procedure, trigger) is laid out on its own: its body has
+    // nested blocks the declaration layout does not know. Each is swapped for an empty
+    // stand-in declaration, the rest is laid out, and the routine's text is put back.
     let tokens: Vec<Token> = lex(source)
         .into_iter()
         .filter(|t| t.kind != Kind::Comment)
@@ -211,7 +304,14 @@ fn laid_out(source: &str) -> String {
     without += &source[at..];
     let mut out = layout(&without);
     for (n, (start, end)) in spans.iter().enumerate() {
-        out = out.replace(&stand_in(n), &format!("{}\n", &source[*start..*end]));
+        let text = &source[*start..*end];
+        let routine = routines && !text.starts_with("import");
+        let text = if routine {
+            format_routine(text)
+        } else {
+            text.to_string()
+        };
+        out = out.replace(&stand_in(n), &format!("{text}\n"));
     }
     // The stand-ins are blocks, which get a blank line between them; imports stay together.
     let lines: Vec<&str> = out.split('\n').collect();
@@ -255,16 +355,20 @@ fn layout(source: &str) -> String {
         }
         p
     };
-    // Output lines as token ranges with their indentation. The parse above accepted the
-    // file, so the shapes below are the only ones present.
-    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    // Output lines as token ranges with their indentation, and for a field line where its
+    // name and its type end, so the three can be laid out in columns. The parse above
+    // accepted the file, so the shapes below are the only ones present.
+    // (start, end, depth, field columns: name end and type end)
+    type Line = (usize, usize, usize, Option<(usize, usize)>);
+    let mut lines: Vec<Line> = Vec::new();
     let mut p = 0;
     while p < code.len() {
         let model = code[p].text != "enum";
-        lines.push((p, (p + 3).min(code.len()), 0));
+        lines.push((p, (p + 3).min(code.len()), 0, None));
         p += 3;
         while code.get(p).is_some_and(|t| t.text != "}") {
             let start = p;
+            let mut columns = None;
             if !model {
                 p += 1;
             } else if code[p].kind == Kind::AtAt {
@@ -281,14 +385,15 @@ fn layout(source: &str) -> String {
                         _ => break,
                     }
                 }
+                columns = Some((start + name, p.min(code.len())));
                 while code.get(p).is_some_and(|t| t.text == "@") {
                     p = group(p + 2);
                 }
             }
-            lines.push((start, p.min(code.len()), 1));
+            lines.push((start, p.min(code.len()), 1, columns));
         }
         if p < code.len() {
-            lines.push((p, p + 1, 0));
+            lines.push((p, p + 1, 0, None));
         }
         p += 1;
     }
@@ -300,6 +405,11 @@ fn layout(source: &str) -> String {
         indent: usize,
         open: bool,
         close: bool,
+        /// A field's name, type and attributes, aligned with its neighbours when written.
+        columns: Option<[String; 3]>,
+        /// A comment at the end of the line.
+        trailing: String,
+        comment: bool,
     }
     let comment = |token: &Token, indent: usize| Item {
         first: token.line,
@@ -308,10 +418,13 @@ fn layout(source: &str) -> String {
         indent,
         open: false,
         close: false,
+        columns: None,
+        trailing: String::new(),
+        comment: true,
     };
     let mut items = Vec::new();
     let (mut c, mut inside) = (0, false);
-    for &(a, b, indent) in &lines {
+    for &(a, b, indent, split) in &lines {
         // Comments before the line, and any inside it, go on their own lines above it.
         while c < comments.len() && comments[c].0 < b {
             let mut item = comment(&comments[c].1, usize::from(inside));
@@ -321,19 +434,28 @@ fn layout(source: &str) -> String {
             items.push(item);
             c += 1;
         }
-        let mut text = join(&code[a..b]);
+        let mut trailing = String::new();
         while c < comments.len() && comments[c].0 == b && comments[c].1.line == code[b - 1].line {
-            text = format!("{text} {}", comments[c].1.text.trim_end());
+            trailing = format!("{trailing} {}", comments[c].1.text.trim_end());
             c += 1;
         }
         let close = indent == 0 && code[a].text == "}";
         items.push(Item {
             first: code[a].line,
             last: code[b - 1].line,
-            text,
+            text: join(&code[a..b]),
             indent,
             open: indent == 0 && !close,
             close,
+            columns: split.map(|(name, ty)| {
+                [
+                    join(&code[a..name]),
+                    join(&code[name..ty]),
+                    join(&code[ty..b]),
+                ]
+            }),
+            trailing: trailing.trim_start().to_string(),
+            comment: false,
         });
         if indent == 0 {
             inside = !close;
@@ -341,21 +463,67 @@ fn layout(source: &str) -> String {
     }
     items.extend(comments[c..].iter().map(|(_, token)| comment(token, 0)));
 
+    // Where a blank line goes: between top-level declarations, and where the source had one.
+    let blank: Vec<bool> = (0..items.len())
+        .map(|i| {
+            let (item, previous) = (&items[i], i.checked_sub(1).map(|j| &items[j]));
+            previous.is_some_and(|p| {
+                !item.close
+                    && !p.open
+                    && ((item.indent == 0 && p.close) || item.first.saturating_sub(p.last) > 1)
+            })
+        })
+        .collect();
+    // Columns, as Prisma lays them out: within a run of field lines that no blank line or
+    // `@@` line interrupts (comments do not), names and types are padded to one width.
+    let mut widths: Vec<Option<(usize, usize)>> = vec![None; items.len()];
+    let mut i = 0;
+    while i < items.len() {
+        if items[i].columns.is_none() {
+            i += 1;
+            continue;
+        }
+        let mut run = vec![i];
+        let mut j = i + 1;
+        while j < items.len() && !blank[j] && (items[j].columns.is_some() || items[j].comment) {
+            if items[j].columns.is_some() {
+                run.push(j);
+            }
+            j += 1;
+        }
+        let width = |k: usize| {
+            run.iter()
+                .filter_map(|&r| items[r].columns.as_ref())
+                .map(|c| c[k].chars().count())
+                .max()
+                .unwrap_or(0)
+        };
+        let (name, ty) = (width(0), width(1));
+        for &r in &run {
+            widths[r] = Some((name, ty));
+        }
+        i = j;
+    }
+
     let mut out = String::new();
-    let mut previous: Option<&Item> = None;
-    for item in &items {
-        let blank = previous.is_some_and(|p| {
-            !item.close
-                && !p.open
-                && ((item.indent == 0 && p.close) || item.first.saturating_sub(p.last) > 1)
-        });
-        if blank {
+    for (i, item) in items.iter().enumerate() {
+        if blank[i] {
             out.push('\n');
         }
         out += &"  ".repeat(item.indent);
-        out += &item.text;
+        let mut line = match (&item.columns, widths[i]) {
+            (Some([name, ty, attributes]), Some((name_width, ty_width))) => {
+                let mut line = format!("{name:<name_width$} {ty:<ty_width$} {attributes}");
+                line.truncate(line.trim_end().len());
+                line
+            }
+            _ => item.text.clone(),
+        };
+        if !item.trailing.is_empty() {
+            line = format!("{line} {}", item.trailing);
+        }
+        out += &line;
         out.push('\n');
-        previous = Some(item);
     }
     out
 }
