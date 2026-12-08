@@ -26,11 +26,20 @@ line. The packages here only colour text and start that command.
 - **Formatting**: one declaration per line, two-space indentation, single spaces, at most
   one blank line; comments and declaration order are kept. A file that does not parse is
   left untouched.
-- **Completion**: `model`/`enum`; types (scalars, models, enums); `@` and `@@` attributes;
-  argument names not yet written; field names inside `fields`, `references`, `@@id`,
-  `@@unique`, `@@index`, `@@search` and `@@edge` lists; `onDelete` actions, `@default`
-  values including enum members, `@@storage` values.
-- **Hover**, **go to definition** and **outline** for models, enums, attributes and types.
+- **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`;
+  types (scalars, models, enums); `@` and `@@` attributes; argument names not yet written;
+  field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index`, `@@search` and
+  `@@edge` lists; `onDelete` actions, `@default` values including enum members, `@@storage`
+  values. In a generator block: `provider`, `output`, `package`. In a routine: statements,
+  built-ins, functions and procedures, variables, `new`/`old` in a trigger, models after
+  `insert`/`update`/`delete`/`in`, and a model's fields after `new.`, `old.`, a row
+  variable or `Model.`.
+- **Hover**: attributes; a field's declaration wherever it is named (in its model, in an
+  attribute list, as `Model.field`, `new.field` or `row.field`); models, enums and types;
+  a routine's signature at its declaration and at calls; a variable and what it holds;
+  generator blocks and settings; the routine language's keywords and built-ins.
+- **Go to definition** for models, enums, types, routines and generators; **outline** with
+  models, enums, types, routines and generators.
 
 Completion, definition and outline work on files that do not currently parse. They find
 declarations by line shape, so a model written entirely on one line lists only its first
@@ -64,6 +73,13 @@ rev = "<commit that contains editors/tree-sitter-udb>"
 
 Then run `zed: install dev extension` and choose `editors/zed`. Zed needs Rust installed
 through rustup; it adds the `wasm32-wasip2` target and downloads the WASI SDK itself.
+
+After a grammar change: commit it, set `rev` to that commit, and rebuild the extension
+(Extensions page, the dev extension's Rebuild button). Zed keeps the grammar it compiled
+until then; if the queries name a node the old grammar lacks, the log shows
+`failed to load language Unified DB Schema … Invalid node type` and the file is shown as
+plain text. After a server change, reinstall `unified-db` and restart the language server
+(`editor: restart language server`).
 
 ## Before publishing
 

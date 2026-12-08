@@ -42,6 +42,11 @@ model Cache {
   id Int @id
   @@storage(MemoryOnly)
 }
+model Doc {
+  id Int @id
+  embedding Vector(3)?
+  @@vectorIndex(embedding, metric: cosine, name: "doc_embedding")
+}
 "#;
 
 #[test]
@@ -108,10 +113,29 @@ fn has(found: &[String], wanted: &[&str]) {
 
 #[test]
 fn completion_follows_the_position_in_the_file() {
-    assert_eq!(labels("|"), ["model", "type", "enum"]);
+    assert_eq!(
+        labels("|"),
+        [
+            "model",
+            "type",
+            "enum",
+            "function",
+            "procedure",
+            "trigger",
+            "generator"
+        ]
+    );
     assert_eq!(
         labels("model A {\n  id Int @id\n}\n|"),
-        ["model", "type", "enum"]
+        [
+            "model",
+            "type",
+            "enum",
+            "function",
+            "procedure",
+            "trigger",
+            "generator"
+        ]
     );
     // Inside a type: only what a JSON schema can check, and no attributes.
     let shapes = "enum Role { A }\ntype Geo {\n  lat Float\n}\nmodel M {\n  id Int @id\n}\n";
@@ -463,7 +487,7 @@ fn damaged_frames_and_sources_never_panic() {
         let mut chars: Vec<char> = base.chars().collect();
         for _ in 0..=next(3) {
             let i = next(chars.len());
-            match next(3) {
+            match if chars.is_empty() { 2 } else { next(3) } {
                 0 => drop(chars.remove(i)),
                 1 => chars.truncate(i),
                 _ => drop(chars.splice(i..i, pieces[next(pieces.len())].chars())),
@@ -505,4 +529,160 @@ fn type_blocks_format_and_describe_like_models() {
     let outline = symbols(formatted);
     assert_eq!(outline[0]["kind"], 23);
     assert_eq!(outline[0]["children"][1]["name"], "lon");
+}
+
+/// Completion labels where `‸` marks the cursor. Files with routines hold `||`, so they
+/// cannot use the `|` marker that `labels` takes.
+fn store_labels(marked: &str) -> Vec<String> {
+    let offset = marked.find('‸').expect("marker");
+    let line = marked[..offset].matches('\n').count();
+    let col = marked[..offset]
+        .rsplit('\n')
+        .next()
+        .unwrap()
+        .chars()
+        .count();
+    let source = marked.replacen('‸', "", 1);
+    complete(&source, line, col)
+        .into_iter()
+        .map(|entry| entry.label)
+        .collect()
+}
+/// Hover text where `‸` marks the cursor.
+fn hover_at(marked: &str) -> String {
+    let offset = marked.find('‸').expect("marker");
+    let source = marked.replacen('‸', "", 1);
+    let line = marked[..offset].matches('\n').count();
+    let col = marked[..offset]
+        .rsplit('\n')
+        .next()
+        .unwrap()
+        .chars()
+        .count();
+    let found = hover(&source, &json!({"line": line, "character": col}));
+    found["contents"]["value"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+const STORE: &str = include_str!("../../../../examples/store/schema.udb");
+
+#[test]
+fn routines_and_generators_get_hover_completion_definition_and_outline() {
+    let marked = |at: &str, offset: usize| {
+        let i = STORE.find(at).unwrap_or_else(|| panic!("{at}")) + offset;
+        format!("{}‸{}", &STORE[..i], &STORE[i..])
+    };
+    // Fields, wherever they are named; the routine's own names; keywords; generator settings.
+    let cases = [
+        ("  id        Int       @id", 3, "field of model `Customer`"),
+        ("@@index([categoryId]", 10, "categoryId  Int"),
+        ("sum(OrderItem.qty", 15, "field of model `OrderItem`"),
+        ("new.stock - old.stock", 6, "field of model `Product`"),
+        ("order.status != ", 7, "status     OrderStatus"),
+        ("  let order = one", 7, "a row of `Order`, in `payOrder`"),
+        (
+            "function orderTotal",
+            12,
+            "function orderTotal(orderId: Int): Int",
+        ),
+        (
+            "total: orderTotal(orderId)",
+            9,
+            "function orderTotal(orderId: Int): Int",
+        ),
+        ("trigger auditStock", 2, "runs once per changed row"),
+        (
+            "  output \"./typescript\"",
+            3,
+            "relative to this schema file",
+        ),
+        ("generator go", 11, "package \"store\""),
+        ("raise \"no such order\"", 2, "rolls back"),
+        ("@@vectorIndex", 3, "Nearest-neighbour index"),
+    ];
+    for (at, offset, expected) in cases {
+        let text = hover_at(&marked(at, offset));
+        assert!(text.contains(expected), "{at}: {text}");
+    }
+
+    // After `new.`, `row.` and `Model.`: that model's scalar fields; after `insert`: models.
+    let fields = store_labels(&marked("productId: new.id", 15));
+    has(&fields, &["id", "stock", "updatedAt"]);
+    assert!(
+        !fields.contains(&"category".to_string()),
+        "a relation is not a value: {fields:?}"
+    );
+    has(
+        &store_labels(&marked("item.productId)", 5)),
+        &["qty", "unitPrice"],
+    );
+    has(
+        &store_labels(&marked("sum(Order.total", 10)),
+        &["customerId", "total"],
+    );
+    has(
+        &store_labels(&marked("insert StockEvent {", 7)),
+        &["StockEvent", "Product"],
+    );
+    // Anywhere else in a body: statements, built-ins, routines, variables, models.
+    let body = store_labels(&marked("  update Order set { status: \"paid\" }", 2));
+    has(
+        &body,
+        &[
+            "let",
+            "raise",
+            "count",
+            "coalesce",
+            "orderTotal",
+            "restock",
+            "order",
+            "item",
+            "Product",
+        ],
+    );
+    has(
+        &store_labels(&marked("  output \"./typescript\"", 2)),
+        &["provider", "output", "package"],
+    );
+
+    let nothing = definition(
+        STORE,
+        &json!("file:///s.udb"),
+        &json!({"line": 0, "character": 0}),
+    );
+    assert_eq!(nothing, Json::Null);
+    let call = STORE.find("total: orderTotal(orderId)").unwrap() + 9;
+    let line = STORE[..call].matches('\n').count();
+    let col = STORE[..call].rsplit('\n').next().unwrap().chars().count();
+    let found = definition(
+        STORE,
+        &json!("file:///s.udb"),
+        &json!({"line": line, "character": col}),
+    );
+    let declared = STORE[..STORE.find("function orderTotal").unwrap()]
+        .matches('\n')
+        .count();
+    assert_eq!(found["range"]["start"]["line"], declared);
+
+    let names: Vec<String> = symbols(STORE)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| format!("{}:{}", s["kind"], s["name"].as_str().unwrap()))
+        .collect();
+    for wanted in [
+        "5:Product",
+        "12:orderTotal",
+        "12:payOrder",
+        "12:auditStock",
+        "2:typescript",
+        "2:go",
+    ] {
+        assert!(
+            names.contains(&wanted.to_string()),
+            "{wanted} not in {names:?}"
+        );
+    }
 }

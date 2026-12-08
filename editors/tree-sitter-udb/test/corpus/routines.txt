@@ -1,0 +1,236 @@
+==================
+Generator blocks
+==================
+
+generator go {
+  output "./db"
+  package "db"
+}
+
+---
+
+(source_file
+  (generator_declaration
+    (identifier)
+    (generator_setting
+      (identifier)
+      (string
+        (string_content)))
+    (generator_setting
+      (identifier)
+      (string
+        (string_content)))))
+
+==================
+Function with a query, an if and returns
+==================
+
+function orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (type
+      (identifier))
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (binary_expression
+            (member_expression
+              (identifier)
+              (identifier))
+            (member_expression
+              (identifier)
+              (identifier)))
+          (where_clause
+            (binary_expression
+              (member_expression
+                (identifier)
+                (identifier))
+              (identifier)))))
+      (if_statement
+        (binary_expression
+          (identifier)
+          (null))
+        (block
+          (return_statement
+            (number))))
+      (return_statement
+        (identifier)))))
+
+==================
+Procedure with a loop, a row variable, raise, update, delete and a call
+==================
+
+procedure settle(orderId: Int) {
+  let order = one(Order where id == orderId)
+  if (order == null || order.status != "paid") {
+    return;
+  } else if (!exists(Order where id == 0 - 1)) {
+    raise "no"
+  } else {
+    restock(1, -2)
+  }
+  for (item in OrderItem where OrderItem.orderId == orderId) {
+    update Product set { stock: stock - item.qty } where id == item.productId
+  }
+  delete StockEvent where delta == 0
+}
+
+---
+
+(source_file
+  (procedure_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (identifier)
+          (where_clause
+            (binary_expression
+              (identifier)
+              (identifier)))))
+      (if_statement
+        (binary_expression
+          (binary_expression
+            (identifier)
+            (null))
+          (binary_expression
+            (member_expression
+              (identifier)
+              (identifier))
+            (string
+              (string_content))))
+        (block
+          (return_statement))
+        (if_statement
+          (unary_expression
+            (call_expression
+              (identifier)
+              (identifier)
+              (where_clause
+                (binary_expression
+                  (identifier)
+                  (binary_expression
+                    (number)
+                    (number))))))
+          (block
+            (raise_statement
+              (string
+                (string_content))))
+          (block
+            (call_expression
+              (identifier)
+              (number)
+              (number)))))
+      (for_statement
+        (identifier)
+        (identifier)
+        (where_clause
+          (binary_expression
+            (member_expression
+              (identifier)
+              (identifier))
+            (identifier)))
+        (block
+          (update_statement
+            (identifier)
+            (record
+              (record_field
+                (identifier)
+                (binary_expression
+                  (identifier)
+                  (member_expression
+                    (identifier)
+                    (identifier)))))
+            (where_clause
+              (binary_expression
+                (identifier)
+                (member_expression
+                  (identifier)
+                  (identifier)))))))
+      (delete_statement
+        (identifier)
+        (where_clause
+          (binary_expression
+            (identifier)
+            (number)))))))
+
+==================
+Triggers with when, new, old and insert
+==================
+
+trigger touch before insert, update on Product {
+  new.updatedAt = now()
+}
+
+trigger audit after update on Product when (old.stock != new.stock) {
+  insert StockEvent { productId: new.id, delta: new.stock - old.stock, }
+}
+
+---
+
+(source_file
+  (trigger_declaration
+    (identifier)
+    (trigger_event)
+    (trigger_event)
+    (identifier)
+    (block
+      (assignment
+        (member_expression
+          (identifier)
+          (identifier))
+        (call_expression
+          (identifier)))))
+  (trigger_declaration
+    (identifier)
+    (trigger_event)
+    (identifier)
+    (binary_expression
+      (member_expression
+        (identifier)
+        (identifier))
+      (member_expression
+        (identifier)
+        (identifier)))
+    (block
+      (insert_statement
+        (identifier)
+        (record
+          (record_field
+            (identifier)
+            (member_expression
+              (identifier)
+              (identifier)))
+          (record_field
+            (identifier)
+            (binary_expression
+              (member_expression
+                (identifier)
+                (identifier))
+              (member_expression
+                (identifier)
+                (identifier)))))))))

@@ -19,6 +19,8 @@ enum Kind {
     Sym,
     AtAt,
     Comment,
+    /// An operator of the routine language: `.`, `=`, `==`, `&&`, ….
+    Op,
 }
 /// `line` and `col` are zero-based; `col` counts characters, as the parser's positions do.
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +93,8 @@ fn lex(source: &str) -> Vec<Token<'_>> {
             (Kind::AtAt, 2)
         } else if "{}()[],:?@".contains(c) {
             (Kind::Sym, 1)
+        } else if let Some(op) = crate::logic::operator(&rest.chars().take(2).collect::<Vec<_>>()) {
+            (Kind::Op, op.len())
         } else {
             (i, col) = (i + c.len_utf8(), col + 1);
             continue;
@@ -233,7 +237,9 @@ fn layout(source: &str) -> String {
             } else if code[p].kind == Kind::AtAt {
                 p = group(p + 2);
             } else {
-                p = group(p + 2);
+                // A field's name is one token; a type's `[key]` line starts with three.
+                let name = if code[p].text == "[" { 3 } else { 1 };
+                p = group(p + name + 1);
                 while code
                     .get(p)
                     .is_some_and(|t| matches!(t.text, "[" | "]" | "?"))
@@ -344,7 +350,7 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 17] = [
+const ATTRIBUTES: [Attribute; 18] = [
     attribute("id", false, "id", &[], "Single-field primary key."),
     attribute(
         "unique",
@@ -477,6 +483,13 @@ const ATTRIBUTES: [Attribute; 17] = [
         "was(\"$1\")",
         &[],
         "The collection's earlier name in the same namespace; a push renames it.",
+    ),
+    attribute(
+        "vectorIndex",
+        true,
+        "vectorIndex($1, metric: ${2:cosine}, name: \"$3\")",
+        &["metric", "name"],
+        "Nearest-neighbour index over a `Vector` field; `metric` is `cosine` (default), `l2` or `ip`. PostgreSQL only.",
     ),
 ];
 /// One entry per name in [`SCALARS`], in the same order.
@@ -651,6 +664,13 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
         before.pop();
     }
     let last = before.last().map_or("", |t| t.text);
+    let document = Document::new(source);
+    if let Some(found) = logic::in_routine(&document, &before, line) {
+        return found;
+    }
+    if let Some(found) = logic::in_generator(&document, line) {
+        return found;
+    }
     let open = before
         .iter()
         .rposition(|t| t.text == "{")
@@ -677,6 +697,9 @@ fn complete(source: &str, line: usize, col: usize) -> Vec<Entry> {
                     doc: "A fixed set of named values.",
                 },
             ]
+            .into_iter()
+            .chain(logic::top_level())
+            .collect()
         } else {
             Vec::new()
         };
@@ -881,6 +904,8 @@ struct Document<'a> {
     lines: Vec<&'a str>,
     code: Vec<Token<'a>>,
     blocks: Vec<Block<'a>>,
+    routines: Vec<logic::Routine<'a>>,
+    generators: Vec<logic::Generator<'a>>,
 }
 impl<'a> Document<'a> {
     fn new(source: &'a str) -> Self {
@@ -888,11 +913,20 @@ impl<'a> Document<'a> {
             .into_iter()
             .filter(|t| t.kind != Kind::Comment)
             .collect();
+        let (routines, generators) = logic::declarations(source, &code);
         Self {
             lines: source.split('\n').collect(),
             blocks: outline(&code),
             code,
+            routines,
+            generators,
         }
+    }
+    /// The index of the name at the cursor.
+    fn index(&self, line: usize, col: usize) -> Option<usize> {
+        self.code
+            .iter()
+            .position(|t| t.kind == Kind::Ident && t.line == line && t.col <= col && col <= t.end())
     }
     fn position(&self, line: usize, col: usize) -> Json {
         let text = self.lines.get(line).copied().unwrap_or("");
@@ -956,6 +990,11 @@ fn hover(source: &str, position: &Json) -> Json {
         _ => None,
     }
     .or_else(|| {
+        document
+            .index(line, col)
+            .and_then(|i| logic::hover(&document, i))
+    })
+    .or_else(|| {
         document.block(token.text).map(|block| {
             let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
             if block.model || block.typed {
@@ -984,11 +1023,15 @@ fn hover(source: &str, position: &Json) -> Json {
 fn definition(source: &str, uri: &Json, position: &Json) -> Json {
     let document = Document::new(source);
     let (line, col) = document.cursor(position);
-    match document
-        .word(line, col)
-        .and_then(|(token, _)| document.block(token.text))
-    {
-        Some(block) => json!({"uri": uri, "range": document.range(&block.name)}),
+    let Some((token, _)) = document.word(line, col) else {
+        return Json::Null;
+    };
+    let target = document
+        .block(token.text)
+        .map(|block| block.name)
+        .or_else(|| logic::definition(&document, token.text));
+    match target {
+        Some(name) => json!({"uri": uri, "range": document.range(&name)}),
         None => Json::Null,
     }
 }
@@ -1031,6 +1074,20 @@ fn symbols(source: &str) -> Json {
             )
         })
         .collect();
+    // Function 12 for routines, module 2 for generator blocks.
+    let mut all = all;
+    all.extend(
+        document
+            .routines
+            .iter()
+            .map(|r| symbol(&r.name, 12, r.end, Vec::new())),
+    );
+    all.extend(
+        document
+            .generators
+            .iter()
+            .map(|g| symbol(&g.name, 2, g.end, Vec::new())),
+    );
     Json::Array(all)
 }
 
@@ -1209,5 +1266,6 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
     Ok(())
 }
 
+mod logic;
 #[cfg(test)]
 mod tests;

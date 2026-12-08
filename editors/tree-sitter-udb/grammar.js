@@ -2,7 +2,11 @@
 /// Mirrors the tokenizer and parser in crates/db-schema/src/parse.rs, which is the
 /// authority. Which attributes, arguments and types are valid is checked there, not here.
 
-const commaSep = (rule) => optional(seq(rule, repeat(seq(",", rule))));
+const commaSep = (rule) => optional(commaSep1(rule));
+const commaSep1 = (rule) => seq(rule, repeat(seq(",", rule)));
+
+// Binding strength of the routine language's operators, loosest first.
+const PREC = { or: 1, and: 2, compare: 3, add: 4, multiply: 5, unary: 6, member: 7 };
 
 export default grammar({
   name: "udb",
@@ -11,7 +15,148 @@ export default grammar({
   extras: ($) => [/\s/, $.comment],
 
   rules: {
-    source_file: ($) => repeat(choice($.enum_declaration, $.type_declaration, $.model_declaration)),
+    source_file: ($) =>
+      repeat(
+        choice(
+          $.enum_declaration,
+          $.type_declaration,
+          $.model_declaration,
+          $.function_declaration,
+          $.procedure_declaration,
+          $.trigger_declaration,
+          $.generator_declaration,
+        ),
+      ),
+
+    // `generator go { output "./db" package "db" }`
+    generator_declaration: ($) =>
+      seq("generator", field("name", $.identifier), "{", repeat($.generator_setting), "}"),
+    generator_setting: ($) => seq(field("key", $.identifier), field("value", $.string)),
+
+    // ---- routines: functions, procedures and triggers in the schema's own language ----
+
+    function_declaration: ($) =>
+      seq(
+        "function",
+        field("name", $.identifier),
+        field("parameters", $.parameters),
+        ":",
+        field("returns", $.type),
+        field("body", $.block),
+      ),
+    procedure_declaration: ($) =>
+      seq("procedure", field("name", $.identifier), field("parameters", $.parameters), field("body", $.block)),
+    trigger_declaration: ($) =>
+      seq(
+        "trigger",
+        field("name", $.identifier),
+        field("timing", choice("before", "after")),
+        commaSep1(field("event", $.trigger_event)),
+        "on",
+        field("model", $.identifier),
+        optional(seq("when", "(", field("condition", $._expression), ")")),
+        field("body", $.block),
+      ),
+    trigger_event: (_) => choice("insert", "update", "delete"),
+    parameters: ($) => seq("(", commaSep($.parameter), ")"),
+    parameter: ($) => seq(field("name", $.identifier), ":", field("type", $.type)),
+
+    block: ($) => seq("{", repeat(seq($._statement, optional(";"))), "}"),
+    _statement: ($) =>
+      choice(
+        $.let_statement,
+        $.assignment,
+        $.if_statement,
+        $.for_statement,
+        $.return_statement,
+        $.raise_statement,
+        $.insert_statement,
+        $.update_statement,
+        $.delete_statement,
+        $.call_expression,
+      ),
+    let_statement: ($) =>
+      seq("let", field("name", $.identifier), optional(seq(":", field("type", $.type))), "=", field("value", $._expression)),
+    assignment: ($) =>
+      seq(field("target", choice($.identifier, $.member_expression)), "=", field("value", $._expression)),
+    if_statement: ($) =>
+      prec.right(
+        seq(
+          "if",
+          "(",
+          field("condition", $._expression),
+          ")",
+          field("consequence", $.block),
+          optional(seq("else", field("alternative", choice($.if_statement, $.block)))),
+        ),
+      ),
+    for_statement: ($) =>
+      seq(
+        "for",
+        "(",
+        field("row", $.identifier),
+        "in",
+        field("model", $.identifier),
+        optional($.where_clause),
+        ")",
+        field("body", $.block),
+      ),
+    // A bare `return` is followed by `;` or the closing brace.
+    return_statement: ($) => prec.right(seq("return", optional(field("value", $._expression)))),
+    raise_statement: ($) => seq("raise", field("message", $.string)),
+    insert_statement: ($) => seq("insert", field("model", $.identifier), field("values", $.record)),
+    update_statement: ($) =>
+      seq("update", field("model", $.identifier), "set", field("values", $.record), $.where_clause),
+    delete_statement: ($) => seq("delete", field("model", $.identifier), $.where_clause),
+    record: ($) => seq("{", commaSep($.record_field), optional(","), "}"),
+    record_field: ($) => seq(field("name", $.identifier), ":", field("value", $._expression)),
+    where_clause: ($) => seq("where", field("condition", $._expression)),
+
+    _expression: ($) =>
+      choice(
+        $.binary_expression,
+        $.unary_expression,
+        $.member_expression,
+        $.call_expression,
+        $.parenthesized_expression,
+        $.identifier,
+        $.number,
+        $.string,
+        $.boolean,
+        $.null,
+      ),
+    binary_expression: ($) => {
+      const table = [
+        ["||", PREC.or],
+        ["&&", PREC.and],
+        [choice("==", "!=", "<", "<=", ">", ">="), PREC.compare],
+        [choice("+", "-"), PREC.add],
+        [choice("*", "/", "%"), PREC.multiply],
+      ];
+      return choice(
+        ...table.map(([operator, precedence]) =>
+          prec.left(
+            precedence,
+            seq(field("left", $._expression), field("operator", operator), field("right", $._expression)),
+          ),
+        ),
+      );
+    },
+    unary_expression: ($) =>
+      prec(PREC.unary, seq(field("operator", choice("!", "-")), field("operand", $._expression))),
+    // `new.price`, `row.id`, `OrderItem.qty`
+    member_expression: ($) =>
+      prec(PREC.member, seq(field("object", $.identifier), ".", field("property", $.identifier))),
+    // A call, or a query such as `count(Product where stock > 0)`.
+    call_expression: ($) =>
+      seq(
+        field("function", $.identifier),
+        "(",
+        optional(seq(commaSep($._expression), optional($.where_clause))),
+        ")",
+      ),
+    parenthesized_expression: ($) => seq("(", $._expression, ")"),
+    null: (_) => "null",
 
     enum_declaration: ($) =>
       seq("enum", field("name", $.identifier), "{", repeat($.enum_value), "}"),

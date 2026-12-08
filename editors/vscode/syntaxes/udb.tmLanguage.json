@@ -3,14 +3,30 @@
   "name": "Unified DB Schema",
   "scopeName": "source.udb",
   "patterns": [
-    { "include": "#comment" },
-    { "include": "#model" },
-    { "include": "#enum" },
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#generator"
+    },
+    {
+      "include": "#routine"
+    },
+    {
+      "include": "#model"
+    },
+    {
+      "include": "#enum"
+    },
     {
       "match": "\\b(model|type|enum)\\b(?:\\s+([A-Za-z_][A-Za-z0-9_]*))?",
       "captures": {
-        "1": { "name": "keyword.declaration.udb" },
-        "2": { "name": "entity.name.type.udb" }
+        "1": {
+          "name": "keyword.declaration.udb"
+        },
+        "2": {
+          "name": "entity.name.type.udb"
+        }
       }
     }
   ],
@@ -18,30 +34,55 @@
     "comment": {
       "name": "comment.line.double-slash.udb",
       "begin": "//",
-      "beginCaptures": { "0": { "name": "punctuation.definition.comment.udb" } },
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.comment.udb"
+        }
+      },
       "end": "$"
     },
     "model": {
       "name": "meta.model.udb",
       "begin": "\\b(model|type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
       "beginCaptures": {
-        "1": { "name": "keyword.declaration.model.udb" },
-        "2": { "name": "entity.name.type.model.udb" },
-        "3": { "name": "punctuation.section.block.begin.udb" }
+        "1": {
+          "name": "keyword.declaration.model.udb"
+        },
+        "2": {
+          "name": "entity.name.type.model.udb"
+        },
+        "3": {
+          "name": "punctuation.section.block.begin.udb"
+        }
       },
       "end": "\\}",
-      "endCaptures": { "0": { "name": "punctuation.section.block.end.udb" } },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.block.end.udb"
+        }
+      },
       "patterns": [
-        { "include": "#comment" },
-        { "include": "#attribute" },
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#attribute"
+        },
         {
           "match": "\\b([A-Za-z_][A-Za-z0-9_]*)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
-            "1": { "name": "variable.other.member.udb" },
+            "1": {
+              "name": "variable.other.member.udb"
+            },
             "2": {
               "patterns": [
-                { "include": "#builtin-type" },
-                { "match": ".+", "name": "entity.name.type.udb" }
+                {
+                  "include": "#builtin-type"
+                },
+                {
+                  "match": ".+",
+                  "name": "entity.name.type.udb"
+                }
               ]
             }
           }
@@ -49,29 +90,65 @@
         {
           "name": "meta.type-arguments.udb",
           "begin": "\\(",
-          "beginCaptures": { "0": { "name": "punctuation.section.parens.begin.udb" } },
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.parens.begin.udb"
+            }
+          },
           "end": "\\)",
-          "endCaptures": { "0": { "name": "punctuation.section.parens.end.udb" } },
-          "patterns": [{ "include": "#value" }]
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.parens.end.udb"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#value"
+            }
+          ]
         },
-        { "match": "\\?", "name": "keyword.operator.optional.udb" },
-        { "match": "\\[\\]", "name": "keyword.operator.list.udb" },
-        { "match": "\\b[A-Za-z_][A-Za-z0-9_]*", "name": "variable.other.member.udb" }
+        {
+          "match": "\\?",
+          "name": "keyword.operator.optional.udb"
+        },
+        {
+          "match": "\\[\\]",
+          "name": "keyword.operator.list.udb"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.member.udb"
+        }
       ]
     },
     "enum": {
       "name": "meta.enum.udb",
       "begin": "\\b(enum)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
       "beginCaptures": {
-        "1": { "name": "keyword.declaration.enum.udb" },
-        "2": { "name": "entity.name.type.enum.udb" },
-        "3": { "name": "punctuation.section.block.begin.udb" }
+        "1": {
+          "name": "keyword.declaration.enum.udb"
+        },
+        "2": {
+          "name": "entity.name.type.enum.udb"
+        },
+        "3": {
+          "name": "punctuation.section.block.begin.udb"
+        }
       },
       "end": "\\}",
-      "endCaptures": { "0": { "name": "punctuation.section.block.end.udb" } },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.block.end.udb"
+        }
+      },
       "patterns": [
-        { "include": "#comment" },
-        { "match": "\\b[A-Za-z_][A-Za-z0-9_]*", "name": "variable.other.enummember.udb" }
+        {
+          "include": "#comment"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.enummember.udb"
+        }
       ]
     },
     "attribute": {
@@ -80,67 +157,254 @@
           "name": "meta.attribute.udb",
           "begin": "(@@?[A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
           "beginCaptures": {
-            "1": { "name": "entity.name.function.attribute.udb" },
-            "2": { "name": "punctuation.section.parens.begin.udb" }
+            "1": {
+              "name": "entity.name.function.attribute.udb"
+            },
+            "2": {
+              "name": "punctuation.section.parens.begin.udb"
+            }
           },
           "end": "\\)",
-          "endCaptures": { "0": { "name": "punctuation.section.parens.end.udb" } },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.parens.end.udb"
+            }
+          },
           "patterns": [
             {
               "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
               "captures": {
-                "1": { "name": "variable.parameter.udb" },
-                "2": { "name": "punctuation.separator.key-value.udb" }
+                "1": {
+                  "name": "variable.parameter.udb"
+                },
+                "2": {
+                  "name": "punctuation.separator.key-value.udb"
+                }
               }
             },
-            { "include": "#value" }
+            {
+              "include": "#value"
+            }
           ]
         },
-        { "match": "@@?[A-Za-z_][A-Za-z0-9_]*", "name": "entity.name.function.attribute.udb" }
+        {
+          "match": "@@?[A-Za-z_][A-Za-z0-9_]*",
+          "name": "entity.name.function.attribute.udb"
+        }
       ]
     },
     "builtin-type": {
-      "match": "\\b(Bool|Int|Float|Text|Bytes|Uuid|Timestamp|Date|Time|Interval|Decimal|Varchar|Json|File|Unsupported)\\b",
+      "match": "\\b(Bool|Int|Float|Text|Bytes|Uuid|Timestamp|Date|Time|Interval|Decimal|Varchar|Json|File|Unsupported|Vector)\\b",
       "name": "support.type.primitive.udb"
     },
     "string": {
       "name": "string.quoted.double.udb",
       "begin": "\"",
-      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.udb" } },
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.udb"
+        }
+      },
       "end": "\"|$",
-      "endCaptures": { "0": { "name": "punctuation.definition.string.end.udb" } },
-      "patterns": [{ "match": "\\\\.", "name": "constant.character.escape.udb" }]
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.udb"
+        }
+      },
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.udb"
+        }
+      ]
     },
     "value": {
       "patterns": [
-        { "include": "#comment" },
-        { "include": "#string" },
-        { "match": "(?<![A-Za-z0-9_])-?\\d+(?:\\.\\d+)?\\b", "name": "constant.numeric.udb" },
-        { "match": "\\b(true|false)\\b", "name": "constant.language.boolean.udb" },
-        { "match": "\\b(Cascade|SetNull|Restrict|MemoryOnly|Durable)\\b", "name": "constant.language.udb" },
-        { "include": "#builtin-type" },
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_])-?\\d+(?:\\.\\d+)?\\b",
+          "name": "constant.numeric.udb"
+        },
+        {
+          "match": "\\b(true|false)\\b",
+          "name": "constant.language.boolean.udb"
+        },
+        {
+          "match": "\\b(Cascade|SetNull|Restrict|MemoryOnly|Durable)\\b",
+          "name": "constant.language.udb"
+        },
+        {
+          "include": "#builtin-type"
+        },
         {
           "begin": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
           "beginCaptures": {
-            "1": { "name": "support.function.udb" },
-            "2": { "name": "punctuation.section.parens.begin.udb" }
+            "1": {
+              "name": "support.function.udb"
+            },
+            "2": {
+              "name": "punctuation.section.parens.begin.udb"
+            }
           },
           "end": "\\)",
-          "endCaptures": { "0": { "name": "punctuation.section.parens.end.udb" } },
-          "patterns": [{ "include": "#value" }]
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.parens.end.udb"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#value"
+            }
+          ]
         },
         {
           "name": "meta.array.udb",
           "begin": "\\[",
-          "beginCaptures": { "0": { "name": "punctuation.section.brackets.begin.udb" } },
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.brackets.begin.udb"
+            }
+          },
           "end": "\\]",
-          "endCaptures": { "0": { "name": "punctuation.section.brackets.end.udb" } },
-          "patterns": [{ "include": "#value" }]
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.brackets.end.udb"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#value"
+            }
+          ]
         },
-        { "match": "\\b[A-Za-z_][A-Za-z0-9_]*", "name": "variable.other.udb" },
-        { "match": ",", "name": "punctuation.separator.comma.udb" },
-        { "match": ":", "name": "punctuation.separator.key-value.udb" },
-        { "match": "\\|", "name": "keyword.operator.udb" }
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.udb"
+        },
+        {
+          "match": ",",
+          "name": "punctuation.separator.comma.udb"
+        },
+        {
+          "match": ":",
+          "name": "punctuation.separator.key-value.udb"
+        },
+        {
+          "match": "\\|",
+          "name": "keyword.operator.udb"
+        }
+      ]
+    },
+    "generator": {
+      "name": "meta.generator.udb",
+      "begin": "\\b(generator)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.declaration.generator.udb"
+        },
+        "2": {
+          "name": "entity.name.type.generator.udb"
+        },
+        "3": {
+          "name": "punctuation.section.block.begin.udb"
+        }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.block.end.udb"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.property.udb"
+        }
+      ]
+    },
+    "routine": {
+      "name": "meta.routine.udb",
+      "begin": "^\\s*\\b(function|procedure|trigger)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.declaration.routine.udb"
+        },
+        "2": {
+          "name": "entity.name.function.udb"
+        }
+      },
+      "end": "^\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.block.end.udb"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "match": "\\b(let|if|else|for|in|return|raise|insert|update|delete|set|where|before|after|on|when)\\b",
+          "name": "keyword.control.udb"
+        },
+        {
+          "match": "\\b(true|false)\\b",
+          "name": "constant.language.boolean.udb"
+        },
+        {
+          "match": "\\bnull\\b",
+          "name": "constant.language.null.udb"
+        },
+        {
+          "match": "\\b(new|old)\\b",
+          "name": "variable.language.udb"
+        },
+        {
+          "match": "\\b(now|coalesce|length|lower|upper|abs|round|concat|count|exists|sum|min|max|avg|one)(?=\\s*\\()",
+          "name": "support.function.builtin.udb"
+        },
+        {
+          "include": "#builtin-type"
+        },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "name": "entity.name.function.udb"
+        },
+        {
+          "match": "(?<=\\.)[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.property.udb"
+        },
+        {
+          "match": "\\b[A-Z][A-Za-z0-9_]*",
+          "name": "entity.name.type.udb"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_])\\d+(?:\\.\\d+)?\\b",
+          "name": "constant.numeric.udb"
+        },
+        {
+          "match": "==|!=|<=|>=|&&|\\|\\||[-+*/%<>!=]",
+          "name": "keyword.operator.udb"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.udb"
+        }
       ]
     }
   }

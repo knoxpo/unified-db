@@ -1,6 +1,13 @@
 (comment) @comment
 
-["enum" "model" "type"] @keyword
+["enum" "model" "type" "generator" "function" "procedure" "trigger"] @keyword
+
+[
+  "let" "if" "else" "for" "in" "return" "raise" "insert" "update" "delete" "set" "where"
+  "before" "after" "on" "when"
+] @keyword
+
+(trigger_event) @keyword
 
 (enum_declaration name: (identifier) @type)
 (model_declaration name: (identifier) @type)
@@ -17,11 +24,44 @@
 (argument value: (identifier) @constant)
 (call function: (identifier) @function)
 
+; Generators
+(generator_declaration name: (identifier) @type)
+(generator_setting key: (identifier) @property)
+
+; Routines
+(function_declaration name: (identifier) @function)
+(procedure_declaration name: (identifier) @function)
+(trigger_declaration name: (identifier) @function)
+(trigger_declaration model: (identifier) @type)
+(parameter name: (identifier) @variable.parameter)
+(let_statement name: (identifier) @variable)
+(for_statement row: (identifier) @variable)
+(for_statement model: (identifier) @type)
+(insert_statement model: (identifier) @type)
+(update_statement model: (identifier) @type)
+(delete_statement model: (identifier) @type)
+(record_field name: (identifier) @property)
+(member_expression property: (identifier) @property)
+((member_expression object: (identifier) @variable.builtin)
+  (#any-of? @variable.builtin "new" "old"))
+((member_expression object: (identifier) @type)
+  (#match? @type "^[A-Z]"))
+(call_expression function: (identifier) @function)
+((call_expression function: (identifier) @function.builtin)
+  (#any-of? @function.builtin
+    "now" "coalesce" "length" "lower" "upper" "abs" "round" "concat"
+    "count" "exists" "sum" "min" "max" "avg" "one"))
+(null) @constant.builtin
+
+(binary_expression operator: _ @operator)
+(unary_expression operator: _ @operator)
+"=" @operator
+
 (string) @string
 (escape_sequence) @string.escape
 (number) @number
 (boolean) @boolean
 
 ["{" "}" "(" ")" "[" "]"] @punctuation.bracket
-["," ":"] @punctuation.delimiter
+["," ":" ";" "."] @punctuation.delimiter
 (optional_suffix) @punctuation.special
