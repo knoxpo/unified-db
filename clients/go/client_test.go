@@ -173,6 +173,27 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 		t.Fatalf("filtered %+v", near)
 	}
 
+	// Relations: one query fills a relation on every record, and conditions reach across it.
+	users, err := db.User.FindMany(ctx, Query{OrderBy: []Order{UserCols.Name.Asc()}})
+	must(err)
+	must(db.LoadUserPosts(ctx, users))
+	if !reflect.DeepEqual(titles(users[0].Posts), []string{"Postgres as a graph store", "Typed JSON columns"}) || len(users[2].Posts) != 0 {
+		t.Fatalf("posts %+v", users)
+	}
+	withAuthor, err := db.Post.FindMany(ctx, Query{Where: WherePostAuthor(UserCols.Name.Eq("Bob")), OrderBy: []Order{PostCols.Id.Asc()}})
+	must(err)
+	must(db.LoadPostAuthor(ctx, withAuthor))
+	if len(withAuthor) != 2 || withAuthor[0].Author.Email != "bob@example.com" {
+		t.Fatalf("bob's posts %+v", withAuthor)
+	}
+	silent, err := db.User.Count(ctx, Not(WhereUserPosts(Cond{})))
+	must(err)
+	popular, err := db.User.Count(ctx, WhereUserPosts(PostCols.Views.Gte(10)))
+	must(err)
+	if silent != 1 || popular != 1 {
+		t.Fatalf("silent %d popular %d", silent, popular)
+	}
+
 	// A failed transaction leaves nothing; a committed one keeps its rows.
 	failed := db.Tx(ctx, func(tx *DB) error {
 		if _, err := tx.Post.Update(ctx, PostCols.Id.Eq(1), PostCols.Views.Set(999)); err != nil {

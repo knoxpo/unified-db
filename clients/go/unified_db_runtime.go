@@ -399,3 +399,64 @@ func (t Table[M, C]) Nearest(ctx context.Context, column VectorCol, vector Vecto
 	}
 	return near, err
 }
+
+// related matches rows whose `local` columns equal the `remote` columns of a row in `table`
+// that satisfies cond; the zero Cond asks only that such a row exists. Rows with a NULL
+// remote column are left out, so Not(...) of it means "no related row matches".
+func related(local []string, table string, remote []string, cond Cond) Cond {
+	sql := "(" + strings.Join(local, ", ") + ") IN (SELECT " + strings.Join(remote, ", ") + " FROM " + table +
+		" WHERE " + strings.Join(remote, " IS NOT NULL AND ") + " IS NOT NULL"
+	if cond.sql != "" {
+		sql += " AND " + cond.sql
+	}
+	return Cond{sql: sql + ")", args: cond.args}
+}
+
+func first[T any](found []T) *T {
+	if len(found) == 0 {
+		return nil
+	}
+	value := found[0]
+	return &value
+}
+
+// load fills one relation on every record with a single query per 500 distinct keys: the
+// target rows whose `columns` equal a record's local key, in primary key order. local
+// returns nil when the record's key holds a NULL, which relates it to nothing.
+func load[R, T, C any](ctx context.Context, target Table[T, C], records []R, columns []string, local func(*R) []any, remote func(*T) []any, set func(*R, []T)) error {
+	// ponytail: keys are matched by their quoted text; fine for the integer, text and uuid
+	// keys the schema language allows as references.
+	text := func(key []any) string { return fmt.Sprintf("%q", key) }
+	keys, seen := [][]any{}, map[string]bool{}
+	for i := range records {
+		if key := local(&records[i]); key != nil && !seen[text(key)] {
+			seen[text(key)] = true
+			keys = append(keys, key)
+		}
+	}
+	row := "(" + strings.TrimSuffix(strings.Repeat(mark+", ", len(columns)), ", ") + ")"
+	found := map[string][]T{}
+	for start := 0; start < len(keys); start += 500 {
+		chunk := keys[start:min(start+500, len(keys))]
+		where := Cond{sql: "(" + strings.Join(columns, ", ") + ") IN (" + strings.TrimSuffix(strings.Repeat(row+", ", len(chunk)), ", ") + ")"}
+		for _, key := range chunk {
+			where.args = append(where.args, key...)
+		}
+		rows, err := target.FindMany(ctx, Query{Where: where, OrderBy: []Order{{strings.Join(target.key, ", ")}}})
+		if err != nil {
+			return err
+		}
+		for i := range rows {
+			key := text(remote(&rows[i]))
+			found[key] = append(found[key], rows[i])
+		}
+	}
+	for i := range records {
+		match := []T{}
+		if key := local(&records[i]); key != nil {
+			match = append(match, found[text(key)]...)
+		}
+		set(&records[i], match)
+	}
+	return nil
+}

@@ -1,0 +1,33 @@
+// Fixture for the Go relation tests: a self relation with a nullable key, and a composite key.
+
+model Person {
+  id Int @id
+  name Text
+  managerId Int? @map("manager_id")
+  manager Person? @relation("management", fields: [managerId], references: [id], onDelete: SetNull)
+  reports Person[] @relation("management")
+  seats Seat[]
+
+  @@map("people")
+}
+
+model Room {
+  building Text
+  number Int
+  name Text
+  seats Seat[]
+
+  @@id([building, number])
+  @@map("rooms")
+}
+
+model Seat {
+  id Int @id
+  building Text
+  number Int
+  personId Int? @map("person_id")
+  room Room @relation(fields: [building, number], references: [building, number], onDelete: Cascade)
+  person Person? @relation(fields: [personId], references: [id], onDelete: SetNull)
+
+  @@map("seats")
+}

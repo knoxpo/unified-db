@@ -28,6 +28,8 @@ type User struct {
 	Name      string    `json:"name"`
 	Role      Role      `json:"role"`
 	CreatedAt time.Time `json:"createdAt"`
+	// Filled by LoadUserPosts, never by a query.
+	Posts []Post `json:"posts,omitempty"`
 }
 
 // UserCreate is the input of User.Create. A nil field takes the column's default, or NULL.
@@ -80,6 +82,8 @@ type Post struct {
 	Views     int64    `json:"views"`
 	Meta      PostMeta `json:"meta"`
 	Embedding Vector   `json:"embedding"`
+	// Filled by LoadPostAuthor, never by a query.
+	Author *User `json:"author,omitempty"`
 }
 
 // PostCreate is the input of Post.Create. A nil field takes the column's default, or NULL.
@@ -209,6 +213,42 @@ func New(q Querier) *DB {
 // Use tx, not the outer client, inside.
 func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
 	return pgx.BeginFunc(ctx, d.q, func(tx pgx.Tx) error { return work(New(tx)) })
+}
+
+// LoadUserPosts fills Posts with the Post records of every record, in one query.
+func (d *DB) LoadUserPosts(ctx context.Context, records []User) error {
+	return load(ctx, d.Post, records, []string{"\"author_id\""},
+		func(r *User) []any {
+			return []any{r.Id}
+		},
+		func(t *Post) []any {
+			return []any{t.AuthorId}
+		},
+		func(r *User, found []Post) { r.Posts = found })
+}
+
+// WhereUserPosts matches User records with a related Post that satisfies cond; the zero
+// Cond asks only that one exists. Not(WhereUserPosts(cond)) matches those with none.
+func WhereUserPosts(cond Cond) Cond {
+	return related([]string{"\"id\""}, "\"public\".\"posts\"", []string{"\"author_id\""}, cond)
+}
+
+// LoadPostAuthor fills Author with the User of every record, in one query.
+func (d *DB) LoadPostAuthor(ctx context.Context, records []Post) error {
+	return load(ctx, d.User, records, []string{"\"id\""},
+		func(r *Post) []any {
+			return []any{r.AuthorId}
+		},
+		func(t *User) []any {
+			return []any{t.Id}
+		},
+		func(r *Post, found []User) { r.Author = first(found) })
+}
+
+// WherePostAuthor matches Post records with a related User that satisfies cond; the zero
+// Cond asks only that one exists. Not(WherePostAuthor(cond)) matches those with none.
+func WherePostAuthor(cond Cond) Cond {
+	return related([]string{"\"author_id\""}, "\"public\".\"users\"", []string{"\"id\""}, cond)
 }
 
 // ReachFollows returns the User records within `hops` steps (at most 8) of the

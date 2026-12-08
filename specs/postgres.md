@@ -74,8 +74,8 @@ same for both targets. The Go client comes from `udb generate` and is PostgreSQL
 - Vector fields in the Rust client, in the editor grammars and `@@vectorIndex` completion, and in `unified-db` for the
   native engine, which refuses them.
 - The Rust client on PostgreSQL. MySQL. CockroachDB is untested.
-- In the Go client: relation includes, nested writes, conditions across relations or inside
-  JSON (use `Raw`), and aggregates other than `Count`.
+- In the Go client: nested writes (use `Tx`), conditions inside JSON (use `Raw`), ordering
+  or limiting the records a loader returns per parent, and aggregates other than `Count`.
 - The TypeScript package is still private and unpublished.
 
 ## Vectors
@@ -109,6 +109,14 @@ installed.
 - Conditions are typed per column (`PostCols.Views.Gte(5).And(…)`); values always travel as
   arguments. `Update` and `Delete` refuse the empty condition; `All()` means every row.
 - An `@@edge` model adds `Reach<Model>` and `Reach<Model>Inbound` to the client.
+- Each relation field is a field on the model struct (`*Target` or `[]Target`) that queries
+  leave empty. `db.Load<Model><Relation>(ctx, records)` fills it on every record with one
+  query per 500 distinct keys, in the target's primary key order; a record with no related
+  rows gets nil or an empty list. Records sharing a target each get their own copy.
+- `Where<Model><Relation>(cond)` is a condition on the model: a related record satisfying
+  `cond` exists (any related record, for the zero `Cond`). It nests through further relations.
+  `Not(...)` of it means no related record matches; a record whose own key is NULL matches
+  neither form.
 - Types: `Int` `int64`, `Uuid` `string`, `Timestamp` and `Date` `time.Time`, `Decimal`
   `pgtype.Numeric`, `Time` `pgtype.Time`, `Interval` `pgtype.Interval`, `Json`
   `json.RawMessage`, a declared `type` a struct stored as JSON, `Vector(n)` `Vector`
@@ -144,3 +152,7 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
   pgvector 17 and 19 against a database `udb push` gave the blog example; `go vet` and
   `gofmt -l` report nothing; `go run ./cmd/example` prints the expected rows. A Rust test
   fails when the checked-in Go files no longer match the generator. CI runs no Go.
+- Go relations, 2026-12-08: `UDB_PG_RELATIONS_URL=... go test ./relations/` passes on 17 and
+  19 against a database `udb push` gave `clients/go/relations/relations.udb`: loaders over a
+  self relation with a nullable key and over a composite key, and conditions across one, two
+  and three tables.

@@ -1,7 +1,7 @@
 //! Generates a typed Go client for PostgreSQL: one file of models and one of runtime, in the
 //! caller's package, depending only on pgx.
 use crate::{Result, ident, qualified, search_parts};
-use db_schema::{Model, Schema, Type};
+use db_schema::{Arity, Model, Schema, Type};
 use std::fmt::Write as _;
 
 pub const MARKER: &str = "// @generated";
@@ -119,6 +119,86 @@ fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) 
     ))
 }
 
+/// For each relation of a model: a field on its struct, a `Load…` method that fills the field
+/// on many records with one query, and a `Where…` condition over the related records.
+fn relations(schema: &Schema, m: &Model, record: &mut String, methods: &mut String) -> Result<()> {
+    let name = exported(&m.name);
+    for (field, r) in m.relations() {
+        let missing = || format!("{}.{field}: refers to an undeclared field", m.name);
+        let target = schema.model(&r.model).ok_or_else(missing)?;
+        // The side that lists fields owns the key; the other side reads its owner's.
+        let (local, remote, many) = if r.owns_key() {
+            (r.fields.clone(), r.references.clone(), false)
+        } else {
+            let (_, owner) = schema.owner(m, r).ok_or_else(missing)?;
+            (
+                owner.references.clone(),
+                owner.fields.clone(),
+                r.arity == Arity::Many,
+            )
+        };
+        let columns = |model: &Model, fields: &[String]| -> Result<String> {
+            let columns = model.columns(fields).ok_or_else(missing)?;
+            let quoted: Vec<String> = columns
+                .iter()
+                .map(|c| quoted(&ident(c)))
+                .collect::<Result<_>>()?;
+            Ok(quoted.join(", "))
+        };
+        // The key of a record as Go values; nil when a nullable part is NULL.
+        let key = |model: &Model, fields: &[String], var: &str| -> Result<String> {
+            let (mut guard, mut values) = (String::new(), Vec::new());
+            for f in fields {
+                let scalar = model.scalar(f).ok_or_else(missing)?;
+                let go = exported(f);
+                if scalar.nullable && optional(&scalar.ty)?.starts_with('*') {
+                    let _ = writeln!(guard, "if {var}.{go} == nil {{\nreturn nil\n}}");
+                    values.push(format!("*{var}.{go}"));
+                } else {
+                    values.push(format!("{var}.{go}"));
+                }
+            }
+            Ok(format!("{guard}return []any{{{}}}", values.join(", ")))
+        };
+        let (go, other) = (exported(field), exported(&target.name));
+        let (remote_columns, table) = (
+            columns(target, &remote)?,
+            quoted(&qualified(&(
+                target.namespace.clone(),
+                target.table.clone(),
+            )))?,
+        );
+        let (ty, set, what) = match many {
+            true => (
+                format!("[]{other}"),
+                "found",
+                format!("the {other} records of"),
+            ),
+            false => (
+                format!("*{other}"),
+                "first(found)",
+                format!("the {other} of"),
+            ),
+        };
+        let _ = writeln!(
+            record,
+            "\t// Filled by Load{name}{go}, never by a query.\n\t{go} {ty} `json:\"{field},omitempty\"`"
+        );
+        let _ = writeln!(
+            methods,
+            "// Load{name}{go} fills {go} with {what} every record, in one query.\nfunc (d *DB) Load{name}{go}(ctx context.Context, records []{name}) error {{\nreturn load(ctx, d.{other}, records, []string{{{remote_columns}}},\nfunc(r *{name}) []any {{\n{}\n}},\nfunc(t *{other}) []any {{\n{}\n}},\nfunc(r *{name}, found []{other}) {{ r.{go} = {set} }})\n}}\n",
+            key(m, &local, "r")?,
+            key(target, &remote, "t")?,
+        );
+        let _ = writeln!(
+            methods,
+            "// Where{name}{go} matches {name} records with a related {other} that satisfies cond; the zero\n// Cond asks only that one exists. Not(Where{name}{go}(cond)) matches those with none.\nfunc Where{name}{go}(cond Cond) Cond {{\nreturn related([]string{{{}}}, {table}, []string{{{remote_columns}}}, cond)\n}}\n",
+            columns(m, &local)?,
+        );
+    }
+    Ok(())
+}
+
 fn models(schema: &Schema, package: &str) -> Result<String> {
     let mut w = String::new();
     let names = schema
@@ -204,6 +284,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
                 let _ = write!(required_values, "in.{go}, ");
             }
         }
+        relations(schema, m, &mut record, &mut methods)?;
         let _ = writeln!(w, "type {name} struct {{\n{record}}}\n");
         let _ = writeln!(
             w,
@@ -383,6 +464,29 @@ mod tests {
                 && models.contains("RoleADMIN Role = \"ADMIN\"")
         );
         assert!(models.contains("func (d *DB) ReachFollowsInbound("));
+
+        // Each relation is a field, a loader and a condition. A nullable key relates to nothing.
+        let relations = include_str!("../../../clients/go/relations/relations.udb");
+        let generated = files(relations)
+            .unwrap()
+            .remove(0)
+            .1
+            .replace("blog", "relations");
+        let dense = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            dense(&generated),
+            dense(include_str!("../../../clients/go/relations/unified_db.go")),
+            "regenerate: udb generate clients/go/relations/relations.udb --out clients/go/relations --package relations"
+        );
+        for expected in [
+            "Manager *Person `json:\"manager,omitempty\"`",
+            "Reports []Person `json:\"reports,omitempty\"`",
+            "func (d *DB) LoadSeatRoom(",
+            "if r.ManagerId == nil {",
+            "func WherePersonSeats(cond Cond) Cond {",
+        ] {
+            assert!(generated.contains(expected), "{expected}");
+        }
 
         let file = "model Doc {\n  id Int @id\n  body File\n}";
         assert!(files(file).unwrap_err().contains("no Go type"));

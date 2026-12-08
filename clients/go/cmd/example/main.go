@@ -75,6 +75,14 @@ func main() {
 	check(err)
 	fmt.Println("updated", len(updated))
 
+	// Relations: a condition across the relation, then one query to load it for every record.
+	authors, err := db.User.FindMany(ctx, blog.Query{Where: blog.WhereUserPosts(cols.Views.Gte(10)), OrderBy: []blog.Order{blog.UserCols.Name.Asc()}})
+	check(err)
+	check(db.LoadUserPosts(ctx, authors))
+	for _, author := range authors {
+		fmt.Println("author with 10+ views", author.Name, "posts:", len(author.Posts))
+	}
+
 	// The database refuses JSON without the declared shape.
 	_, err = db.Post.Create(ctx, blog.PostCreate{Id: 9, AuthorId: ann.Id, Title: "bad", Body: "bad", Meta: blog.PostMeta{Tags: []string{}, Minutes: 0}})
 	fmt.Println("minutes 0 refused:", err != nil)
