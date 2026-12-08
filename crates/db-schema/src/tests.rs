@@ -296,7 +296,10 @@ fn types_and_search_settings_print_and_parse_back() {
             "type A { id Uuid } model M { id Int @id }",
             "cannot be checked inside JSON",
         ),
-        ("type A { } model M { id Int @id }", "at least one field"),
+        (
+            "type A { } model M { id Int @id }",
+            "needs a field or a `[key] Type` line",
+        ),
         (
             "type A { a Int @id } model M { id Int @id }",
             "takes only @min",
@@ -1348,5 +1351,88 @@ trigger auditStock after update on Product when (old.stock != new.stock) {
                 && !json.contains("generators")
                 && !json.contains("orderTotal")
         );
+    }
+}
+
+#[test]
+fn a_key_line_lets_a_type_take_other_keys_of_one_type() {
+    let source = "type Labels {\n  env Text\n  owner Text?\n  [key] Text\n}\ntype Scores {\n  [player] Int? @min(0)\n}\nmodel Server {\n  id Int @id\n  labels Labels\n  scores Scores?\n}\n";
+    let schema = parse(source).unwrap();
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    let extra = schema.types[0].extra.as_ref().unwrap();
+    assert_eq!(
+        (extra.name.as_str(), &extra.ty, extra.nullable),
+        ("key", &Type::Text, false)
+    );
+    assert!(
+        schema.types[1].fields.is_empty()
+            && schema.types[1].extra.as_ref().unwrap().min == Some(0.0)
+    );
+
+    // JSON Schema: the other keys' schema in place of `false`, on both engines.
+    let labels = lower::json_schema(&schema, &Type::Composite("Labels".into()), false).unwrap();
+    assert_eq!(
+        labels["additionalProperties"],
+        serde_json::json!({"type": "string"})
+    );
+    let scores = lower::json_schema(&schema, &Type::Composite("Scores".into()), false).unwrap();
+    assert_eq!(
+        scores["additionalProperties"],
+        serde_json::json!({"type": ["integer", "null"], "minimum": 0})
+    );
+    let plain = parse("type P {\n  a Text\n}\nmodel M {\n  id Int @id\n  p P\n}\n").unwrap();
+    let plain = lower::json_schema(&plain, &Type::Composite("P".into()), false).unwrap();
+    assert_eq!(plain["additionalProperties"], serde_json::json!(false));
+    let db = db_core::Database::memory().unwrap();
+    let session = db.admin_session("tenant");
+    let mut tx = db.begin(&session).unwrap();
+    for table in lower(&schema).unwrap() {
+        tx.create_table(table).unwrap();
+    }
+    let ok = serde_json::json!({"env": "prod", "region": "eu"});
+    let bad = serde_json::json!({"env": "prod", "region": 5});
+    let row = |labels: serde_json::Value| {
+        db_core::Row::from([
+            ("id".to_string(), db_core::Value::Int(1)),
+            ("labels".to_string(), db_core::Value::Json(labels)),
+            ("scores".to_string(), db_core::Value::Null),
+        ])
+    };
+    // A failed write fails the whole transaction, so the accepted row goes first.
+    tx.put("Server", row(ok)).unwrap();
+    assert!(
+        tx.put("Server", row(bad)).is_err(),
+        "an other key of the wrong type is refused"
+    );
+
+    // Formatting lays the line out like a field, and is stable.
+    let messy = "type Labels { env  Text\n[ key ]   Text }\nmodel Server {\n  id Int @id\n  labels Labels\n}\n";
+    let formatted = format(messy).unwrap();
+    assert!(formatted.contains("\n  [key] Text\n"), "{formatted}");
+    assert_eq!(format(&formatted).unwrap(), formatted);
+
+    // TypeScript: an index signature every declared member fits.
+    let ts = generate::typescript(&schema).unwrap();
+    assert!(
+        ts.contains("  [key: string]: string | null | undefined;"),
+        "{ts}"
+    );
+
+    for (wrong, message) in [
+        (
+            "model M {\n  id Int @id\n  [key] Text\n}",
+            "only a `type` takes other keys",
+        ),
+        (
+            "type T {\n  [a] Text\n  [b] Int\n}\nmodel M {\n  id Int @id\n  t T\n}",
+            "one `[key] Type` line",
+        ),
+        (
+            "type T {\n}\nmodel M {\n  id Int @id\n  t T\n}",
+            "needs a field or a `[key] Type` line",
+        ),
+    ] {
+        let error = parse(wrong).unwrap_err();
+        assert!(error.message.contains(message), "{wrong}: {error}");
     }
 }

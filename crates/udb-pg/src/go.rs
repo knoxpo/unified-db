@@ -321,7 +321,46 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             };
             let _ = writeln!(w, "\t{} {ty} `json:\"{tag}\"`", exported(&f.name));
         }
-        w += "}\n\n";
+        let Some(extra) = &t.extra else {
+            w += "}\n\n";
+            continue;
+        };
+        // `[key] T`: the other keys go in a map, which the JSON methods below merge with
+        // the declared members.
+        let (name, label) = (exported(&t.name), exported(&extra.name));
+        if t.fields.iter().any(|f| exported(&f.name) == label) {
+            return Err(format!(
+                "type {}: `[{}]` has the name of a field; rename one",
+                t.name, extra.name
+            ));
+        }
+        let value = match extra.nullable {
+            true => optional(&extra.ty)?,
+            false => column_type(&extra.ty)?.0,
+        };
+        let _ = writeln!(
+            w,
+            "\t// Keys beyond the declared ones.\n\t{label} map[string]{value} `json:\"-\"`\n}}\n"
+        );
+        let mut put = String::new();
+        let mut keys = Vec::new();
+        for f in &t.fields {
+            let (member, key) = (exported(&f.name), quoted(&f.name)?);
+            keys.push(key.clone());
+            let _ = match f.nullable {
+                true => writeln!(put, "if v.{member} != nil {{\nout[{key}] = v.{member}\n}}"),
+                false => writeln!(put, "out[{key}] = v.{member}"),
+            };
+        }
+        let skip = match keys.is_empty() {
+            true => String::new(),
+            false => format!("switch key {{\ncase {}:\ncontinue\n}}\n", keys.join(", ")),
+        };
+        let _ = writeln!(
+            w,
+            "// MarshalJSON writes the declared members and every key in {label}.\nfunc (v {name}) MarshalJSON() ([]byte, error) {{\nout := make(map[string]any, len(v.{label})+{})\nfor key, value := range v.{label} {{\nout[key] = value\n}}\n{put}return json.Marshal(out)\n}}\n\n// UnmarshalJSON reads the declared members, and every other key into {label}.\nfunc (v *{name}) UnmarshalJSON(data []byte) error {{\ntype declared {name}\nif err := json.Unmarshal(data, (*declared)(v)); err != nil {{\nreturn err\n}}\nvar all map[string]json.RawMessage\nif err := json.Unmarshal(data, &all); err != nil {{\nreturn err\n}}\nv.{label} = map[string]{value}{{}}\nfor key, raw := range all {{\n{skip}var value {value}\nif err := json.Unmarshal(raw, &value); err != nil {{\nreturn err\n}}\nv.{label}[key] = value\n}}\nreturn nil\n}}\n",
+            t.fields.len()
+        );
     }
     let mut tables = String::new();
     let mut fields = String::new();

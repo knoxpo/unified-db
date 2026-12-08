@@ -617,3 +617,33 @@ model M {
       (identifier)
       (type
         (identifier)))))
+
+==================
+Type with other keys after an array field
+==================
+
+type Labels {
+  tags Text[]
+  [key] Text? @min(1)
+}
+
+---
+
+(source_file
+  (type_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier)
+        (array_suffix)))
+    (other_keys
+      (identifier)
+      (type
+        (identifier)
+        (optional_suffix))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (number)))))))

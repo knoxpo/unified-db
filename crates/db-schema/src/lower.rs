@@ -72,8 +72,7 @@ pub fn json_schema(schema: &Schema, ty: &Type, nullable: bool) -> Result<serde_j
             let def = schema
                 .type_def(name)
                 .ok_or_else(|| SchemaError::new(format!("unknown type `{name}`")))?;
-            let mut properties = serde_json::Map::new();
-            for f in &def.fields {
+            let member = |f: &TypeField| -> Result<serde_json::Value> {
                 let mut member = json_schema(schema, &f.ty, f.nullable)?;
                 if let Some(object) = member.as_object_mut() {
                     let number = |v: f64| match f.ty {
@@ -91,8 +90,17 @@ pub fn json_schema(schema: &Schema, ty: &Type, nullable: bool) -> Result<serde_j
                         }
                     }
                 }
-                properties.insert(f.name.clone(), member);
+                Ok(member)
+            };
+            let mut properties = serde_json::Map::new();
+            for f in &def.fields {
+                properties.insert(f.name.clone(), member(f)?);
             }
+            // `[key] T`: every other key holds a T. Otherwise no other key is allowed.
+            let others = match &def.extra {
+                Some(extra) => member(extra)?,
+                None => json!(false),
+            };
             // Sorted, so a schema read back from the catalog lowers to the same value.
             let mut required: Vec<&str> = def
                 .fields
@@ -105,7 +113,7 @@ pub fn json_schema(schema: &Schema, ty: &Type, nullable: bool) -> Result<serde_j
                 "type": named("object"),
                 "properties": properties,
                 "required": required,
-                "additionalProperties": false,
+                "additionalProperties": others,
             })
         }
         other => {
@@ -419,6 +427,7 @@ impl Enums<'_> {
                         self.types.push(TypeDef {
                             name: name.clone(),
                             fields,
+                            extra: None,
                         });
                         Type::Composite(name)
                     }

@@ -248,6 +248,18 @@ pub fn put_member<T: JsonMember>(
 ) {
     object.insert(name.into(), value.to_json());
 }
+/// Every member not taken yet, each read as a `T`: the keys a `[key] T` line allows.
+pub fn take_rest<T: JsonMember>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<std::collections::BTreeMap<String, T>> {
+    std::mem::take(object)
+        .into_iter()
+        .map(|(key, value)| match T::from_json(value) {
+            Ok(value) => Ok((key, value)),
+            Err(error) => Err(OrmError::Decode(format!("member `{key}`: {error}"))),
+        })
+        .collect()
+}
 
 /// A unique key of a model: its primary key or a declared unique set.
 pub trait UniqueKey {

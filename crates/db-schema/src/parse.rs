@@ -151,6 +151,8 @@ struct RawField {
     ty: RawType,
     attrs: Vec<Attr>,
     pos: Pos,
+    /// Written `[name] Type`: the type of every key a `type` does not declare.
+    extra: bool,
 }
 struct RawModel {
     name: String,
@@ -260,7 +262,11 @@ impl Parser {
                 continue;
             }
             let pos = self.pos();
+            let extra = self.eat('[');
             let name = self.ident()?;
+            if extra {
+                self.expect(']')?;
+            }
             let ty_name = self.ident()?;
             let ty_args = if self.eat('(') {
                 self.args(')', 0)?
@@ -268,7 +274,11 @@ impl Parser {
                 vec![]
             };
             let mut arrays = 0;
-            while self.eat('[') {
+            // `[]` only: a `[` followed by a name starts a type's `[key] Type` line.
+            while self.peek() == Some(&Tok::Sym('['))
+                && self.toks.get(self.i + 1).map(|t| &t.0) == Some(&Tok::Sym(']'))
+            {
+                self.i += 1;
                 self.expect(']')?;
                 arrays += 1;
                 if arrays > MAX_TYPE_SUFFIXES {
@@ -290,6 +300,7 @@ impl Parser {
                 },
                 attrs: field_attrs,
                 pos,
+                extra,
             });
         }
         Ok(RawModel {
@@ -945,8 +956,12 @@ pub fn parse(source: &str) -> Result<Schema> {
         if let Some(attr) = raw.attrs.first() {
             return at(attr.pos, "a type holds fields only");
         }
-        let mut fields = Vec::new();
+        let (mut fields, mut extra) = (Vec::new(), None);
         for field in raw.fields {
+            let (is_extra, field_pos) = (field.extra, field.pos);
+            if is_extra && extra.is_some() {
+                return at(field_pos, "a type takes one `[key] Type` line");
+            }
             let mut member = TypeField {
                 ty: scalar_type(&field.ty, &enum_names, &type_names, field.pos)?,
                 nullable: field.ty.optional,
@@ -974,16 +989,27 @@ pub fn parse(source: &str) -> Result<Schema> {
                 }
                 args.finish()?;
             }
-            fields.push(member);
+            if is_extra {
+                extra = Some(member);
+            } else {
+                fields.push(member);
+            }
         }
         types.push(TypeDef {
             name: raw.name,
             fields,
+            extra,
         });
     }
     let mut models = Vec::new();
     for raw in raw_models {
         positions.push((format!("model `{}`", raw.name), raw.pos));
+        if let Some(field) = raw.fields.iter().find(|f| f.extra) {
+            return at(
+                field.pos,
+                "only a `type` takes other keys; a model's columns are all named",
+            );
+        }
         models.push(build_model(raw, &model_names, &enum_names, &type_names)?);
     }
     let mut schema = Schema {

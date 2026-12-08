@@ -115,9 +115,15 @@ pub fn print(schema: &Schema) -> String {
     }
     for t in &schema.types {
         let _ = writeln!(out, "type {} {{", t.name);
-        for f in &t.fields {
+        let members = t.fields.iter().map(|f| (f, false));
+        for (f, extra) in members.chain(t.extra.iter().map(|f| (f, true))) {
             let optional = if f.nullable { "?" } else { "" };
-            let mut line = format!("  {} {}{optional}", f.name, type_name(&f.ty));
+            let name = if extra {
+                format!("[{}]", f.name)
+            } else {
+                f.name.clone()
+            };
+            let mut line = format!("  {name} {}{optional}", type_name(&f.ty));
             // An Int bound is whole, so it prints without a fraction.
             let bound = |v: f64| match f.ty {
                 Type::Int => format!("{}", v as i64),

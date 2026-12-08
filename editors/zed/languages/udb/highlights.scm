@@ -15,6 +15,7 @@
 (enum_value) @constant
 
 (field name: (identifier) @property)
+(other_keys name: (identifier) @variable.parameter)
 (type name: (identifier) @type)
 
 (attribute "@" @attribute name: (identifier) @attribute)

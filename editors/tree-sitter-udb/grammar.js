@@ -164,7 +164,10 @@ export default grammar({
 
     // The shape of a JSON value: fields only, no attributes.
     type_declaration: ($) =>
-      seq("type", field("name", $.identifier), "{", repeat($.field), "}"),
+      seq("type", field("name", $.identifier), "{", repeat(choice($.field, $.other_keys)), "}"),
+    // `[key] Text`: every key the type does not declare holds a value of this type.
+    other_keys: ($) =>
+      seq("[", field("name", $.identifier), "]", field("type", $.type), repeat($.attribute)),
 
     model_declaration: ($) =>
       seq(
@@ -185,7 +188,8 @@ export default grammar({
         repeat($.array_suffix),
         optional($.optional_suffix),
       ),
-    array_suffix: (_) => seq("[", "]"),
+    // One token, so `[` followed by a name can start a type's `[key]` line instead.
+    array_suffix: (_) => token(seq("[", /[ \t]*/, "]")),
     optional_suffix: (_) => "?",
 
     attribute: ($) => seq("@", field("name", $.identifier), optional($.arguments)),

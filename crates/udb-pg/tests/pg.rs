@@ -590,3 +590,52 @@ function isPaid(status: Status): Bool {
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn a_key_line_admits_other_keys_of_its_type_and_refuses_the_rest() {
+    let Some((mut client, drop)) = database("otherkeys") else {
+        return;
+    };
+    let source = "type Labels {
+  env Text
+  owner Text?
+  [key] Text
+}
+type Scores {
+  [player] Int? @min(0)
+}
+model Server {
+  id Int @id
+  labels Labels
+  scores Scores?
+}";
+    push(&mut client, &state(source));
+    let mut insert = |id: i64, labels: &str, scores: &str| {
+        client.execute(
+            "INSERT INTO \"Server\" (id, labels, scores) VALUES ($1, $2::text::jsonb, $3::text::jsonb)",
+            &[&id, &labels, &scores],
+        )
+    };
+    insert(
+        1,
+        r#"{"env": "prod", "region": "eu", "tier": "a"}"#,
+        r#"{"ann": 3, "bob": null}"#,
+    )
+    .unwrap();
+    insert(2, r#"{"env": "dev", "owner": null}"#, r#"{}"#).unwrap();
+    for (labels, scores) in [
+        (r#"{"env": "prod", "region": 5}"#, "{}"),
+        (r#"{"region": "eu"}"#, "{}"),
+        (r#"{"env": "prod", "owner": 1}"#, "{}"),
+        (r#"{"env": "prod", "region": null}"#, "{}"),
+        (r#"{"env": "prod"}"#, r#"{"ann": -1}"#),
+        (r#"{"env": "prod"}"#, r#"{"ann": "3"}"#),
+    ] {
+        assert!(
+            insert(9, labels, scores).is_err(),
+            "accepted {labels} {scores}"
+        );
+    }
+    std::mem::drop(client);
+    drop();
+}

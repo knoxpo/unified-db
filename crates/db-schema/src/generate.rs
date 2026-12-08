@@ -271,10 +271,38 @@ pub fn rust(schema: &Schema) -> Result<String> {
                 let _ = writeln!(w, "    pub {member}: {ty},");
             }
         }
+        // `[key] T`: the other keys and their values, under the label's name.
+        let extra = match &t.extra {
+            Some(extra) => {
+                let label = ident(&extra.name);
+                if members.iter().any(|(member, _)| *member == label) {
+                    return Err(SchemaError::new(format!(
+                        "type {}: `[{}]` has the name of a field; rename one",
+                        t.name, extra.name
+                    )));
+                }
+                let ty = match extra.nullable {
+                    true => format!("Option<{}>", rust_json_type(&extra.ty)),
+                    false => rust_json_type(&extra.ty),
+                };
+                let _ = writeln!(
+                    w,
+                    "    /// Keys beyond the declared ones.\n    pub {label}: ::std::collections::BTreeMap<String, {ty}>,"
+                );
+                Some(label)
+            }
+            None => None,
+        };
         let _ = writeln!(
             w,
             "}}\nimpl ::db_orm::typed::JsonMember for {name} {{\n    fn to_json(self) -> ::db_orm::serde_json::Value {{\n        let mut object = ::db_orm::serde_json::Map::new();"
         );
+        if let Some(label) = &extra {
+            let _ = writeln!(
+                w,
+                "        for (key, value) in self.{label} {{\n            ::db_orm::typed::put_member(&mut object, &key, value);\n        }}"
+            );
+        }
         for (member, f) in &members {
             let _ = writeln!(
                 w,
@@ -292,6 +320,13 @@ pub fn rust(schema: &Schema) -> Result<String> {
                 w,
                 "            {member}: ::db_orm::typed::take_member(&mut object, \"{}\")?,",
                 f.name
+            );
+        }
+        // Last, so only the keys the declared members did not take remain.
+        if let Some(label) = &extra {
+            let _ = writeln!(
+                w,
+                "            {label}: ::db_orm::typed::take_rest(&mut object)?,"
             );
         }
         let _ = writeln!(w, "        }})\n    }}\n}}");
@@ -825,6 +860,29 @@ pub fn typescript(schema: &Schema) -> Result<String> {
                 ty => format!(": {ty}"),
             };
             let _ = writeln!(w, "  {member}{ty};");
+        }
+        // `[key] T`: TypeScript requires every declared member to fit the index signature,
+        // so it is the union of T and the declared members' types.
+        if let Some(extra) = &t.extra {
+            let with_null = |f: &TypeField| match f.nullable {
+                true => format!("{} | null", ts_type(&f.ty, true)),
+                false => ts_type(&f.ty, true),
+            };
+            let mut union = vec![with_null(extra)];
+            for f in &t.fields {
+                union.push(with_null(f));
+                if f.nullable {
+                    union.push("undefined".into());
+                }
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut union: Vec<String> = union
+                .iter()
+                .flat_map(|ty| ty.split(" | "))
+                .map(str::to_string)
+                .collect();
+            union.retain(|ty| seen.insert(ty.clone()));
+            let _ = writeln!(w, "  [{}: string]: {};", extra.name, union.join(" | "));
         }
         // Conditions on members, for `where: {{ field: {{ member: … }} }}`.
         let _ = writeln!(w, "}}\nexport interface {name}Where {{");

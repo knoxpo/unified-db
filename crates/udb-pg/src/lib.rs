@@ -267,19 +267,9 @@ fn shape(schema: &Schema, ty: &Type, nullable: bool, x: &str) -> Result<String> 
             let def = schema
                 .type_def(name)
                 .ok_or_else(|| format!("unknown type {name}"))?;
-            let mut clauses = vec![is("object")];
-            let others: Vec<String> = def
-                .fields
-                .iter()
-                .map(|f| format!("@.key != {}", json_string(&f.name)))
-                .collect();
-            clauses.push(match others.is_empty() {
-                true => format!("!(exists({x}.keyvalue()))"),
-                false => format!("!(exists({x}.keyvalue() ? ({})))", others.join(" && ")),
-            });
-            for f in &def.fields {
-                let member = format!("{x}.{}", json_string(&f.name));
-                let mut valid = vec![shape(schema, &f.ty, false, &member)?];
+            // The value at `member` has a member's type and bounds (nulls aside).
+            let valid = |f: &db_schema::TypeField, member: &str| -> Result<String> {
+                let mut valid = vec![shape(schema, &f.ty, false, member)?];
                 let number = |v: f64| match f.ty {
                     Type::Int => (v as i64).to_string(),
                     _ => v.to_string(),
@@ -290,7 +280,29 @@ fn shape(schema: &Schema, ty: &Type, nullable: bool, x: &str) -> Result<String> 
                 for (op, bound) in [(">=", f.min_items), ("<=", f.max_items)] {
                     valid.extend(bound.map(|v| format!("{member}.size() {op} {v}")));
                 }
-                let valid = valid.join(" && ");
+                Ok(valid.join(" && "))
+            };
+            let mut clauses = vec![is("object")];
+            let mut other: Vec<String> = def
+                .fields
+                .iter()
+                .map(|f| format!("@.key != {}", json_string(&f.name)))
+                .collect();
+            // A key the type does not declare is refused, or with `[key] T` holds a T.
+            if let Some(extra) = &def.extra {
+                let value = valid(extra, "@.value")?;
+                other.push(match extra.nullable {
+                    true => format!("!(@.value == null || ({value}))"),
+                    false => format!("!({value})"),
+                });
+            }
+            clauses.push(match other.is_empty() {
+                true => format!("!(exists({x}.keyvalue()))"),
+                false => format!("!(exists({x}.keyvalue() ? ({})))", other.join(" && ")),
+            });
+            for f in &def.fields {
+                let member = format!("{x}.{}", json_string(&f.name));
+                let valid = valid(f, &member)?;
                 clauses.push(match f.nullable {
                     true => format!("(!(exists({member})) || {member} == null || ({valid}))"),
                     false => format!("(exists({member}) && {valid})"),

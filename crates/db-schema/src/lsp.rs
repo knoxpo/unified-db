@@ -240,11 +240,13 @@ fn layout(source: &str) -> String {
                 // A field's name is one token; a type's `[key]` line starts with three.
                 let name = if code[p].text == "[" { 3 } else { 1 };
                 p = group(p + name + 1);
-                while code
-                    .get(p)
-                    .is_some_and(|t| matches!(t.text, "[" | "]" | "?"))
-                {
-                    p += 1;
+                // `[]` and `?` after the type; a `[` with a name after it is the next line.
+                loop {
+                    match code.get(p).map(|t| t.text) {
+                        Some("?") => p += 1,
+                        Some("[") if code.get(p + 1).is_some_and(|t| t.text == "]") => p += 2,
+                        _ => break,
+                    }
                 }
                 while code.get(p).is_some_and(|t| t.text == "@") {
                     p = group(p + 2);

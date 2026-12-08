@@ -61,11 +61,6 @@
     }
   },
   {
-    "type": "array_suffix",
-    "named": true,
-    "fields": {}
-  },
-  {
     "type": "assignment",
     "named": true,
     "fields": {
@@ -970,6 +965,42 @@
     }
   },
   {
+    "type": "other_keys",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "type": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "type",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "attribute",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "parameter",
     "named": true,
     "fields": {
@@ -1468,6 +1499,10 @@
         {
           "type": "field",
           "named": true
+        },
+        {
+          "type": "other_keys",
+          "named": true
         }
       ]
     }
@@ -1729,6 +1764,10 @@
   {
     "type": "after",
     "named": false
+  },
+  {
+    "type": "array_suffix",
+    "named": true
   },
   {
     "type": "before",

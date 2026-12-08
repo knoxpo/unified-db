@@ -69,6 +69,31 @@
           "include": "#attribute"
         },
         {
+          "match": "(\\[)([A-Za-z_][A-Za-z0-9_]*)(\\])[ \\t]+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "punctuation.section.brackets.begin.udb"
+            },
+            "2": {
+              "name": "variable.parameter.udb"
+            },
+            "3": {
+              "name": "punctuation.section.brackets.end.udb"
+            },
+            "4": {
+              "patterns": [
+                {
+                  "include": "#builtin-type"
+                },
+                {
+                  "match": ".+",
+                  "name": "entity.name.type.udb"
+                }
+              ]
+            }
+          }
+        },
+        {
           "match": "\\b([A-Za-z_][A-Za-z0-9_]*)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {

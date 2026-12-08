@@ -103,6 +103,10 @@ pub struct EnumDef {
 pub struct TypeDef {
     pub name: String,
     pub fields: Vec<TypeField>,
+    /// `[key] T`: keys beyond the declared fields are allowed, each holding a `T`. Its name
+    /// is the label written between the brackets. Without it no other key is allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<TypeField>,
 }
 /// A JSON object member. A nullable member may be absent or `null`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -367,11 +371,13 @@ impl Schema {
         for t in &self.types {
             let at = |what: String| SchemaError::new(format!("type `{}`: {what}", t.name));
             let mut seen = BTreeSet::new();
-            if t.fields.is_empty() {
-                return Err(at("needs at least one field".into()));
+            if t.fields.is_empty() && t.extra.is_none() {
+                return Err(at("needs a field or a `[key] Type` line".into()));
             }
-            for f in &t.fields {
-                if !valid_name(&f.name) || !seen.insert(&f.name) {
+            // The `[key]` line is checked like a field, except that its label is not a key.
+            let members = t.fields.iter().map(|f| (f, false));
+            for (f, extra) in members.chain(t.extra.iter().map(|f| (f, true))) {
+                if !valid_name(&f.name) || (!extra && !seen.insert(&f.name)) {
                     return Err(at(format!("field `{}` is invalid or repeated", f.name)));
                 }
                 self.validate_type(&f.ty, 0)
