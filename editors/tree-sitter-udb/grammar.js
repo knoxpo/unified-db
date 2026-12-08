@@ -13,6 +13,9 @@ export default grammar({
 
   word: ($) => $.identifier,
   extras: ($) => [/\s/, $.comment],
+  // An argument such as `where: total > 0` holds a condition; a plain value looks the same
+  // until an operator follows.
+  conflicts: ($) => [[$.call, $.call_expression]],
 
   rules: {
     source_file: ($) =>
@@ -26,6 +29,9 @@ export default grammar({
           $.trigger_declaration,
           $.generator_declaration,
           $.import_declaration,
+          $.role_declaration,
+          $.auth_declaration,
+          $.policy_declaration,
         ),
       ),
 
@@ -37,6 +43,31 @@ export default grammar({
     generator_declaration: ($) =>
       seq("generator", field("name", $.identifier), "{", repeat($.generator_setting), "}"),
     generator_setting: ($) => seq(field("key", $.identifier), field("value", $.string)),
+
+    // ---- access: roles, per-transaction values and rules ----
+
+    // `role admin inherits staff, support`
+    role_declaration: ($) =>
+      seq("role", field("name", $.identifier), optional(seq("inherits", commaSep1(field("parent", $.identifier))))),
+    // `auth { userId Int }`
+    auth_declaration: ($) => seq("auth", "{", repeat($.field), "}"),
+    // `policy ownOrders on Order { roles customer  allow read, update  where customerId == auth.userId }`
+    policy_declaration: ($) =>
+      seq(
+        "policy",
+        field("name", $.identifier),
+        "on",
+        field("model", $.identifier),
+        "{",
+        repeat($.policy_setting),
+        "}",
+      ),
+    policy_setting: ($) =>
+      choice(
+        seq(field("key", "roles"), commaSep1(field("role", $.identifier))),
+        seq(field("key", "allow"), commaSep1(field("operation", $.identifier))),
+        seq(field("key", choice("where", "check")), field("condition", $._expression)),
+      ),
 
     // ---- routines: functions, procedures and triggers in the schema's own language ----
 
@@ -205,7 +236,21 @@ export default grammar({
     argument: ($) =>
       seq(optional(seq(field("key", $.identifier), ":")), field("value", $._value)),
     // `Model.field` names an edge end: `@edge(Follows.followee)`.
-    _value: ($) => choice($.string, $.number, $.boolean, $.call, $.member_expression, $.identifier, $.list),
+    _value: ($) =>
+      choice(
+        $.string,
+        $.number,
+        $.boolean,
+        $.call,
+        $.member_expression,
+        $.identifier,
+        $.list,
+        // `where:` and `check:` of `@@allow`.
+        $.binary_expression,
+        $.unary_expression,
+        $.call_expression,
+        $.parenthesized_expression,
+      ),
     call: ($) => seq(field("function", $.identifier), "(", ")"),
     list: ($) => seq("[", commaSep($.argument), "]"),
 

@@ -677,3 +677,93 @@ model User {
             (member_expression
               (identifier)
               (identifier))))))))
+
+================================================================================
+Roles, auth and rules
+================================================================================
+
+role customer
+role admin inherits staff, support
+
+auth {
+  userId Int
+}
+
+model Order {
+  note Text @deny(read, customer)
+  @@allow(read, customer, where: customerId == auth.userId && exists(Customer where id == 1))
+}
+
+policy big on Order {
+  roles customer, staff
+  allow read, update
+  where total >= 100
+  check total > 0
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (role_declaration
+    (identifier))
+  (role_declaration
+    (identifier)
+    (identifier)
+    (identifier))
+  (auth_declaration
+    (field
+      (identifier)
+      (type
+        (identifier))))
+  (model_declaration
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)
+        (arguments
+          (argument
+            (identifier))
+          (argument
+            (identifier)))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (identifier))
+        (argument
+          (identifier))
+        (argument
+          (identifier)
+          (binary_expression
+            (binary_expression
+              (identifier)
+              (member_expression
+                (identifier)
+                (identifier)))
+            (call_expression
+              (identifier)
+              (identifier)
+              (where_clause
+                (binary_expression
+                  (identifier)
+                  (number)))))))))
+  (policy_declaration
+    (identifier)
+    (identifier)
+    (policy_setting
+      (identifier)
+      (identifier))
+    (policy_setting
+      (identifier)
+      (identifier))
+    (policy_setting
+      (binary_expression
+        (identifier)
+        (number)))
+    (policy_setting
+      (binary_expression
+        (identifier)
+        (number)))))

@@ -27,6 +27,17 @@
 (argument value: (identifier) @constant)
 (call function: (identifier) @function)
 
+; Access
+["role" "inherits" "auth" "policy" "roles" "allow" "check"] @keyword
+(role_declaration name: (identifier) @type)
+(role_declaration parent: (identifier) @type)
+(policy_declaration name: (identifier) @function)
+(policy_declaration model: (identifier) @type)
+(policy_setting role: (identifier) @type)
+(policy_setting operation: (identifier) @constant)
+((member_expression object: (identifier) @variable.builtin)
+  (#eq? @variable.builtin "auth"))
+
 ; Generators
 (generator_declaration name: (identifier) @type)
 (generator_setting key: (identifier) @property)

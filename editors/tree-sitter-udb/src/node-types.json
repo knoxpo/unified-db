@@ -18,11 +18,19 @@
         "required": true,
         "types": [
           {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
             "type": "boolean",
             "named": true
           },
           {
             "type": "call",
+            "named": true
+          },
+          {
+            "type": "call_expression",
             "named": true
           },
           {
@@ -42,7 +50,15 @@
             "named": true
           },
           {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
             "type": "string",
+            "named": true
+          },
+          {
+            "type": "unary_expression",
             "named": true
           }
         ]
@@ -151,6 +167,21 @@
       "types": [
         {
           "type": "arguments",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "auth_declaration",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "field",
           "named": true
         }
       ]
@@ -1133,6 +1164,136 @@
     }
   },
   {
+    "type": "policy_declaration",
+    "named": true,
+    "fields": {
+      "model": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "policy_setting",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "policy_setting",
+    "named": true,
+    "fields": {
+      "condition": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "boolean",
+            "named": true
+          },
+          {
+            "type": "call_expression",
+            "named": true
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "member_expression",
+            "named": true
+          },
+          {
+            "type": "null",
+            "named": true
+          },
+          {
+            "type": "number",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "string",
+            "named": true
+          },
+          {
+            "type": "unary_expression",
+            "named": true
+          }
+        ]
+      },
+      "key": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "allow",
+            "named": false
+          },
+          {
+            "type": "check",
+            "named": false
+          },
+          {
+            "type": "roles",
+            "named": false
+          },
+          {
+            "type": "where",
+            "named": false
+          }
+        ]
+      },
+      "operation": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "role": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "procedure_declaration",
     "named": true,
     "fields": {
@@ -1412,6 +1573,32 @@
     }
   },
   {
+    "type": "role_declaration",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "parent": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "source_file",
     "named": true,
     "root": true,
@@ -1420,6 +1607,10 @@
       "multiple": true,
       "required": false,
       "types": [
+        {
+          "type": "auth_declaration",
+          "named": true
+        },
         {
           "type": "enum_declaration",
           "named": true
@@ -1441,7 +1632,15 @@
           "named": true
         },
         {
+          "type": "policy_declaration",
+          "named": true
+        },
+        {
           "type": "procedure_declaration",
+          "named": true
+        },
+        {
+          "type": "role_declaration",
           "named": true
         },
         {
@@ -1912,11 +2111,23 @@
     "named": false
   },
   {
+    "type": "allow",
+    "named": false
+  },
+  {
     "type": "array_suffix",
     "named": true
   },
   {
+    "type": "auth",
+    "named": false
+  },
+  {
     "type": "before",
+    "named": false
+  },
+  {
+    "type": "check",
     "named": false
   },
   {
@@ -1977,6 +2188,10 @@
     "named": false
   },
   {
+    "type": "inherits",
+    "named": false
+  },
+  {
     "type": "insert",
     "named": false
   },
@@ -2005,6 +2220,10 @@
     "named": true
   },
   {
+    "type": "policy",
+    "named": false
+  },
+  {
     "type": "procedure",
     "named": false
   },
@@ -2014,6 +2233,14 @@
   },
   {
     "type": "return",
+    "named": false
+  },
+  {
+    "type": "role",
+    "named": false
+  },
+  {
+    "type": "roles",
     "named": false
   },
   {
