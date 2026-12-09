@@ -16,7 +16,7 @@ pub use ir::*;
 pub use lsp::{format, format_at};
 pub use model::*;
 pub use parse::{MAX_SOURCE_BYTES, builtin, default_index_name, parse, parse_at, parse_file};
-pub use print::print;
+pub use print::{print, type_name};
 
 #[cfg(test)]
 mod tests;

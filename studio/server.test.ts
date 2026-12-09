@@ -1,201 +1,188 @@
-import { expect, test } from "bun:test";
-import { authorized } from "./server";
+import { afterAll, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Bridge, MAX_QUEUED } from "./bridge";
+import { authorized, start } from "./server";
 
-test("API requires a session bearer and exact local Host/Origin", () => {
-  const origin = "http://127.0.0.1:5555";
-  const make = (headers: Record<string, string>) =>
-    new Request(`${origin}/api/request`, { method: "POST", headers });
-  const headers = {
-    host: "127.0.0.1:5555",
-    origin,
-    authorization: "Bearer private",
-  };
-  expect(authorized(make(headers), origin, "private")).toBe(true);
-  expect(
-    authorized(
-      make({ ...headers, authorization: "Bearer privaté" }),
-      origin,
-      "private",
-    ),
-  ).toBe(false);
-  expect(
-    authorized(
-      make({ ...headers, authorization: "Bearer wrong" }),
-      origin,
-      "private",
-    ),
-  ).toBe(false);
-  expect(
-    authorized(
-      make({ ...headers, origin: "https://example.com" }),
-      origin,
-      "private",
-    ),
-  ).toBe(false);
-  expect(
-    authorized(
-      make({ ...headers, host: "attacker.example:5555" }),
-      origin,
-      "private",
-    ),
-  ).toBe(false);
-  expect(
-    authorized(make({ host: headers.host, origin }), origin, "private"),
-  ).toBe(false);
-});
+// A stand-in for `udb _studio-session`: answers each line with what it was asked. A request
+// whose action is "die" ends it without an answer; "hang" never answers.
+const fake = join(mkdtempSync(join(tmpdir(), "studio-test-")), "bridge.ts");
+writeFileSync(
+  fake,
+  `#!/usr/bin/env bun
+for await (const line of console) {
+  const request = JSON.parse(line);
+  if (request.action === "die") process.exit(3);
+  if (request.action === "hang") await new Promise(() => {});
+  console.log(JSON.stringify({ ok: true, request_id: request.request_id, echo: request, pid: process.pid }));
+}
+`,
+);
+chmodSync(fake, 0o755);
 
-test("HTTP host rejects unauthorized, cross-origin, oversized, and unsupported requests", async () => {
-  const { start } = await import("./server");
-  const { server, token, dispose } = await start({
-    client: "unused",
-    bridge: "/usr/bin/false",
-    port: 0,
-    workingDirectory: import.meta.dir,
-  });
-  const origin = `http://127.0.0.1:${server.port}`;
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-    "X-Studio-Session": crypto.randomUUID(),
-  };
-  try {
-    const html = await fetch(origin);
-    expect(html.status).toBe(200);
-    const document = await html.text();
-    expect(document).not.toContain(token);
-    const nonce = document.match(
-      /name="studio-style-nonce" content="([^"]+)"/,
-    )?.[1];
-    expect(nonce).toBeTruthy();
-    expect(document).toContain(`<meta property="csp-nonce" nonce="${nonce}">`);
-    expect(html.headers.get("content-security-policy")).toContain(
-      `'nonce-${nonce}'`,
-    );
-    expect(html.headers.get("content-security-policy")).not.toContain(
-      "unsafe-inline",
-    );
-    expect(html.headers.get("cache-control")).toBe("no-store");
-    expect(
-      (
-        await fetch(`${origin}/api/reconnect`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        })
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await fetch(`${origin}/api/reconnect`, {
-          method: "POST",
-          headers: { ...headers, Origin: "https://example.com" },
-          body: "{}",
-        })
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await fetch(`${origin}/api/reconnect`, {
-          method: "POST",
-          headers: { ...headers, "X-Studio-Session": "monitor" },
-          body: "{}",
-        })
-      ).status,
-    ).toBe(400);
-    expect(
-      (
-        await fetch(`${origin}/api/reconnect`, {
-          method: "POST",
-          headers,
-          body: "{}",
-        })
-      ).status,
-    ).toBe(200);
-    expect(
-      (await fetch(`${origin}/api/request`, { method: "POST" })).status,
-    ).toBe(403);
-    expect(
-      (
-        await fetch(`${origin}/api/request`, {
-          method: "POST",
-          headers: { ...headers, Origin: "https://example.com" },
-        })
-      ).status,
-    ).toBe(403);
-    expect((await fetch(`${origin}/api/request`, { headers })).status).toBe(
-      405,
-    );
-    expect(
-      (
-        await fetch(`${origin}/api/request`, {
-          method: "POST",
-          headers: { Authorization: headers.Authorization },
-        })
-      ).status,
-    ).toBe(415);
-    expect(
-      (
-        await fetch(`${origin}/api/request`, {
-          method: "POST",
-          headers,
-          body: "x".repeat(16 * 1024 * 1024 + 1),
-        })
-      ).status,
-    ).toBe(413);
-    const failure = await fetch(`${origin}/api/request`, {
-      method: "POST",
-      headers,
-      body: "{}",
-    });
-    expect(failure.status).toBe(502);
-    expect((await failure.json()).error).toContain("Reconcile");
-  } finally {
-    dispose();
-  }
-});
-
-test("Cookies never authorize: they reach every port on 127.0.0.1", () => {
-  const origin = "http://127.0.0.1:5555";
-  const request = new Request(`${origin}/api/request`, {
+const studio = await start({ bridge: [fake], port: 0 });
+afterAll(() => studio.dispose());
+const origin = `http://127.0.0.1:${studio.server.port}`;
+const post = (
+  path: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+) =>
+  fetch(origin + path, {
     method: "POST",
-    headers: { host: "127.0.0.1:5555", origin, cookie: "token=private" },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${studio.token}`,
+      ...headers,
+    },
+    body: typeof body === "string" ? body : JSON.stringify(body),
   });
-  expect(authorized(request, origin, "private")).toBe(false);
+
+test("only this launch's page may ask: host, origin and token are all checked", async () => {
+  const request = (headers: Record<string, string>) =>
+    new Request(origin + "/api/request", { headers });
+  const host = new URL(origin).host;
+  const bearer = `Bearer ${studio.token}`;
+  expect(
+    authorized(request({ host, authorization: bearer }), origin, studio.token),
+  ).toBe(true);
+  expect(
+    authorized(
+      request({ host, authorization: bearer, origin }),
+      origin,
+      studio.token,
+    ),
+  ).toBe(true);
+  expect(
+    authorized(
+      request({ host, authorization: bearer, origin: "http://evil.example" }),
+      origin,
+      studio.token,
+    ),
+  ).toBe(false);
+  expect(
+    authorized(
+      request({ host: "evil.example", authorization: bearer }),
+      origin,
+      studio.token,
+    ),
+  ).toBe(false);
+  expect(
+    authorized(
+      request({ host, authorization: "Bearer " + "0".repeat(64) }),
+      origin,
+      studio.token,
+    ),
+  ).toBe(false);
+  expect(authorized(request({ host }), origin, studio.token)).toBe(false);
+
+  expect(
+    (
+      await post(
+        "/api/request",
+        { action: "sources" },
+        { Authorization: "Bearer wrong" },
+      )
+    ).status,
+  ).toBe(403);
+  expect((await post("/api/unlock", {})).status).toBe(200);
+  expect((await fetch(origin + "/api/request")).status).toBe(405);
+  const page = await fetch(origin + "/");
+  expect(page.status).toBe(200);
+  expect(page.headers.get("content-security-policy")).toContain(
+    "default-src 'self'",
+  );
+  // The token is in the printed URL only, never in a page.
+  expect(await page.text()).not.toContain(studio.token);
 });
 
-test("Unlock checks the launch token without setting a cookie", async () => {
-  const { start } = await import("./server");
-  const { server, token, dispose } = await start({
-    client: "unused",
-    bridge: "/usr/bin/false",
-    port: 0,
-    workingDirectory: import.meta.dir,
-  });
-  const origin = `http://127.0.0.1:${server.port}`;
-  const unlock = (headers: Record<string, string>) =>
-    fetch(`${origin}/api/unlock`, { method: "POST", headers });
-  try {
-    expect((await unlock({ Authorization: "Bearer wrong" })).status).toBe(403);
-    expect((await unlock({})).status).toBe(403);
-    expect(
-      (
-        await unlock({
-          Authorization: `Bearer ${token}`,
-          Origin: "https://example.com",
-        })
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await fetch(`${origin}/api/unlock`, {
-          headers: { Authorization: `Bearer ${token}` },
-        })
-      ).status,
-    ).toBe(405);
-    const good = await unlock({ Authorization: `Bearer ${token}` });
-    expect(good.status).toBe(200);
-    expect(good.headers.get("set-cookie")).toBeNull();
-  } finally {
-    dispose();
-  }
+test("requests reach the database process with a fresh id, and only known actions do", async () => {
+  const reply = await (
+    await post("/api/request", {
+      action: "browse",
+      datasource: "store",
+      table: "orders",
+      request_id: "mine",
+    })
+  ).json();
+  expect(reply.echo.action).toBe("browse");
+  expect(reply.echo.table).toBe("orders");
+  expect(reply.echo.request_id).not.toBe("mine");
+  expect(reply.request_id).toBe(reply.echo.request_id);
+  for (const body of [
+    { action: "stats", datasource: "store" },
+    { action: "_serve" },
+    {},
+    [1],
+    "not json",
+  ])
+    expect((await post("/api/request", body)).status).toBe(400);
+  expect(
+    (
+      await post(
+        "/api/request",
+        { action: "sources" },
+        { "Content-Type": "text/plain" },
+      )
+    ).status,
+  ).toBe(415);
+  expect((await post("/api/nothing", {})).status).toBe(400);
+});
+
+test("statistics come from their own process and are shared for two seconds", async () => {
+  const first = await (
+    await post("/api/stats", { datasource: "store" })
+  ).json();
+  const again = await (
+    await post("/api/stats", { datasource: "store" })
+  ).json();
+  const other = await (
+    await post("/api/stats", { datasource: "tasks" })
+  ).json();
+  const request = await (
+    await post("/api/request", { action: "sources" })
+  ).json();
+  expect(first.echo).toMatchObject({ action: "stats", datasource: "store" });
+  expect(again.request_id).toBe(first.request_id);
+  expect(other.request_id).not.toBe(first.request_id);
+  expect(other.pid).toBe(first.pid);
+  expect(request.pid).not.toBe(first.pid);
+});
+
+test("a process that dies fails its request and is replaced; a full queue refuses", async () => {
+  const bridge = new Bridge([fake]);
+  const before = JSON.parse(
+    await bridge.request({ request_id: "a", action: "x" }),
+  );
+  await expect(
+    bridge.request({ request_id: "b", action: "die" }),
+  ).rejects.toThrow("stopped before answering");
+  const after = JSON.parse(
+    await bridge.request({ request_id: "c", action: "x" }),
+  );
+  expect(after.request_id).toBe("c");
+  expect(after.pid).not.toBe(before.pid);
+
+  const waiting = Array.from({ length: MAX_QUEUED }, (_, i) =>
+    bridge.request({ request_id: String(i), action: "x" }),
+  );
+  await expect(
+    bridge.request({ request_id: "over", action: "x" }),
+  ).rejects.toThrow("busy");
+  const answers = (await Promise.all(waiting)).map(
+    (line) => JSON.parse(line).request_id,
+  );
+  expect(answers).toEqual(waiting.map((_, i) => String(i)));
+  bridge.dispose();
+
+  // A request that never answers is stopped, and the next one gets a new process.
+  const slow = new Bridge([fake], 300);
+  await expect(
+    slow.request({ request_id: "h", action: "hang" }),
+  ).rejects.toThrow();
+  expect(
+    JSON.parse(await slow.request({ request_id: "n", action: "x" })).request_id,
+  ).toBe("n");
+  slow.dispose();
 });

@@ -2,8 +2,8 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldLabel } from "@ui-sdk/react/field";
 import { Input } from "@ui-sdk/react/input";
-import { getLaunchToken, setLaunchToken, studioFetch } from "./hosted-auth";
-import "./hosted.css";
+import { getLaunchToken, setLaunchToken, studioFetch } from "./auth";
+import "./gate.css";
 
 // Checks a launch token and remembers it for this origin, so the bare
 // Studio URL keeps working in this browser without the token in the address.

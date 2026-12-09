@@ -11,6 +11,7 @@ pub mod introspect;
 pub mod logic;
 pub mod redis;
 pub mod stats;
+pub mod studio;
 
 use db_schema::{DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Shard, Type};
 use db_schema::{ReferentialAction, SearchSettings, StoragePolicy, Value};
@@ -85,7 +86,7 @@ pub struct Table {
     /// Desired only: an earlier table name in the same schema.
     pub was: Option<String>,
     /// `UNLOGGED`: what `@@storage(MemoryOnly)` becomes. Contents skip the write-ahead log
-    /// and are emptied after a crash, but unlike the native engine they do reach disk files.
+    /// and are emptied after a crash; they still reach disk files.
     pub unlogged: bool,
     /// `PARTITION BY`, and the partitions this tool made or wants.
     pub partition: Option<Partitioning>,
@@ -725,7 +726,7 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
             );
         }
     }
-    // A declared `type` is checked by the database, as the native engine does: a row whose
+    // A declared `type` is checked by the database: a row whose
     // JSON does not have the declared shape is refused whoever writes it.
     let shapes = model
         .scalars()

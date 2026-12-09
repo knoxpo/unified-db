@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { NativeTable } from "./CollectionForm";
+import type { NativeTable } from "./types";
 import {
   erdLayout,
   erdLinks,

@@ -2040,7 +2040,7 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
                         "documentSymbolProvider": true,
                         "documentFormattingProvider": true,
                     },
-                    "serverInfo": {"name": "unified-db schema", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "udb lsp", "version": env!("CARGO_PKG_VERSION")},
                 })
             }
             "shutdown" => Json::Null,

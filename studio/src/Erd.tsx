@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Maximize, Minus, Plus, RotateCcw } from "lucide-react";
 import { Button } from "@ui-sdk/react/button";
-import type { NativeTable } from "./CollectionForm";
+import type { NativeTable } from "./types";
 import {
   BOX_WIDTH,
   HEADER,

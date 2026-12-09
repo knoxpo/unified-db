@@ -16,7 +16,7 @@ fn action(action: ReferentialAction) -> &'static str {
         ReferentialAction::SetNull => "SetNull",
     }
 }
-pub(crate) fn type_name(ty: &Type) -> String {
+pub fn type_name(ty: &Type) -> String {
     match ty {
         Type::Bool => "Bool".into(),
         Type::Int => "Int".into(),

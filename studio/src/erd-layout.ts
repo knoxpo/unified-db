@@ -1,4 +1,4 @@
-import type { NativeTable } from "./CollectionForm";
+import type { NativeTable } from "./types";
 
 export const BOX_WIDTH = 230;
 export const HEADER = 30;

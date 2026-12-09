@@ -135,6 +135,22 @@ static APP: App = App {
             "Only reads. The host's own CPU, memory and disk are not visible to a database connection.",
         ]),
         Command::new(
+            "studio",
+            "FILE",
+            "Open the web Studio on every datasource of the schema",
+        )
+        .flags(&[
+            ("--port PORT", "Studio port (default 5555; 0 chooses a free port)"),
+            ("--no-open", "Print the URL without opening a browser"),
+        ])
+        .examples(&["udb studio schema.udb", "udb studio schema.udb --port 0 --no-open"])
+        .notes(&[
+            "Browse tables and keys, run SQL or Redis commands, and watch each server's statistics.",
+            "Each datasource reads its URL from the variable its url env(\"NAME\") names.",
+            "Serves 127.0.0.1 only, behind a token in the printed URL. Needs Bun.",
+        ]),
+        Command::new("_studio-session", "FILE", "Answer the Studio's requests on stdin").hidden(),
+        Command::new(
             "generate",
             "FILE",
             "Write the clients the file's generator blocks name",
@@ -459,6 +475,7 @@ fn run(args: &[String]) -> Result<()> {
     let (mut url, mut flags, mut words) = (None, Vec::new(), Vec::new());
     let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
     let (mut format, mut wanted, mut only) = (None, None, None);
+    let mut port = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -469,6 +486,7 @@ fn run(args: &[String]) -> Result<()> {
             "--diagrams" => wanted = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--tenant" => tenant = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--datasource" => only = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--port" => port = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             flag if flag.starts_with("--") => flags.push(flag),
             word => words.push(word),
         }
@@ -506,6 +524,7 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
         Some(&"diff") => &["--all-tenants"],
         Some(&("advise" | "stats")) => &["--json"],
+        Some(&"studio") => &["--no-open"],
         Some(&"generate") => &["--upgrade-runtime", "--yes"],
         _ => &[],
     };
@@ -821,6 +840,17 @@ fn run(args: &[String]) -> Result<()> {
                     }
                 }
             }
+        }
+        ["studio", file] => {
+            let port = match port.as_deref().map(str::parse::<u16>) {
+                None => 5555,
+                Some(Ok(port)) => port,
+                Some(Err(_)) => return Err(usage("--port is a number from 0 to 65535")),
+            };
+            udb_pg::studio::launch(file, port, !flags.contains(&"--no-open"))?;
+        }
+        ["_studio-session", file] => {
+            udb_pg::studio::serve(file, io::stdin().lock(), io::stdout().lock())?;
         }
         ["tenants"] => {
             for tenant in tenants(&mut connect(None)?)? {
