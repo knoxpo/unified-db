@@ -392,17 +392,30 @@ pub fn client_query(
         outbound: bool,
         inbound: bool,
         depth: usize,
+        from: Option<&str>,
     ) -> String {
         let pad = "  ".repeat(depth);
         at.relations()
             .filter(|(_, r)| if r.owns_key() { outbound } else { inbound })
+            // Not straight back to the model this one was reached from.
+            .filter(|(_, r)| from != Some(r.model.as_str()) || r.model == at.name)
             .map(|(name, r)| {
                 let inner = schema
                     .models
                     .iter()
                     .find(|m| m.name == r.model)
                     .filter(|_| left > 1)
-                    .map(|target| include(schema, target, left - 1, outbound, inbound, depth + 2))
+                    .map(|target| {
+                        include(
+                            schema,
+                            target,
+                            left - 1,
+                            outbound,
+                            inbound,
+                            depth + 2,
+                            Some(&at.name),
+                        )
+                    })
                     .unwrap_or_default();
                 match inner.is_empty() {
                     true => format!("{pad}  {name}: true,\n"),
@@ -453,13 +466,62 @@ pub fn client_query(
     };
     // A traversal that ends on another model cannot be walked on from there.
     let steps = |t: &udb_schema::Traversal| if t.model == model.name { hops } else { 1 };
-    let why = match model.traversals.is_empty() {
-        true => format!(
-            "// {} declares no traversal over an edge model, so there is nothing to\n// reach: its foreign keys are relations.\n",
+    // Models the relations lead to within the hops, nearest first, that declare traversals
+    // of their own: the edge models the graph walks through on the way.
+    let mut near: Vec<(&udb_schema::Model, u64, &str)> = Vec::new();
+    let mut seen = vec![model.name.as_str()];
+    let mut frontier = vec![model];
+    for distance in 1..hops {
+        let mut next = Vec::new();
+        for at in frontier {
+            for (via, r) in at
+                .relations()
+                .filter(|(_, r)| if r.owns_key() { outbound } else { inbound })
+            {
+                let Some(target) = schema.models.iter().find(|m| m.name == r.model) else {
+                    continue;
+                };
+                if !seen.contains(&target.name.as_str()) {
+                    seen.push(&target.name);
+                    next.push(target);
+                    if !target.traversals.is_empty() {
+                        near.push((target, distance, via));
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    let why = match (model.traversals.is_empty(), near.is_empty()) {
+        (true, true) => format!(
+            "// {} declares no traversal over an edge model, and neither does a model\n// within {hops} hop{}: there is nothing to reach. Its foreign keys are relations.\n",
+            model.name,
+            if hops == 1 { "" } else { "s" }
+        ),
+        (true, false) => format!(
+            "// {} declares no traversal over an edge model: its foreign keys are\n// relations. The models they lead to are reached below.\n",
             model.name
         ),
-        false => "// Graph: traversals over edge models, from one record's key.\n".to_string(),
+        (false, _) => "// Graph: traversals over edge models, from one record's key.\n".to_string(),
     };
+    // What `reach` on a model the relations led to looks like, in each language.
+    let further =
+        |call: &dyn Fn(&udb_schema::Model, &udb_schema::Traversal, u64) -> String| -> String {
+            near.iter()
+            .map(|(at, distance, via)| {
+                let left = hops - distance;
+                format!(
+                    "// Graph: {} is {distance} hop{} away through `{via}`. From each one the query reads:\n{}\n",
+                    at.name,
+                    if *distance == 1 { "" } else { "s" },
+                    at.traversals
+                        .iter()
+                        .map(|t| call(at, t, if t.model == at.name { left } else { 1 }))
+                        .collect::<String>()
+                )
+            })
+            .collect()
+        };
 
     let name = lower(&model.name);
     let mut ts = why.clone();
@@ -475,7 +537,7 @@ pub fn client_query(
     if !model.traversals.is_empty() {
         ts.push_str("\n// Relations: the foreign keys of the same records.\n");
     }
-    let included = include(schema, model, hops, outbound, inbound, 1);
+    let included = include(schema, model, hops, outbound, inbound, 1, None);
     let included = match included.is_empty() {
         true => String::new(),
         false => format!("  include: {{\n{included}  }},\n"),
@@ -581,6 +643,42 @@ pub fn client_query(
         ),
         (false, false) => format!("{read}{loads}\n{why}{reaches}"),
     };
+    let key_of = |at: &udb_schema::Model, field: &dyn Fn(&str) -> String| {
+        at.primary_key
+            .iter()
+            .map(|f| format!("{}.{}", lower(&at.name), field(f)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // The graph part goes first, right under the opening comment, where it is seen.
+    let lead = |text: String, far: String| match text.strip_prefix(why.as_str()) {
+        Some(rest) => format!("{why}{far}{rest}"),
+        None => format!("{text}\n{far}"),
+    };
+    let ts = lead(
+        ts,
+        further(&|at, t, left| {
+            format!(
+                "const {} = await db.{}.reach(\"{}\", [{}], {{ hops: {left} }});\n",
+                t.name,
+                lower(&at.name),
+                t.name,
+                key_of(at, &|f| f.to_string())
+            )
+        }),
+    );
+    let go = lead(
+        go,
+        further(&|at, t, left| {
+            format!(
+                "{}, err := {db}.Reach{}{}(ctx, {}, {left})\n",
+                t.name,
+                upper(&at.name),
+                upper(&t.name),
+                key_of(at, &|f| upper(f))
+            )
+        }),
+    );
     Some((ts, go))
 }
 
@@ -1567,6 +1665,34 @@ mod tests {
             go.contains("db.ReachCustomerFollowing(ctx, records[0].Id, 1)"),
             "{go}"
         );
+        // A model without a traversal still leads to ones that have them: categories hold
+        // products, and a product is reached from over edge models with the hops left.
+        let (ts, go) = client_query(&schema, "categories", None, 3, true, true).unwrap();
+        assert!(ts.starts_with("// Category declares no traversal over an edge model: its foreign keys are\n// relations. The models they lead to are reached below.\n"), "{ts}");
+        assert!(
+            ts.contains(
+                "relations. The models they lead to are reached below.\n// Graph: Product is 1 hop away through `products`. From each one the query reads:\n"
+            ),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("await db.product.reach(\"addOns\", [product.id], { hops: 2 });"),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("await db.product.reach(\"suppliers\", [product.id], { hops: 1 });"),
+            "{ts}"
+        );
+        assert!(
+            go.contains("addOns, err := db.ReachProductAddOns(ctx, product.Id, 2)"),
+            "{go}"
+        );
+        // One hop ends on the products themselves: no hop is left to walk an edge with.
+        let (ts, _) = client_query(&schema, "categories", None, 1, true, true).unwrap();
+        assert!(
+            !ts.contains("reach(") && ts.contains("within 1 hop:"),
+            "{ts}"
+        );
     }
 
     #[test]
@@ -1576,12 +1702,12 @@ mod tests {
              model Post {\n  id Int @id\n  title Text\n  authorId Int @map(\"author\")\n  author Author @relation(fields: [authorId], references: [id])\n  @@map(\"posts\")\n}\n",
         )
         .unwrap();
-        let why = "// Author declares no traversal over an edge model, so there is nothing to\n// reach: its foreign keys are relations.\n";
+        let why = "// Author declares no traversal over an edge model, and neither does a model\n// within 2 hops: there is nothing to reach. Its foreign keys are relations.\n";
         let (ts, go) = client_query(&schema, "Author", None, 2, true, true).unwrap();
         assert_eq!(
             ts,
             format!(
-                "{why}const records = await db.author.findMany({{\n  orderBy: {{ id: \"asc\" }},\n  take: 25,\n  include: {{\n    posts: {{\n      include: {{\n        author: true,\n      }},\n    }},\n  }},\n}});\n"
+                "{why}const records = await db.author.findMany({{\n  orderBy: {{ id: \"asc\" }},\n  take: 25,\n  include: {{\n    posts: true,\n  }},\n}});\n"
             )
         );
         assert_eq!(
