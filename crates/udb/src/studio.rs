@@ -239,12 +239,13 @@ fn record_json(found: &Table, values: &Value) -> Result<(Vec<String>, String)> {
 
 /// The one statement behind a graph: a recursive walk from the start rows along foreign
 /// keys, a step a hop. Each row is a record (table, row, key) and the reference it was
-/// reached by, from the row that holds the foreign key to the row it names. With `keyed`,
-/// `$1` is the start record's key as JSON; otherwise the table's first rows start it.
+/// reached by, from the row that holds the foreign key to the row it names. `key` is the SQL
+/// expression of the start record's key as JSON, a parameter or a quoted literal, placed at
+/// its one position; without it the table's first rows start the walk.
 pub fn graph_query(
     tables: &BTreeMap<Name, Table>,
     table: &str,
-    keyed: bool,
+    key: Option<&str>,
     hops: u64,
     outbound: bool,
     inbound: bool,
@@ -276,16 +277,16 @@ pub fn graph_query(
         ),
     };
     let named = |t: &Name| format!("{}::text", crate::literal(&shown(t)));
-    let first = match (keyed, found.primary_key.as_slice()) {
-        (true, []) => return Err(format!("table `{table}` has no primary key to start from")),
-        (true, key) => format!(
-            "WHERE ({}) = (SELECT {} FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r)",
+    let first = match (key, found.primary_key.as_slice()) {
+        (Some(_), []) => return Err(format!("table `{table}` has no primary key to start from")),
+        (Some(value), key) => format!(
+            "WHERE ({}) = (SELECT {} FROM jsonb_populate_record(NULL::{}, {value}) r)",
             list("t", key),
             list("r", key),
             qualified(start)
         ),
-        (false, []) => format!("LIMIT {GRAPH_FAN}"),
-        (false, key) => format!("ORDER BY {} LIMIT {GRAPH_FAN}", list("t", key)),
+        (None, []) => format!("LIMIT {GRAPH_FAN}"),
+        (None, key) => format!("ORDER BY {} LIMIT {GRAPH_FAN}", list("t", key)),
     };
     let none = "NULL::text, NULL::jsonb, NULL::text, NULL::jsonb, NULL::text";
     let start_rows = format!(
@@ -927,14 +928,23 @@ impl Session {
             Some(_) => Some(record_json(found, &request["key"])?.1),
             None => None,
         };
-        let query = graph_query(
-            &tables,
-            &table,
-            key.is_some(),
-            hops,
-            request["outbound"].as_bool().unwrap_or(true),
-            request["inbound"].as_bool().unwrap_or(true),
-        )?;
+        let build = |start: Option<&str>| {
+            graph_query(
+                &tables,
+                &table,
+                start,
+                hops,
+                request["outbound"].as_bool().unwrap_or(true),
+                request["inbound"].as_bool().unwrap_or(true),
+            )
+        };
+        let query = build(key.as_ref().map(|_| "$1::text::jsonb"))?;
+        // The preview is the same statement built with the start key written in as a quoted
+        // literal at its one position, so it runs as shown.
+        let statement = match &key {
+            Some(key) => build(Some(&format!("{}::jsonb", crate::literal(key))))?,
+            None => query.clone(),
+        };
         let client = self.postgres(&name)?;
         let rows = sql(match &key {
             Some(key) => client.query(&query, &[key]),
@@ -1004,14 +1014,6 @@ impl Session {
                 }
             }
         }
-        // The preview is the statement with the start key written in, so it runs as shown.
-        let statement = match &key {
-            Some(key) => query.replace(
-                "$1::text::jsonb",
-                &format!("{}::jsonb", crate::literal(key)),
-            ),
-            None => query,
-        };
         Ok(json!({
             "kind": "Graph", "nodes": nodes, "edges": edges, "partial": partial,
             "statements": [statement],
@@ -1239,31 +1241,31 @@ mod tests {
             .get_mut(&("t_acme".to_string(), "logs".to_string()))
             .unwrap()
             .foreign_keys = vec![key];
-        let both = graph_query(&tables, "orders", true, 2, true, true).unwrap();
+        let both = graph_query(&tables, "orders", Some("$1::text::jsonb"), 2, true, true).unwrap();
         assert!(both.starts_with("WITH RECURSIVE walk("), "{both}");
         assert_eq!(both.matches("$1").count(), 1);
         // One step out along the key and one step in, each guarded by the table it leaves.
         assert!(both.contains("WHERE w.tbl = 't_acme.logs'::text AND (t.\"id\") = (SELECT r.\"we\"\"ird\" FROM jsonb_populate_record(NULL::\"t_acme\".\"logs\", w.rec) r)"), "{both}");
         assert!(both.contains("WHERE w.tbl = 'orders'::text AND (t.\"we\"\"ird\") = (SELECT r.\"id\" FROM jsonb_populate_record(NULL::\"public\".\"orders\", w.rec) r)\n      LIMIT 26)"), "{both}");
         assert!(both.contains("WHERE w.depth < 2") && both.ends_with("LIMIT 5001"));
-        let out = graph_query(&tables, "orders", false, 1, true, false).unwrap();
+        let out = graph_query(&tables, "orders", None, 1, true, false).unwrap();
         assert_eq!(out.matches("UNION ALL").count(), 0);
         assert!(
             out.contains("ORDER BY t.\"id\" LIMIT 25") && !out.contains("$1"),
             "{out}"
         );
         // Nothing to follow: the start rows alone, without recursion.
-        let alone = graph_query(&tables, "orders", false, 1, false, false).unwrap();
+        let alone = graph_query(&tables, "orders", None, 1, false, false).unwrap();
         assert!(alone.starts_with("WITH walk("), "{alone}");
-        for (table, keyed, hops) in [
-            ("orders'; DROP TABLE orders; --", false, 1),
-            ("orders", false, 0),
-            ("orders", false, MAX_HOPS + 1),
+        for (table, key, hops) in [
+            ("orders'; DROP TABLE orders; --", None, 1),
+            ("orders", None, 0),
+            ("orders", None, MAX_HOPS + 1),
             // No primary key to find the start record by.
-            ("t_acme.logs", true, 1),
+            ("t_acme.logs", Some("$1::text::jsonb"), 1),
         ] {
             assert!(
-                graph_query(&tables, table, keyed, hops, true, true).is_err(),
+                graph_query(&tables, table, key, hops, true, true).is_err(),
                 "{table}"
             );
         }
