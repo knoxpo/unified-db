@@ -2,7 +2,7 @@
 //!
 //! Only reads. These are the server's own counters: the host's CPU, memory and disk are
 //! not visible over a database connection and are not reported.
-use crate::{Result, advise::TableStats, introspect, redis::Redis};
+use crate::{Result, advise::TableStats, introspect, printable, redis::Redis};
 use postgres::Client;
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt::Write};
@@ -325,8 +325,10 @@ fn duration(seconds: u64) -> String {
 /// A sample as the lines `udb stats` prints.
 pub fn text(sample: &Sample) -> String {
     let mut out = String::new();
+    // Every value may come from the server, so none reaches the terminal with control
+    // characters in it: an escape sequence in a statement or a name is shown, not run.
     let mut line = |name: &str, value: String| {
-        let _ = writeln!(out, "  {name:<18}{value}");
+        let _ = writeln!(out, "  {name:<18}{}", printable(&value));
     };
     match sample {
         Sample::Postgresql(s) => {
@@ -508,6 +510,50 @@ mod tests {
         let json = serde_json::to_value(Sample::Redis(parse_info(INFO).unwrap())).unwrap();
         assert_eq!(json["provider"], "redis");
         assert_eq!(json["keys"]["db0"], 12);
+    }
+
+    /// A server chooses its version, names and statement text; none may drive the terminal.
+    #[test]
+    fn server_text_cannot_send_control_characters_to_the_terminal() {
+        let hostile = "x\u{1b}[2J\u{1b}]0;title\u{7}\r\nfake line\u{9b}31m";
+        let sample = PgSample {
+            version: hostile.into(),
+            database: hostile.into(),
+            replicas: vec![Replica {
+                name: hostile.into(),
+                state: hostile.into(),
+                lag_bytes: None,
+            }],
+            tables: vec![TableSample {
+                schema: hostile.into(),
+                name: hostile.into(),
+                stats: TableStats::default(),
+            }],
+            statements: Some(vec![Statement {
+                query: hostile.into(),
+                calls: 1,
+                total_ms: 1.0,
+                mean_ms: 1.0,
+                rows: 1,
+            }]),
+            ..PgSample::default()
+        };
+        let redis = RedisSample {
+            version: hostile.into(),
+            role: hostile.into(),
+            keys: [(hostile.to_string(), 1)].into(),
+            ..RedisSample::default()
+        };
+        for sample in [Sample::Postgresql(Box::new(sample)), Sample::Redis(redis)] {
+            let printed = text(&sample);
+            assert!(printed.contains("\\u{1b}[2J"), "{printed:?}");
+            assert!(
+                printed.chars().all(|c| c == '\n' || !c.is_control()),
+                "{printed:?}"
+            );
+            // One line per reading: a carriage return or newline in a value adds none.
+            assert!(printed.lines().all(|l| l.starts_with("  ")), "{printed:?}");
+        }
     }
 
     #[test]

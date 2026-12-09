@@ -238,7 +238,8 @@ fn read_reply(stream: &mut impl BufRead, budget: &mut usize, depth: usize) -> Re
     };
     match body[0] {
         b'+' => Ok(Reply::Text(text)),
-        b'-' => Err(format!("Redis: {text}")),
+        // The server words its own errors; they are printed, so control characters are escaped.
+        b'-' => Err(format!("Redis: {}", crate::printable(&text))),
         b':' => text
             .parse()
             .map(Reply::Int)
@@ -300,6 +301,10 @@ mod tests {
             ]))
         );
         assert_eq!(reply(b"-ERR no\r\n"), Err("Redis: ERR no".into()));
+        assert_eq!(
+            reply(b"-ERR \x1b[2J\r\n"),
+            Err("Redis: ERR \\u{1b}[2J".into())
+        );
         for broken in [
             &b""[..],
             b"+OK",

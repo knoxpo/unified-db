@@ -149,6 +149,17 @@ impl Index {
     }
 }
 
+/// `text` with each control character as its `\u{..}` escape, for text a server supplied
+/// that is about to reach a terminal.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| match c.is_control() {
+            true => c.escape_unicode().collect::<Vec<_>>(),
+            false => vec![c],
+        })
+        .collect()
+}
+
 pub fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
