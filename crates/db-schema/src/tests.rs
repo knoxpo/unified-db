@@ -2655,6 +2655,12 @@ fn a_model_uses_only_what_its_datasource_supports() {
         (session("  @@unique([customerId, tier])"), on_cache("@unique")),
         (session("  @@check(\"token IS NOT NULL\")"), on_cache("@@check")),
         (session("  @@tenant"), on_cache("@@tenant")),
+        (
+            // A row is stored at `prefix:key`: a prefix without `:` ends at the first one,
+            // so no key of one redis model can be read as another model's.
+            session("  @@map(\"session:live\")"),
+            "model `Session`: collection and namespace names are ASCII identifiers".to_string(),
+        ),
         (session("  @@storage(MemoryOnly)"), on_cache("@@storage(MemoryOnly)")),
         (session("  @@namespace(\"web\")"), on_cache("@@namespace")),
         (session("  @@id([token, customerId])").replace("token Text @id", "token Text"), on_cache("a primary key of several fields")),

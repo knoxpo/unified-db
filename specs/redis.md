@@ -30,7 +30,7 @@ model Session in cache {
 | --- | --- |
 | columns of `Bool`, `Int`, `Float`, `Decimal`, `Text`, `Varchar`, `Bytes`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval`, `Json`, an enum, and lists of these | stored exactly; nullable with `?` |
 | one `@id` column | the key |
-| `@map`, `@@map("name")` | `@@map` is the key prefix (default: the model's name) |
+| `@map`, `@@map("name")` | `@@map` is the key prefix (default: the model's name). It is an ASCII identifier, so it has no `:`, and two models of a datasource cannot share one: a key of one model is never another's |
 | `@@ttl(seconds)` | the row is removed that many whole seconds after it was last written |
 
 Everything else is refused when the schema is read, by name, such as
