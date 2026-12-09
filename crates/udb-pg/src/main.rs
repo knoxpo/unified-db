@@ -39,7 +39,8 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
   diff, push and partitions take --tenant NAME (the shared tables and that tenant's
   @@tenant tables) or --all-tenants (the shared tables and every tenant, one transaction);
   without either they cover the shared tables only.
-The connection URL comes from --url or the DATABASE_URL environment variable.";
+The connection URL comes from --url, else the variable a datasource block names with
+  url env(\"NAME\"), else DATABASE_URL. A datasource's version list refuses other servers.";
 
 fn load(path: &str) -> Result<(String, db_schema::Schema)> {
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -176,7 +177,7 @@ fn commit(
 }
 
 fn run(args: &[String]) -> Result<()> {
-    let (mut url, mut flags, mut words) = (env::var("DATABASE_URL").ok(), Vec::new(), Vec::new());
+    let (mut url, mut flags, mut words) = (None, Vec::new(), Vec::new());
     let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
     let (mut format, mut wanted) = (None, None);
     let mut args = args.iter();
@@ -192,9 +193,31 @@ fn run(args: &[String]) -> Result<()> {
             word => words.push(word),
         }
     }
-    let connect = || -> Result<postgres::Client> {
-        let mut client = introspect::connect(url.as_deref().ok_or("no --url or DATABASE_URL")?)?;
-        introspect::caps(&mut client)?;
+    // The connection URL: --url, else the variable the schema's datasource names, else
+    // DATABASE_URL.
+    let url_for = |schema: Option<&db_schema::Schema>| -> Result<String> {
+        if let Some(url) = &url {
+            return Ok(String::clone(url));
+        }
+        let named = schema
+            .and_then(|s| s.datasource.as_ref())
+            .and_then(|d| d.url_env.as_deref());
+        let var = named.unwrap_or("DATABASE_URL");
+        env::var(var).map_err(|_| match named {
+            Some(var) => format!(
+                "the datasource reads the URL from {var}, which is not set; set it or pass --url"
+            )
+            .into(),
+            None => "no --url or DATABASE_URL".into(),
+        })
+    };
+    // Connects, and refuses a server older than 17 or one the schema's datasource does not list.
+    let connect = |schema: Option<&db_schema::Schema>| -> Result<postgres::Client> {
+        let mut client = introspect::connect(&url_for(schema)?)?;
+        let caps = introspect::caps(&mut client)?;
+        if let Some(schema) = schema {
+            introspect::check_version(schema, &caps)?;
+        }
         Ok(client)
     };
     let allowed: &[&str] = match words.first() {
@@ -340,8 +363,7 @@ fn run(args: &[String]) -> Result<()> {
         }
         ["lsp"] => db_schema::lsp::serve(io::stdin().lock(), io::stdout().lock())?,
         ["info"] => {
-            let mut client =
-                introspect::connect(url.as_deref().ok_or("no --url or DATABASE_URL")?)?;
+            let mut client = introspect::connect(&url_for(None)?)?;
             let caps = introspect::caps(&mut client)?;
             println!(
                 "PostgreSQL {}.{}",
@@ -352,7 +374,7 @@ fn run(args: &[String]) -> Result<()> {
         }
         ["diff", file] => {
             let (_, schema) = load(file)?;
-            let mut client = connect()?;
+            let mut client = connect(Some(&schema))?;
             let live = introspect::state(&mut client)?;
             for target in targets(&mut client)? {
                 if let Some(t) = &target {
@@ -374,14 +396,14 @@ fn run(args: &[String]) -> Result<()> {
         ["advise", file] => {
             let (_, schema) = load(file)?;
             // Statistics when a database is named; the schema alone otherwise.
-            let found = match &url {
-                Some(_) => {
-                    let mut client = connect()?;
+            let found = match url_for(Some(&schema)) {
+                Ok(_) => {
+                    let mut client = connect(Some(&schema))?;
                     let live = introspect::state(&mut client)?;
                     let stats = udb_pg::advise::stats(&mut client, &live)?;
                     Some((live, stats))
                 }
-                None => None,
+                Err(_) => None,
             };
             let advice = udb_pg::advise::advise(
                 &schema,
@@ -394,13 +416,13 @@ fn run(args: &[String]) -> Result<()> {
             }
         }
         ["tenants"] => {
-            for tenant in tenants(&mut connect()?)? {
+            for tenant in tenants(&mut connect(None)?)? {
                 println!("{tenant}");
             }
         }
         ["push", file] => {
             let (source, schema) = load(file)?;
-            let mut client = connect()?;
+            let mut client = connect(Some(&schema))?;
             let targets = targets(&mut client)?;
             let (prune, accept) = (
                 flags.contains(&"--prune"),
@@ -420,7 +442,7 @@ fn run(args: &[String]) -> Result<()> {
         }
         ["partitions", file] => {
             let (source, schema) = load(file)?;
-            let mut client = connect()?;
+            let mut client = connect(Some(&schema))?;
             let targets = targets(&mut client)?;
             let drop = flags.contains(&"--accept-data-loss");
             commit(&mut client, &schema, &source, &targets, |wanted, live| {

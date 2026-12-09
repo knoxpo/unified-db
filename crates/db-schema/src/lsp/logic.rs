@@ -21,6 +21,8 @@ pub(super) struct Routine<'a> {
     pub names: Vec<(&'a str, Option<&'a str>)>,
 }
 pub(super) struct Generator<'a> {
+    /// A `datasource` block, laid out like a generator's.
+    pub datasource: bool,
     pub name: Token<'a>,
     pub start: usize,
     pub end: usize,
@@ -57,7 +59,7 @@ pub(super) fn declarations<'a>(
         let named = code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident);
         let keyword = matches!(
             token.text,
-            "function" | "procedure" | "trigger" | "generator"
+            "function" | "procedure" | "trigger" | "generator" | "datasource"
         );
         if depth > 0 || !keyword || !named {
             depth = match token.text {
@@ -73,8 +75,9 @@ pub(super) fn declarations<'a>(
         };
         let close = closing(code, open);
         let (start, end) = (token.line, code[close].line);
-        if token.text == "generator" {
+        if matches!(token.text, "generator" | "datasource") {
             generators.push(Generator {
+                datasource: token.text == "datasource",
                 name: code[i + 1],
                 start,
                 end,
@@ -137,8 +140,12 @@ pub(super) fn declarations<'a>(
 }
 
 /// Keywords, built-ins and generator settings, with what they mean.
-const WORDS: [(&str, &str); 50] = [
+const WORDS: [(&str, &str); 51] = [
     ("model", "A collection: a table on PostgreSQL."),
+    (
+        "datasource",
+        "The database a schema is for: `provider` (`postgresql`), `version` (the major versions it may be applied to), `url env(\"NAME\")` and `rules` (where access rules are enforced: `database`, `client` or `both`).",
+    ),
     ("enum", "A fixed set of named values."),
     (
         "type",
@@ -300,7 +307,11 @@ const WORDS: [(&str, &str); 50] = [
         "`epochSeconds()`: whole seconds since 1970-01-01 UTC, at the start of the transaction.",
     ),
 ];
-const SETTINGS: [(&str, &str); 4] = [
+const SETTINGS: [(&str, &str); 5] = [
+    (
+        "kind",
+        "Generator setting: `client` (provider typescript, go or rust) or `diagram` (provider mermaid or drawio). Inferred from the provider when absent.",
+    ),
     (
         "provider",
         "Generator setting: `typescript`, `go` or `rust`. The generator's name when absent.",
@@ -433,8 +444,8 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
             .join("\n");
         return Some(format!("```udb\n{lines}\n```"));
     }
-    if generator.is_some() {
-        return SETTINGS
+    if let Some(generator) = generator {
+        return settings(generator)
             .iter()
             .find(|(name, _)| *name == token.text)
             .map(|(_, doc)| doc.to_string());
@@ -458,7 +469,14 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
     }
     let top = matches!(
         token.text,
-        "model" | "enum" | "type" | "generator" | "function" | "procedure" | "trigger"
+        "model"
+            | "enum"
+            | "type"
+            | "generator"
+            | "datasource"
+            | "function"
+            | "procedure"
+            | "trigger"
     );
     top.then(|| word(token.text)).flatten().map(str::to_string)
 }
@@ -507,16 +525,52 @@ pub(super) fn top_level() -> Vec<Entry> {
             insert: Some("generator ${1:typescript} {\n  output \"${2:./client}\"\n}".into()),
             doc: "A client `udb generate` writes, and where.",
         },
+        Entry {
+            label: "datasource".into(),
+            kind: KEYWORD,
+            insert: Some(
+                "datasource ${1:db} {\n  provider \"postgresql\"\n  version  \"${2:17}\"\n}".into(),
+            ),
+            doc: "The database a schema is for: provider, versions, URL variable and where rules are enforced.",
+        },
     ]
+}
+
+/// A datasource's settings.
+const DATASOURCE: [(&str, &str); 4] = [
+    (
+        "provider",
+        "Datasource setting: the database, `postgresql`.",
+    ),
+    (
+        "version",
+        "Datasource setting: the PostgreSQL major versions the schema may be applied to, such as `\"17, 19\"`. `udb push`, `diff` and `partitions` refuse any other server.",
+    ),
+    (
+        "url",
+        "Datasource setting: `env(\"NAME\")`, the environment variable holding the connection URL. `--url` overrides it.",
+    ),
+    (
+        "rules",
+        "Datasource setting: where access rules are enforced: `database` (row security; the default), `client` (the generated clients only, which any other connection bypasses) or `both`.",
+    ),
+];
+
+/// The settings of a generator or datasource block.
+fn settings(block: &Generator) -> &'static [(&'static str, &'static str)] {
+    match block.datasource {
+        true => &DATASOURCE,
+        false => &SETTINGS,
+    }
 }
 
 /// Completion inside a generator block, or `None` when `line` is not in one.
 pub(super) fn in_generator(document: &Document, line: usize) -> Option<Vec<Entry>> {
-    document
+    let found = document
         .generators
         .iter()
         .find(|g| g.start < line && line <= g.end)?;
-    let settings = SETTINGS.iter().map(|(name, doc)| Entry {
+    let settings = settings(found).iter().map(|(name, doc)| Entry {
         label: name.to_string(),
         kind: PROPERTY,
         insert: Some(format!("{name} \"$1\"")),

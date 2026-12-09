@@ -30,15 +30,15 @@ line. The packages here only colour text and start that command.
   columns within each run of fields (a blank line or an `@@` line starts a new run), as do
   `[key]` lines and generator settings. Routine bodies are re-indented and spaced around
   operators; their line breaks are kept. A file that does not parse is left untouched.
-- **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`/`role`/`auth`/`policy`;
+- **Completion**: `model`/`type`/`enum`/`function`/`procedure`/`trigger`/`generator`/`datasource`/`role`/`auth`/`policy`;
   types (scalars, models, types and enums, imported ones included); `@` and `@@` attributes; argument names not yet written;
   field names inside `fields`, `references`, `@@id`, `@@unique`, `@@index` and `@@search`
   lists; in `@edge(`, `from`, `to` and the edge ends a traversal can walk; `onDelete`
   actions, `@@storage` values, fields after `@@partition(range:`, `list:` or `hash:`, `every:`
   periods and fields after `@@shard(key:`. `@default(` offers what fits the field: an enum's values
   (imported enums too), `now()` on a timestamp, `uuid()` on a Uuid, a literal, and functions
-  without parameters that return the field's type. In a generator block: `provider`,
-  `output`, `package`. In `@@allow(` and `@deny(`: operations, then roles, then `where:`/`check:` and the
+  without parameters that return the field's type. In a generator block: `kind`, `provider`,
+  `output`, `package`, `adapters`; in a datasource block: `provider`, `version`, `url`, `rules`. In `@@allow(` and `@deny(`: operations, then roles, then `where:`/`check:` and the
   model's fields and `auth`, with the `auth` values after `auth.`; the same on a policy
   block's `roles`, `allow`, `where` and `check` lines; roles after `inherits`; models after
   `policy name on`; in `auth from Model {`, `role` at the start of a line and the model's columns

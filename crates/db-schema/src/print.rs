@@ -106,6 +106,25 @@ fn settings(attr: &mut String, set: &db_core::SearchSettings) {
 
 pub fn print(schema: &Schema) -> String {
     let mut out = String::new();
+    if let Some(d) = &schema.datasource {
+        let _ = writeln!(
+            out,
+            "datasource {} {{\n  provider {}",
+            d.name,
+            quote(&d.provider)
+        );
+        if !d.versions.is_empty() {
+            let versions: Vec<String> = d.versions.iter().map(u32::to_string).collect();
+            let _ = writeln!(out, "  version {}", quote(&versions.join(", ")));
+        }
+        if let Some(var) = &d.url_env {
+            let _ = writeln!(out, "  url env({})", quote(var));
+        }
+        if d.rules != RulesAt::Database {
+            let _ = writeln!(out, "  rules {}", quote(d.rules.name()));
+        }
+        out.push_str("}\n\n");
+    }
     for e in &schema.enums {
         let _ = writeln!(out, "enum {} {{", e.name);
         for value in &e.values {

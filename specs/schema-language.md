@@ -529,6 +529,18 @@ directory relative to the schema file. Other keys are options; `package` names t
 package (default `db`). `udb generate FILE` runs every block. Generators and routines are
 not part of the schema model that generated clients embed.
 
+`kind` says what a generator makes: `"client"` (provider `typescript`, `go` or `rust`) or
+`"diagram"` (provider `mermaid` or `drawio`). A provider of the other kind is refused.
+Without `kind`, the provider says.
+
+```
+generator web {
+  kind     "client"
+  provider "typescript"
+  output   "./web/db"
+}
+```
+
 ### Diagrams
 
 Two more providers write diagrams of the schema instead of a client:
@@ -568,6 +580,33 @@ Limits, stated rather than approximated:
 - Relation fields, indexes, checks and defaults are not drawn.
 - The draw.io pages are laid out on a plain grid; rearrange them in draw.io.
 - A sequence file whose model no longer has rules is not removed.
+
+## Datasource
+
+```
+datasource db {
+  provider "postgresql"
+  version  "17, 19"
+  url      env("DATABASE_URL")
+}
+```
+
+At most one per file; an imported file's is ignored, like its generators.
+
+- `provider` is required and is `"postgresql"`, the only database supported.
+- `version` lists the PostgreSQL major versions the schema may be applied to, each 17 or
+  later. `udb push`, `diff` and `partitions` refuse any other server before reading it:
+  `the server is PostgreSQL 18; the schema's datasource `db` is for version 17, 19 only`.
+  Without it, any supported server (17 or later) is accepted.
+- `url env("NAME")` names the environment variable holding the connection URL. The URL itself
+  is never written in the file, so its password stays out of version control. `--url` overrides
+  it; without either, `DATABASE_URL` is read.
+- `rules` will say where access rules are enforced: `"database"` (row security; the default),
+  `"client"` or `"both"`. Only `"database"` is accepted until the generated clients check
+  rules themselves.
+
+The schema model clients embed carries the datasource's provider, versions and `rules`, never
+the URL variable.
 
 ## Commands
 

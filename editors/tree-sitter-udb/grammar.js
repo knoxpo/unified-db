@@ -28,6 +28,7 @@ export default grammar({
           $.procedure_declaration,
           $.trigger_declaration,
           $.generator_declaration,
+          $.datasource_declaration,
           $.import_declaration,
           $.role_declaration,
           $.auth_declaration,
@@ -43,6 +44,14 @@ export default grammar({
     generator_declaration: ($) =>
       seq("generator", field("name", $.identifier), "{", repeat($.generator_setting), "}"),
     generator_setting: ($) => seq(field("key", $.identifier), field("value", $.string)),
+    // `datasource db { provider "postgresql"  version "17"  url env("DATABASE_URL") }`
+    datasource_declaration: ($) =>
+      seq("datasource", field("name", $.identifier), "{", repeat($.datasource_setting), "}"),
+    datasource_setting: ($) =>
+      seq(
+        field("key", $.identifier),
+        field("value", choice($.string, seq(alias("env", $.identifier), "(", $.string, ")"))),
+      ),
 
     // ---- access: roles, per-transaction values and rules ----
 

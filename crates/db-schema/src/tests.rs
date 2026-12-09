@@ -2386,6 +2386,133 @@ fn imported_identity_brings_its_model_and_roles() {
     assert_eq!(schema.identity, parse(IDENTITY).unwrap().identity);
 }
 
+/// A datasource names the database, the major versions a schema may be applied to and the
+/// variable holding the URL; it survives printing, and an imported file's is ignored.
+#[test]
+fn a_datasource_names_the_database_its_versions_and_url_variable() {
+    let source = "datasource db {\n  provider \"postgresql\"\n  version  \"17, 19\"\n  url      env(\"STORE_DB\")\n}\n\nmodel A {\n  id Int @id\n}\n";
+    let schema = parse(source).unwrap();
+    let d = schema.datasource.as_ref().unwrap();
+    assert_eq!(
+        (
+            d.provider.as_str(),
+            d.versions.as_slice(),
+            d.url_env.as_deref()
+        ),
+        ("postgresql", &[17, 19][..], Some("STORE_DB"))
+    );
+    assert_eq!(d.rules, RulesAt::Database);
+    let printed = print(&schema);
+    assert!(printed.starts_with("datasource db {\n  provider \"postgresql\"\n  version  \"17, 19\"\n  url      env(\"STORE_DB\")\n}"), "{printed}");
+    assert_eq!(parse(&printed).unwrap(), schema);
+    // Clients see where rules are checked, never the URL variable.
+    let json = serde_json::to_string(&schema).unwrap();
+    assert!(
+        json.contains("\"datasource\"") && !json.contains("STORE_DB"),
+        "{json}"
+    );
+
+    let with = |line: &str| source.replace("  version  \"17, 19\"\n", &format!("{line}\n"));
+    let cases = [
+        (
+            source.replace("\"postgresql\"", "\"mysql\""),
+            "provider `mysql`: only \"postgresql\" is supported",
+        ),
+        (
+            with("  version \"16\""),
+            "version `16`: list PostgreSQL major versions, 17 or later",
+        ),
+        (with("  version \"seventeen\""), "version `seventeen`"),
+        (
+            source.replace("env(\"STORE_DB\")", "\"postgres://u:p@h/db\""),
+            "write `url env(\"NAME\")`",
+        ),
+        (
+            with("  rules \"everywhere\""),
+            "rules `everywhere`: use \"database\", \"client\" or \"both\"",
+        ),
+        (
+            with("  rules \"client\""),
+            "rules `client`: client-side checks are not built yet",
+        ),
+        (
+            with("  host \"x\""),
+            "a datasource takes provider, version, url and rules, not `host`",
+        ),
+        (
+            with("  version \"17\"\n  version \"19\""),
+            "`version` is set twice",
+        ),
+        (
+            source.replace("  provider \"postgresql\"\n", ""),
+            "a datasource needs `provider \"postgresql\"`",
+        ),
+        (
+            format!("{source}datasource other {{\n  provider \"postgresql\"\n}}\n"),
+            "a schema has one `datasource` block",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("lib.udb"), source).unwrap();
+    std::fs::write(
+        dir.path().join("main.udb"),
+        "import { A } from \"./lib.udb\"\n",
+    )
+    .unwrap();
+    assert!(
+        parse_file(&dir.path().join("main.udb"))
+            .unwrap()
+            .datasource
+            .is_none()
+    );
+}
+
+/// `kind` says what a generator makes; its provider must be one of that kind.
+#[test]
+fn a_generator_kind_must_match_its_provider() {
+    let block = |kind: &str, provider: &str| {
+        format!(
+            "generator out {{\n  kind     \"{kind}\"\n  provider \"{provider}\"\n  output   \"./out\"\n}}\n"
+        )
+    };
+    for (kind, provider) in [
+        ("client", "typescript"),
+        ("client", "go"),
+        ("client", "rust"),
+        ("diagram", "mermaid"),
+        ("diagram", "drawio"),
+    ] {
+        let schema = parse(&block(kind, provider)).unwrap();
+        assert_eq!(schema.generators[0].options["kind"], kind);
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    }
+    let cases = [
+        (
+            block("client", "mermaid"),
+            "a client generator's provider is typescript, go, rust; `mermaid` is not one",
+        ),
+        (
+            block("diagram", "go"),
+            "a diagram generator's provider is mermaid, drawio; `go` is not one",
+        ),
+        (
+            block("library", "go"),
+            "generator kind `library`: use \"client\" or \"diagram\"",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
+    }
+    // Without `kind`, a block works as before.
+    assert!(parse("generator go {\n  output \"./db\"\n}\n").is_ok());
+}
+
 #[test]
 fn typescript_clients_get_as_and_an_auth_type_only_with_roles() {
     let with = crate::generate::typescript(&parse(ACCESS).unwrap()).unwrap();

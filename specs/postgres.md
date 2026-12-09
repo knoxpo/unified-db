@@ -17,7 +17,9 @@ udb generate FILE          every client the file's generator blocks name
 udb generate FILE --out DIR [--package NAME]    one Go client, by hand
 ```
 
-The URL may also come from `DATABASE_URL`. A push runs in one transaction and records the
+Without `--url`, the URL comes from the variable a `datasource` block names with `url
+env("NAME")`, else from `DATABASE_URL`. A datasource's `version` list refuses a server of
+another major version before anything is read. A push runs in one transaction and records the
 SQL and the schema text in `public._udb_migrations`. Each statement is sent alone, so text
 from a schema file cannot add a second command. Servers older than 17 are refused. TLS is
 used when the server offers it, verified against the system's root certificates.

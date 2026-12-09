@@ -291,3 +291,52 @@ pub fn apply(
     }
     Ok(())
 }
+
+/// Refuses a server whose major version the schema's datasource does not list.
+pub fn check_version(schema: &db_schema::Schema, caps: &Caps) -> Result<()> {
+    let Some(source) = &schema.datasource else {
+        return Ok(());
+    };
+    let major = (caps.version / 10_000) as u32;
+    if source.versions.is_empty() || source.versions.contains(&major) {
+        return Ok(());
+    }
+    let listed: Vec<String> = source.versions.iter().map(u32::to_string).collect();
+    Err(format!(
+        "the server is PostgreSQL {major}; the schema's datasource `{}` is for version {} only",
+        source.name,
+        listed.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A datasource's version list admits exactly those major versions; without a list, or
+    /// without a datasource, any supported server is accepted.
+    #[test]
+    fn a_datasource_version_list_refuses_other_servers() {
+        let schema = |version: &str| {
+            db_schema::parse(&format!(
+                "datasource db {{\n  provider \"postgresql\"\n  {version}\n}}\nmodel A {{\n  id Int @id\n}}\n"
+            ))
+            .unwrap()
+        };
+        let server = |major: i32| Caps {
+            version: major * 10_000 + 4,
+            vector: false,
+        };
+        let listed = schema("version \"17, 19\"");
+        assert!(check_version(&listed, &server(17)).is_ok());
+        assert!(check_version(&listed, &server(19)).is_ok());
+        let refused = check_version(&listed, &server(18)).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "the server is PostgreSQL 18; the schema's datasource `db` is for version 17, 19 only"
+        );
+        assert!(check_version(&schema(""), &server(18)).is_ok());
+        let plain = db_schema::parse("model A {\n  id Int @id\n}\n").unwrap();
+        assert!(check_version(&plain, &server(18)).is_ok());
+    }
+}

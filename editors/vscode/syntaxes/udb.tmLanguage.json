@@ -335,7 +335,7 @@
     },
     "generator": {
       "name": "meta.generator.udb",
-      "begin": "\\b(generator)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+      "begin": "\\b(generator|datasource)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
       "beginCaptures": {
         "1": {
           "name": "keyword.declaration.generator.udb"

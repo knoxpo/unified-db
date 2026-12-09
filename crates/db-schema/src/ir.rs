@@ -80,6 +80,10 @@ pub struct Schema {
     /// generated clients embed.
     #[serde(default, skip_serializing)]
     pub generators: Vec<Generator>,
+    /// `datasource db { provider "postgresql" … }`: the database a schema is for. Clients read
+    /// only where access rules are checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datasource: Option<Datasource>,
     /// Functions, procedures and triggers. A backend compiles them; clients do not read them.
     #[serde(default, skip_serializing)]
     pub routines: Vec<crate::logic::Routine>,
@@ -161,6 +165,52 @@ pub struct Deny {
     pub ops: Vec<Op>,
     pub roles: Vec<String>,
 }
+/// `datasource name { provider "postgresql"  version "17, 19"  url env("VAR")  rules "both" }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Datasource {
+    pub name: String,
+    /// `postgresql`, the only one today.
+    pub provider: String,
+    /// Major server versions the schema may be applied to; empty is any supported one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<u32>,
+    /// The environment variable holding the connection URL. Tooling only.
+    #[serde(default, skip_serializing)]
+    pub url_env: Option<String>,
+    /// Where access rules are enforced.
+    #[serde(default)]
+    pub rules: RulesAt,
+}
+/// Where access rules are enforced: by the database's row security, by the generated
+/// clients before they send a statement, or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RulesAt {
+    #[default]
+    Database,
+    Client,
+    Both,
+}
+impl RulesAt {
+    pub fn name(self) -> &'static str {
+        match self {
+            RulesAt::Database => "database",
+            RulesAt::Client => "client",
+            RulesAt::Both => "both",
+        }
+    }
+    /// Whether `udb push` makes roles, privileges and policies.
+    pub fn database(self) -> bool {
+        self != RulesAt::Client
+    }
+    /// Whether generated clients check rules themselves.
+    pub fn client(self) -> bool {
+        self != RulesAt::Database
+    }
+}
+/// The providers a generator of each kind takes.
+pub const CLIENT_PROVIDERS: [&str; 3] = ["typescript", "go", "rust"];
+pub const DIAGRAM_PROVIDERS: [&str; 2] = ["mermaid", "drawio"];
 /// `generator name { provider "…" output "…" key "value" }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Generator {

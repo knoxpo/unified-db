@@ -13,14 +13,24 @@ import { StockEvent, SessionCache } from "./storage.udb"
 import { orderTotal, restock, payOrder } from "./logic.udb"
 import { touchProduct, auditStock, keepOrderTotal, checkRating, promoteGold } from "./logic.udb"
 
+// The database this schema is for: push, diff and partitions refuse a server of another
+// major version, and read the URL from DATABASE_URL unless given --url.
+datasource db {
+  provider "postgresql"
+  version  "17, 18, 19"
+  url      env("DATABASE_URL")
+}
+
 // adapters: which database drivers to write adapters for (default: node-postgres, bun,
 // postgres-js). They and runtime/ are written once and then belong to this project.
 generator typescript {
+  kind     "client"
   output   "./typescript"
   adapters "node-postgres, bun"
 }
 
 generator go {
+  kind    "client"
   output  "./go/store"
   package "store"
 }

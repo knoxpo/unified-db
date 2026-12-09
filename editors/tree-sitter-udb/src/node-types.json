@@ -523,6 +523,70 @@
     }
   },
   {
+    "type": "datasource_declaration",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "datasource_setting",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "datasource_setting",
+    "named": true,
+    "fields": {
+      "key": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "value": {
+        "multiple": true,
+        "required": true,
+        "types": [
+          {
+            "type": "(",
+            "named": false
+          },
+          {
+            "type": ")",
+            "named": false
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "delete_statement",
     "named": true,
     "fields": {
@@ -1653,6 +1717,10 @@
           "named": true
         },
         {
+          "type": "datasource_declaration",
+          "named": true
+        },
+        {
           "type": "enum_declaration",
           "named": true
         },
@@ -2175,6 +2243,10 @@
     "type": "comment",
     "named": true,
     "extra": true
+  },
+  {
+    "type": "datasource",
+    "named": false
   },
   {
     "type": "delete",

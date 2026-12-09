@@ -903,7 +903,16 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
             }
         }
     }
-    state.access = access::desired(&placed)?;
+    // With `rules "client"` the database enforces nothing: no roles, privileges or policies,
+    // and push removes the ones it made before.
+    let rules = placed
+        .datasource
+        .as_ref()
+        .map(|d| d.rules)
+        .unwrap_or_default();
+    if rules.database() {
+        state.access = access::desired(&placed)?;
+    }
     Ok(state)
 }
 

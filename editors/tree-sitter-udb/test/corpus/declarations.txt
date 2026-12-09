@@ -788,3 +788,27 @@ auth from User {
     (auth_binding
       name: (identifier)
       field: (identifier))))
+
+================================================================================
+Datasource
+================================================================================
+
+datasource db {
+  provider "postgresql"
+  url      env("DATABASE_URL")
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (datasource_declaration
+    name: (identifier)
+    (datasource_setting
+      key: (identifier)
+      value: (string
+        (string_content)))
+    (datasource_setting
+      key: (identifier)
+      value: (identifier)
+      value: (string
+        (string_content)))))

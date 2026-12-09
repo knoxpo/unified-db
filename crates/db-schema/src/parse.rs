@@ -1452,6 +1452,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
     let (mut policy_starts, mut roles, mut raw_auth) = (Vec::new(), Vec::new(), None);
     let mut raw_identity: Option<RawIdentity> = None;
+    let mut datasource: Option<Datasource> = None;
     let mut positions = Vec::new();
     let mut statements: Vec<Import> = Vec::new();
     let mut declared = BTreeSet::new();
@@ -1559,7 +1560,135 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 if generator.output.is_empty() {
                     return at(pos, "a generator needs `output \"directory\"`");
                 }
+                // `kind "client"` or `kind "diagram"`: what it makes, which its provider must
+                // match. Without it the provider says.
+                if let Some(kind) = generator.options.get("kind") {
+                    let providers: &[&str] = match kind.as_str() {
+                        "client" => &CLIENT_PROVIDERS,
+                        "diagram" => &DIAGRAM_PROVIDERS,
+                        other => {
+                            return at(
+                                pos,
+                                format!("generator kind `{other}`: use \"client\" or \"diagram\""),
+                            );
+                        }
+                    };
+                    if !providers.contains(&generator.provider.as_str()) {
+                        return at(
+                            pos,
+                            format!(
+                                "a {kind} generator's provider is {}; `{}` is not one",
+                                providers.join(", "),
+                                generator.provider
+                            ),
+                        );
+                    }
+                }
                 generators.push(generator);
+            }
+            // `datasource db { provider "postgresql"  version "17"  url env("VAR")  rules "both" }`
+            "datasource" => {
+                if datasource.is_some() {
+                    return at(pos, "a schema has one `datasource` block");
+                }
+                let name = parser.ident()?;
+                parser.expect('{')?;
+                let mut source = Datasource {
+                    name,
+                    provider: String::new(),
+                    versions: Vec::new(),
+                    url_env: None,
+                    rules: RulesAt::Database,
+                };
+                let mut seen = BTreeSet::new();
+                while !parser.eat('}') {
+                    let (key_pos, key) = (parser.pos(), parser.ident()?);
+                    if !seen.insert(key.clone()) {
+                        return at(key_pos, format!("`{key}` is set twice"));
+                    }
+                    // `url` takes `env("NAME")`, so the URL and its password stay out of the file.
+                    if key == "url" {
+                        let call = (parser.ident().ok(), parser.eat('('));
+                        let Some(Tok::Str(var)) = parser.peek().cloned() else {
+                            return at(
+                                key_pos,
+                                "write `url env(\"NAME\")`: the URL is read from that environment variable",
+                            );
+                        };
+                        parser.i += 1;
+                        if call != (Some("env".into()), true) || !parser.eat(')') {
+                            return at(
+                                key_pos,
+                                "write `url env(\"NAME\")`: the URL is read from that environment variable",
+                            );
+                        }
+                        source.url_env = Some(var);
+                        continue;
+                    }
+                    let Some(Tok::Str(value)) = parser.peek().cloned() else {
+                        return at(parser.pos(), "expected a quoted string");
+                    };
+                    parser.i += 1;
+                    match key.as_str() {
+                        "provider" if value == "postgresql" => source.provider = value,
+                        "provider" => {
+                            return at(
+                                key_pos,
+                                format!("provider `{value}`: only \"postgresql\" is supported"),
+                            );
+                        }
+                        "version" => {
+                            for part in value.split(',').map(str::trim) {
+                                match part.parse::<u32>() {
+                                    Ok(major) if major >= 17 => source.versions.push(major),
+                                    _ => {
+                                        return at(
+                                            key_pos,
+                                            format!(
+                                                "version `{part}`: list PostgreSQL major versions, 17 or later, such as \"17, 19\""
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "rules" => {
+                            source.rules = match value.as_str() {
+                                "database" => RulesAt::Database,
+                                // ponytail: refused until the generated clients check rules
+                                // themselves; accepting it now would leave rows unprotected.
+                                "client" | "both" => {
+                                    return at(
+                                        key_pos,
+                                        format!(
+                                            "rules `{value}`: client-side checks are not built yet; use \"database\""
+                                        ),
+                                    );
+                                }
+                                other => {
+                                    return at(
+                                        key_pos,
+                                        format!(
+                                            "rules `{other}`: use \"database\", \"client\" or \"both\""
+                                        ),
+                                    );
+                                }
+                            };
+                        }
+                        other => {
+                            return at(
+                                key_pos,
+                                format!(
+                                    "a datasource takes provider, version, url and rules, not `{other}`"
+                                ),
+                            );
+                        }
+                    }
+                }
+                if source.provider.is_empty() {
+                    return at(pos, "a datasource needs `provider \"postgresql\"`");
+                }
+                datasource = Some(source);
             }
             // `role name inherits a, b`
             "role" => {
@@ -1635,7 +1764,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 return at(
                     pos,
                     format!(
-                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger`, `generator`, `role`, `auth`, `policy` or `import`, found `{other}`"
+                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger`, `generator`, `datasource`, `role`, `auth`, `policy` or `import`, found `{other}`"
                     ),
                 );
             }
@@ -1967,6 +2096,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     }
     let mut schema = Schema {
         generators,
+        datasource,
         ..imported
     };
     let mut known = Vec::new();

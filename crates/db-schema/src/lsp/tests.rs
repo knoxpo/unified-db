@@ -156,6 +156,7 @@ fn completion_follows_the_position_in_the_file() {
             "procedure",
             "trigger",
             "generator",
+            "datasource",
             "role",
             "auth",
             "policy"
@@ -171,6 +172,7 @@ fn completion_follows_the_position_in_the_file() {
             "procedure",
             "trigger",
             "generator",
+            "datasource",
             "role",
             "auth",
             "policy"

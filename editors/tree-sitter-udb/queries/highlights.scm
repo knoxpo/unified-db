@@ -1,6 +1,6 @@
 (comment) @comment
 
-["enum" "model" "type" "generator" "function" "procedure" "trigger" "import" "from"] @keyword
+["enum" "model" "type" "generator" "datasource" "function" "procedure" "trigger" "import" "from"] @keyword
 
 (import_declaration name: (identifier) @type)
 
@@ -43,6 +43,8 @@
 ; Generators
 (generator_declaration name: (identifier) @type)
 (generator_setting key: (identifier) @property)
+(datasource_declaration name: (identifier) @type)
+(datasource_setting key: (identifier) @property)
 
 ; Routines
 (function_declaration name: (identifier) @function)
