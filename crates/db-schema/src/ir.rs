@@ -213,6 +213,9 @@ pub struct Model {
     /// `@@tenant`: one copy of the table per tenant, in schema `t_<tenant>`. PostgreSQL only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tenant: bool,
+    /// `@@shard`: how Citus spreads the table over its nodes. PostgreSQL with Citus only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<Shard>,
     /// Conditions every row satisfies, as SQL over the collection's column names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
@@ -339,6 +342,13 @@ pub struct Search {
     /// default limit, highlight and sort; anything else stays as the database has it.
     #[serde(default)]
     pub settings: SearchSettings,
+}
+/// `@@shard`: a distributed table, split over the nodes by a hash of `Key`, or a reference
+/// table, copied whole to every node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shard {
+    Key(String),
+    Reference,
 }
 /// `@@partition`: the table is stored in pieces by one field. PostgreSQL only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -947,6 +957,98 @@ impl Schema {
             self.validate_partition(m, p).map_err(|e| at(&e.message))?;
         }
         self.validate_tenancy(m).map_err(|e| at(&e.message))?;
+        self.validate_shard(m).map_err(|e| at(&e.message))?;
+        Ok(())
+    }
+
+    /// What Citus needs to keep keys and joins correct on one node at a time: a distributed
+    /// table's unique keys include its shard key, and a key between two distributed tables
+    /// joins shard key to shard key, so both rows live on the same node. A reference table is
+    /// on every node, so any sharded table may point at it, but it may only point at
+    /// another reference table. A table that is not sharded cannot be joined by key to one
+    /// that is, in either direction.
+    fn validate_shard(&self, m: &Model) -> Result<()> {
+        if m.shard.is_some() && m.tenant {
+            return err("@@shard and @@tenant split data in different ways; use one");
+        }
+        if m.shard.is_some() && m.storage == StoragePolicy::MemoryOnly {
+            return err("@@shard does not apply to a MemoryOnly model");
+        }
+        if let Some(Shard::Key(key)) = &m.shard {
+            let Some(scalar) = m.scalar(key) else {
+                return err(format!(
+                    "@@shard names `{key}`, which is not a scalar field"
+                ));
+            };
+            if scalar.nullable {
+                return err(format!("@@shard: `{key}` must not be optional"));
+            }
+            if !matches!(
+                scalar.ty,
+                Type::Int | Type::Text | Type::Varchar(_) | Type::Uuid | Type::Enum(_)
+            ) {
+                return err(format!(
+                    "@@shard needs an Int, Text, Varchar, Uuid or enum field; `{key}` is not one"
+                ));
+            }
+            let keys = std::iter::once(&m.primary_key)
+                .chain(&m.unique)
+                .chain(m.indexes.iter().filter(|i| i.unique).map(|i| &i.fields));
+            if let Some(k) = keys.into_iter().find(|k| !k.contains(key)) {
+                return err(format!(
+                    "@@shard: unique [{}] must include `{key}`; Citus keeps keys unique per node",
+                    k.join(", ")
+                ));
+            }
+        }
+        let owned = m
+            .relations()
+            .filter(|(_, r)| r.owns_key())
+            .map(|(f, r)| (f, r.model.as_str(), &r.fields, r.references.clone()));
+        let edge = m.edge.iter().flat_map(|e| {
+            [
+                (&e.from_name, &e.from_model, &e.from_fields),
+                (&e.to_name, &e.to_model, &e.to_fields),
+            ]
+            .map(|(f, model, fields)| {
+                let pk = self.model(model).map(|t| t.primary_key.clone());
+                (f.as_str(), model.as_str(), fields, pk.unwrap_or_default())
+            })
+        });
+        for (field, target, fields, references) in owned.chain(edge) {
+            let Some(t) = self.model(target) else {
+                continue;
+            };
+            match (&m.shard, &t.shard) {
+                (None, None) | (Some(_), Some(Shard::Reference)) => {}
+                (None, Some(_)) => {
+                    return err(format!(
+                        "`{field}`: `{target}` is sharded, so this model must be too; add @@shard"
+                    ));
+                }
+                (Some(_), None) => {
+                    return err(format!(
+                        "`{field}`: `{target}` is not sharded; add @@shard to it, or @@shard(reference) if it is small"
+                    ));
+                }
+                (Some(Shard::Reference), Some(Shard::Key(_))) => {
+                    return err(format!(
+                        "`{field}`: a reference table cannot hold a key into distributed `{target}`"
+                    ));
+                }
+                (Some(Shard::Key(mine)), Some(Shard::Key(theirs))) => {
+                    let joined = fields
+                        .iter()
+                        .zip(&references)
+                        .any(|(f, r)| f == mine && r == theirs);
+                    if !joined {
+                        return err(format!(
+                            "`{field}`: a key between distributed tables must join `{mine}` to `{target}.{theirs}` so both rows are on one node"
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

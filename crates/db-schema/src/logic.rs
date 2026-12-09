@@ -1446,6 +1446,15 @@ pub(crate) fn routines(
         } = &mut header.kind
         {
             let model = schema.model(model).expect("the header resolved the model");
+            if model.shard.is_some() {
+                return at(
+                    header.pos,
+                    format!(
+                        "`{}` is sharded; Citus does not run triggers on it",
+                        model.name
+                    ),
+                );
+            }
             c.trigger = Some((model, *before, events.clone()));
             if c.eat_word("when") {
                 // The database evaluates this before the row exists or after it is gone.

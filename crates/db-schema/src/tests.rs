@@ -1917,6 +1917,97 @@ fn tenant_models_stay_out_of_shared_tables() {
     }
 }
 
+#[test]
+fn sharded_models_join_on_their_shard_key() {
+    let good = "model Country { code Text @id @@shard(reference) }\n\
+        model Customer { id Int @id orders Order[] @@shard(key: id) }\n\
+        model Order { customerId Int id Int country Text\n\
+          customer Customer @relation(fields: [customerId], references: [id])\n\
+          land Country @relation(fields: [country], references: [code])\n\
+          @@id([customerId, id]) @@shard(key: customerId) }\n\
+        model Likes { a Int b Text x Customer @edge(from, fields: [a], references: [id])\n\
+          y Country @edge(to, fields: [b], references: [code]) @@id([a, b]) @@shard(key: a) }";
+    let schema = parse(good).unwrap();
+    assert_eq!(
+        schema.model("Order").unwrap().shard,
+        Some(Shard::Key("customerId".into()))
+    );
+    assert_eq!(
+        schema.model("Country").unwrap().shard,
+        Some(Shard::Reference)
+    );
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    assert!(
+        crate::lower::lower(&schema)
+            .unwrap_err()
+            .message
+            .contains("@@shard needs PostgreSQL with Citus")
+    );
+    let customer = "model Customer { id Int @id @@shard(key: id) }\n";
+    let cases = [
+        (
+            "model A { id Int @id @@shard(key: nope) }",
+            "not a scalar field",
+        ),
+        (
+            "model A { id Int @id @@shard(everywhere) }",
+            "key: field or reference",
+        ),
+        (
+            "model A { id Int @id n Int? @@unique([n]) @@shard(key: n) }",
+            "must not be optional",
+        ),
+        ("model A { id Float @id @@shard(key: id) }", "needs an Int"),
+        (
+            "model A { id Int @id t Int @@shard(key: t) }",
+            "unique [id] must include `t`",
+        ),
+        (
+            "model A { id Int @id @@shard(key: id) @@tenant }",
+            "use one",
+        ),
+        (
+            "model A { id Int @id @@shard(key: id) @@storage(MemoryOnly) }",
+            "MemoryOnly",
+        ),
+        (
+            "model A { id Int @id n Int @@shard(key: id) } trigger t after update on A { }",
+            "Citus does not run triggers",
+        ),
+        // Unsharded to sharded, either way round.
+        (
+            "model O { id Int @id cId Int c Customer @relation(fields: [cId], references: [id]) }",
+            "`Customer` is sharded, so this model must be too",
+        ),
+        (
+            "model P { id Int @id } model O { id Int @id pId Int p P @relation(fields: [pId], references: [id]) @@shard(key: id) }",
+            "`P` is not sharded",
+        ),
+        (
+            "model R { id Int @id cId Int c Customer @relation(fields: [cId], references: [id]) @@shard(reference) }",
+            "reference table cannot hold a key into distributed `Customer`",
+        ),
+        // Distributed to distributed must join key to key.
+        (
+            "model O { id Int @id cId Int c Customer @relation(fields: [cId], references: [id]) @@shard(key: id) }",
+            "must join `id` to `Customer.id`",
+        ),
+        (
+            "model E { a Int b Int x Customer @edge(from, fields: [a], references: [id]) y Customer @edge(to, fields: [b], references: [id]) @@id([a, b]) @@shard(key: b) }",
+            "`x`: a key between distributed tables",
+        ),
+    ];
+    for (source, expected) in cases {
+        let source = if source.contains("Customer") {
+            format!("{customer}{source}")
+        } else {
+            source.to_string()
+        };
+        let error = parse(&source).unwrap_err();
+        assert!(error.message.contains(expected), "{source}: {error}");
+    }
+}
+
 const ACCESS: &str = r#"
 role customer
 role staff

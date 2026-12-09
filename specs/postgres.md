@@ -50,6 +50,7 @@ Go client is PostgreSQL only.
 | `@@storage(MemoryOnly)` | `UNLOGGED` table |
 | `@@partition(range \| list \| hash: f, …)` | `PARTITION BY RANGE \| LIST \| HASH`, pieces named `<table>_p2026_12` (range), `<table>_<group>` (list), `<table>_h0`… (hash), and `<table>_default` for range and list |
 | `@@tenant` | the table in each tenant's schema `t_<tenant>`; clients name it without a schema |
+| `@@shard(key: f)`, `@@shard(reference)` | `create_distributed_table`, `create_reference_table` of the `citus` extension |
 | `@was`, `@@was` | `RENAME COLUMN`, `RENAME TO` |
 
 ## Differences from the native engine
@@ -119,6 +120,32 @@ Evidence: `tenant_tables_are_copied_per_tenant_and_kept_apart` in `crates/udb-pg
 change pushed to every tenant in one transaction, refusals) and
 `tenant_tables_are_named_without_a_schema` in `crates/udb-pg/src/go.rs`. The commands were also
 run by hand on PostgreSQL 19 with a tenant model that is also range partitioned.
+
+## Shards
+
+- A schema with `@@shard` makes the push run `CREATE EXTENSION IF NOT EXISTS citus`, which a
+  server without Citus refuses with its own message, so nothing is applied.
+- New tables are made as usual, then `create_reference_table` for reference tables and
+  `create_distributed_table(table, key)` for distributed ones, before any foreign key, so
+  Citus checks each key as it is added. Distributed tables with keys of the same type are
+  placed together (Citus's default colocation).
+- Each plan that touches a sharded table starts with
+  `SET LOCAL citus.multi_shard_modify_mode TO 'sequential'`: Citus otherwise changes shards
+  over parallel connections and then refuses further changes in the same transaction. Later
+  pushes (new columns, new partition pieces of a distributed partitioned table) and
+  `udb partitions` therefore still run as one transaction.
+- Introspection reads `pg_dist_partition`; tables Citus added to its metadata by itself
+  (citus local tables) count as not sharded.
+- Sharding an existing table, changing its key, or turning it back into a plain table moves
+  rows between nodes, and a push refuses it; do it with Citus's own functions, then push.
+- Access rules work on sharded tables; triggers do not (the checker refuses them).
+
+Evidence: `sharded_tables_push_to_citus_and_route_by_key` (reference and distributed tables
+in the Citus catalog, a key between shards enforced, a query on the key planned as one task,
+a column and partition pieces added in one later push, a key change refused) and
+`a_server_without_citus_refuses_a_sharded_push_and_keeps_nothing` in
+`crates/udb-pg/tests/pg.rs`, on Citus 13 (PostgreSQL 17, one node holding every shard) and
+PostgreSQL 17. Not run: a cluster with worker nodes, rebalancing.
 
 ## Access
 
@@ -194,8 +221,8 @@ PostgreSQL 17 and 19.
 ## Not built
 
 - `udb pull` (database to schema file) and migration files with a shadow database.
-- Turning an existing table into a partitioned one (a copy and swap), sharding (planned:
-  distribution keys on Citus), and shard keys in `udb advise`.
+- Turning an existing table into a partitioned or sharded one (a copy and swap), shard keys
+  in `udb advise`, and clients that scope queries to a shard key.
 - Property graphs. PostgreSQL 19.0 answers `CREATE PROPERTY GRAPH` and `GRAPH_TABLE` with a
   syntax error (checked again 2026-12-08), so traversal stays a recursive query on every
   version. Edge models and traversal fields map onto vertex and edge tables if a later

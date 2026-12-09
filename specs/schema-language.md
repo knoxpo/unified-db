@@ -138,6 +138,34 @@ and underscores, starting with a letter.
   with a tenant table's name, so a connection never falls through to shared rows.
 - The native engine refuses the attribute.
 
+### Shards
+
+`@@shard` spreads a model's table over the nodes of a Citus cluster, on PostgreSQL with the
+`citus` extension. `@@shard(key: customerId)` makes a distributed table, split by a hash of
+that field; `@@shard(reference)` copies a small table whole to every node.
+
+```
+model Country  { code Text @id  @@shard(reference) }
+model Customer { id Int @id  orders Order[]  @@shard(key: id) }
+model Order {
+  customerId Int
+  id         Int
+  customer   Customer @relation(fields: [customerId], references: [id])
+  @@id([customerId, id])
+  @@shard(key: customerId)
+}
+```
+
+- The key is a required Int, Text, Varchar, Uuid or enum field, and the primary key and
+  every unique constraint include it: each node keeps keys unique only among its own rows.
+- A key or edge between two distributed tables joins key to key (`customerId` to
+  `Customer.id` above), so related rows live on the same node. Any sharded table may point
+  at a reference table; a reference table may point only at another reference table. A table
+  that is not sharded and one that is cannot be joined by a key in either direction.
+- Refused: `@@shard` with `@@tenant` or `@@storage(MemoryOnly)`, and triggers on a sharded
+  model (Citus does not run them). A sharded model may also be partitioned.
+- The native engine refuses the attribute.
+
 ### Access
 
 Who may see and change which rows is declared in the file and enforced by PostgreSQL.
@@ -242,6 +270,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |
 | `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
 | `@@tenant` | one copy of the collection per tenant; PostgreSQL only (see Tenants) |
+| `@@shard(key: f)`, `@@shard(reference)` | a distributed or reference table on a Citus cluster; PostgreSQL with Citus only (see Shards) |
 | `@@allow(ops, roles, where: …, check: …)` | lets roles at rows; repeatable; PostgreSQL only (see Access) |
 | `@@was("old_collection")` | the collection's earlier name in the same namespace |
 

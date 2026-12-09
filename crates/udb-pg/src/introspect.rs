@@ -71,6 +71,14 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
     for row in sql(client.query("SELECT extname::text FROM pg_extension", &[]))? {
         state.extensions.insert(row.get(0));
     }
+    // Read after the tables below; Citus's own local tables (`n`, not `t`) are not sharded.
+    let shards = state.extensions.contains("citus").then_some(
+        "SELECT n.nspname::text, c.relname::text, p.partmethod::text, \
+           column_to_column_name(p.logicalrelid, p.partkey)::text \
+         FROM pg_dist_partition p JOIN pg_class c ON c.oid = p.logicalrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE p.partmethod = 'h' OR p.repmodel = 't'",
+    );
     let enums = "SELECT t.typname::text, ARRAY(SELECT e.enumlabel::text FROM pg_enum e \
                  WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder) \
                  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
@@ -253,6 +261,18 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
         table
             .triggers
             .insert(row.get(2), (definition, String::new()));
+    }
+    let shards = match shards {
+        Some(query) => sql(client.query(query, &[]))?,
+        None => Vec::new(),
+    };
+    for row in shards {
+        if let Some(table) = state.tables.get_mut(&(row.get(0), row.get(1))) {
+            table.shard = Some(match row.get::<_, Option<String>>(3) {
+                Some(column) if row.get::<_, String>(2) == "h" => db_schema::Shard::Key(column),
+                _ => db_schema::Shard::Reference,
+            });
+        }
     }
     state.access = crate::access::live(client)?;
     Ok(state)

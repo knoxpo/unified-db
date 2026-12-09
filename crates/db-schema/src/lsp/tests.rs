@@ -70,6 +70,10 @@ model Note {
   id Int @id
   @@tenant
 }
+model Visit {
+  id Int @id
+  @@shard(key: id)
+}
 role reader
 auth {
   userId Int

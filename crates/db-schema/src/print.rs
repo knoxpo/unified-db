@@ -324,6 +324,11 @@ pub fn print(schema: &Schema) -> String {
         if m.tenant {
             attrs.push("@@tenant".into());
         }
+        match &m.shard {
+            Some(Shard::Key(key)) => attrs.push(format!("@@shard(key: {key})")),
+            Some(Shard::Reference) => attrs.push("@@shard(reference)".into()),
+            None => {}
+        }
         if let Some(p) = &m.partition {
             let rest = match &p.by {
                 PartitionBy::Range { every, ahead, keep } => {

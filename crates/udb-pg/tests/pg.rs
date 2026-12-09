@@ -1110,3 +1110,129 @@ model Event {
     assert_eq!(introspect::state(&mut client).unwrap(), live);
     drop();
 }
+
+const CITUS_SHOP: &str = r#"
+model Country {
+  code Text @id
+  @@shard(reference)
+}
+model Customer {
+  id     Int     @id
+  orders Order[]
+  @@shard(key: id)
+}
+model Order {
+  customerId Int
+  id         Int
+  country    Text
+  placedAt   Timestamp
+  customer   Customer @relation(fields: [customerId], references: [id])
+  land       Country  @relation(fields: [country], references: [code])
+  @@id([customerId, id, placedAt])
+  @@shard(key: customerId)
+  @@partition(range: placedAt, every: month, ahead: 1)
+}
+"#;
+
+/// On a Citus server, push makes reference and distributed tables, related rows share a
+/// node so keys hold and a query on the key reaches one shard, later pushes change sharded
+/// tables in one transaction, and a change of shard key is refused.
+#[test]
+fn sharded_tables_push_to_citus_and_route_by_key() {
+    let Some((mut client, drop)) = database_at("UDB_CITUS_URL", "citus") else {
+        return;
+    };
+    push(&mut client, &state(CITUS_SHOP));
+    let shards: Vec<(String, String, Option<String>)> = client
+        .query(
+            "SELECT logicalrelid::text, partmethod::text, \
+               column_to_column_name(logicalrelid, partkey)::text \
+             FROM pg_dist_partition WHERE logicalrelid::text NOT LIKE '%\\_p%' \
+               AND logicalrelid::text NOT LIKE '%default%' ORDER BY 1",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        shards,
+        [
+            ("\"Country\"".into(), "n".into(), None),
+            ("\"Customer\"".into(), "h".into(), Some("id".into())),
+            ("\"Order\"".into(), "h".into(), Some("customerId".into())),
+        ]
+    );
+    client
+        .batch_execute(
+            "INSERT INTO \"Country\" VALUES ('de'); \
+             INSERT INTO \"Customer\" SELECT g FROM generate_series(1, 20) g; \
+             INSERT INTO \"Order\" SELECT g, 1, 'de', now() FROM generate_series(1, 20) g",
+        )
+        .unwrap();
+    let error = client
+        .batch_execute("INSERT INTO \"Order\" VALUES (99, 1, 'de', now())")
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("foreign key"), "{error:?}");
+    let explain: Vec<String> = client
+        .query(
+            "EXPLAIN (COSTS OFF) SELECT * FROM \"Order\" WHERE \"customerId\" = 7",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        explain.iter().any(|l| l.trim() == "Task Count: 1"),
+        "{explain:?}"
+    );
+
+    // A new column and new pieces on a distributed, partitioned table, in one push.
+    let grown = CITUS_SHOP
+        .replace(
+            "placedAt   Timestamp",
+            "placedAt   Timestamp\n  note       Text?",
+        )
+        .replace("ahead: 1", "ahead: 3");
+    let plan = push(&mut client, &state(&grown));
+    assert!(plan.statements[0].starts_with("SET LOCAL citus.multi_shard_modify_mode"));
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM \"Order\"", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 20);
+
+    let moved = grown.replace("@@shard(key: id)", "@@shard(reference)");
+    let moved = moved.replace("@@shard(key: customerId)", "@@shard(reference)");
+    let error = diff::plan(
+        &state(&moved),
+        &introspect::state(&mut client).unwrap(),
+        true,
+    )
+    .unwrap_err();
+    assert!(error.contains("moves its rows between nodes"), "{error}");
+    std::mem::drop(client);
+    drop();
+}
+
+/// A server without Citus refuses a sharded schema with PostgreSQL's own message.
+#[test]
+fn a_server_without_citus_refuses_a_sharded_push_and_keeps_nothing() {
+    let Some((mut client, drop)) = database("nocitus") else {
+        return;
+    };
+    let plan = diff::plan(
+        &state(CITUS_SHOP),
+        &introspect::state(&mut client).unwrap(),
+        true,
+    )
+    .unwrap();
+    let mut transaction = client.transaction().unwrap();
+    let error = introspect::apply(&mut transaction, &plan).unwrap_err();
+    assert!(format!("{error:?}").contains("citus"), "{error:?}");
+    std::mem::drop(transaction);
+    assert!(introspect::state(&mut client).unwrap().tables.is_empty());
+    std::mem::drop(client);
+    drop();
+}

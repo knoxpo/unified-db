@@ -737,6 +737,17 @@ fn default_value(arg: Arg) -> Result<DefaultValue> {
     })
 }
 
+/// `@@shard(key: f)` or `@@shard(reference)`.
+fn shard(args: &mut Args, pos: Pos) -> Result<Shard> {
+    if let Some(key) = args.named("key") {
+        return Ok(Shard::Key(name(key)?));
+    }
+    match args.take("kind") {
+        Some(arg) if matches!(&arg.val, Val::Ident(n) if n == "reference") => Ok(Shard::Reference),
+        _ => at(pos, "@@shard takes key: field or reference"),
+    }
+}
+
 /// `@@partition(range: f, every: month, ahead: 3, keep: 24)`, `(list: f, values: [g: ["a"]])`
 /// or `(hash: f, count: 16)`.
 fn partition(args: &mut Args, pos: Pos) -> Result<Partition> {
@@ -904,6 +915,7 @@ fn build_model(
         traversals: Vec::new(),
         partition: None,
         tenant: false,
+        shard: None,
         rules: Vec::new(),
     };
     // Default index names need the mapped collection name.
@@ -1206,6 +1218,7 @@ fn build_model(
             }
             "partition" => model.partition = Some(partition(&mut args, pos)?),
             "tenant" => model.tenant = true,
+            "shard" => model.shard = Some(shard(&mut args, pos)?),
             "allow" => {
                 let ops = op_names(&name_list(args.need("ops")?)?)?;
                 let roles = name_list(args.need("roles")?)?;

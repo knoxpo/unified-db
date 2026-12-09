@@ -5,7 +5,7 @@
 //! indexes, checks, foreign keys and triggers. The plan is meant to run inside one
 //! transaction.
 use crate::{
-    LEDGER, Name, Result, State, Table, ident, idents, literal, normal_default, qualified,
+    LEDGER, Name, Result, Shard, State, Table, ident, idents, literal, normal_default, qualified,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -219,6 +219,7 @@ pub fn upkeep(desired: &State, live: &State, drop: bool) -> Result<Plan> {
             }
         }
     }
+    sequential(&mut plan, desired, live);
     Ok(plan)
 }
 
@@ -573,6 +574,32 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
             }
         }
     }
+    // Before keys, so Citus checks each key between sharded tables as it is added; reference
+    // tables first, as distributed tables may point at them.
+    let mut shards: Vec<(&Name, &Shard)> = Vec::new();
+    for (name, table) in &desired.tables {
+        let current = live.tables.get(name).and_then(|t| t.shard.as_ref());
+        match (&table.shard, live.tables.contains_key(name)) {
+            (Some(shard), false) => shards.push((name, shard)),
+            (shard, true) if shard.as_ref() != current => {
+                return Err(format!(
+                    "changing how {} is sharded moves its rows between nodes; do it with Citus (create_distributed_table, undistribute_table or alter_distributed_table), then push",
+                    qualified(name)
+                ));
+            }
+            _ => {}
+        }
+    }
+    shards.sort_by_key(|(_, shard)| matches!(shard, Shard::Key(_)));
+    for (name, shard) in shards {
+        let on = literal(&qualified(name));
+        sql.push(match shard {
+            Shard::Reference => format!("SELECT create_reference_table({on})"),
+            Shard::Key(column) => {
+                format!("SELECT create_distributed_table({on}, {})", literal(column))
+            }
+        });
+    }
     // Last, so every parent table and the unique index a key points at exist.
     for (name, table) in &desired.tables {
         let current = live.tables.get(name).unwrap_or(&empty);
@@ -629,7 +656,21 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     let (before, after) = crate::access::plan(desired, &live, rebuild, &mut plan.notes)?;
     plan.statements.splice(0..0, before);
     plan.statements.extend(after);
+    sequential(&mut plan, desired, &live);
     Ok(plan)
+}
+
+/// Citus runs DDL on a distributed table in parallel over the nodes, and then refuses further
+/// changes in the same transaction; one connection at a time lets a whole plan run as one
+/// transaction.
+fn sequential(plan: &mut Plan, desired: &State, live: &State) {
+    let mut tables = desired.tables.values().chain(live.tables.values());
+    if !plan.statements.is_empty() && tables.any(|t| t.shard.is_some()) {
+        plan.statements.insert(
+            0,
+            "SET LOCAL citus.multi_shard_modify_mode TO 'sequential'".into(),
+        );
+    }
 }
 
 #[cfg(test)]

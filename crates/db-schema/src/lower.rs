@@ -221,6 +221,12 @@ pub fn lower(schema: &Schema) -> Result<Vec<Table>> {
             m.name
         )));
     }
+    if let Some(m) = schema.models.iter().find(|m| m.shard.is_some()) {
+        return Err(SchemaError::new(format!(
+            "model `{}`: @@shard needs PostgreSQL with Citus; the native engine runs on one node",
+            m.name
+        )));
+    }
     if let Some(m) = schema.models.iter().find(|m| m.partition.is_some()) {
         return Err(SchemaError::new(format!(
             "model `{}`: @@partition needs PostgreSQL; the native engine stores a table in one piece",
@@ -655,6 +661,7 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
             traversals: Vec::new(),
             partition: None,
             tenant: false,
+            shard: None,
             rules: Vec::new(),
             edge: match &t.edge {
                 Some(e) => match (model_of.get(&e.from_table), model_of.get(&e.to_table)) {

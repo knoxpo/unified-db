@@ -11,7 +11,7 @@ pub mod introspect;
 pub mod logic;
 
 use db_core::{ReferentialAction, SearchSettings, StoragePolicy, Value};
-use db_schema::{DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Type};
+use db_schema::{DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Shard, Type};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,6 +87,8 @@ pub struct Table {
     pub unlogged: bool,
     /// `PARTITION BY`, and the partitions this tool made or wants.
     pub partition: Option<Partitioning>,
+    /// `@@shard`, naming the column: Citus spreads the table over its nodes.
+    pub shard: Option<Shard>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
@@ -655,6 +657,12 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
             .as_ref()
             .map(|p| partitioning(model, p))
             .transpose()?,
+        shard: match &model.shard {
+            Some(Shard::Key(key)) => Some(Shard::Key(
+                columns(model, std::slice::from_ref(key))?.remove(0),
+            )),
+            other => other.clone(),
+        },
         ..Table::default()
     };
     for (field, scalar) in model.scalars() {
@@ -832,6 +840,9 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     let vector = |c: &Column| c.ty.starts_with("vector(");
     if state.tables.values().flat_map(|t| &t.columns).any(vector) {
         state.extensions.insert("vector".into());
+    }
+    if state.tables.values().any(|t| t.shard.is_some()) {
+        state.extensions.insert("citus".into());
     }
     for routine in &schema.routines {
         if routine.name.len() > MAX_IDENT {

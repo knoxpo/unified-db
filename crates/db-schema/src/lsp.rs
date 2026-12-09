@@ -576,7 +576,7 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 22] = [
+const ATTRIBUTES: [Attribute; 23] = [
     attribute(
         "allow",
         true,
@@ -657,6 +657,18 @@ const ATTRIBUTES: [Attribute; 22] = [
          Clients name tenant tables without a schema, so a connection set to a tenant \
          (`search_path` `t_acme, public`) reads and writes that tenant only. A tenant model may \
          refer to shared models; a shared model cannot hold a key into a tenant model.",
+    ),
+    attribute(
+        "shard",
+        true,
+        "shard(key: $1)",
+        &["key"],
+        "Spreads the table over the nodes of a Citus cluster; PostgreSQL with the citus \
+         extension only. `key: customerId` makes a distributed table, split by a hash of that \
+         field; `reference` copies a small table whole to every node. The primary key and every \
+         unique constraint must include the key, and a relation between distributed tables \
+         joins key to key, so related rows share a node. Queries that filter on the key reach \
+         one node.",
     ),
     attribute(
         "partition",
@@ -1257,6 +1269,7 @@ fn complete_in(
             ("edge", "onDelete") => entries(["Restrict", "Cascade"], VALUE),
             ("partition", "range" | "list" | "hash") => fields(block),
             ("partition", "every") => entries(["day", "month", "year"], VALUE),
+            ("shard", "key") => fields(block),
             ("jsonIndex", "type") => entries(["Int", "Text", "Bool"], KEYWORD),
             ("index", "unique") | ("search", "typo") => entries(["true", "false"], VALUE),
             ("search", "prefix") => entries(["None", "Last", "All"], VALUE),
