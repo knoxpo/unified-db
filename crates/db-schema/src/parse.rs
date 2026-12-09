@@ -4,7 +4,7 @@ use db_core::{
     CustomRank, DataType, FacetKind, FacetSetting, PrefixMode, RankingRule, ReferentialAction,
     SearchSettings, StoragePolicy, Value,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema files are small; a bound keeps the parser's work and memory predictable.
 pub const MAX_SOURCE_BYTES: usize = 1 << 20;
@@ -1387,6 +1387,44 @@ fn nested(error: SchemaError, pos: Pos, path: &str) -> SchemaError {
     }
 }
 
+/// Adds an imported declaration: `Some(true)` when new, `Some(false)` when the same one came
+/// already (through another import), `None` when another of that name did.
+fn join<T: Clone + PartialEq>(
+    list: &mut Vec<T>,
+    item: &T,
+    name: fn(&T) -> &String,
+) -> Option<bool> {
+    match list.iter().find(|x| name(x) == name(item)) {
+        Some(x) => (x == item).then_some(false),
+        None => {
+            list.push(item.clone());
+            Some(true)
+        }
+    }
+}
+
+/// Refuses an imported declaration whose name is taken: `name_pos` is set for a name the
+/// import lists, and unset for one it brings along.
+fn admit(
+    declared: &mut BTreeSet<String>,
+    name: &str,
+    joined: Option<bool>,
+    name_pos: Option<Pos>,
+    pos: Pos,
+) -> Result<()> {
+    let clash = match joined {
+        Some(false) => return Ok(()),
+        Some(true) if declared.insert(name.to_string()) => return Ok(()),
+        Some(true) => "is declared here too",
+        None => "differs from one imported already",
+    };
+    match name_pos {
+        Some(p) if joined.is_some() => at(p, format!("`{name}` is declared twice")),
+        Some(p) => at(p, format!("`{name}` {clash}")),
+        None => at(pos, format!("`{name}` comes with this import and {clash}")),
+    }
+}
+
 /// `import { names } from "path"`: where it is, each name with its place, and the path.
 type Import = (Pos, Vec<(Pos, String)>, String);
 /// An imported file's tokens, the starts of the routines taken from it, and its import.
@@ -1399,6 +1437,8 @@ struct Unit {
     toks: Vec<(Tok, Pos)>,
     /// Token index of each of the file's own routines, by name.
     starts: std::collections::BTreeMap<String, usize>,
+    /// The file that declares each routine of `schema`: this one or one it imports.
+    origin: std::collections::BTreeMap<String, String>,
 }
 
 fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
@@ -1578,6 +1618,8 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     // Routines taken already, by file and name: one reached again through another import
     // of the same file is the same routine, not a second declaration.
     let mut taken: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut imported_auth: Option<(Vec<AuthValue>, Pos)> = None;
+    let mut routine_origin: BTreeMap<String, String> = BTreeMap::new();
     for (pos, names, path) in statements {
         let (key, source) = (imports.load)(file, &path).or_else(|e| at(pos, e))?;
         if imports.stack.contains(&key) {
@@ -1602,58 +1644,127 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 parsed
             }
         };
-        let (mut wanted, mut named) = (Vec::new(), BTreeSet::new());
-        for (name_pos, name) in names {
-            named.insert(name.clone());
-            let again = taken.contains(&(key.clone(), name.clone()));
-            if !declared.insert(name.clone()) && !again {
-                return at(name_pos, format!("`{name}` is declared twice"));
-            }
-            let s = &unit.schema;
-            if let Some(found) = s.enum_def(&name) {
-                imported.enums.push(found.clone());
-            } else if let Some(found) = s.type_def(&name) {
-                imported.types.push(found.clone());
-            } else if let Some(found) = s.model(&name) {
-                imported.models.push(found.clone());
-            } else if let Some(found) = s.roles.iter().find(|r| r.name == name) {
-                imported.roles.push(found.clone());
-            } else if s.routines.iter().any(|r| r.name == name) {
-                wanted.push(name);
-            } else {
-                return at(name_pos, format!("`{name}` is not declared in \"{path}\""));
+        // The named declarations and, transitively, what they need: a model its types, the
+        // models it reaches, its roles, `auth` and the functions it calls; a type its types;
+        // a role its parents. A routine brings the routines it calls.
+        let s = &unit.schema;
+        let mut named = BTreeSet::new();
+        for (name_pos, name) in &names {
+            if !named.insert(name.clone()) {
+                return at(*name_pos, format!("`{name}` is declared twice"));
             }
         }
-        // The named routines and, transitively, what they call.
+        // Enums, types, models and roles to take, each with its place in the import when
+        // named there.
+        let mut take: BTreeMap<String, Option<Pos>> = BTreeMap::new();
+        let (mut queue, mut wanted) = (Vec::new(), Vec::new());
+        queue.extend(names.into_iter().rev().map(|(p, n)| (n, Some(p))));
+        while let Some((name, name_pos)) = queue.pop() {
+            if take.contains_key(&name) || wanted.contains(&name) {
+                continue;
+            }
+            let needs = if name == "auth" && !s.auth.is_empty() {
+                if let Some((other, _)) = &imported_auth
+                    && *other != s.auth
+                {
+                    return at(
+                        name_pos.unwrap_or(pos),
+                        "a different `auth` is imported already",
+                    );
+                }
+                imported_auth = Some((s.auth.clone(), name_pos.unwrap_or(pos)));
+                continue;
+            } else if s.routines.iter().any(|r| r.name == name) {
+                wanted.push(name);
+                continue;
+            } else if s.enum_def(&name).is_some() {
+                crate::deps::Needs::default()
+            } else if let Some(found) = s.type_def(&name) {
+                crate::deps::type_def(found)
+            } else if let Some(found) = s.model(&name) {
+                crate::deps::model(found)
+            } else if let Some(found) = s.roles.iter().find(|r| r.name == name) {
+                crate::deps::role(found)
+            } else {
+                let name_pos = name_pos.unwrap_or(pos);
+                return at(name_pos, format!("`{name}` is not declared in \"{path}\""));
+            };
+            take.insert(name, name_pos);
+            if needs.auth {
+                queue.push(("auth".into(), None));
+            }
+            queue.extend(needs.names.into_iter().map(|n| (n, None)));
+            wanted.extend(needs.routines);
+        }
+        // In the order the file declares them, as if written here.
+        let mut admit_all = |name: &String, joined| match take.get(name) {
+            Some(&name_pos) => admit(&mut declared, name, joined, name_pos, pos),
+            None => Ok(()),
+        };
+        for found in s.enums.iter().filter(|e| take.contains_key(&e.name)) {
+            admit_all(&found.name, join(&mut imported.enums, found, |e| &e.name))?;
+        }
+        for found in s.types.iter().filter(|t| take.contains_key(&t.name)) {
+            admit_all(&found.name, join(&mut imported.types, found, |t| &t.name))?;
+        }
+        for found in s.models.iter().filter(|m| take.contains_key(&m.name)) {
+            admit_all(&found.name, join(&mut imported.models, found, |m| &m.name))?;
+        }
+        for found in s.roles.iter().filter(|r| take.contains_key(&r.name)) {
+            admit_all(&found.name, join(&mut imported.roles, found, |r| &r.name))?;
+        }
+        // The routines wanted and, transitively, what they call; each is read from the file
+        // that declares it, which may be one this file imports.
         let mut needed: Vec<String> = Vec::new();
         while let Some(name) = wanted.pop() {
             if needed.contains(&name) {
                 continue;
             }
-            if let Some(routine) = unit.schema.routines.iter().find(|r| r.name == name) {
+            if let Some(routine) = s.routines.iter().find(|r| r.name == name) {
                 wanted.extend(crate::logic::calls(routine));
             }
             needed.push(name);
         }
-        let mut starts = Vec::new();
+        let mut by_origin: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for name in &needed {
-            // A routine of an imported file's own imports is already in its schema.
-            let Some(&start) = unit.starts.get(name) else {
+            let Some(origin) = unit.origin.get(name) else {
                 continue;
             };
-            // A routine brought along unnamed must not clash with a name declared here.
-            if !taken.insert((key.clone(), name.clone())) {
+            // The same routine reached again, through this or another import, is taken once.
+            if !taken.insert((origin.clone(), name.clone())) {
                 continue;
             }
-            if !named.contains(name) && !declared.insert(name.clone()) {
-                return at(
-                    pos,
-                    format!("`{name}` comes with this import and is declared here too"),
-                );
+            if !declared.insert(name.clone()) {
+                let message = match named.contains(name) {
+                    true => format!("`{name}` is declared twice"),
+                    false => format!("`{name}` comes with this import and is declared here too"),
+                };
+                return at(pos, message);
             }
-            starts.push(start);
+            let owner = if *origin == key {
+                &unit
+            } else {
+                &imports.cache[origin]
+            };
+            by_origin
+                .entry(origin.clone())
+                .or_default()
+                .push(owner.starts[name]);
+            routine_origin.insert(name.clone(), origin.clone());
         }
-        imported_routines.push((unit.toks.clone(), starts, pos, path));
+        // Routines of the file's own imports first: its own may call them. Each file's in the
+        // order it declares them.
+        by_origin
+            .values_mut()
+            .for_each(|starts| starts.sort_unstable());
+        let own = by_origin.remove(&key);
+        for (origin, starts) in by_origin {
+            let toks = imports.cache[&origin].toks.clone();
+            imported_routines.push((toks, starts, pos, path.clone()));
+        }
+        if let Some(starts) = own {
+            imported_routines.push((unit.toks.clone(), starts, pos, path));
+        }
     }
     let model_names: BTreeSet<String> = raw_models
         .iter()
@@ -1758,6 +1869,17 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         let ty = scalar_type(&ty, &enum_names, &type_names, pos)?;
         imported.auth.push(AuthValue { name, ty, nullable });
     }
+    // An imported `auth`, named or brought by a model's rules, is this file's unless it
+    // declares the same one.
+    if let Some((auth, pos)) = imported_auth {
+        if !imported.auth.is_empty() && imported.auth != auth {
+            return at(
+                pos,
+                "the imported `auth` differs from the one declared here",
+            );
+        }
+        imported.auth = auth;
+    }
     let mut schema = Schema {
         generators,
         ..imported
@@ -1769,13 +1891,15 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         known.extend(checked);
     }
     let own = crate::logic::routines(&parser.toks, &routine_starts, &schema, &known)?;
-    let starts = routine_starts
+    let starts: BTreeMap<String, usize> = routine_starts
         .iter()
         .filter_map(|&i| match parser.toks.get(i + 1) {
             Some((Tok::Ident(name), _)) => Some((name.clone(), i)),
             _ => None,
         })
         .collect();
+    let mut origin = routine_origin;
+    origin.extend(starts.keys().map(|name| (name.clone(), file.to_string())));
     known.extend(own);
     schema.routines = known;
     for start in policy_starts {
@@ -1797,5 +1921,6 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         schema,
         toks: parser.toks,
         starts,
+        origin,
     })
 }

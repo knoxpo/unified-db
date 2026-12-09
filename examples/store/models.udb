@@ -1,0 +1,189 @@
+// The store's tables, the graph edges between them, and the access rules on each. They
+// refer to one another, so they live in one file.
+
+import { OrderStatus, Tier, Address, Specs } from "./types.udb"
+import { customer, staff, admin, auth } from "./access.udb"
+import { objectId } from "udb:crypto"
+
+model Customer {
+  id        Int        @id
+  email     Text       @unique
+  name      Text
+  tier      Tier       @default(standard)
+  address   Address
+  createdAt Timestamp  @default(now()) @map("created_at")
+  orders    Order[]
+  reviews   Review[]
+  following Customer[] @edge(Follows.followee)
+  followers Customer[] @edge(Follows.follower)
+  wishlist  Product[]  @edge(Wishes.product)
+
+  @@map("customers")
+  @@allow(read, customer, where: id == auth.userId)
+  @@allow(all, staff)
+}
+
+// A category tree: each category may have a parent.
+model Category {
+  id       Int        @id
+  name     Text
+  parentId Int?       @map("parent_id")
+  parent   Category?  @relation("tree", fields: [parentId], references: [id], onDelete: SetNull)
+  children Category[] @relation("tree")
+  products Product[]
+
+  @@map("categories")
+  @@index([parentId], name: "categories_parent")
+}
+
+// Prices are whole cents.
+model Product {
+  id          Int         @id
+  categoryId  Int         @map("category_id")
+  sku         Text        @unique
+  name        Text
+  description Text
+  price       Int
+  stock       Int
+  /// What the store paid: staff may read it, customers may not.
+  cost        Int?        @deny(read, customer)
+  specs       Specs
+  embedding   Vector(3)?
+  updatedAt   Timestamp?  @map("updated_at")
+  category    Category    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  items       OrderItem[]
+  reviews     Review[]
+  wishedBy    Customer[]  @edge(Wishes.customer)
+  addOns      Product[]   @edge(Pairs.addOn)
+  addOnFor    Product[]   @edge(Pairs.base)
+  suppliers   Supplier[]  @edge(Supplies.supplier)
+
+  @@map("products")
+  @@check("price >= 0 AND stock >= 0")
+  @@index([categoryId], name: "products_category")
+  @@jsonIndex(specs, "$.weightG", type: Int, name: "products_weight")
+  @@search(name: "product_text", fields: [name: 2.0, description], analyzer: "english_v1")
+  @@vectorIndex(embedding, metric: cosine, name: "products_embedding")
+  @@allow(read, customer)
+  @@allow(all, staff)
+}
+
+model Order {
+  id         Int         @id
+  customerId Int         @map("customer_id")
+  status     OrderStatus @default(pending)
+  total      Int         @default(0)
+  // A time-ordered public reference, made by the database with the crypto plugin.
+  ref        Text        @default(objectId())
+  placedAt   Timestamp   @default(now()) @map("placed_at")
+  customer   Customer    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  items      OrderItem[]
+
+  @@map("orders")
+  @@index([customerId], name: "orders_customer")
+  @@allow(read, customer, where: customerId == auth.userId)
+  @@allow(create, customer, check: customerId == auth.userId && status == "pending")
+  @@allow(all, staff)
+}
+
+model OrderItem {
+  orderId   Int     @map("order_id")
+  productId Int     @map("product_id")
+  qty       Int
+  unitPrice Int     @map("unit_price")
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@id([orderId, productId])
+  @@map("order_items")
+  @@index([productId], name: "order_items_product")
+}
+
+model Review {
+  id         Int      @id
+  productId  Int      @map("product_id")
+  customerId Int      @map("customer_id")
+  rating     Int
+  body       Text
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("reviews")
+  @@index([productId], name: "reviews_product")
+  @@index([customerId], name: "reviews_customer")
+}
+
+// The same kind of rule, written apart from its model: anyone signed in reads reviews, and
+// a customer writes only their own.
+policy ownReviews on Review {
+  roles customer
+  allow create, update, delete
+  where customerId == auth.userId
+  check customerId == auth.userId && rating >= 1 && rating <= 5
+}
+
+policy readReviews on Review {
+  roles customer, staff
+  allow read
+}
+
+model Supplier {
+  id       Int       @id
+  name     Text
+  supplies Product[] @edge(Supplies.product)
+
+  @@map("suppliers")
+}
+
+// Graph edges. A relation is read by joining; an edge is walked, any number of steps, through
+// the traversal fields on the models at its ends (Customer.following, Product.addOns, …).
+// An edge model names its two ends with @edge(from, …) and @edge(to, …) and may carry columns
+// of its own.
+
+// One customer follows another.
+model Follows {
+  followerId Int       @map("follower")
+  followeeId Int       @map("followee")
+  since      Timestamp @default(now())
+  follower   Customer  @edge(from, fields: [followerId], references: [id], onDelete: Cascade)
+  followee   Customer  @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)
+
+  @@id([followerId, followeeId])
+  @@map("follows")
+}
+
+// A customer wants a product.
+model Wishes {
+  customerId Int       @map("customer_id")
+  productId  Int       @map("product_id")
+  addedAt    Timestamp @default(now()) @map("added_at")
+  customer   Customer  @edge(from, fields: [customerId], references: [id], onDelete: Cascade)
+  product    Product   @edge(to, fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([customerId, productId])
+  @@map("wishes")
+}
+
+// A product often bought with another: the base product leads to its add-on.
+model Pairs {
+  baseId  Int     @map("base_id")
+  addOnId Int     @map("add_on_id")
+  base    Product @edge(from, fields: [baseId], references: [id], onDelete: Cascade)
+  addOn   Product @edge(to, fields: [addOnId], references: [id], onDelete: Cascade)
+
+  @@id([baseId, addOnId])
+  @@map("pairs")
+}
+
+// A supplier delivers a product within some days.
+model Supplies {
+  supplierId Int      @map("supplier_id")
+  productId  Int      @map("product_id")
+  leadDays   Int      @map("lead_days")
+  supplier   Supplier @edge(from, fields: [supplierId], references: [id], onDelete: Cascade)
+  product    Product  @edge(to, fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([supplierId, productId])
+  @@map("supplies")
+  @@check("lead_days > 0")
+}

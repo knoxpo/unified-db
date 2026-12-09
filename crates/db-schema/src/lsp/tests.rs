@@ -611,7 +611,26 @@ fn hover_at(marked: &str) -> String {
         .to_string()
 }
 
-const STORE: &str = include_str!("../../../../examples/store/schema.udb");
+/// The store example's files joined into one document, without their imports of each other.
+static STORE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let files = [
+        include_str!("../../../../examples/store/types.udb"),
+        include_str!("../../../../examples/store/access.udb"),
+        include_str!("../../../../examples/store/models.udb"),
+        include_str!("../../../../examples/store/storage.udb"),
+        include_str!("../../../../examples/store/logic.udb"),
+        include_str!("../../../../examples/store/schema.udb"),
+    ];
+    let mut text = String::from("import { objectId } from \"udb:crypto\"\n");
+    for line in files.iter().flat_map(|f| f.lines()) {
+        if !line.starts_with("import ") {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text
+});
+const STORE_MODELS: &str = include_str!("../../../../examples/store/models.udb");
 
 #[test]
 fn routines_and_generators_get_hover_completion_definition_and_outline() {
@@ -693,7 +712,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
     );
 
     let nothing = definition(
-        STORE,
+        &STORE,
         &json!("file:///s.udb"),
         &json!({"line": 0, "character": 0}),
     );
@@ -702,7 +721,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
     let line = STORE[..call].matches('\n').count();
     let col = STORE[..call].rsplit('\n').next().unwrap().chars().count();
     let found = definition(
-        STORE,
+        &STORE,
         &json!("file:///s.udb"),
         &json!({"line": line, "character": col}),
     );
@@ -711,7 +730,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
         .count();
     assert_eq!(found["range"]["start"]["line"], declared);
 
-    let names: Vec<String> = symbols(STORE)
+    let names: Vec<String> = symbols(&STORE)
         .as_array()
         .unwrap()
         .iter()
@@ -1002,10 +1021,10 @@ fn defaults_complete_by_the_field_type_and_imports_count() {
     assert_eq!(labels(&schema("u Uuid @default(‸)"), None), ["uuid()"]);
 
     // An enum imported from a file, and imported names in type position.
-    let store = "../../examples/store/schema.udb";
-    let tier = STORE.replace("@default(standard)", "@default(‸)");
+    let store = "../../examples/store/models.udb";
+    let tier = STORE_MODELS.replace("@default(standard)", "@default(‸)");
     assert_eq!(labels(&tier, Some(store)), ["standard", "gold"]);
-    let typed = STORE.replacen("  address   Address", "  address   Ad‸", 1);
+    let typed = STORE_MODELS.replacen("  address   Address", "  address   Ad‸", 1);
     let found = labels(&typed, Some(store));
     for name in [
         "Address",

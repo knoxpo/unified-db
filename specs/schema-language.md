@@ -464,15 +464,27 @@ import { Money, Account, cents } from "./billing.udb"
 import { nanoid, objectId } from "udb:crypto"
 ```
 
-An import brings named models, types, enums and routines from another file, found relative
-to the importing file, or from a plugin built into the tools (`"udb:…"`). Each file is
-parsed on its own, so it must be valid alone: a model whose relation points at a model left
-behind is refused when checked. An imported routine brings the routines it calls from its
-file. A name may be declared once across the files. Imports form no cycles, and one parse
-reads at most 256 files and 16 MiB, each file at most 1 MiB. Errors inside an imported file
-are reported at the import with the file's own line and column. Generator blocks of
-imported files are ignored. Schema text without a file location can import only built-in
-plugins.
+An import brings named models, types, enums, roles, routines and the `auth` block from
+another file, found relative to the importing file, or from a plugin built into the tools
+(`"udb:…"`). Each file is parsed on its own, so it must be valid alone. A declaration brings
+what it needs to stay valid, as if written in the importing file in its own file's order:
+
+- a model: the enums and types of its fields, the models its relations, edge ends and
+  traversal fields reach (and so, in turn, theirs), the roles its rules and `@deny` name,
+  `auth` when its rules read it, and the functions its defaults and rules call;
+- a type: the enums and types of its fields; a role: the roles it inherits;
+- a routine: the routines it calls, read from the file that declares them.
+
+A role no rule names is not brought: import the roles clients run as by name. A name may be
+declared once across the files: the same declaration reached through two imports is taken
+once, and one brought along that is also declared in the importing file is refused at the
+import. An imported `auth` and one declared in the importing file must be the same.
+
+Imports form no cycles, so models that refer to one another share a file. One parse reads
+at most 256 files and 16 MiB, each file at most 1 MiB. Errors inside an imported file are
+reported at the import with the file's own line and column. Generator blocks of imported
+files are ignored. Schema text without a file location can import only built-in plugins.
+`examples/store` is split this way: its `schema.udb` holds the generators and a few imports.
 
 A plugin is an ordinary schema file of routines and types. The one built in today:
 

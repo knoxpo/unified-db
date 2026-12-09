@@ -1598,16 +1598,94 @@ mod imports {
                 "{main}-> {error}"
             );
         }
-        // An imported model whose relation target stays behind is refused when checked.
-        let alone = "import { Order } from \"./orders.udb\"\n";
+        // A model brought along by an import clashes with one declared here.
         let orders = "model Customer {\n  id Int @id\n  orders Order[]\n}\nmodel Order {\n  id Int @id\n  customerId Int\n  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)\n}\n";
-        write(dir.path(), &[("orders.udb", orders), ("main.udb", alone)]);
-        assert!(
-            parse_file(&dir.path().join("main.udb"))
-                .unwrap_err()
-                .message
-                .contains("Customer")
+        let clash = "import { Order } from \"./orders.udb\"\nmodel Customer {\n  id Int @id\n}\n";
+        write(dir.path(), &[("orders.udb", orders), ("main.udb", clash)]);
+        let error = parse_file(&dir.path().join("main.udb")).unwrap_err();
+        assert_eq!(
+            (error.line, error.column, error.message.as_str()),
+            (
+                1,
+                1,
+                "`Customer` comes with this import and is declared here too"
+            )
         );
+    }
+
+    /// Importing a model brings what it needs to be valid: its types and enums, the models it
+    /// reaches, the roles and `auth` its rules use, and the functions its defaults call, even
+    /// ones its file imported. The same declaration reached twice is taken once.
+    #[test]
+    fn imported_models_bring_what_they_need() {
+        let dir = tempfile::tempdir().unwrap();
+        let types =
+            "enum Tier {\n  basic\n  gold\n}\ntype Address {\n  city Text\n  tier Tier\n}\n";
+        let access = "role reader\nrole admin inherits reader\nauth {\n  userId Int\n}\n";
+        let models = "import { Address } from \"./types.udb\"\nimport { admin } from \"./access.udb\"\nimport { auth } from \"./access.udb\"\nimport { objectId } from \"udb:crypto\"\n\nmodel Customer {\n  id Int @id\n  address Address\n  orders Order[]\n  following Customer[] @edge(Follows.followee)\n\n  @@allow(read, admin, where: id == auth.userId)\n}\nmodel Order {\n  id Int @id\n  ref Text @default(objectId())\n  customerId Int\n  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)\n}\nmodel Follows {\n  followerId Int\n  followeeId Int\n  follower Customer @edge(from, fields: [followerId], references: [id], onDelete: Cascade)\n  followee Customer @edge(to, fields: [followeeId], references: [id], onDelete: Cascade)\n\n  @@id([followerId, followeeId])\n}\n";
+        let main = "import { Order } from \"./models.udb\"\nimport { Tier } from \"./types.udb\"\n";
+        write(
+            dir.path(),
+            &[
+                ("types.udb", types),
+                ("access.udb", access),
+                ("models.udb", models),
+                ("main.udb", main),
+            ],
+        );
+        let schema = parse_file(&dir.path().join("main.udb")).unwrap();
+        let mut names: Vec<&str> = schema.models.iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Customer", "Follows", "Order"]);
+        assert_eq!(schema.types.len(), 1);
+        // `Tier` reached through `Address` and named directly is one enum.
+        assert_eq!(schema.enums.len(), 1);
+        let mut roles: Vec<&str> = schema.roles.iter().map(|r| r.name.as_str()).collect();
+        roles.sort_unstable();
+        assert_eq!(roles, ["admin", "reader"]);
+        assert_eq!(schema.auth.len(), 1);
+        assert!(schema.routines.iter().any(|r| r.name == "objectId"));
+        // The schema joined from three files equals the same declarations in one.
+        let one = parse(&format!(
+            "import {{ objectId }} from \"udb:crypto\"\n{}{access}{}",
+            types,
+            models.lines().skip(4).collect::<Vec<_>>().join("\n")
+        ))
+        .unwrap();
+        let sorted = |s: &Schema| {
+            let mut m = s.models.clone();
+            m.sort_by(|a, b| a.name.cmp(&b.name));
+            m
+        };
+        assert_eq!(sorted(&schema), sorted(&one));
+
+        // `auth` may be named; one declared here must be the same.
+        let cases = [
+            (
+                "import { auth } from \"./access.udb\"\nauth {\n  userId Int\n}\n",
+                None,
+            ),
+            (
+                "import { auth } from \"./access.udb\"\nauth {\n  userId Text\n}\n",
+                Some("the imported `auth` differs from the one declared here"),
+            ),
+            (
+                "import { auth } from \"./types.udb\"\n",
+                Some("`auth` is not declared in \"./types.udb\""),
+            ),
+            (
+                "import { Customer } from \"./models.udb\"\nrole reader\n",
+                Some("`reader` comes with this import and is declared here too"),
+            ),
+        ];
+        for (main, expected) in cases {
+            fs::write(dir.path().join("main.udb"), main).unwrap();
+            match (parse_file(&dir.path().join("main.udb")), expected) {
+                (Ok(_), None) => {}
+                (Err(e), Some(message)) => assert_eq!(e.message, message, "{main}"),
+                (result, _) => panic!("{main} -> {result:?}"),
+            }
+        }
     }
 }
 

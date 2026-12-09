@@ -8,8 +8,12 @@ same steps against the same database and print the same lines.
 
 | File | What it is |
 | --- | --- |
-| `schema.udb` | The models, the logic and the `generator` blocks |
-| `types.udb` | Enums and JSON shapes, imported by `schema.udb` |
+| `schema.udb` | The `generator` blocks and the imports that make up the schema |
+| `types.udb` | Enums and JSON shapes |
+| `access.udb` | Roles and the `auth` values a request carries |
+| `models.udb` | The tables, their graph edges and the access rules on each: they refer to one another, so they share a file |
+| `storage.udb` | A partitioned history table and an in-memory cache |
+| `logic.udb` | The function, procedures and triggers |
 | `typescript/main.ts`, `go/main.go` | The two programs |
 | `typescript/unified_db.ts`, `go/store/unified_db.go` | Generated clients, rewritten by each `udb generate` |
 | `typescript/runtime/`, `typescript/adapters/`, `go/store/unified_db_runtime.go` | The runtime and the database adapters, written once by `udb generate` and then this project's own code: no client package is installed |
@@ -40,8 +44,11 @@ when Bun is installed, and the Go program. It exits non-zero if any output diffe
 
 ## What it shows
 
-- **Imports**: `import { OrderStatus, Tier, Address, Specs } from "./types.udb"`, and the
-  built-in plugin `import { objectId } from "udb:crypto"` (it also offers `nanoid()`).
+- **Imports**: the schema is six files. An imported declaration brings what it needs, so
+  `schema.udb` imports only `Customer` (which brings every model it reaches, their types
+  and the roles and `auth` their rules use), the storage tables, the routines and the roles
+  the clients run as. `models.udb` uses the built-in plugin: `import { objectId } from
+  "udb:crypto"` (it also offers `nanoid()`).
 - **Typed JSON**: `Address` and `Specs` are checked by the database; `weightG: 0` is refused.
   `Specs` ends with `[attribute] Text`, so a product may carry other text attributes, such as
   the bolt's `thread`.
@@ -74,7 +81,7 @@ when Bun is installed, and the Go program. It exits non-zero if any output diffe
 
 ## Changing it
 
-Edit `schema.udb`, then `udb diff schema.udb --url …` to see the SQL, and `run.sh` to apply it.
+Edit the `.udb` files, then `udb diff schema.udb --url …` to see the SQL, and `run.sh` to apply it.
 A function whose body changes is replaced in place and keeps its triggers; one whose
 parameters or result change is dropped and made again. The editor shows mistakes in the
 logic (an unknown field, a value of the wrong type, `new` in a delete trigger) as you type,

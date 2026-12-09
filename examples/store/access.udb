@@ -1,0 +1,11 @@
+// Who may see what. A request made through the clients' `as` runs as one of these roles,
+// with the `auth` values set for its transaction; the program's own login is not restricted.
+// The rules themselves sit on the models they protect, in models.udb.
+
+role customer
+role staff
+role admin inherits staff
+
+auth {
+  userId Int
+}
