@@ -1,1 +1,0 @@
-SELECT text, COUNT(*), (SELECT MAX(x.n) FROM records x WHERE x.text = r.text), LOWER(NULL), LENGTH(text) FROM records r GROUP BY text HAVING (SELECT COUNT(*) FROM records y WHERE y.text = r.text) > 0 ORDER BY (SELECT MIN(z.id) FROM records z WHERE z.text = r.text)

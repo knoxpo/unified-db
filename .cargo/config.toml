@@ -1,5 +1,0 @@
-# ChaCha20 (run and log encryption) picks its NEON backend on aarch64 only when asked;
-# every aarch64 target Rust supports has NEON. x86 detects AVX2/SSE2 at run time by itself.
-# A RUSTFLAGS environment variable replaces this; the Dockerfile passes the same flag.
-[target.'cfg(target_arch = "aarch64")']
-rustflags = ["--cfg", "chacha20_force_neon"]

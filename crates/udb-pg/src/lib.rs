@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn shop_demo_lowers_to_postgres_types_keys_and_expression_indexes() {
-        let shop = include_str!("../../db-admin/examples/demo/shop.udb");
+        let shop = include_str!("../tests/fixtures/shop.udb");
         let state = state(shop).unwrap();
         assert!(state.tables[&("public".to_string(), "carts".to_string())].unlogged);
         let products = &state.tables[&("public".to_string(), "products".to_string())];

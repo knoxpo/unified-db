@@ -1,1 +1,0 @@
-SELECT id FROM records r WHERE n NOT IN (SELECT x.n FROM records x WHERE x.id > r.id AND x.text = $2)

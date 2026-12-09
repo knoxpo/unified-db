@@ -145,7 +145,7 @@ static APP: App = App {
             "udb generate schema.udb --out ./db --package store",
         ])
         .notes(&[
-            "Generators: go, typescript, rust, mermaid, drawio.",
+            "Generators: go, typescript, mermaid, drawio.",
             "Each writes into its output directory, relative to FILE.",
             "The runtime and adapter files beside the clients are written once and are then yours.",
         ]),
@@ -606,14 +606,10 @@ fn run(args: &[String]) -> Result<()> {
                     // `unified_db.ts`, which opens them together.
                     "typescript" => db_schema::generate::typescript_files(&parts, "./runtime")
                         .map_err(|e| format!("{file}: {e}"))?,
-                    "rust" => vec![(
-                        "unified_db.rs".into(),
-                        db_schema::generate::rust(one()?).map_err(|e| format!("{file}: {e}"))?,
-                    )],
                     "mermaid" | "drawio" => diagrams(&schema, &provider, list.as_deref())
                         .map_err(|e| format!("{file}: {e}"))?,
                     other => {
-                        return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript, rust, mermaid or drawio").into());
+                        return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript, mermaid or drawio").into());
                     }
                 };
                 use db_schema::owned::{self, File};

@@ -1,1 +1,0 @@
-{"version": 1, "request_id": "seed", "transaction": 1, "operation": {"Insert": {"table": "records", "row": {"payload": {"Json": {"$serde_json::private::Number": "1"}}}}}}

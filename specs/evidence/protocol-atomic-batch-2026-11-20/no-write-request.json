@@ -1,1 +1,0 @@
-{"version":1,"request_id":"batch-no-op-repro","transaction":null,"operation":{"AtomicBatch":{"operations":[{"Sql":{"query":"SELECT 1","params":[]}}]}}}

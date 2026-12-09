@@ -1,5 +1,0 @@
-{
-  "constrained_admission_override": null,
-  "contract": "explicit optional single-database service tuning; container memory/CPU limits and constrained defaults remain fixed; default-refusal evidence is retained separately",
-  "unified_service_admission_bytes": 1073741824
-}

@@ -1,4 +1,0 @@
-thread '<unnamed>' (115859693) panicked at fuzz_targets/sql.rs:18:35:
-called `Result::unwrap()` on an `Err` value: StorageUnavailable
-artifact_prefix='/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/fuzz/artifacts/sql/'; Test unit written to /Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/fuzz/artifacts/sql/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709
-exit=1

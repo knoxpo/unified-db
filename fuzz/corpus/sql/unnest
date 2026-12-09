@@ -1,1 +1,0 @@
-SELECT * FROM UNNEST($3) AS item(value)

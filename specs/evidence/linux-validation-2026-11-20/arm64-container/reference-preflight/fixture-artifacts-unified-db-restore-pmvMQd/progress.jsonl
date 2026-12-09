@@ -1,3 +1,0 @@
-{"phase":"preflight","elapsed_seconds":0.000016917,"loaded_rows":0,"verified_rows":0,"rss_bytes":3510272,"peak_rss_bytes":3510272}
-{"phase":"preflight_measured","elapsed_seconds":0.012213292,"loaded_rows":0,"verified_rows":0,"rss_bytes":3837952,"peak_rss_bytes":3837952}
-{"phase":"finished","elapsed_seconds":0.02183925,"loaded_rows":0,"verified_rows":0,"rss_bytes":3842048,"peak_rss_bytes":3842048}

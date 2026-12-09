@@ -1,1 +1,0 @@
-SELECT id FROM records m NATURAL JOIN UNNEST($1) AS u(id)

@@ -1,1 +1,0 @@
-SELECT CASE WHEN n = 0 THEN 'z' WHEN n IS NULL THEN text ELSE CAST(36 / n AS TEXT) END, CASE id WHEN 1 THEN n END, COALESCE(n, 1 / 0), NULLIF(n, 0), GREATEST(n, id, 3) FROM records WHERE text LIKE '%c_t%' ESCAPE '!' OR text ILIKE 'D%'

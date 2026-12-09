@@ -1,1 +1,0 @@
-SELECT id FROM records r WHERE text LIKE ANY (SELECT p.text FROM records p WHERE p.n = r.n) OR text NOT ILIKE ANY (SELECT text FROM records) OR EXTRACT(EPOCH FROM INTERVAL '14 months 1 second') > n

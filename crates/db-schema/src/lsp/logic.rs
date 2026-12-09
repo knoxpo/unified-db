@@ -157,7 +157,7 @@ const WORDS: [(&str, &str); 52] = [
     ),
     (
         "generator",
-        "A client `udb generate` writes: `provider` (`typescript`, `go` or `rust`; the block's name by default), `output` (a directory relative to this file) and options such as `package`.",
+        "A client `udb generate` writes: `provider` (`typescript` or `go`; the block's name by default), `output` (a directory relative to this file) and options such as `package`.",
     ),
     (
         "function",
@@ -318,11 +318,11 @@ const SETTINGS: [(&str, &str); 6] = [
     ),
     (
         "kind",
-        "Generator setting: `client` (provider typescript, go or rust) or `diagram` (provider mermaid or drawio). Inferred from the provider when absent.",
+        "Generator setting: `client` (provider typescript or go) or `diagram` (provider mermaid or drawio). Inferred from the provider when absent.",
     ),
     (
         "provider",
-        "Generator setting: `typescript`, `go` or `rust`. The generator's name when absent.",
+        "Generator setting: `typescript` or `go`. The generator's name when absent.",
     ),
     (
         "output",
@@ -334,7 +334,7 @@ const SETTINGS: [(&str, &str); 6] = [
     ),
     (
         "adapters",
-        "Generator setting for TypeScript: the database adapters to write, comma-separated: `node-postgres`, `bun`, `postgres-js`, `native`. Default `node-postgres, bun, postgres-js`. Adapters and the runtime are written once and are then yours to edit.",
+        "Generator setting for TypeScript: the database adapters to write, comma-separated: `node-postgres`, `bun`, `postgres-js`. Default `node-postgres, bun, postgres-js`. Adapters and the runtime are written once and are then yours to edit.",
     ),
 ];
 const STATEMENTS: [&str; 8] = [

@@ -1,6 +1,0 @@
-{
-  "invariant": "last successful measured point update per key matches the complete expected value; failed attempts and mixed-workload reads never change the expected state",
-  "status": "passed",
-  "timing": "verification uses new workload-identity connections after the measured phase; excluded from throughput and latency",
-  "verified_keys": 98903
-}

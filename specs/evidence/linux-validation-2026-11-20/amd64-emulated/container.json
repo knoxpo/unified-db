@@ -1,1 +1,0 @@
-{"container_id":"d428fb0d57c8334f37b7812452779b5b7a4f14e29cd7e2a592625849d47af897","image_id":"sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31","image_reference":"rust:1.93.1-bookworm","memory_bytes":3221225472,"memory_swap_limit_bytes":3221225472,"nano_cpus":2000000000,"pids_limit":256}

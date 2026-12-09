@@ -1,1 +1,0 @@
-SELECT * FROM records a LEFT JOIN records b USING (n, text) RIGHT JOIN records c USING (n) ORDER BY n, a.id

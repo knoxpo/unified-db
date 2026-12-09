@@ -1,1 +1,0 @@
-WITH w AS (SELECT id, n FROM records) SELECT a.id FROM w a JOIN (SELECT n FROM w UNION SELECT id FROM records EXCEPT SELECT 2) AS d ON a.n = d.n

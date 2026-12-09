@@ -1,5 +1,5 @@
 "use strict";
-// Thin client. All language features come from `unified-db schema lsp`.
+// Thin client. All language features come from `udb lsp`.
 const fs = require("fs");
 const path = require("path");
 const vscode = require("vscode");
@@ -9,7 +9,7 @@ const { LanguageClient } = require("vscode-languageclient/node");
 // carries the per-platform assets named in README.md. Empty = never download.
 const RELEASE_REPO = "";
 
-const EXE = process.platform === "win32" ? "unified-db.exe" : "unified-db";
+const EXE = process.platform === "win32" ? "udb.exe" : "udb";
 
 let client;
 
@@ -31,13 +31,13 @@ function findOnPath() {
 // ponytail: the downloaded binary is cached forever and trusted on HTTPS alone.
 // Add a version check and a checksum when releases exist.
 async function download(context) {
-  const asset = `unified-db-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`;
+  const asset = `udb-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`;
   const dir = context.globalStorageUri.fsPath;
   const dest = path.join(dir, asset);
   if (isFile(dest)) return dest;
   const url = `https://github.com/${RELEASE_REPO}/releases/latest/download/${asset}`;
   const choice = await vscode.window.showInformationMessage(
-    `unified-db was not found. Download it from ${url}?`,
+    `udb was not found. Download it from ${url}?`,
     "Download",
   );
   if (choice !== "Download") return undefined;
@@ -59,7 +59,7 @@ async function resolveServer(context) {
   const found = findOnPath() || (RELEASE_REPO ? await download(context) : undefined);
   if (found) return found;
   throw new Error(
-    "The unified-db executable was not found. Install unified-db so it is on PATH, or set unifiedDb.serverPath.",
+    "The udb executable was not found. Install udb so it is on PATH, or set unifiedDb.serverPath.",
   );
 }
 
@@ -69,7 +69,7 @@ async function activate(context) {
     client = new LanguageClient(
       "unifiedDb",
       "Unified DB Schema",
-      { command, args: ["schema", "lsp"] }, // stdio is the default transport
+      { command, args: ["lsp"] }, // stdio is the default transport
       { documentSelector: [{ language: "udb" }] },
     );
     await client.start();

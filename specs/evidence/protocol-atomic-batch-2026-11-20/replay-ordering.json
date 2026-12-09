@@ -1,9 +1,0 @@
-{
-  "description": "A peer commits after the first receipt lookup and before duplicate execution observes its rows.",
-  "insert_case": ["duplicate lookup returns none", "peer inserts id=1 and commits the same request ID/digest", "duplicate inserts id=1 and gets Constraint", "return the peer receipt"],
-  "delete_case": ["initial id=1 exists", "duplicate lookup returns none", "peer deletes id=1 and commits the same request ID/digest", "duplicate delete reports no writes", "return the peer receipt"],
-  "different_digest_case": ["duplicate lookup returns none", "peer commits the same ID with a different digest", "duplicate execution ends without its own receipt", "return RequestMismatch"],
-  "regression_tests": "crates/db-server/src/replay_tests.rs",
-  "pre_fix_result": "1 passed; 2 failed",
-  "post_fix_result": "3 passed"
-}

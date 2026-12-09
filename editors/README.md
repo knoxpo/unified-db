@@ -6,11 +6,11 @@ and formatting for the [schema language](../specs/schema-language.md) in VS Code
 All language behaviour is the Rust language server built into the database binary:
 
 ```sh
-unified-db schema lsp        # Language Server Protocol on standard input and output
+udb lsp      # Language Server Protocol on standard input and output
 ```
 
-It checks files with the same parser as `unified-db schema validate` and formats with the
-same code as `unified-db schema format`, so an editor cannot disagree with the command
+It checks files with the same parser as `udb validate` and formats with the
+same code as `udb format`, so an editor cannot disagree with the command
 line. The packages here only colour text and start that command.
 
 | Directory | What it is |
@@ -75,7 +75,7 @@ field.
 
 ## Install from this checkout
 
-Put `unified-db` on `PATH` first (`cargo install --path crates/db-admin --bin unified-db`).
+Put `udb` on `PATH` first (`cargo install --path crates/udb-pg --bin udb`).
 
 **VS Code**
 
@@ -87,7 +87,7 @@ code --install-extension unified-db-schema-0.1.0.vsix
 ```
 
 A VS Code started from the Dock may not see your shell's `PATH`; set
-`unifiedDb.serverPath` to the absolute path of `unified-db` in that case.
+`unifiedDb.serverPath` to the absolute path of `udb` in that case.
 
 **Zed**
 
@@ -103,13 +103,13 @@ Then run `zed: install dev extension` and choose `editors/zed`. Zed needs Rust i
 through rustup; it adds the `wasm32-wasip2` target and downloads the WASI SDK itself.
 
 After any grammar or server change, run `editors/zed/dev-install.sh` (add `--restart` to
-quit and reopen Zed). It installs `unified-db`, builds the grammar from the working tree
+quit and reopen Zed). It installs `udb`, builds the grammar from the working tree
 into the extension, checks its queries against it, and pins `rev` to the last commit that
 changed the grammar. Doing it by hand: commit the grammar, set `rev` to that commit, and rebuild the extension
 (Extensions page, the dev extension's Rebuild button). Zed keeps the grammar it compiled
 until then; if the queries name a node the old grammar lacks, the log shows
 `failed to load language Unified DB Schema … Invalid node type` and the file is shown as
-plain text. After a server change, reinstall `unified-db` and restart the language server
+plain text. After a server change, reinstall `udb` and restart the language server
 (`editor: restart language server`).
 
 ## Before publishing
@@ -125,18 +125,18 @@ Values only the owner can supply. Each is a marked placeholder, none is guessed:
 | Licence | The workspace is `UNLICENSED` and has no licence file. The Zed registry requires an accepted open-source licence file inside `editors/zed/`; the VS Code Marketplace expects one too. |
 
 While `RELEASE_REPO` is empty the launchers never download anything: they use
-`unifiedDb.serverPath` (VS Code) or `unified-db` on `PATH`. When it is set they fetch,
+`unifiedDb.serverPath` (VS Code) or `udb` on `PATH`. When it is set they fetch,
 from the repository's latest release, an uncompressed executable named:
 
 ```
-unified-db-darwin-arm64    unified-db-darwin-x64
-unified-db-linux-arm64     unified-db-linux-x64
-unified-db-win32-x64.exe
+udb-darwin-arm64    udb-darwin-x64
+udb-linux-arm64     udb-linux-x64
+udb-win32-x64.exe
 ```
 
 The download is trusted on HTTPS alone; there is no checksum or signature check yet.
 
-Release steps: tag, build `unified-db` per platform and attach the files above to the
+Release steps: tag, build `udb` per platform and attach the files above to the
 release, then `npx @vscode/vsce publish` in `vscode/`, and open a pull request adding the
 extension to `zed-industries/extensions`.
 

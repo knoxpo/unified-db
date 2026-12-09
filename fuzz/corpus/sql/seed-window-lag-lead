@@ -1,1 +1,0 @@
-SELECT id, LAG(n, 2, 0) OVER (PARTITION BY text ORDER BY id), LEAD(n) OVER (ORDER BY n DESC, id) FROM records

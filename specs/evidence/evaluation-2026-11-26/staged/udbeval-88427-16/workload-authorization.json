@@ -1,7 +1,0 @@
-{
-  "engine": "meilisearch",
-  "status": "passed",
-  "tenant_security_equivalence": "not equivalent to Unified DB tenant/provenance model",
-  "transport": "verified TLS",
-  "workload_admin_operation_denied": true
-}

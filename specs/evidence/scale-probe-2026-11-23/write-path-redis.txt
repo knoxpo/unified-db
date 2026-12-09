@@ -1,2 +1,0 @@
-SET: 37523.45 requests per second, p50=0.031 msec
-GET: 37678.97 requests per second, p50=0.031 msec

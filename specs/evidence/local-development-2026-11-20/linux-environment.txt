@@ -1,1 +1,0 @@
-Linux ed01677bef60 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 16 11:55:50 UTC 2026 aarch64 Linux

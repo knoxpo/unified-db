@@ -5,27 +5,27 @@ Editor support for Unified DB schema files (`.udb`). Experimental, like the data
 - Syntax highlighting, `//` comment toggling, bracket pairing and indentation come
   from this extension.
 - Diagnostics, completion, hover, formatting, go to definition and symbols come from
-  the language server built into the `unified-db` binary. The extension starts
-  `unified-db schema lsp` and talks to it over standard input and output. It contains
+  the language server built into the `udb` binary. The extension starts
+  `udb lsp` and talks to it over standard input and output. It contains
   no language logic of its own.
 
 ## Requirements
 
-A `unified-db` binary that has the `schema lsp` command. The extension looks for it in
+A `udb` binary that has the `lsp` command. The extension looks for it in
 this order:
 
 1. the `unifiedDb.serverPath` setting, when it is not empty;
-2. `unified-db` on `PATH`;
+2. `udb` on `PATH`;
 3. a release download, only when the owner has enabled it (see below).
 
-If none is found, an error message says to install `unified-db` or set the setting.
+If none is found, an error message says to install `udb` or set the setting.
 Highlighting works without the binary.
 
 ## Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `unifiedDb.serverPath` | `""` | Path to the `unified-db` executable. Ignored in an untrusted workspace. Reload the window after changing it. |
+| `unifiedDb.serverPath` | `""` | Path to the `udb` executable. Ignored in an untrusted workspace. Reload the window after changing it. |
 
 ## Values the owner must set before publishing
 
@@ -51,16 +51,16 @@ https://github.com/<owner>/<repo>/releases/latest/download/<asset>
 
 into its global storage directory and reuses that file afterwards. Delete the file to
 fetch a newer release. The asset is the bare executable, not an archive, named
-`unified-db-<process.platform>-<process.arch>`, with `.exe` on Windows:
+`udb-<process.platform>-<process.arch>`, with `.exe` on Windows:
 
 | Platform | Asset |
 | --- | --- |
-| macOS, Apple silicon | `unified-db-darwin-arm64` |
-| macOS, Intel | `unified-db-darwin-x64` |
-| Linux, x86-64 | `unified-db-linux-x64` |
-| Linux, ARM64 | `unified-db-linux-arm64` |
-| Windows, x86-64 | `unified-db-win32-x64.exe` |
-| Windows, ARM64 | `unified-db-win32-arm64.exe` |
+| macOS, Apple silicon | `udb-darwin-arm64` |
+| macOS, Intel | `udb-darwin-x64` |
+| Linux, x86-64 | `udb-linux-x64` |
+| Linux, ARM64 | `udb-linux-arm64` |
+| Windows, x86-64 | `udb-win32-x64.exe` |
+| Windows, ARM64 | `udb-win32-arm64.exe` |
 
 The download is not checksummed and no such release exists yet.
 

@@ -1,1 +1,0 @@
-SELECT m.id, t.n FROM records m, LATERAL (SELECT r.n AS n FROM records r WHERE r.id = m.id ORDER BY r.n LIMIT 2) t

@@ -1,1 +1,0 @@
-id FROM records WHERE n IN (SELECT n FROM records WHERE EXISTS (SELECT 1 FROM records)) AND n <> (SELECT MAX(id) FROM records)

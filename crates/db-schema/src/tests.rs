@@ -888,7 +888,6 @@ fn mutated_schema_sources_never_panic_and_accepted_ones_round_trip() {
                     "{source}\n---\n{printed}"
                 );
                 assert_eq!(lower(&schema).unwrap().len(), schema.models.len());
-                let _ = crate::generate::rust(&schema);
                 let _ = crate::generate::typescript(&schema);
             }
             Err(error) => {
@@ -2489,7 +2488,6 @@ fn a_generator_kind_must_match_its_provider() {
     for (kind, provider) in [
         ("client", "typescript"),
         ("client", "go"),
-        ("client", "rust"),
         ("diagram", "mermaid"),
         ("diagram", "drawio"),
     ] {
@@ -2500,7 +2498,7 @@ fn a_generator_kind_must_match_its_provider() {
     let cases = [
         (
             block("client", "mermaid"),
-            "a client generator's provider is typescript, go, rust; `mermaid` is not one",
+            "a client generator's provider is typescript, go; `mermaid` is not one",
         ),
         (
             block("diagram", "go"),

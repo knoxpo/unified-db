@@ -1,7 +1,7 @@
 use super::*;
 use crate::print;
 
-const SHOP: &str = include_str!("../../../db-orm/src/shop.udb");
+const SHOP: &str = include_str!("../fixtures/shop.udb");
 const SEEDS: [&str; 2] = [
     include_str!("../../../../fuzz/corpus/schema/seed-blog"),
     include_str!("../../../../fuzz/corpus/schema/seed-shop"),

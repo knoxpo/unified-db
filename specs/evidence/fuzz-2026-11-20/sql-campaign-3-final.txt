@@ -1,9 +1,0 @@
-     Running `target/aarch64-apple-darwin/release/sql -artifact_prefix=/Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db/fuzz/artifacts/sql/ -max_total_time=1800 -max_len=16384 -timeout=5 -rss_limit_mb=2048 -seed=20261122 -print_final_stats=1 /Users/nayanhathiwala/Developer/Web/unif
-INFO: Running with entropic power schedule (0xFF, 100).
-Done 5735837 runs in 1801 second(s)
-stat::number_of_executed_units: 5735837
-stat::average_exec_per_sec:     3184
-stat::new_units_added:          14122
-stat::slowest_unit_time_sec:    0
-stat::peak_rss_mb:              1068
-exit=0

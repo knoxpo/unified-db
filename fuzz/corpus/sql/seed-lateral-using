@@ -1,1 +1,0 @@
-SELECT id, t.n FROM records m LEFT JOIN LATERAL (SELECT r.id AS id, r.n AS n FROM records r WHERE r.n >= m.n) t USING (id)

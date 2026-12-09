@@ -1,1 +1,0 @@
-SELECT text || '-' || CONCAT(text, NULL), SUBSTRING(text FROM 2 FOR 3), TRIM(BOTH 'c' FROM text), REPLACE(text, 'o', '0'), POSITION('t' IN text), LPAD(text, 9, '*'), LEFT(text, -2), SPLIT_PART(text, ' ', 2), REVERSE(text), ABS(n), ROUND(n / 3.0, 2), FLOOR(1.5), CEIL(-1.5), SIGN(n), POWER(id, 2), SQRT(id) FROM records

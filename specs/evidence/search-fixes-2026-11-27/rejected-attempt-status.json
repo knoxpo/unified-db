@@ -1,8 +1,0 @@
-{
-  "status": "interrupted_for_further_phrase_investigation",
-  "completed_timing_cells": 2,
-  "reason": "First complete phrase repeat showed no material p99 improvement; do not treat this partial attempt as the final after result.",
-  "partial_runs": "Second family interrupted during setup; any shutdown errors are harness interruption, not engine findings.",
-  "owned_disposable_container_and_volume": "udbeval-30891-2 and udbeval-30891-2-data removed; other user resources untouched",
-  "next_stage": "evaluation-search-mask-after-2026-11-27"
-}

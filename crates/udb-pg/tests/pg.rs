@@ -54,18 +54,9 @@ fn push(client: &mut Client, desired: &State) -> diff::Plan {
 #[test]
 fn demo_schemas_push_and_then_plan_nothing() {
     for (name, source) in [
-        (
-            "shop",
-            include_str!("../../db-admin/examples/demo/shop.udb"),
-        ),
-        (
-            "auth",
-            include_str!("../../db-admin/examples/demo/auth.udb"),
-        ),
-        (
-            "social",
-            include_str!("../../db-admin/examples/demo/social.udb"),
-        ),
+        ("shop", include_str!("fixtures/shop.udb")),
+        ("auth", include_str!("fixtures/auth.udb")),
+        ("social", include_str!("fixtures/social.udb")),
     ] {
         let Some((mut client, drop)) = database(name) else {
             return;

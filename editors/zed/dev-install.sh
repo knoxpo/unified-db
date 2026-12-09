@@ -1,6 +1,6 @@
 #!/bin/sh
 # Brings the Zed dev extension up to date with this checkout:
-#   1. installs the current `unified-db` (the language server) into ~/.cargo/bin
+#   1. installs the current `udb` (the language server) into ~/.cargo/bin
 #   2. builds the tree-sitter grammar from the working tree into grammars/udb.wasm, which
 #      is what Zed loads, so uncommitted grammar changes show up too
 #   3. pins extension.toml to the last commit that changed the grammar and checks that
@@ -15,8 +15,8 @@ root=$(cd "$here/../.." && pwd)
 grammar="$root/editors/tree-sitter-udb"
 
 echo "== language server"
-cargo install -q --locked --path "$root/crates/db-admin" --bin unified-db
-command -v unified-db >/dev/null || echo "warning: ~/.cargo/bin is not on PATH; Zed will not find unified-db"
+cargo install -q --locked --path "$root/crates/udb-pg" --bin udb
+command -v udb >/dev/null || echo "warning: ~/.cargo/bin is not on PATH; Zed will not find udb"
 
 echo "== grammar"
 (cd "$grammar" && tree-sitter generate >/dev/null && tree-sitter test -p . >/dev/null) ||

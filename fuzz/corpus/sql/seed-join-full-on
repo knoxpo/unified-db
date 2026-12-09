@@ -1,1 +1,0 @@
-SELECT a.id, b.id FROM records a FULL JOIN records b ON a.n = b.id FULL JOIN records c ON c.n > a.id ORDER BY a.id, b.id

@@ -1,7 +1,0 @@
-{
-  "engine": "unified",
-  "status": "passed",
-  "tenant_security_equivalence": "core tenant and object grants; broader isolation covered by core/server tests",
-  "transport": "verified TLS",
-  "workload_admin_operation_denied": true
-}

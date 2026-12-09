@@ -181,8 +181,8 @@ pub fn typescript_kv() -> File {
     }
 }
 
-/// TypeScript adapters by name. `native` is the client for the unified-db engine (Node only).
-pub const TYPESCRIPT_ADAPTERS: [(&str, &str, &str); 5] = [
+/// TypeScript adapters by name.
+pub const TYPESCRIPT_ADAPTERS: [(&str, &str, &str); 4] = [
     (
         "node-redis",
         "adapters/node-redis.ts",
@@ -202,11 +202,6 @@ pub const TYPESCRIPT_ADAPTERS: [(&str, &str, &str); 5] = [
         "postgres-js",
         "adapters/postgres-js.ts",
         include_str!("../../../clients/typescript/adapters/postgres-js.ts"),
-    ),
-    (
-        "native",
-        "runtime/native.ts",
-        include_str!("../../../clients/typescript/runtime/native.ts"),
     ),
 ];
 
