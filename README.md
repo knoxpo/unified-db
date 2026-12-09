@@ -33,6 +33,8 @@ Tests that need a server are skipped unless its variable is set: `UDB_PG_URL` (P
 udb validate schema.udb        # check offline
 udb diff schema.udb            # the SQL push would run
 udb push schema.udb            # make each PostgreSQL datasource match, one transaction each
+udb migrate dev schema.udb     # or: write the change to migrations/ as SQL, and apply it
+udb migrate deploy schema.udb  # apply the migration files a database has not seen
 udb generate schema.udb        # the clients and diagrams its generator blocks name
 udb stats schema.udb           # what each datasource's server reports about itself
 udb studio schema.udb          # browse, query and monitor every datasource in a browser

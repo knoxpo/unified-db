@@ -10,6 +10,7 @@ pub mod diff;
 pub mod go;
 pub mod introspect;
 pub mod logic;
+pub mod migrate;
 pub mod redis;
 pub mod stats;
 pub mod studio;
@@ -27,6 +28,8 @@ pub type Name = (String, String);
 
 /// The table that records every applied push. A schema file cannot declare or drop it.
 pub const LEDGER: &str = "_udb_migrations";
+/// The table that records every applied migration file, with its checksum. Reserved likewise.
+pub const HISTORY: &str = "_udb_migration_history";
 /// PostgreSQL silently truncates longer identifiers, which would never match again.
 const MAX_IDENT: usize = 63;
 
@@ -885,8 +888,8 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     for model in &placed.models {
         state.schemas.insert(model.namespace.clone());
         let name = (model.namespace.clone(), model.table.clone());
-        if name.1 == LEDGER {
-            return Err(format!("{LEDGER} is reserved for the migration history"));
+        if name.1 == LEDGER || name.1 == HISTORY {
+            return Err(format!("{} is reserved for the migration history", name.1));
         }
         state.tables.insert(name, table(&placed, model)?);
     }

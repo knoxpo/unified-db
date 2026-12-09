@@ -16,7 +16,7 @@ pub struct Caps {
     pub vector: bool,
 }
 
-fn sql<T>(result: std::result::Result<T, postgres::Error>) -> Result<T> {
+pub(crate) fn sql<T>(result: std::result::Result<T, postgres::Error>) -> Result<T> {
     result.map_err(|e| match e.as_db_error() {
         Some(db) => format!("PostgreSQL: {}", db.message()),
         None => format!("PostgreSQL: {e}"),
@@ -30,6 +30,14 @@ pub fn connect(url: &str) -> Result<Client> {
         url,
         tokio_postgres_rustls::MakeRustlsConnect::new(tls()?),
     ))
+}
+
+/// `connect`, to another database of the same server.
+pub fn connect_db(url: &str, database: &str) -> Result<Client> {
+    let mut config: postgres::Config = url.parse().map_err(|e| format!("PostgreSQL: {e}"))?;
+    sql(config
+        .dbname(database)
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls()?)))
 }
 
 /// TLS for a client: servers are verified against the system's root certificates.

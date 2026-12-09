@@ -368,8 +368,10 @@ switches have no syntax.
   changes the policy of an existing table with `ALTER TABLE … SET LOGGED` or `UNLOGGED`.
 - **History is a record, not a script.** A push compares the file with the live
   database and records itself in `public._udb_migrations`, in the same transaction: time,
-  the SQL it ran and the schema text. There are no hand-written up or down migrations
-  and no rollback, and changes made by another tool are not in the record.
+  the SQL it ran and the schema text. There is no rollback, and changes made by another
+  tool are not in the record. `udb migrate` is the other way to work: each change is first
+  written to a `migration.sql` beside the schema file, and the files are applied in order
+  (see [postgres.md](postgres.md), Migration files). There are no down migrations.
 - **Blocking.** A push is one transaction: indexes are built without `CONCURRENTLY`, and
   schema changes hold their locks until it commits. There are no online builds.
 - Roles, rules and column denials are in the language (see Access), as are routines and
@@ -693,7 +695,7 @@ udb diagram schema.udb --format mermaid|drawio --out docs [--diagrams er,class,u
 ```
 
 The connection URL is `--url`, else the variable the datasource names with `url
-env("NAME")`, else `DATABASE_URL`. The other commands (`info`, `partitions`, `tenants`,
+env("NAME")`, else `DATABASE_URL`. The other commands (`info`, `migrate`, `partitions`, `tenants`,
 `advise`, `stats`, `studio`, `completions`, `help`) are in [postgres.md](postgres.md).
 
 - **push** plans against the live database and runs the whole plan in one transaction,

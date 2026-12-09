@@ -14,6 +14,10 @@ udb lsp                    language server
 udb info --url URL         server version; whether the vector extension is available
 udb diff FILE --url URL    print the SQL push would run
 udb push FILE --url URL [--accept-data-loss] [--prune]
+udb migrate dev FILE [--name NAME] [--create-only] [--accept-data-loss]
+udb migrate deploy|status FILE
+udb migrate resolve FILE --applied NAME | --rolled-back NAME
+udb migrate reset FILE --accept-data-loss
 udb partitions FILE [--accept-data-loss]    the range partitions the date now needs
 udb tenants                the tenants: schemas t_<tenant>
 udb advise FILE [--json]   propose partitions and tenant schemas
@@ -47,6 +51,54 @@ and `studio` read it, and the other commands skip it.
 `udb generate FILE` runs each `generator` block in the file (see Generators below):
 `typescript` and `go` clients, `mermaid` and `drawio` diagrams. The Go client is PostgreSQL
 only.
+
+## Migration files
+
+`push` makes one database match the file. `migrate` writes each change down first, so the
+same reviewed SQL reaches every database in the same order.
+
+```
+schema.udb
+migrations/<datasource>/                 "default" when the schema declares no datasource
+  migration_lock.toml                    provider = "postgresql"
+  20261209143000_add_orders/migration.sql
+```
+
+- A `migration.sql` holds statements separated by a line `--> statement-breakpoint`. Each
+  piece is sent alone, as a push sends its statements, so a piece with two commands is
+  refused by the server. The file is yours to edit before it is applied.
+- An applied migration is a row in `public._udb_migration_history`: its name and the SHA-256
+  of its file. A schema file cannot declare that table, and a plan never touches it. A
+  migration and its row are one transaction: one that fails leaves neither.
+- **`migrate dev`** applies the pending files, then creates a shadow database
+  (`udb_shadow_<n>`) on the same server, replays every file into it, and plans from that
+  database to the schema file. That plan is the new migration: it follows from the files, not
+  from whatever the development database holds. The shadow is dropped, also on failure. The
+  login needs `CREATEDB`. A migration that can lose data is refused without
+  `--accept-data-loss`, and then carries `-- data loss:` comments. `--create-only` writes
+  the file and stops. Afterwards the development database is compared with the schema file;
+  a difference means it was changed outside the files, and is reported.
+- **`migrate deploy`** applies the pending files in name order. It never plans and never
+  writes a file: it is the command for production.
+- **`migrate status`** lists each migration as applied, pending, modified since it was
+  applied, applied with its file missing, or not applied and older than an applied one. It
+  exits 1 unless all are applied and unchanged. `dev` and `deploy` refuse to run past the
+  last three states.
+- **`migrate resolve --applied NAME`** records a migration without running it: on a
+  database that was pushed before it had files, `migrate dev --create-only` then
+  `resolve --applied` adopts it. **`--rolled-back NAME`** removes the row, so it runs again.
+- **`migrate reset --accept-data-loss`** drops every schema in the database and applies
+  every file, in one transaction.
+- A role is created inside `DO … EXCEPTION WHEN duplicate_object`, since roles belong to the
+  server and a second database there replays the same file. A managed role that no file
+  creates (an earlier push made it) is written into the next migration.
+
+Limits. `@@tenant`, range-partitioned and `@@shard` models are refused by `migrate dev`: one
+file cannot name every tenant's schema, range partitions depend on the date and are changed
+by `udb partitions` outside the files, and a shadow database has no Citus workers. Use
+`push` for those. There are no down migrations. Two migrations cannot be written within one
+second. Nothing stops a `push` to a database that has migration files; `migrate dev` then
+reports the difference. A shadow database on another server (`--shadow-url`) is not built.
 
 ## Statistics
 
@@ -320,7 +372,7 @@ PostgreSQL 17 and 19.
 
 ## Not built
 
-- `udb pull` (database to schema file) and migration files with a shadow database.
+- `udb pull` (database to schema file).
 - Turning an existing table into a partitioned or sharded one (a copy and swap), shard keys
   in `udb advise`, and a check for unscoped queries in the Go client.
 - Shard scoping of `search`, `nearest` and traversals in the TypeScript client, and of

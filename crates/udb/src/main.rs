@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use udb::{LEDGER, desired, diff, introspect};
+use udb::{LEDGER, desired, diff, introspect, migrate};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -18,6 +18,59 @@ const TENANT_ALL: &str =
 
 /// The `udb` command line: help pages, completions and the unknown-command hint all come
 /// from this table.
+/// What `udb migrate` does.
+const MIGRATE: &[Command] = &[
+    Command::new(
+        "dev",
+        "FILE [--name NAME] [--create-only] [--accept-data-loss]",
+        "Write the migration that takes the files to FILE, and apply it",
+    )
+    .flags(&[
+        (
+            "--name NAME",
+            "Name of the new migration (default migration)",
+        ),
+        ("--create-only", "Write the file without applying it"),
+        ("--accept-data-loss", "Write a migration that can lose data"),
+    ])
+    .notes(&[
+        "Applies the pending files first. The new one is planned in a shadow database, made on",
+        "the same server and dropped afterwards, so it follows from the files alone.",
+    ]),
+    Command::new(
+        "deploy",
+        "FILE",
+        "Apply the migration files not yet applied",
+    ),
+    Command::new(
+        "status",
+        "FILE",
+        "List the migrations: applied, pending or changed",
+    )
+    .notes(&["Exits 1 unless every migration is applied and unchanged. Only reads."]),
+    Command::new(
+        "resolve",
+        "FILE --applied NAME | --rolled-back NAME",
+        "Record a migration as applied, or forget that it was",
+    )
+    .flags(&[
+        (
+            "--applied NAME",
+            "Record NAME as applied without running it",
+        ),
+        (
+            "--rolled-back NAME",
+            "Forget NAME was applied, so it runs again",
+        ),
+    ]),
+    Command::new(
+        "reset",
+        "FILE --accept-data-loss",
+        "Drop everything in the database and apply every migration",
+    )
+    .flags(&[("--accept-data-loss", "Required: reset deletes all data")]),
+];
+
 static APP: App = App {
     bin: "udb",
     logo: "UNIFIED DB\nORM",
@@ -106,6 +159,22 @@ static APP: App = App {
             ),
         ])
         .notes(&["Safe to run from cron.", TENANT_ONE, TENANT_ALL]),
+        Command::new(
+            "migrate",
+            "dev|deploy|status|resolve|reset FILE",
+            "Write and apply migration files kept beside FILE",
+        )
+        .subcommands(MIGRATE)
+        .examples(&[
+            "udb migrate dev schema.udb --name add_orders",
+            "udb migrate deploy schema.udb",
+            "udb migrate status schema.udb",
+        ])
+        .notes(&[
+            "Files live in migrations/<datasource>/<timestamp>_<name>/migration.sql beside FILE.",
+            "Each runs in one transaction and is recorded with its checksum. PostgreSQL only.",
+            "@@tenant, range-partitioned and @@shard models are refused: use push for those.",
+        ]),
         Command::new(
             "tenants",
             "",
@@ -477,6 +546,7 @@ fn run(args: &[String]) -> Result<()> {
     let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
     let (mut format, mut wanted, mut only) = (None, None, None);
     let mut port = None;
+    let (mut name, mut applied, mut rolled_back) = (None, None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -488,6 +558,9 @@ fn run(args: &[String]) -> Result<()> {
             "--tenant" => tenant = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--datasource" => only = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--port" => port = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--name" => name = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--applied" => applied = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--rolled-back" => rolled_back = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             flag if flag.starts_with("--") => flags.push(flag),
             word => words.push(word),
         }
@@ -524,6 +597,7 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"push") => &["--accept-data-loss", "--prune", "--all-tenants"],
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
         Some(&"diff") => &["--all-tenants"],
+        Some(&"migrate") => &["--create-only", "--accept-data-loss"],
         Some(&("advise" | "stats")) => &["--json"],
         Some(&"studio") => &["--no-open"],
         Some(&"generate") => &["--upgrade-runtime", "--yes"],
@@ -902,6 +976,76 @@ fn run(args: &[String]) -> Result<()> {
                     }
                     Ok(plan)
                 })?;
+            }
+        }
+        // Each datasource has its own files and its own history.
+        [
+            "migrate",
+            action @ ("dev" | "deploy" | "status" | "resolve" | "reset"),
+            file,
+        ] => {
+            let (_, parts) = load_parts(file, only, one_url)?;
+            if *action == "resolve" && parts.len() > 1 {
+                return Err(usage(
+                    "migrate resolve names one migration: add --datasource NAME",
+                ));
+            }
+            let accept = flags.contains(&"--accept-data-loss");
+            let mut settled = true;
+            for schema in &parts {
+                heading(&parts, schema);
+                let dir = Path::new(file)
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .join("migrations")
+                    .join(schema.datasource().map_or("default", |d| d.name.as_str()));
+                let mut client = connect(Some(schema))?;
+                let said = match *action {
+                    "dev" => migrate::dev(
+                        &mut client,
+                        &url_for(Some(schema))?,
+                        schema,
+                        &dir,
+                        name.as_deref().unwrap_or("migration"),
+                        flags.contains(&"--create-only"),
+                        accept,
+                    )?,
+                    "deploy" => migrate::deploy(&mut client, &dir)?,
+                    "reset" => migrate::reset(&mut client, &dir, accept)?,
+                    "resolve" => {
+                        let (name, applied) = match (&applied, &rolled_back) {
+                            (Some(name), None) => (name, true),
+                            (None, Some(name)) => (name, false),
+                            _ => {
+                                return Err(usage(
+                                    "migrate resolve takes --applied NAME or --rolled-back NAME",
+                                ));
+                            }
+                        };
+                        migrate::resolve(&mut client, &dir, name, applied)?;
+                        vec![match applied {
+                            true => "recorded as applied".to_string(),
+                            false => "forgotten: it will run again".to_string(),
+                        }]
+                    }
+                    _ => {
+                        let states = migrate::status(&mut client, &dir)?;
+                        settled &= states.iter().all(|s| s.1 == migrate::Status::Applied);
+                        match states.is_empty() {
+                            true => vec!["no migrations".to_string()],
+                            false => states
+                                .iter()
+                                .map(|(name, status)| format!("{name}  {}", status.text()))
+                                .collect(),
+                        }
+                    }
+                };
+                for line in said {
+                    println!("{line}");
+                }
+            }
+            if !settled {
+                return Err("not every migration is applied and unchanged".into());
             }
         }
         [] => cli::emit(&APP.root_help(&style)),

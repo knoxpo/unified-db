@@ -5,7 +5,8 @@
 //! indexes, checks, foreign keys and triggers. The plan is meant to run inside one
 //! transaction.
 use crate::{
-    LEDGER, Name, Result, Shard, State, Table, ident, idents, literal, normal_default, qualified,
+    HISTORY, LEDGER, Name, Result, Shard, State, Table, ident, idents, literal, normal_default,
+    qualified,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -230,6 +231,8 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     let mut live = live.clone();
     live.tables
         .remove(&("public".to_string(), LEDGER.to_string()));
+    live.tables
+        .remove(&("public".to_string(), HISTORY.to_string()));
     // Another tenant's schema is not this plan's business: a push for one tenant, or for the
     // shared tables only, never touches it.
     let other_tenant =

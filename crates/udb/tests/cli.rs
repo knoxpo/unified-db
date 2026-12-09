@@ -38,6 +38,7 @@ fn root_help_lists_every_command() {
             "diff",
             "push",
             "partitions",
+            "migrate",
             "tenants",
             "advise",
             "stats",
