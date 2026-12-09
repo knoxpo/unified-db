@@ -455,8 +455,8 @@ ${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
   }
 
   /**
-   * `query` is PostgreSQL's web search syntax (words, "phrases", `or`, `-word`), not the
-   * native engine's query language, and the score is `ts_rank`, not BM25.
+   * `query` is PostgreSQL's web search syntax (words, "phrases", `or`, `-word`), and the
+   * score is `ts_rank`, not BM25.
    */
   private async search(args: { table: string; index: string; query: string; limit: number }): Promise<{ row: Record<string, Value>; score: number }[]> {
     const model = this.model(args.table);

@@ -1,15 +1,14 @@
-// udb:owned c57af12f71da7650 — written by `udb generate`; this file is yours to edit.
+// udb:owned adff925865e2eb5e — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
-// Object-relational runtime: a port of the Rust `db-orm` crate. Every statement goes to the
-// server as parameterized SQL or a native operation, so authorization, policies, constraints
-// and index maintenance are the core's. Values only ever travel as parameters; names come
-// only from the schema model.
+// Object-relational runtime. Every statement goes to the server as parameterized SQL, so
+// authorization, policies, constraints and index maintenance are the database's. Values
+// only ever travel as parameters; names come only from the schema model.
 import { UnifiedDbError, decode, encode, parse, requestId, stringify } from "./values.ts";
 import type { Executor, Type, Value } from "./values.ts";
 
 export * from "./values.ts";
 
-// ---- schema model (the JSON `unified-db generate --emit-ir` writes) ----
+// ---- schema model (the JSON a generated client embeds as SCHEMA) ----
 
 interface ScalarDef {
   column: string;
@@ -986,7 +985,7 @@ export class Orm {
         const result: Rec = { by: Object.fromEntries(by.map((f, i) => [f, decode(row[i])])) };
         calls.forEach(([call, field], i) => {
           let value = decode(row[by.length + i]);
-          // PostgreSQL sums 64-bit integers as a numeric; the native engine as an integer.
+          // PostgreSQL sums 64-bit integers as a numeric; the client returns an integer.
           if (call === "sum" && field !== null && scalar(info, field).ty === "Int" && typeof value === "object" && value !== null) {
             value = (value as { coefficient: bigint }).coefficient;
           }

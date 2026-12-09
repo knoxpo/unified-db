@@ -1,4 +1,4 @@
-// udb:owned e2c01375c20b85c9 — written by `udb generate`; this file is yours to edit.
+// udb:owned 94e492d4bed8d5a6 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runs the ORM's operations on PostgreSQL 17 or later, whose tables `udb push` created from
 // the same schema file. Driver-free: every statement goes through an Adapter (see
@@ -457,8 +457,8 @@ ${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
   }
 
   /**
-   * `query` is PostgreSQL's web search syntax (words, "phrases", `or`, `-word`), not the
-   * native engine's query language, and the score is `ts_rank`, not BM25.
+   * `query` is PostgreSQL's web search syntax (words, "phrases", `or`, `-word`), and the
+   * score is `ts_rank`, not BM25.
    */
   private async search(args: { table: string; index: string; query: string; limit: number }): Promise<{ row: Record<string, Value>; score: number }[]> {
     const model = this.model(args.table);
