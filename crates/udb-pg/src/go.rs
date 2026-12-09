@@ -68,8 +68,8 @@ fn column_type(ty: &Type) -> Result<(String, bool)> {
         Type::Enum(name) | Type::Composite(name) => (exported(name), false),
         Type::Vector(_) => ("Vector".into(), true),
         Type::Array(inner) => (format!("[]{}", column_type(inner)?.0), true),
-        Type::File | Type::Unsupported(_) => {
-            return Err("File and Unsupported(...) fields have no Go type".into());
+        Type::File => {
+            return Err("File fields have no Go type".into());
         }
     })
 }

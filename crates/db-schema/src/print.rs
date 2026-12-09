@@ -1,6 +1,6 @@
 //! Canonical schema text. `parse(print(schema)) == schema` for every valid schema.
+use crate::model::{CustomRank, FacetKind, PrefixMode, ReferentialAction, StoragePolicy, Value};
 use crate::{ir::*, logic::condition_text, parse::default_index_name};
-use db_core::{CustomRank, FacetKind, PrefixMode, ReferentialAction, StoragePolicy, Value};
 use std::fmt::Write;
 
 fn quote(text: &str) -> String {
@@ -37,10 +37,6 @@ pub(crate) fn type_name(ty: &Type) -> String {
         Type::Json => "Json".into(),
         Type::Enum(name) | Type::Composite(name) => name.clone(),
         Type::Array(inner) => format!("{}[]", type_name(inner)),
-        Type::Unsupported(data_type) => format!(
-            "Unsupported({})",
-            quote(&serde_json::to_string(data_type).unwrap_or_default())
-        ),
     }
 }
 
@@ -52,7 +48,7 @@ fn rank(rank: &CustomRank) -> String {
     )
 }
 /// The query-time arguments of `@@search`, each only when it differs from the default.
-fn settings(attr: &mut String, set: &db_core::SearchSettings) {
+fn settings(attr: &mut String, set: &crate::model::SearchSettings) {
     let mut arg = |key: &str, value: String| {
         let _ = write!(attr, ", {key}: {value}");
     };

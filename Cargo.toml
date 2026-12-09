@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/db-core", "crates/db-sql", "crates/db-schema", "crates/udb-pg"]
+members = ["crates/db-schema", "crates/udb-pg"]
 resolver = "2"
 
 [workspace.package]
@@ -11,20 +11,10 @@ license = "UNLICENSED"
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision", "raw_value"] }
-thiserror = "2.0"
 sha2 = "0.10"
-getrandom = "0.2"
-chacha20poly1305 = "0.10"
-fs2 = "0.4"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 sqlparser = "0.63"
-regex = "1.13"
-unicode-segmentation = "1.13"
-unicode-normalization = "0.1.26"
-rust-stemmers = "1.2.0"
 tempfile = "3"
-imbl = { version = "=7.0.2", features = ["serde"] }
-mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]
 overflow-checks = true

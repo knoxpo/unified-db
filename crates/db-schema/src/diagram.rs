@@ -4,13 +4,13 @@
 //!
 //! Each diagram is first built as plain data from the schema model and then written in a
 //! format, so both formats always say the same thing.
+use crate::model::StoragePolicy;
 use crate::{
     ir::*,
     logic::{Event, RoutineKind, Stmt, condition_text, expr_text},
     owned::File,
     print::type_name,
 };
-use db_core::StoragePolicy;
 use std::fmt::Write as _;
 
 /// Every generated diagram file has this in its first line; only such a file is replaced.

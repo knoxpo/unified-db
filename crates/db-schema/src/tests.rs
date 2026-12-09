@@ -1,5 +1,4 @@
 use crate::*;
-use db_core::{Database, ReferentialAction, StoragePolicy};
 
 pub(crate) const BLOG: &str = r#"
 // A schema that touches every construct.
@@ -154,60 +153,6 @@ fn unsupported_constructs_are_rejected_with_a_position() {
     assert!(parse(&"x".repeat(MAX_SOURCE_BYTES + 1)).is_err());
 }
 
-/// Lowered tables are accepted by the real engine in declaration order when parents come
-/// first, and the catalog introspects back to tables that lower identically.
-#[test]
-fn the_engine_accepts_lowered_tables_and_introspection_inverts_lowering() {
-    let schema = parse(BLOG).unwrap();
-    let mut tables = lower(&schema).unwrap();
-    let db = Database::memory().unwrap();
-    let session = db.admin_session("tenant");
-    let mut tx = db.begin(&session).unwrap();
-    tx.create_namespace("blog").unwrap();
-    // The self-reference cannot exist before its own table does.
-    let deferred = std::mem::take(&mut tables[0].foreign_keys);
-    assert_eq!(deferred.len(), 1);
-    for table in &tables {
-        tx.create_table(table.clone()).unwrap();
-    }
-    let catalog = tx.admin_catalog().unwrap();
-    let (pulled, notes) = introspect(&catalog).unwrap();
-    assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(parse(&print(&pulled)).unwrap(), pulled);
-    let again = lower(&pulled).unwrap();
-    let normal = |mut tables: Vec<db_core::Table>| {
-        for t in &mut tables {
-            (t.id, t.version) = (0, 0);
-            t.unique.sort();
-        }
-        tables.sort_by(|a, b| a.name.cmp(&b.name));
-        tables
-    };
-    let mut expected = normal(tables);
-    // The engine records a unique index in the unique list as well.
-    for t in &mut expected {
-        let from_indexes: Vec<_> = t
-            .indexes
-            .iter()
-            .filter(|i| i.unique)
-            .map(|i| i.columns.clone())
-            .collect();
-        t.unique.retain(|u| !from_indexes.contains(u));
-    }
-    assert_eq!(normal(again), expected);
-    assert_eq!(pulled.enums[0].values, ["ADMIN", "MEMBER"]);
-    // A precision is the domain SQL's TIMESTAMP(p) makes, and reads back as written.
-    let session = schema.models.iter().find(|m| m.name == "Session").unwrap();
-    assert_eq!(session.scalar("seen").unwrap().ty, Type::TimestampP(3));
-    let pulled_session = pulled.models.iter().find(|m| m.name == "Session").unwrap();
-    assert_eq!(pulled_session.scalar("slot").unwrap().ty, Type::TimeP(0));
-    let stored = catalog.tables.iter().find(|t| t.name == "Session").unwrap();
-    assert!(stored.columns.iter().any(|c| matches!(
-        &c.data_type,
-        db_core::DataType::Domain { name, round: Some(3), .. } if name == "timestamp_3"
-    )));
-}
-
 const TYPED: &str = r#"
 enum Kind {
   HOME
@@ -256,40 +201,6 @@ fn types_and_search_settings_print_and_parse_back() {
             .types
             .is_empty()
     );
-
-    let tables = lower(&schema).unwrap();
-    let column = |name: &str| {
-        let column = tables[0].columns.iter().find(|c| c.name == name).unwrap();
-        match &column.data_type {
-            db_core::DataType::Json { schema } => schema.clone().unwrap(),
-            other => panic!("{other:?}"),
-        }
-    };
-    assert_eq!(
-        column("address"),
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["extra", "lines", "score", "street"],
-            "properties": {
-                "street": { "type": "string" },
-                "kind": { "enum": ["HOME", "WORK", null] },
-                "geo": {
-                    "type": ["object", "null"],
-                    "additionalProperties": false,
-                    "required": ["lat", "lon"],
-                    "properties": { "lat": { "type": "number" }, "lon": { "type": "number" } },
-                },
-                "lines": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 4 },
-                "floor": { "type": ["integer", "null"], "minimum": -2, "maximum": 40 },
-                "score": { "type": "number", "minimum": 0.5 },
-                "extra": true,
-            },
-        })
-    );
-    assert_eq!(column("history")["type"], "array");
-    assert_eq!(column("history")["items"], column("address"));
-
     for (source, expected) in [
         (
             "type A { a A } model M { id Int @id }",
@@ -368,483 +279,8 @@ fn types_and_search_settings_print_and_parse_back() {
     }
 }
 
-mod planning {
-    use crate::{
-        diff::{Options, Plan, plan},
-        parse,
-    };
-    use db_core::{Database, Error, Row, Transaction, Value, wire::Operation};
-
-    /// Runs a plan the way a client would, through the same engine entry points.
-    fn run(tx: &mut Transaction, plan: &Plan) -> db_core::Result<()> {
-        for operation in plan.operations.clone() {
-            match operation {
-                Operation::NamespaceCreate { name } => tx.create_namespace(&name)?,
-                Operation::DropIndex { table, name } => tx.drop_index(&table, &name)?,
-                Operation::CreateTable(table) => tx.create_table(table)?,
-                Operation::ApplyMigration(migration) => drop(tx.apply_migration(&migration)?),
-                Operation::CreateIndex { table, index } => tx.create_index(&table, index)?,
-                Operation::CreateJsonIndex { table, index } => {
-                    tx.create_json_index(&table, index)?
-                }
-                Operation::CreateSearchIndex { table, index } => {
-                    tx.create_search_index(&table, index)?
-                }
-                Operation::UpdateSearchSettings {
-                    table,
-                    index,
-                    settings,
-                } => tx.update_search_settings(&table, &index, settings)?,
-                other => panic!("unplanned operation {other:?}"),
-            }
-        }
-        Ok(())
-    }
-    fn push(db: &Database, source: &str, options: Options) -> Plan {
-        let schema = parse(source).unwrap();
-        let session = db.admin_session("tenant");
-        let mut tx = db.begin(&session).unwrap();
-        let planned = plan(&schema, &tx.admin_catalog().unwrap(), options).unwrap();
-        run(&mut tx, &planned).unwrap_or_else(|e| panic!("{e:?}\n{:#?}", planned.summary));
-        if !planned.is_empty() {
-            tx.commit(format!("push-{}", source.len())).unwrap();
-        }
-        let tx = db.begin(&session).unwrap();
-        let again = plan(&schema, &tx.admin_catalog().unwrap(), options).unwrap();
-        assert!(
-            again.is_empty(),
-            "a pushed schema plans nothing: {:#?}",
-            again.summary
-        );
-        planned
-    }
-    fn database() -> (tempfile::TempDir, Database) {
-        let directory = tempfile::tempdir().unwrap();
-        let db = Database::open(directory.path(), [7; 32]).unwrap();
-        (directory, db)
-    }
-    fn row(fields: &[(&str, Value)]) -> Row {
-        fields
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect()
-    }
-    fn text(value: &str) -> Value {
-        Value::Text(value.into())
-    }
-
-    #[test]
-    fn pushing_a_schema_to_an_empty_database_converges() {
-        let (_directory, db) = database();
-        let planned = push(&db, super::BLOG, Options::default());
-        assert!(planned.destructive.is_empty());
-        assert!(planned.summary.iter().any(|s| s == "create namespace blog"));
-        // Self-references, cross-namespace keys and graph endpoints all arrived.
-        let session = db.admin_session("tenant");
-        let catalog = db.begin(&session).unwrap().admin_catalog().unwrap();
-        let table = |name: &str| catalog.tables.iter().find(|t| t.name == name).unwrap();
-        assert_eq!(table("users").foreign_keys[0].parent_table, "users");
-        assert_eq!(table("blog.Post").foreign_keys[0].parent_table, "users");
-        assert!(table("Follows").edge.is_some());
-    }
-
-    const V1: &str = r#"
-        enum Status { OPEN CLOSED }
-        model Customer {
-          id    Int  @id
-          email Text
-          nick  Text?
-          old   Text?
-          @@index([email])
-        }
-        model Ticket {
-          id     Int    @id
-          owner  Int
-          status Status
-          customer Customer @relation(fields: [owner], references: [id])
-        }
-    "#;
-    const V2: &str = r#"
-        enum Status { OPEN CLOSED ARCHIVED }
-        model Account {
-          id       Int  @id
-          email    Text @unique
-          nickname Text @was("nick")
-          plan     Text @default("free")
-          joined   Timestamp @default(now())
-          tickets  Ticket[]
-          notes    Note[]
-          @@was("Customer")
-          @@index([nickname], name: "by_nick")
-        }
-        model Ticket {
-          id      Int    @id
-          ownerId Int    @was("owner")
-          status  Status
-          account Account @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-        }
-        model Note {
-          id      Int @id
-          account Int
-          body    Text
-          of      Account @relation(fields: [account], references: [id])
-          @@search(name: "note_text", fields: [body])
-        }
-    "#;
-
-    const SHOP: &str = r#"
-        enum Tier { FREE PRO }
-        type Geo { lat Float lon Float }
-        type Address {
-          street Text
-          zip    Text?
-          geo    Geo?
-          tags   Text[]
-          tier   Tier?
-        }
-        model Customer {
-          id       Int @id
-          name     Text
-          bio      Text
-          age      Int
-          address  Address
-          previous Address[]
-          extra    Address?
-          @@jsonIndex(address, "$.street", type: Text, name: "customer_street")
-          @@search(name: "customer_text", fields: [name: 2.0, bio], facets: [name, age: 10],
-                   sort: [age: Desc], rank: [age: Desc, name], ranking: [Typo, Score],
-                   typo: true, prefix: Last, distinct: name, limit: 20, highlight: [name],
-                   attributeOrder: [name, bio], snippets: [bio: 30])
-        }
-    "#;
-
-    fn json(text: &str) -> Value {
-        Value::Json(serde_json::from_str(text).unwrap())
-    }
-    fn customer(id: i64, address: &str, previous: &str) -> Row {
-        row(&[
-            ("id", Value::Int(id)),
-            ("name", text("ann")),
-            ("bio", text("likes tea")),
-            ("age", Value::Int(30)),
-            ("address", json(address)),
-            ("previous", json(previous)),
-            ("extra", Value::Null),
-        ])
-    }
-
-    /// A field of a declared type is a JSON column whose shape the database enforces.
-    #[test]
-    fn declared_types_bind_json_columns_to_their_shape() {
-        let (_directory, db) = database();
-        push(&db, SHOP, Options::default());
-        let session = db.admin_session("tenant");
-        let mut tx = db.begin(&session).unwrap();
-        let home = r#"{"street":"1 Main","tags":["a"],"geo":{"lat":1.5,"lon":2},"tier":"PRO"}"#;
-        // Nullable members may be absent or null.
-        tx.insert("Customer", customer(1, home, "[]")).unwrap();
-        let sparse = r#"{"street":"2 Side","tags":[],"zip":null,"geo":null,"tier":null}"#;
-        tx.insert("Customer", customer(2, sparse, &format!("[{home}]")))
-            .unwrap();
-        tx.commit("rows").unwrap();
-        for (address, previous) in [
-            (r#"{"tags":[]}"#, "[]"),                        // required member missing
-            (r#"{"street":1,"tags":[]}"#, "[]"),             // wrong scalar
-            (r#"{"street":"x","tags":[],"floor":3}"#, "[]"), // undeclared member
-            (r#"{"street":"x","tags":[1]}"#, "[]"),          // wrong array element
-            (r#"{"street":"x","tags":[],"geo":{"lat":1}}"#, "[]"), // nested member missing
-            (r#"{"street":"x","tags":[],"tier":"GOLD"}"#, "[]"), // not an enum value
-            (r#"{"street":"x","tags":[]}"#, "{}"),           // list field holds an object
-            (r#"{"street":"x","tags":[]}"#, r#"[{"tags":[]}]"#), // bad list element
-            ("null", "[]"),                                  // required field holds null
-        ] {
-            let mut tx = db.begin(&session).unwrap();
-            let outcome = tx.insert("Customer", customer(9, address, previous));
-            assert!(
-                matches!(outcome, Err(Error::Validation(_))),
-                "{address} {previous} {outcome:?}"
-            );
-        }
-
-        // A new required member does not fit the stored rows, so the push is refused whole.
-        let stricter = SHOP.replace("street Text", "street Text\n country Text");
-        let mut tx = db.begin(&session).unwrap();
-        let planned = plan(
-            &parse(&stricter).unwrap(),
-            &tx.admin_catalog().unwrap(),
-            Options::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            planned.summary[..3],
-            [
-                "alter Customer.address",
-                "alter Customer.previous",
-                "alter Customer.extra"
-            ]
-        );
-        assert!(run(&mut tx, &planned).is_err());
-        drop(tx);
-        // An optional one does, and from then on it is checked.
-        let wider = SHOP.replace("street Text", "street Text\n country Text?");
-        push(&db, &wider, Options::default());
-        let mut tx = db.begin(&session).unwrap();
-        let abroad = r#"{"street":"3 Far","tags":[],"country":"NZ"}"#;
-        tx.insert("Customer", customer(3, abroad, "[]")).unwrap();
-        let wrong = r#"{"street":"3 Far","tags":[],"country":7}"#;
-        tx.commit("abroad").unwrap();
-        let mut tx = db.begin(&session).unwrap();
-        assert!(tx.insert("Customer", customer(4, wrong, "[]")).is_err());
-        drop(tx);
-
-        // Bounds are part of the shape.
-        let bounded = wider.replace(
-            "tags   Text[]",
-            "tags   Text[] @maxItems(2)\n lat Float? @min(-90) @max(90)",
-        );
-        push(&db, &bounded, Options::default());
-        for (address, fits) in [
-            (r#"{"street":"x","tags":["a","b"],"lat":90}"#, true),
-            (r#"{"street":"x","tags":["a","b","c"]}"#, false),
-            (r#"{"street":"x","tags":[],"lat":90.5}"#, false),
-        ] {
-            let mut tx = db.begin(&session).unwrap();
-            let outcome = tx.insert("Customer", customer(5, address, "[]"));
-            assert_eq!(outcome.is_ok(), fits, "{address} {outcome:?}");
-        }
-
-        // The catalog reads back as type blocks that describe the same database.
-        let tx = db.begin(&session).unwrap();
-        let catalog = tx.admin_catalog().unwrap();
-        let (pulled, _) = crate::introspect(&catalog).unwrap();
-        let text = crate::print(&pulled);
-        // Columns are padded, so compare with single spaces.
-        let dense = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            dense.contains("type CustomerAddress {")
-                && dense.contains("tags Text[] @maxItems(2)")
-                && dense.contains("lat Float? @min(-90.0) @max(90.0)")
-                && dense.contains("geo CustomerAddressGeo?")
-                && dense.contains("previous CustomerAddress[]")
-                && !dense.contains("Unsupported"),
-            "{text}"
-        );
-        let again = plan(&parse(&text).unwrap(), &catalog, Options::default()).unwrap();
-        assert!(again.is_empty(), "{:#?}", again.summary);
-    }
-
-    /// Search settings change in place, and what the language does not state is kept.
-    #[test]
-    fn search_settings_update_without_rebuilding_the_index() {
-        let (_directory, db) = database();
-        push(&db, SHOP, Options::default());
-        let session = db.admin_session("tenant");
-        let settings = |db: &Database| {
-            let catalog = db.begin(&session).unwrap().admin_catalog().unwrap();
-            catalog.tables[0].search[0].settings.clone()
-        };
-        let pushed = settings(&db);
-        assert_eq!(pushed.facets.len(), 2);
-        assert_eq!(pushed.default_limit, Some(20));
-        assert!(pushed.typo.enabled);
-
-        // Set outside the schema file: a facet size and a typo word length.
-        let mut outside = pushed.clone();
-        outside.facets[0].size = 25;
-        outside.typo.min_len_one = 5;
-        let mut tx = db.begin(&session).unwrap();
-        tx.update_search_settings("Customer", "customer_text", outside)
-            .unwrap();
-        tx.commit("outside").unwrap();
-        let tx = db.begin(&session).unwrap();
-        let unchanged = plan(
-            &parse(SHOP).unwrap(),
-            &tx.admin_catalog().unwrap(),
-            Options::default(),
-        )
-        .unwrap();
-        assert!(unchanged.is_empty(), "{:#?}", unchanged.summary);
-        drop(tx);
-
-        let changed = SHOP
-            .replace("limit: 20", "limit: 5")
-            .replace("typo: true, ", "");
-        let planned = push(&db, &changed, Options::default());
-        assert_eq!(
-            planned.summary,
-            ["set search settings of customer_text on Customer"]
-        );
-        let now = settings(&db);
-        assert_eq!(now.default_limit, Some(5));
-        assert!(!now.typo.enabled);
-        assert_eq!((now.facets[0].size, now.typo.min_len_one), (25, 5));
-
-        // The catalog reads back as the same search declaration.
-        let tx = db.begin(&session).unwrap();
-        let (pulled, _) = crate::introspect(&tx.admin_catalog().unwrap()).unwrap();
-        assert_eq!(
-            pulled.models[0].search,
-            parse(&changed).unwrap().models[0].search
-        );
-    }
-
-    #[test]
-    fn evolving_a_populated_schema_keeps_rows_and_converges() {
-        let (_directory, db) = database();
-        push(&db, V1, Options::default());
-        let session = db.admin_session("tenant");
-        let mut tx = db.begin(&session).unwrap();
-        tx.insert(
-            "Customer",
-            row(&[
-                ("id", Value::Int(1)),
-                ("email", text("a@x")),
-                ("nick", text("ann")),
-                ("old", Value::Null),
-            ]),
-        )
-        .unwrap();
-        tx.insert(
-            "Ticket",
-            row(&[
-                ("id", Value::Int(7)),
-                ("owner", Value::Int(1)),
-                ("status", text("OPEN")),
-            ]),
-        )
-        .unwrap();
-        tx.commit("rows").unwrap();
-
-        let schema = parse(V2).unwrap();
-        let tx = db.begin(&session).unwrap();
-        let options = Options {
-            prune: false,
-            now_micros: 42,
-        };
-        let planned = plan(&schema, &tx.admin_catalog().unwrap(), options).unwrap();
-        assert_eq!(planned.destructive, ["drop Account.old and its values"]);
-        assert!(
-            planned
-                .summary
-                .contains(&"rename collection Customer to Account".to_string())
-        );
-        drop(tx);
-        push(&db, V2, options);
-
-        let mut tx = db.begin(&session).unwrap();
-        let account = tx.get("Account", &vec![Value::Int(1)]).unwrap().unwrap();
-        let account = account.values();
-        assert_eq!(account["nickname"], text("ann"));
-        assert_eq!(account["plan"], text("free"));
-        assert_eq!(account["joined"], Value::Timestamp(42));
-        assert!(!account.contains_key("old"));
-        let ticket = tx.get("Ticket", &vec![Value::Int(7)]).unwrap().unwrap();
-        assert_eq!(ticket.values()["ownerId"], Value::Int(1));
-        // The widened enum accepts its new value and the new unique set is enforced.
-        tx.insert(
-            "Ticket",
-            row(&[
-                ("id", Value::Int(8)),
-                ("ownerId", Value::Int(1)),
-                ("status", text("ARCHIVED")),
-            ]),
-        )
-        .unwrap();
-        let duplicate = row(&[
-            ("id", Value::Int(2)),
-            ("email", text("a@x")),
-            ("nickname", text("bob")),
-            ("plan", text("free")),
-            ("joined", Value::Timestamp(1)),
-        ]);
-        assert_eq!(
-            tx.insert("Account", duplicate).unwrap_err(),
-            Error::Constraint
-        );
-    }
-
-    #[test]
-    fn changes_the_engine_cannot_make_safely_are_refused() {
-        let (_directory, db) = database();
-        push(&db, V1, Options::default());
-        let session = db.admin_session("tenant");
-        let catalog = db.begin(&session).unwrap().admin_catalog().unwrap();
-        let planning = |source: &str| plan(&parse(source).unwrap(), &catalog, Options::default());
-
-        let required = planning(
-            "model Customer { id Int @id email Text nick Text? old Text? must Uuid @default(uuid()) @@index([email]) }",
-        );
-        assert!(
-            required
-                .unwrap_err()
-                .message
-                .contains("needs a literal or now() @default")
-        );
-        let storage = planning(
-            "model Customer { id Int @id email Text nick Text? old Text? @@index([email]) @@storage(MemoryOnly) }",
-        );
-        assert!(storage.unwrap_err().message.contains("storage policy"));
-
-        // Undeclared collections survive unless pruning was asked for, and pruning is destructive.
-        let only_customer =
-            "model Customer { id Int @id email Text nick Text? old Text? @@index([email]) }";
-        let kept = planning(only_customer).unwrap();
-        assert!(kept.is_empty() && kept.notes[0].contains("Ticket"));
-        let pruned = plan(
-            &parse(only_customer).unwrap(),
-            &catalog,
-            Options {
-                prune: true,
-                now_micros: 0,
-            },
-        )
-        .unwrap();
-        assert_eq!(pruned.destructive, ["drop collection Ticket and its rows"]);
-
-        // A text value that is not an integer fails validation instead of being coerced.
-        let mut tx = db.begin(&session).unwrap();
-        tx.insert(
-            "Customer",
-            row(&[
-                ("id", Value::Int(1)),
-                ("email", text("a@x")),
-                ("nick", Value::Null),
-                ("old", Value::Null),
-            ]),
-        )
-        .unwrap();
-        let retype = plan(
-            &parse("model Customer { id Int @id email Int nick Text? old Text? }").unwrap(),
-            &tx.admin_catalog().unwrap(),
-            Options::default(),
-        )
-        .unwrap();
-        assert!(
-            retype
-                .notes
-                .iter()
-                .any(|n| n.contains("without converting"))
-        );
-        assert!(run(&mut tx, &retype).is_err());
-    }
-
-    #[test]
-    fn a_plan_made_against_an_older_catalog_conflicts() {
-        let (_directory, db) = database();
-        push(&db, V1, Options::default());
-        let session = db.admin_session("tenant");
-        let stale = db.begin(&session).unwrap().admin_catalog().unwrap();
-        let mut other = db.begin(&session).unwrap();
-        other.create_namespace("elsewhere").unwrap();
-        other.commit("other").unwrap();
-        let planned = plan(&parse(V2).unwrap(), &stale, Options::default()).unwrap();
-        let mut tx = db.begin(&session).unwrap();
-        assert_eq!(run(&mut tx, &planned).unwrap_err(), Error::Conflict);
-    }
-}
-
 /// Deterministic mutation smoke test: no input panics, and whatever still parses keeps the
-/// print/parse identity and lowers. Not a substitute for the coverage-guided `schema` target.
+/// print/parse identity. Not a substitute for the coverage-guided `schema` target.
 #[test]
 fn mutated_schema_sources_never_panic_and_accepted_ones_round_trip() {
     let seeds = [
@@ -887,7 +323,6 @@ fn mutated_schema_sources_never_panic_and_accepted_ones_round_trip() {
                     Ok(&schema),
                     "{source}\n---\n{printed}"
                 );
-                assert_eq!(lower(&schema).unwrap().len(), schema.models.len());
                 let _ = crate::generate::typescript(&schema);
             }
             Err(error) => {
@@ -902,12 +337,8 @@ fn mutated_schema_sources_never_panic_and_accepted_ones_round_trip() {
     );
 }
 
-/// Declared checks are enforced by the core, replaced when the file changes them, and left
-/// alone by a schema that declares none.
 #[test]
-fn declared_checks_are_enforced_and_replaced() {
-    use crate::diff::{Options, plan};
-    use db_core::{Row, Value};
+fn declared_checks_are_parsed_and_checked() {
     let source = r#"
 model Person {
   id       Int   @id
@@ -923,89 +354,24 @@ model Person {
     for (bad, expected) in [
         ("@@check(\"nope > 1\")", "@@check `nope > 1`"),
         ("@@check(\"age >\")", "@@check `age >`"),
+        ("@@check(\"age > 0, age < 9\")", "more than one expression"),
+        (
+            "@@check(\"age > (SELECT 1)\")",
+            "names only this model's columns",
+        ),
+        (
+            "@@check(\"other.age > 0\")",
+            "names only this model's columns",
+        ),
     ] {
         let error = parse(&source.replace("@@check(\"age >= 0 AND age < 150\")", bad)).unwrap_err();
         assert!(error.message.contains(expected), "{error}");
         assert!(error.line >= 1);
     }
-
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::open(directory.path(), [7; 32]).unwrap();
-    let session = db.admin_session("tenant");
-    let pushes = std::cell::Cell::new(0);
-    let push = |text: &str| {
-        pushes.set(pushes.get() + 1);
-        let mut tx = db.begin(&session).unwrap();
-        let planned = plan(
-            &parse(text).unwrap(),
-            &tx.admin_catalog().unwrap(),
-            Options::default(),
-        )
-        .unwrap();
-        planned.apply(&mut tx).unwrap();
-        if !planned.is_empty() {
-            tx.commit(format!("check-push-{}", pushes.get())).unwrap();
-        }
-        let tx = db.begin(&session).unwrap();
-        let again = plan(
-            &parse(text).unwrap(),
-            &tx.admin_catalog().unwrap(),
-            Options::default(),
-        )
-        .unwrap();
-        assert!(again.is_empty(), "{:#?}", again.summary);
-        planned.summary
-    };
-    let insert = |id: i64, age: i64, nick: Value| {
-        let mut tx = db.begin(&session).unwrap();
-        let row: Row = [
-            ("id", Value::Int(id)),
-            ("age", Value::Int(age)),
-            ("nick", nick),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-        tx.insert("Person", row)
-            .and_then(|()| tx.commit(format!("row-{id}")).map(drop))
-    };
-    push(source);
-    insert(1, 30, Value::Null).unwrap();
-    assert!(insert(2, -1, Value::Null).is_err());
-    assert!(insert(3, 30, Value::Text("x".into())).is_err());
-
-    // Loosening one check is a constraint change, and the new bound applies.
-    let looser = source.replace("age < 150", "age < 200");
-    assert_eq!(push(&looser), ["set keys and relations of Person"]);
-    insert(4, 170, Value::Null).unwrap();
-    // A tighter check that stored rows break is refused.
-    let tighter = source.replace("age < 150", "age < 100");
-    let mut tx = db.begin(&session).unwrap();
-    let planned = plan(
-        &parse(&tighter).unwrap(),
-        &tx.admin_catalog().unwrap(),
-        Options::default(),
-    )
-    .unwrap();
-    let outcome = planned
-        .apply(&mut tx)
-        .and_then(|_| tx.commit("tighter").map(drop));
-    assert!(
-        outcome.is_err(),
-        "a tightened check must not be accepted over rows that break it"
-    );
-    // A file without checks keeps the ones the database has.
-    let silent: String = looser
-        .lines()
-        .filter(|l| !l.contains("@@check"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(push(&silent).is_empty());
-    assert!(insert(5, 250, Value::Null).is_err());
 }
 
 #[test]
-fn vector_fields_round_trip_and_are_refused_by_the_native_engine() {
+fn vector_fields_round_trip() {
     let source = "model Doc {\n  id Int @id\n  embedding Vector(3)?\n  @@vectorIndex(embedding, metric: l2, name: \"doc_embedding\")\n}\n";
     let schema = parse(source).unwrap();
     assert_eq!(parse(&print(&schema)).unwrap(), schema);
@@ -1014,7 +380,6 @@ fn vector_fields_round_trip_and_are_refused_by_the_native_engine() {
         (index.field.as_str(), index.metric.as_str()),
         ("embedding", "l2")
     );
-    assert!(lower(&schema).unwrap_err().message.contains("PostgreSQL"));
 
     for wrong in [
         source.replace("Vector(3)", "Vector(0)"),
@@ -1317,7 +682,7 @@ trigger auditStock after update on Product when (old.stock != new.stock) {
     }
 
     #[test]
-    fn routines_and_generators_format_print_and_stay_out_of_the_engine_and_the_embedded_model() {
+    fn routines_and_generators_format_print_and_stay_out_of_the_embedded_model() {
         let generators = "generator typescript {\noutput   \"./ts\"\n}\ngenerator   backend { provider \"go\"\n output \"./go/store\"\n  package \"store\" }\n";
         let text = format!("{}\n{generators}", source(ROUTINES));
         let schema = parse(&text).unwrap();
@@ -1348,7 +713,6 @@ trigger auditStock after update on Product when (old.stock != new.stock) {
         assert_eq!(format(&formatted).unwrap(), formatted);
         assert_eq!(parse(&formatted).unwrap(), schema);
 
-        assert!(lower(&schema).unwrap_err().message.contains("PostgreSQL"));
         let json = serde_json::to_string(&schema).unwrap();
         assert!(
             !json.contains("routines")
@@ -1371,42 +735,6 @@ fn a_key_line_lets_a_type_take_other_keys_of_one_type() {
     assert!(
         schema.types[1].fields.is_empty()
             && schema.types[1].extra.as_ref().unwrap().min == Some(0.0)
-    );
-
-    // JSON Schema: the other keys' schema in place of `false`, on both engines.
-    let labels = lower::json_schema(&schema, &Type::Composite("Labels".into()), false).unwrap();
-    assert_eq!(
-        labels["additionalProperties"],
-        serde_json::json!({"type": "string"})
-    );
-    let scores = lower::json_schema(&schema, &Type::Composite("Scores".into()), false).unwrap();
-    assert_eq!(
-        scores["additionalProperties"],
-        serde_json::json!({"type": ["integer", "null"], "minimum": 0})
-    );
-    let plain = parse("type P {\n  a Text\n}\nmodel M {\n  id Int @id\n  p P\n}\n").unwrap();
-    let plain = lower::json_schema(&plain, &Type::Composite("P".into()), false).unwrap();
-    assert_eq!(plain["additionalProperties"], serde_json::json!(false));
-    let db = db_core::Database::memory().unwrap();
-    let session = db.admin_session("tenant");
-    let mut tx = db.begin(&session).unwrap();
-    for table in lower(&schema).unwrap() {
-        tx.create_table(table).unwrap();
-    }
-    let ok = serde_json::json!({"env": "prod", "region": "eu"});
-    let bad = serde_json::json!({"env": "prod", "region": 5});
-    let row = |labels: serde_json::Value| {
-        db_core::Row::from([
-            ("id".to_string(), db_core::Value::Int(1)),
-            ("labels".to_string(), db_core::Value::Json(labels)),
-            ("scores".to_string(), db_core::Value::Null),
-        ])
-    };
-    // A failed write fails the whole transaction, so the accepted row goes first.
-    tx.put("Server", row(ok)).unwrap();
-    assert!(
-        tx.put("Server", row(bad)).is_err(),
-        "an other key of the wrong type is refused"
     );
 
     // Formatting lays the line out like a field, and is stable.
@@ -1753,8 +1081,6 @@ fn function_defaults_ranges_and_byte_builtins_are_checked() {
         schema.models[0].scalar("id").unwrap().default,
         Some(DefaultValue::Call("code".into()))
     );
-    // The native engine runs no routines, so it refuses the schema.
-    assert!(lower(&schema).is_err());
     for (field, message) in [
         ("id Text @id @default(nope())", "no function `nope`"),
         (
@@ -1853,8 +1179,6 @@ fn partitions_are_checked_before_they_reach_postgresql() {
             .unwrap()
             .contains("partition")
     );
-    let native = crate::lower::lower(&schema).unwrap_err();
-    assert!(native.message.contains("needs PostgreSQL"), "{native}");
 
     let range = |rest: &str| format!("model E {{ id Int at Timestamp {rest} }}");
     let cases = [
@@ -1959,12 +1283,6 @@ fn tenant_models_stay_out_of_shared_tables() {
             .unwrap()
             .contains("tenant")
     );
-    assert!(
-        crate::lower::lower(&schema)
-            .unwrap_err()
-            .message
-            .contains("@@tenant needs PostgreSQL")
-    );
     let cases = [
         (
             "model A { id Int @id @@tenant @@namespace(\"x\") }",
@@ -2014,12 +1332,6 @@ fn sharded_models_join_on_their_shard_key() {
         Some(Shard::Reference)
     );
     assert_eq!(parse(&print(&schema)).unwrap(), schema);
-    assert!(
-        crate::lower::lower(&schema)
-            .unwrap_err()
-            .message
-            .contains("@@shard needs PostgreSQL with Citus")
-    );
     let customer = "model Customer { id Int @id @@shard(key: id) }\n";
     let cases = [
         (
@@ -2142,8 +1454,6 @@ fn roles_auth_and_rules_round_trip_in_both_forms() {
     // A schema without access serializes as before: nothing new reaches the clients.
     let json = serde_json::to_string(&parse("model A { id Int @id }").unwrap()).unwrap();
     assert!(!json.contains("roles") && !json.contains("auth") && !json.contains("rules"));
-    let refused = crate::lower::lower(&schema).unwrap_err();
-    assert!(refused.message.contains("need PostgreSQL"), "{refused}");
 }
 
 #[test]
@@ -2663,7 +1973,7 @@ fn a_model_uses_only_what_its_datasource_supports() {
         (session("  @@namespace(\"web\")"), on_cache("@@namespace")),
         (session("  @@id([token, customerId])").replace("token Text @id", "token Text"), on_cache("a primary key of several fields")),
         (field("  seen Timestamp @default(now())"), on_cache("@default")),
-        (field("  embedding Vector(3)"), on_cache("a Vector, File or Unsupported column")),
+        (field("  embedding Vector(3)"), on_cache("a Vector or File column")),
         (
             TWO_SOURCES.replace("model Order in main {\n  id Int @id\n", "model Order in main {\n  id Int @id\n\n  @@ttl(60)\n"),
             "model `Order`: @@ttl is not supported on datasource `main` (postgresql)".to_string(),
@@ -2689,9 +1999,6 @@ fn a_model_uses_only_what_its_datasource_supports() {
         let error = parse(&text).unwrap_err();
         assert!(error.message.contains(&expected), "{expected}: {error}");
     }
-    // The native engine stores neither several datasources nor a redis one.
-    let error = lower(&parse(TWO_SOURCES).unwrap()).unwrap_err();
-    assert!(error.message.contains("at most one datasource"), "{error}");
 }
 
 /// Importing a model written `in source` brings that datasource; a datasource can be named in

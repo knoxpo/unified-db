@@ -6,8 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-db-core = { path = "../db-core" }
-db-sql = { path = "../db-sql" }
+sqlparser = { workspace = true, features = ["visitor"] }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -3,7 +3,7 @@
 //! server and each backend refuse the same things with the same words.
 
 use crate::ir::{Datasource, Model, Result, Schema, SchemaError, Type};
-use db_core::StoragePolicy;
+use crate::model::StoragePolicy;
 use std::collections::BTreeSet;
 
 /// What a datasource of one provider supports.
@@ -28,7 +28,7 @@ pub struct Caps {
     pub renames: bool,
     pub namespaces: bool,
     pub memory_only: bool,
-    /// `Vector`, `File` and `Unsupported(...)` columns; a backend may still refuse one.
+    /// `Vector` and `File` columns; a backend may still refuse one.
     pub special_types: bool,
     /// Columns of a declared `type`, whose shape the database checks.
     pub composites: bool,
@@ -131,12 +131,8 @@ fn unsupported(m: &Model, caps: Caps) -> Option<&'static str> {
         ),
         (
             caps.special_types,
-            scalar(|s| {
-                holds(&s.ty, |t| {
-                    matches!(t, Type::Vector(_) | Type::File | Type::Unsupported(_))
-                })
-            }),
-            "a Vector, File or Unsupported column",
+            scalar(|s| holds(&s.ty, |t| matches!(t, Type::Vector(_) | Type::File))),
+            "a Vector or File column",
         ),
         (
             caps.composites,

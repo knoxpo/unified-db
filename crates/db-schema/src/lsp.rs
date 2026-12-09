@@ -799,7 +799,7 @@ const ATTRIBUTES: [Attribute; 24] = [
     ),
 ];
 /// One entry per name in [`SCALARS`], in the same order.
-const TYPES: [(&str, &str); 16] = [
+const TYPES: [(&str, &str); 15] = [
     ("Bool", "Boolean."),
     ("Int", "64-bit signed integer."),
     (
@@ -826,10 +826,6 @@ const TYPES: [(&str, &str); 16] = [
     ),
     ("Interval", "Months plus microseconds."),
     ("Json", "JSON value without a bound schema."),
-    (
-        "Unsupported",
-        "A catalog type the language cannot spell, carried verbatim: `Unsupported(\"…\")`.",
-    ),
     (
         "Vector",
         "A list of `n` numbers for nearest-neighbor queries, written `Vector(n)`. PostgreSQL only.",

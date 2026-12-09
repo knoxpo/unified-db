@@ -180,7 +180,7 @@ fn ts_type(ty: &Type, input: bool) -> String {
         Type::Enum(name) => type_ident(name),
         Type::Array(inner) => format!("{}[]", ts_type(inner, input)),
         Type::Vector(_) => "number[]".into(),
-        Type::File | Type::Unsupported(_) => "rt.Value".into(),
+        Type::File => "rt.Value".into(),
     }
 }
 fn ts_field(scalar: &Scalar, input: bool) -> String {
@@ -196,9 +196,7 @@ fn ts_field(scalar: &Scalar, input: bool) -> String {
 fn ts_filter(scalar: &Scalar) -> String {
     let wrapper = match &scalar.ty {
         Type::Text | Type::Varchar(_) => "TextFilter",
-        Type::Decimal { .. } | Type::Interval | Type::Json | Type::File | Type::Unsupported(_) => {
-            "Ops"
-        }
+        Type::Decimal { .. } | Type::Interval | Type::Json | Type::File => "Ops",
         ty if ty.is_composite() => "Ops",
         _ => "Filter",
     };

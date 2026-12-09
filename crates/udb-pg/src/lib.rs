@@ -10,8 +10,8 @@ pub mod go;
 pub mod introspect;
 pub mod logic;
 
-use db_core::{ReferentialAction, SearchSettings, StoragePolicy, Value};
 use db_schema::{DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Shard, Type};
+use db_schema::{ReferentialAction, SearchSettings, StoragePolicy, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -188,9 +188,6 @@ pub(crate) fn pg_type(ty: &Type) -> Result<String> {
             inner => format!("{}[]", pg_type(inner)?),
         },
         Type::File => return Err("File columns are not supported on PostgreSQL".into()),
-        Type::Unsupported(_) => {
-            return Err("Unsupported(...) column types are not supported on PostgreSQL".into());
-        }
     })
 }
 

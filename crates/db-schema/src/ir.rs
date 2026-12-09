@@ -1,11 +1,11 @@
 //! Language-neutral schema model. The DSL parses into it, the catalog introspects into it,
 //! and every client generator reads it.
-use db_core::{DataType, FacetKind, ReferentialAction, SearchSettings, StoragePolicy, Value};
+use crate::model::{FacetKind, ReferentialAction, SearchSettings, StoragePolicy, Value};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
 
 /// Scalar type names the schema language reserves.
-pub const SCALARS: [&str; 16] = [
+pub const SCALARS: [&str; 15] = [
     "Bool",
     "Int",
     "Decimal",
@@ -20,7 +20,6 @@ pub const SCALARS: [&str; 16] = [
     "Time",
     "Interval",
     "Json",
-    "Unsupported",
     "Vector",
 ];
 const MAX_ARRAY_DEPTH: usize = 8;
@@ -392,8 +391,6 @@ pub enum Type {
     /// A declared `type`: a JSON object with that shape.
     Composite(String),
     Array(Box<Type>),
-    /// A catalog type the language cannot spell; carried verbatim.
-    Unsupported(DataType),
     /// `Vector(n)`: n floating point numbers, for nearest-neighbor queries. PostgreSQL only.
     Vector(u32),
 }
@@ -933,12 +930,7 @@ impl Schema {
             }
             if matches!(
                 a.ty,
-                Type::Json
-                    | Type::File
-                    | Type::Composite(_)
-                    | Type::Array(_)
-                    | Type::Vector(_)
-                    | Type::Unsupported(_)
+                Type::Json | Type::File | Type::Composite(_) | Type::Array(_) | Type::Vector(_)
             ) {
                 return Err(at("is a plain scalar: Int, Text, Uuid, an enum, …"));
             }
@@ -1045,10 +1037,9 @@ impl Schema {
             }
         }
         for i in &m.json_indexes {
-            let json = m.scalar(&i.field).is_some_and(|s| {
-                s.ty.is_composite()
-                    || matches!(s.ty, Type::Json | Type::Unsupported(DataType::Json { .. }))
-            });
+            let json = m
+                .scalar(&i.field)
+                .is_some_and(|s| s.ty.is_composite() || s.ty == Type::Json);
             if !valid_name(&i.name)
                 || !index_names.insert(&i.name)
                 || !json
@@ -1218,7 +1209,7 @@ impl Schema {
         }
         let columns: Vec<String> = m.scalars().map(|(_, s)| s.column.clone()).collect();
         for check in &m.checks {
-            db_sql::compile_expression(check, &columns, 0)
+            check_expression(check, &columns)
                 .map_err(|e| at(&format!("@@check `{check}`: {e}")))?;
         }
         if let Some(e) = &m.edge {
@@ -1614,5 +1605,37 @@ impl Schema {
         } else {
             err("@default does not fit the field type")
         }
+    }
+}
+
+/// A `@@check` is one SQL expression over the model's own columns. The database checks
+/// the rest (function names, types) when the schema is pushed.
+fn check_expression(sql: &str, columns: &[String]) -> std::result::Result<(), String> {
+    use sqlparser::{
+        ast::{Expr, visit_expressions},
+        dialect::PostgreSqlDialect,
+        parser::Parser,
+        tokenizer::Token,
+    };
+    use std::ops::ControlFlow;
+    let mut parser = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(sql)
+        .map_err(|e| e.to_string())?;
+    let expression = parser.parse_expr().map_err(|e| e.to_string())?;
+    if parser.peek_token().token != Token::EOF {
+        return Err("is more than one expression".into());
+    }
+    let unknown = visit_expressions(&expression, |e| match e {
+        Expr::Identifier(name) if !columns.contains(&name.value) => {
+            ControlFlow::Break(format!("unknown column `{}`", name.value))
+        }
+        Expr::CompoundIdentifier(_) | Expr::Subquery(_) | Expr::Exists { .. } => {
+            ControlFlow::Break("names only this model's columns".into())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    match unknown {
+        ControlFlow::Break(message) => Err(message),
+        ControlFlow::Continue(()) => Ok(()),
     }
 }

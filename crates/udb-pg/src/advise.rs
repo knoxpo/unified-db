@@ -5,7 +5,7 @@
 //! check the reasoning, edit the schema file, and see the result with `udb diff` before
 //! anything changes.
 use crate::{Name, Partitioning, Result, State, range_pieces};
-use db_core::StoragePolicy;
+use db_schema::StoragePolicy;
 use db_schema::{DefaultValue, Model, PartitionBy, Schema, Type};
 use postgres::GenericClient;
 use serde::Serialize;

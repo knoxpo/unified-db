@@ -1,7 +1,7 @@
 //! Schema language front end: text to validated [`Schema`].
 use crate::ir::*;
-use db_core::{
-    CustomRank, DataType, FacetKind, FacetSetting, PrefixMode, RankingRule, ReferentialAction,
+use crate::model::{
+    CustomRank, FacetKind, FacetSetting, PrefixMode, RankingRule, ReferentialAction,
     SearchSettings, StoragePolicy, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -709,18 +709,6 @@ fn scalar_type(
         "Vector" => match raw.args.as_slice() {
             [n] if n.key.is_none() => Ok(Type::Vector(number(n)?)),
             _ => at(pos, "write Vector(dimensions)"),
-        },
-        "Unsupported" => match raw.args.as_slice() {
-            [
-                Arg {
-                    key: None,
-                    val: Val::Str(json),
-                    ..
-                },
-            ] => serde_json::from_str::<DataType>(json)
-                .map(Type::Unsupported)
-                .or_else(|_| at(pos, "Unsupported(\"…\") holds a catalog type as JSON")),
-            _ => at(pos, "write Unsupported(\"…\")"),
         },
         other if enums.contains(other) => no_args(Type::Enum(other.into())),
         other if types.contains(other) => no_args(Type::Composite(other.into())),

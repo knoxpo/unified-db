@@ -11,7 +11,6 @@ name = "udb"
 path = "src/main.rs"
 
 [dependencies]
-db-core = { path = "../db-core" }
 db-schema = { path = "../db-schema" }
 postgres = "0.19"
 tokio-postgres-rustls = "0.13"
