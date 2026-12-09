@@ -59,7 +59,15 @@ export type Reply = {
   error?: string;
   request_id?: string;
   elapsed_ms?: number;
-  kind?: "Sources" | "Catalog" | "Rows" | "Done" | "Stats" | "Graph";
+  kind?:
+    | "Sources"
+    | "Catalog"
+    | "Rows"
+    | "Done"
+    | "Stats"
+    | "Graph"
+    | "Diagrams";
+  diagrams?: { name: string; source: string }[];
   nodes?: GraphNode[];
   edges?: GraphEdge[];
   partial?: boolean;

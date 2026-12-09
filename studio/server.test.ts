@@ -186,3 +186,21 @@ test("a process that dies fails its request and is replaced; a full queue refuse
   ).toBe("n");
   slow.dispose();
 });
+
+test("only the diagram frame allows inline styles, and it can do nothing else", async () => {
+  const frame = await fetch(origin + "/diagram-frame.html");
+  expect(frame.status).toBe(200);
+  const policy = frame.headers.get("content-security-policy")!;
+  expect(policy).toContain("default-src 'none'");
+  expect(policy).toContain("script-src 'self'");
+  expect(policy).toContain("frame-ancestors 'self'");
+  // No network, no eval, no inline script: a drawing cannot reach the token or the API.
+  expect(policy).not.toMatch(
+    /connect-src|unsafe-eval|script-src[^;]*unsafe-inline/,
+  );
+  const page = (await fetch(origin + "/")).headers.get(
+    "content-security-policy",
+  )!;
+  expect(page).not.toContain("unsafe-inline");
+  expect(page).toContain("frame-ancestors 'none'");
+});

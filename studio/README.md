@@ -31,13 +31,14 @@ browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts 
 
 ## What it shows
 
-| View    | PostgreSQL                                                                              | Redis                                           |
-| ------- | --------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Data    | a table's rows, sorted by a column, 25/50/100 a page; insert, edit, delete one record   | the hashes under a model's key prefix, with TTL |
-| Console | SQL; the last statement's rows                                                          | one command                                     |
-| Monitor | connections, transactions, rows, cache hits, size, replicas, tables, slowest statements | memory, commands, clients, key hits, keys, CPU  |
-| Diagram | tables, foreign keys and the enums in use; udb's own tables are left out                | –                                               |
-| Graph   | records and the foreign keys between them, with the statements read                     | –                                               |
+| View            | PostgreSQL                                                                                       | Redis                                           |
+| --------------- | ------------------------------------------------------------------------------------------------ | ----------------------------------------------- |
+| Data            | a table's rows, sorted by a column, 25/50/100 a page; insert, edit, delete one record            | the hashes under a model's key prefix, with TTL |
+| Console         | SQL; the last statement's rows                                                                   | one command                                     |
+| Monitor         | connections, transactions, rows, cache hits, size, replicas, tables, slowest statements          | memory, commands, clients, key hits, keys, CPU  |
+| Diagram         | tables, foreign keys and the enums in use; udb's own tables are left out                         | –                                               |
+| Schema diagrams | under Diagram → Schema file: entities, classes, use cases, sequences, drawn from the schema file | –                                               |
+| Graph           | records and the foreign keys between them, with the statements read                              | –                                               |
 
 ## Limits
 
@@ -47,6 +48,9 @@ browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts 
 - Rows selected on a page (up to 100) are deleted together, in one PostgreSQL transaction, or
   exported as CSV or JSON. Redis keys are deleted one by one.
 - Consoles (up to 12 a datasource) and the last 50 runs are kept in the browser's storage.
+- Schema diagrams are the Mermaid text `udb generate` writes, drawn by the `mermaid` package in a
+  frame of its own (`/diagram-frame.html`): it alone allows inline styles, and may load this
+  Studio's scripts and nothing else. They show the schema file, not the live database.
 - Redis pages come from `SCAN`: no order, and a page looks through at most 20,000 keys.
 - Redis commands that change or block the shared connection (`SELECT`, `AUTH`, `HELLO`,
   `SUBSCRIBE`, `MONITOR`, `CLIENT`, …) are refused; use `redis-cli` for them.

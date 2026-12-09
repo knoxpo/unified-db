@@ -978,6 +978,20 @@ impl Session {
         }))
     }
 
+    /// The diagrams `udb generate` writes for this datasource's part of the schema, as
+    /// Mermaid text: entities, classes, use cases and one sequence a model with rules.
+    fn diagrams(&self, request: &Value) -> Result<Value> {
+        use udb_schema::diagram::{Format, Kind, generate};
+        let source = self.source(request)?;
+        let files =
+            generate(&source.part, Format::Mermaid, &Kind::ALL).map_err(|e| e.to_string())?;
+        let diagrams: Vec<Value> = files
+            .iter()
+            .map(|file| json!({"name": file.path.trim_end_matches(".mmd"), "source": file.body}))
+            .collect();
+        Ok(json!({"kind": "Diagrams", "diagrams": diagrams}))
+    }
+
     fn stats(&mut self, request: &Value) -> Result<Value> {
         let source = self.source(request)?;
         let (name, redis) = (source.name.clone(), source.redis);
@@ -999,6 +1013,7 @@ impl Session {
             Some("stats") => self.stats(request),
             Some(change @ ("insert" | "update" | "delete")) => self.write(request, change),
             Some("graph") => self.graph(request),
+            Some("diagrams") => self.diagrams(request),
             _ => Err("unknown action".into()),
         };
         let mut reply = match result {
@@ -1296,6 +1311,23 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(replies.len(), 8, "one reply a request");
+        // Diagrams come from the schema file alone: no server is asked.
+        let drawn = Session::open(file.to_str().unwrap())
+            .unwrap()
+            .answer(&json!({"action": "diagrams", "datasource": "main"}));
+        let names: Vec<&str> = drawn["diagrams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert!(names.starts_with(&["er", "class"]), "{drawn}");
+        assert!(
+            drawn["diagrams"][1]["source"]
+                .as_str()
+                .unwrap()
+                .contains("classDiagram")
+        );
         let sources = &replies[0]["sources"];
         assert_eq!(
             (

@@ -159,3 +159,46 @@
   font-weight: 400;
   letter-spacing: normal;
 }
+.schema-diagrams {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  margin: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.schema-diagrams-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 12px 0 4px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+}
+.schema-diagrams-bar > div:last-child {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+.schema-diagrams > .error {
+  margin: 12px;
+}
+.schema-diagram-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color-scheme: auto;
+}
+.diagram-tabs {
+  flex-shrink: 0;
+  padding: 0 14px;
+}
+.schema-diagrams-bar .tab {
+  white-space: nowrap;
+}

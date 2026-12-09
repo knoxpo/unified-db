@@ -3,7 +3,7 @@ import type { Cell, Reply } from "./types";
 
 export type Action =
   | { action: "sources" }
-  | { action: "catalog"; datasource: string }
+  | { action: "catalog" | "diagrams"; datasource: string }
   | {
       action: "browse";
       datasource: string;

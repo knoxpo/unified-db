@@ -20,8 +20,17 @@ const ACTIONS = [
   "update",
   "delete",
   "graph",
+  "diagrams",
 ];
 const MAX_BODY = 512 * 1024;
+/** The diagram frame: Mermaid needs inline styles, so it draws in a document of its own
+ * that may run this Studio's scripts and nothing else, framed only by this Studio. */
+export const FRAME = "/diagram-frame.html";
+const frameHeaders = {
+  ...headers,
+  "Content-Security-Policy":
+    "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+};
 
 function same(supplied: string, expected: string): boolean {
   const suppliedBytes = Buffer.from(supplied);
@@ -52,7 +61,10 @@ export async function start(options: {
   open?: boolean;
 }) {
   const build = await Bun.build({
-    entrypoints: [join(import.meta.dir, "src/index.html")],
+    entrypoints: [
+      join(import.meta.dir, "src/index.html"),
+      join(import.meta.dir, "src/diagram-frame.html"),
+    ],
     minify: true,
     target: "browser",
   });
@@ -155,6 +167,10 @@ export async function start(options: {
         url.pathname === "/" ? "/index.html" : url.pathname,
       );
       if (!asset) return reply({ error: "Not found" }, 404);
+      if (url.pathname === FRAME)
+        return new Response(asset, {
+          headers: { ...frameHeaders, "Content-Type": asset.type },
+        });
       const body = asset.type.startsWith("text/html")
         ? (await asset.text()).replace(
             "</head>",

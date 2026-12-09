@@ -72,6 +72,7 @@ import { GraphExplorer } from "./GraphExplorer";
 import { LocalGate } from "./LocalGate";
 import { Monitor } from "./Monitor";
 import { RecordForm, type RecordField } from "./RecordForm";
+import { SchemaDiagrams } from "./SchemaDiagrams";
 import { Select } from "./Select";
 import { SqlEditor } from "./SqlEditor";
 import {
@@ -1103,6 +1104,7 @@ function Studio() {
   const [tableName, setTableName] = useState("");
   const [workspace, setWorkspace] = useState<Workspace>("data");
   const [tableSearch, setTableSearch] = useState("");
+  const [diagramView, setDiagramView] = useState<"live" | "schema">("live");
   const [failure, setFailure] = useState("");
   const [turn, setTurn] = useState(0);
   const [theme, setTheme] = useState<Theme>(storedTheme);
@@ -1467,15 +1469,41 @@ function Studio() {
               <div className="workbench-heading">
                 <Network size={17} />
                 <h1>Diagram</h1>
-                <span>Tables and their foreign keys</span>
+                <span>
+                  {diagramView === "live"
+                    ? "Tables and their foreign keys, as the database holds them"
+                    : "Drawn from the schema file, as udb generate writes them"}
+                </span>
               </div>
-              <div className="diagram-area">
-                <Erd
-                  tables={diagramTables}
-                  storageKey={`unified-studio.erd.${source.name}`}
-                  onOpen={choose}
-                />
-              </div>
+              <Tabs
+                value={diagramView}
+                onValueChange={(value) => {
+                  if (value) setDiagramView(value as typeof diagramView);
+                }}
+              >
+                <TabsList
+                  className="tabs diagram-tabs"
+                  aria-label="Diagram source"
+                >
+                  <TabsTab value="live" className="tab">
+                    Database
+                  </TabsTab>
+                  <TabsTab value="schema" className="tab">
+                    Schema file
+                  </TabsTab>
+                </TabsList>
+              </Tabs>
+              {diagramView === "schema" ? (
+                <SchemaDiagrams datasource={source.name} theme={theme} />
+              ) : (
+                <div className="diagram-area">
+                  <Erd
+                    tables={diagramTables}
+                    storageKey={`unified-studio.erd.${source.name}`}
+                    onOpen={choose}
+                  />
+                </div>
+              )}
             </>
           )}
           {source && current === "graph" && catalog?.ok && (
