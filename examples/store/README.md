@@ -10,8 +10,7 @@ same steps against the same database and print the same lines.
 | --- | --- |
 | `schema.udb` | The models, the logic and the `generator` blocks |
 | `types.udb` | Enums and JSON shapes, imported by `schema.udb` |
-| `typescript/main.ts`, `go/main.go` | The two programs: connect, clear the rows, run each step in order |
-| `typescript/steps/*.ts`, `go/*.go` | One file per feature, the same names in both: `catalog`, `customers`, `orders` (logic), `search`, `graph`, `relations`, `access`, `rollback`, plus `show` (output helpers) |
+| `typescript/main.ts`, `go/main.go` | The two programs |
 | `typescript/unified_db.ts`, `go/store/unified_db.go` | Generated clients, rewritten by each `udb generate` |
 | `typescript/runtime/`, `typescript/adapters/`, `go/store/unified_db_runtime.go` | The runtime and the database adapters, written once by `udb generate` and then this project's own code: no client package is installed |
 | `expected.txt` | What both programs print |
