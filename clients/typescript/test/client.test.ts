@@ -298,7 +298,7 @@ test(`the generated client works over PostgreSQL through ${adapterName}`, { skip
     assert.deepEqual(following.map((u) => u.email), ["bob@x"]);
     assert.deepEqual((await db.user.reach("followers", [bob.id], { hops: 1 })).map((u) => u.email), ["ann@x"]);
     await assert.rejects(async () => db.orm.reach("User", "posts", [ann.id], { hops: 1 }), /not a traversal field/);
-    const hits = await db.post.search("post_text", "protocol", 5);
+    const hits = await db.post.search("post_text", "first", 5);
     assert.deepEqual(hits.map((hit) => hit.record.id), [1n]);
     assert.ok(hits[0].score > 0);
     await db.user.patchJson({ email: "ann@x" }, "meta", "$.theme", "light");
