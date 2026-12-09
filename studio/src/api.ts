@@ -19,6 +19,7 @@ export type Action =
       datasource: string;
       table: string;
       key?: Record<string, Cell>;
+      keys?: Record<string, Cell>[];
       values?: Record<string, Cell>;
     }
   | {

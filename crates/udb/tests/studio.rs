@@ -254,8 +254,20 @@ fn records_are_changed_one_row_at_a_time_and_followed_along_foreign_keys() {
             .starts_with("SELECT to_jsonb(t)::text FROM")
     }));
 
-    let deleted = ask(json!({"action": "delete", "table": post, "key": {"id": "12"}}));
-    assert_eq!(deleted["affected"], 1, "{deleted}");
+    // Several keys go together or not at all: one unknown key keeps every row.
+    let none =
+        ask(json!({"action": "delete", "table": post, "keys": [{"id": "12"}, {"id": "99"}]}));
+    assert!(
+        none["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("matched 0 rows")),
+        "{none}"
+    );
+    assert_eq!(page(&mut ask, &post).as_array().unwrap().len(), 3);
+    let deleted =
+        ask(json!({"action": "delete", "table": post, "keys": [{"id": "12"}, {"id": "11"}]}));
+    assert_eq!(deleted["affected"], 2, "{deleted}");
+    assert_eq!(page(&mut ask, &post).as_array().unwrap().len(), 1);
     let dropped = ask(json!({"action": "query", "query": format!("DROP TABLE {post}, {author}")}));
     assert_eq!(dropped["ok"], true, "{dropped}");
 }

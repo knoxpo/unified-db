@@ -91,6 +91,9 @@ Limits:
 - Records are inserted, edited and deleted one at a time, found by their whole primary key (Redis: the key after the model's prefix). A table without a primary key, a key or value longer than 4,096 characters, and several rows at once are changed in the console, which runs as written and is not undone. A record change runs in a transaction that is kept only when it changed exactly one row; console statements are not wrapped.
 - The graph follows foreign keys from a start record, or from a table's first 25 rows: at most 3 hops, 25 rows for each relationship of a record, 200 records. It shows the statements it ran. It does not draw `@edge` traversals as such and has no query language of its own.
 - A console result shows at most 5,000 rows, and a value at most 4,096 characters.
+- Rows selected on a page (up to 100) are deleted together, in one PostgreSQL transaction, or
+  exported as CSV or JSON. Redis keys are deleted one by one.
+- Consoles (up to 12 a datasource) and the last 50 runs are kept in the browser's storage.
 - Redis pages come from `SCAN`, which has no order, and a page looks through at most 20,000
   keys.
 - Redis commands that change or block the shared connection (`SELECT`, `AUTH`, `HELLO`,

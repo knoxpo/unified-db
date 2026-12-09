@@ -8,6 +8,7 @@ import {
   CircleHelp,
   Columns3,
   Database,
+  Download,
   FileJson2,
   GitFork,
   KeyRound,
@@ -48,6 +49,21 @@ import {
 } from "@ui-sdk/react/resizable";
 import { Tabs, TabsList, TabsTab } from "@ui-sdk/react/tabs";
 import { Textarea } from "@ui-sdk/react/textarea";
+import {
+  Toolbar,
+  ToolbarButton,
+  ToolbarSeparator,
+} from "@ui-sdk/react/toolbar";
+import { download, rowsToCsv, rowsToJson } from "./batch";
+import {
+  addConsole,
+  closeConsole,
+  editConsole,
+  loadState,
+  MAX_CONSOLES,
+  record as recordRun,
+  saveState,
+} from "./query-storage";
 import { request } from "./api";
 import { DataTable, type DataColumn } from "./DataTable";
 import { Erd } from "./Erd";
@@ -119,7 +135,6 @@ function storedSidebar(): SidebarLayout {
 
 type Workspace = "overview" | "data" | "diagram" | "graph" | "console";
 const PAGE_SIZES = [25, 50, 100];
-const draftKey = (source: string) => `unified-studio.draft.${source}`;
 
 function Empty({
   icon,
@@ -149,10 +164,18 @@ function Grid({
   descending,
   onSort,
   storageKey,
+  selectKey,
+  selection,
+  onSelectionChange,
+  toolbar,
 }: {
   columns: string[];
   rows: Cell[][];
   table?: Table;
+  selectKey?: (row: Cell[]) => string | null;
+  selection?: string[];
+  onSelectionChange?: (value: string[]) => void;
+  toolbar?: React.ReactNode;
   inspected?: Cell[] | null;
   onInspect?: (row: Cell[]) => void;
   sort?: string | null;
@@ -216,6 +239,10 @@ function Grid({
           : undefined
       }
       onRowActivate={onInspect}
+      selectKey={selectKey}
+      selection={selection}
+      onSelectionChange={onSelectionChange}
+      toolbar={toolbar}
       activeKey={inspected ? keys.get(inspected) : null}
       empty={
         <Empty
@@ -229,10 +256,12 @@ function Grid({
 }
 
 function ConfirmDelete({
+  title = "Delete this record?",
   what,
   onConfirm,
   onClose,
 }: {
+  title?: string;
   what: string;
   onConfirm: () => Promise<Reply>;
   onClose: () => void;
@@ -249,11 +278,8 @@ function ConfirmDelete({
     >
       <DialogBackdrop className="ui-backdrop" />
       <DialogContent className="ui-dialog confirm-dialog">
-        <DialogTitle>Delete this record?</DialogTitle>
-        <p>
-          {what} is removed from the database. This cannot be undone from the
-          Studio.
-        </p>
+        <DialogTitle>{title}</DialogTitle>
+        <p>{what} removed from the database, for good.</p>
         {error && (
           <p className="confirm-error" role="alert">
             {error}
@@ -275,7 +301,7 @@ function ConfirmDelete({
             }}
           >
             <Trash2 size={15} />
-            Delete record
+            Delete
           </Button>
         </div>
       </DialogContent>
@@ -303,7 +329,10 @@ function DataView({
   const [loading, setLoading] = useState(true);
   const [turn, setTurn] = useState(0);
   const [inspected, setInspected] = useState<Cell[] | null>(null);
-  const [form, setForm] = useState<"insert" | "edit" | "delete" | null>(null);
+  const [form, setForm] = useState<
+    "insert" | "edit" | "delete" | "delete-selected" | null
+  >(null);
+  const [selection, setSelection] = useState<string[]>([]);
   useEffect(() => {
     setPage(0);
     setSort(null);
@@ -327,6 +356,7 @@ function DataView({
       setReply(next);
       setLoading(false);
       setInspected(null);
+      setSelection([]);
     });
     return () => {
       live = false;
@@ -364,6 +394,26 @@ function DataView({
     !Object.values(keyOf(inspected)).some(
       (value) => value === null || cut(value),
     );
+  // A row is selected by its key; one whose key is not shown whole cannot be.
+  const selectKey = (row: Cell[]) => {
+    const key = Object.values(keyOf(row));
+    return key.length && !key.some((v) => v === null || cut(v))
+      ? JSON.stringify(key)
+      : null;
+  };
+  const selectedRows = rows.filter((row) =>
+    selection.includes(selectKey(row) ?? ""),
+  );
+  const deleteSelected = async () => {
+    const next = await request({
+      action: "delete",
+      datasource: source.name,
+      table: table.name,
+      keys: selectedRows.map(keyOf),
+    });
+    if (next.ok) setTurn((t) => t + 1);
+    return next;
+  };
   const change = async (
     action: "insert" | "update" | "delete",
     values?: Record<string, Cell>,
@@ -548,6 +598,64 @@ function DataView({
                   sort={sort}
                   descending={descending}
                   onSort={redis ? undefined : onSort}
+                  selectKey={keyColumns.length ? selectKey : undefined}
+                  selection={selection}
+                  onSelectionChange={setSelection}
+                  toolbar={
+                    selectedRows.length > 0 && (
+                      <div className="batch-wrap">
+                        <Toolbar
+                          aria-label="Selected records"
+                          className="batch-bar"
+                        >
+                          <span className="batch-count" aria-live="polite">
+                            {selectedRows.length} selected
+                          </span>
+                          <ToolbarButton
+                            className="button danger compact"
+                            onClick={() => setForm("delete-selected")}
+                          >
+                            <Trash2 size={14} />
+                            Delete
+                          </ToolbarButton>
+                          <ToolbarButton
+                            className="button compact"
+                            onClick={() =>
+                              download(
+                                `${table.name}.csv`,
+                                "text/csv",
+                                rowsToCsv(columns, selectedRows),
+                              )
+                            }
+                          >
+                            <Download size={14} />
+                            CSV
+                          </ToolbarButton>
+                          <ToolbarButton
+                            className="button compact"
+                            onClick={() =>
+                              download(
+                                `${table.name}.json`,
+                                "application/json",
+                                rowsToJson(columns, selectedRows),
+                              )
+                            }
+                          >
+                            <Download size={14} />
+                            JSON
+                          </ToolbarButton>
+                          <ToolbarSeparator className="batch-separator" />
+                          <ToolbarButton
+                            className="icon"
+                            aria-label="Clear selection"
+                            onClick={() => setSelection([])}
+                          >
+                            <X size={14} />
+                          </ToolbarButton>
+                        </Toolbar>
+                      </div>
+                    )
+                  }
                 />
               ) : (
                 <Empty
@@ -683,9 +791,17 @@ function DataView({
           onClose={() => setForm(null)}
         />
       )}
+      {form === "delete-selected" && (
+        <ConfirmDelete
+          title={`Delete ${selectedRows.length} record${selectedRows.length === 1 ? "" : "s"}?`}
+          what={`${selectedRows.length} record${selectedRows.length === 1 ? "" : "s"} of ${table.name} will be`}
+          onConfirm={deleteSelected}
+          onClose={() => setForm(null)}
+        />
+      )}
       {form === "delete" && inspected && (
         <ConfirmDelete
-          what={`${table.name} ${Object.values(keyOf(inspected)).join(", ")}`}
+          what={`${table.name} ${Object.values(keyOf(inspected)).join(", ")} will be`}
           onConfirm={() => change("delete")}
           onClose={() => setForm(null)}
         />
@@ -713,32 +829,149 @@ function Console({
     : table
       ? `SELECT ${table.columns.map((c) => quote(c.name)).join(", ") || "*"}\nFROM ${quoteTable(table.name)}\nLIMIT 25;`
       : "SELECT 1;";
-  const [text, setText] = useState(
-    () => load(draftKey(source.name)) ?? example,
-  );
+  const [state, setState] = useState(() => loadState(source.name, example));
+  useEffect(() => saveState(source.name, state), [source.name, state]);
+  const [showHistory, setShowHistory] = useState(false);
+  const active =
+    state.consoles.find((c) => c.id === state.active) ?? state.consoles[0];
+  const text = active.query;
+  const name = (title: string) => title || "Untitled query";
   const [reply, setReply] = useState<Reply | null>(null);
   const [running, setRunning] = useState(false);
   const latest = useRef(text);
   latest.current = text;
-  const change = (value: string) => (
-    setText(value),
-    save(draftKey(source.name), value)
-  );
+  const change = (value: string) =>
+    setState((s) => editConsole(s, { query: value }));
   const run = useCallback(async () => {
     if (!latest.current.trim()) return;
     setRunning(true);
+    const query = latest.current;
     const next = await request({
       action: "query",
       datasource: source.name,
-      query: latest.current,
+      query,
     });
     setRunning(false);
     setReply(next);
+    setState((s) =>
+      recordRun(s, {
+        query,
+        status: next.ok ? "ok" : "error",
+        executed_at: Date.now(),
+        elapsed_ms: next.elapsed_ms ?? 0,
+        error: next.ok ? undefined : next.error,
+      }),
+    );
     // A statement may have made or dropped a table.
     if (next.ok && next.kind === "Done") onChanged();
   }, [source.name, onChanged]);
   return (
     <>
+      <div className="console-tabs">
+        <Tabs
+          value={active.id}
+          onValueChange={(value) => {
+            if (value) setState((s) => ({ ...s, active: String(value) }));
+          }}
+        >
+          <TabsList className="console-tab-list" aria-label="Consoles">
+            {state.consoles.map((item) => (
+              <div className="console-tab" key={item.id}>
+                <TabsTab value={item.id} disabled={running}>
+                  {name(item.title)}
+                </TabsTab>
+                <Button
+                  className="icon"
+                  aria-label={`Close ${name(item.title)}`}
+                  disabled={running}
+                  onClick={() => setState((s) => closeConsole(s, item.id))}
+                >
+                  <X size={12} aria-hidden="true" />
+                </Button>
+              </div>
+            ))}
+          </TabsList>
+        </Tabs>
+        <Button
+          type="button"
+          className="icon"
+          aria-label="New console"
+          title="New console"
+          disabled={running || state.consoles.length >= MAX_CONSOLES}
+          onClick={() => setState((s) => addConsole(s, ""))}
+        >
+          <Plus size={15} />
+        </Button>
+        <Button
+          type="button"
+          className="button compact history-toggle"
+          aria-expanded={showHistory}
+          onClick={() => setShowHistory(!showHistory)}
+        >
+          History
+        </Button>
+      </div>
+      <div className="console-context">
+        <label>
+          Console name
+          <Input
+            aria-label="Console name"
+            value={active.title}
+            onChange={(event) =>
+              setState((s) => editConsole(s, { title: event.target.value }))
+            }
+          />
+        </label>
+        <span>
+          {source.name} · queries and history saved in this browser · results
+          stay in memory
+        </span>
+      </div>
+      {showHistory && (
+        <aside className="console-history" aria-label="Query history">
+          <div>
+            <strong>Query history of {source.name}</strong>
+            <Button
+              type="button"
+              className="button compact"
+              onClick={() => setState((s) => ({ ...s, history: [] }))}
+            >
+              Clear history
+            </Button>
+          </div>
+          {state.history.map((entry) => (
+            <article key={entry.id}>
+              <span className={`history-status ${entry.status}`}>
+                {entry.status}
+              </span>
+              <div>
+                <code>{entry.query}</code>
+                <small>
+                  {new Date(entry.executed_at).toLocaleString()} ·{" "}
+                  {entry.elapsed_ms} ms
+                </small>
+                {entry.error && <small>{entry.error}</small>}
+              </div>
+              <Button
+                type="button"
+                className="button compact"
+                disabled={running || state.consoles.length >= MAX_CONSOLES}
+                onClick={() => {
+                  setState((s) => addConsole(s, entry.query));
+                  setShowHistory(false);
+                }}
+              >
+                Load in new console
+              </Button>
+            </article>
+          ))}
+          {!state.history.length && (
+            <p>
+              Nothing run here yet. Loading from history never runs a query.
+            </p>
+          )}
+        </aside>
+      )}
       <section className="editor-card">
         <div className="editor-heading">
           <strong>{redis ? "Command" : "Statement"}</strong>
@@ -762,6 +995,7 @@ function Console({
           />
         ) : (
           <SqlEditor
+            key={active.id}
             value={text}
             onChange={change}
             onRun={() => void run()}

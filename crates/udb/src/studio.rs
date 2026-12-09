@@ -667,30 +667,47 @@ impl Session {
             .as_str()
             .ok_or("a record change needs a table")?
             .to_string();
+        // Several records are deleted together: every key removes its one row, or none goes.
+        let keys: Vec<Value> = match request["keys"].as_array() {
+            Some(keys) if change == "delete" && keys.len() <= 100 => keys.clone(),
+            Some(_) => return Err("up to 100 records are deleted at once".into()),
+            None => vec![request["key"].clone()],
+        };
         if redis {
-            return self.write_hash(&name, &table, request, change);
+            // ponytail: Redis keys go one by one, not atomically; MULTI if that matters.
+            for key in &keys {
+                let mut one = request.clone();
+                one["key"] = key.clone();
+                self.write_hash(&name, &table, &one, change)?;
+            }
+            return Ok(json!({"kind": "Done", "affected": keys.len()}));
         }
         if !self.tables.contains_key(&name) {
             self.catalog(request)?;
         }
         let (_, found) = find(&self.tables[&name], &table)?;
         let (columns, values) = record_json(found, &request["values"])?;
-        let (_, key) = record_json(found, &request["key"])?;
+        let keys = keys
+            .iter()
+            .map(|key| Ok(record_json(found, key)?.1))
+            .collect::<Result<Vec<String>>>()?;
         let query = write_query(&self.tables[&name], &table, change, &columns)?;
         let mut work = sql(self.postgres(&name)?.transaction())?;
-        let affected = sql(match change {
-            "insert" if columns.is_empty() => work.execute(&query, &[]),
-            "insert" => work.execute(&query, &[&values]),
-            "update" => work.execute(&query, &[&values, &key]),
-            _ => work.execute(&query, &[&key]),
-        })?;
-        if affected != 1 {
-            return Err(format!(
-                "the change matched {affected} rows, so nothing was changed"
-            ));
+        for key in &keys {
+            let affected = sql(match change {
+                "insert" if columns.is_empty() => work.execute(&query, &[]),
+                "insert" => work.execute(&query, &[&values]),
+                "update" => work.execute(&query, &[&values, key]),
+                _ => work.execute(&query, &[key]),
+            })?;
+            if affected != 1 {
+                return Err(format!(
+                    "a change matched {affected} rows, so nothing was changed"
+                ));
+            }
         }
         sql(work.commit())?;
-        Ok(json!({"kind": "Done", "affected": affected}))
+        Ok(json!({"kind": "Done", "affected": keys.len()}))
     }
 
     /// A record change on a Redis model: its hash under `table:key`.
