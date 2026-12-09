@@ -33,14 +33,16 @@ browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts 
 
 | View    | PostgreSQL                                                                              | Redis                                           |
 | ------- | --------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Data    | a table's rows, sorted by a column, 25/50/100 a page                                    | the hashes under a model's key prefix, with TTL |
+| Data    | a table's rows, sorted by a column, 25/50/100 a page; insert, edit, delete one record   | the hashes under a model's key prefix, with TTL |
 | Console | SQL; the last statement's rows                                                          | one command                                     |
 | Monitor | connections, transactions, rows, cache hits, size, replicas, tables, slowest statements | memory, commands, clients, key hits, keys, CPU  |
 | Diagram | tables and foreign keys                                                                 | –                                               |
+| Graph   | records and the foreign keys between them, with the statements read                     | –                                               |
 
 ## Limits
 
-- No row-edit forms. Writes go through the console, run as written, and are not undone.
+- Records are inserted, edited and deleted one at a time, found by their whole primary key (Redis: the key after the model's prefix). A table without a primary key, a key or value longer than 4,096 characters, and several rows at once are changed in the console, which runs as written and is not undone.
+- The graph follows foreign keys from a start record, or from a table's first 25 rows: at most 3 hops, 25 rows for each relationship of a record, 200 records. It shows the statements it ran. It does not draw `@edge` traversals as such and has no query language of its own.
 - A console result shows at most 5,000 rows, and one value at most 4,096 characters.
 - Redis pages come from `SCAN`: no order, and a page looks through at most 20,000 keys.
 - Redis commands that change or block the shared connection (`SELECT`, `AUTH`, `HELLO`,

@@ -1,190 +1,9 @@
 @import "./style.css";
 
-.studio {
-  display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
-  height: 100%;
-}
-.side {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: 14px 10px;
-  border-right: 1px solid var(--line);
-  background: var(--surface-2);
-}
-.side h1 {
-  margin: 0 6px 14px;
-  font-size: 15px;
-}
-.side h2 {
-  margin: 14px 6px 6px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-.side nav {
-  display: block;
-}
-.side-tables {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-.side-link {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 6px;
-  font-size: 13px;
-  text-align: left;
-  color: var(--text-2);
-}
-.side-link:hover {
-  background: var(--surface-3);
-}
-.side-link[aria-current="true"] {
-  background: var(--green-soft);
-  color: var(--green-text);
-  font-weight: 600;
-}
-.side-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.side-filter {
-  margin: 0 6px 6px;
-  padding: 6px 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  font-size: 13px;
-}
-.badge {
-  padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 400;
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-.top,
-.pane-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--line);
-  font-size: 13px;
-}
-footer.pane-bar {
-  border-top: 1px solid var(--line);
-  border-bottom: 0;
-}
-.spacer {
-  flex: 1;
-}
-.studio .tabs {
-  display: flex;
-  gap: 2px;
-}
-.studio .tab {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--text-2);
-}
-.studio .tab[aria-selected="true"] {
-  background: var(--green-soft);
-  color: var(--green-text);
-  font-weight: 600;
-}
-.studio .button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  font-size: 13px;
-  background: var(--surface);
-}
-.studio .button.primary {
-  border-color: var(--green);
-  background: var(--green);
-  color: var(--on-accent);
-}
-.pane {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-}
-.grid-area {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-.editor {
-  height: 220px;
-  min-height: 120px;
-  overflow: auto;
-  border-bottom: 1px solid var(--line);
-  resize: vertical;
-}
-.editor textarea {
-  width: 100%;
-  height: 100%;
-  padding: 12px 14px;
-  font: 13px/1.5 var(--mono);
-  resize: none;
-}
 .quiet {
   margin: 0;
   font-size: 13px;
   color: var(--muted);
-}
-.pane > .quiet,
-.pane > .error,
-.main > .error,
-.pad {
-  margin: 10px 14px;
-}
-.studio .error {
-  padding: 8px 10px;
-  border: 1px solid var(--error-line);
-  border-radius: 6px;
-  background: var(--error-soft);
-  color: var(--error);
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-.studio select {
-  padding: 3px 6px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  background: var(--surface);
-  color: inherit;
-  font: inherit;
 }
 .monitor {
   flex: 1;
@@ -258,14 +77,60 @@ footer.pane-bar {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-@media (max-width: 760px) {
-  .studio {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-  .side {
-    max-height: 40vh;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
+.source-switcher {
+  margin: 0 0 10px;
+}
+.source-switcher .select-trigger {
+  width: 100%;
+}
+.sidebar-collapsed .source-switcher {
+  display: none;
+}
+.schema-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.inspector > .schema-note {
+  margin: 0;
+  padding: 8px 14px;
+}
+.diagram-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.command-input {
+  display: block;
+  width: 100%;
+  min-height: 140px;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 0;
+  font: 13px/1.5 var(--mono);
+  resize: vertical;
+}
+.confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 18px;
+}
+.confirm-dialog p {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.confirm-dialog .confirm-error {
+  color: var(--error);
+}
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
 }

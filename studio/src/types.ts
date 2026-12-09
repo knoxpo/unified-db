@@ -36,12 +36,30 @@ export type Source = {
 };
 /** One value: null, or text as the server spells it. */
 export type Cell = string | null;
+/** A record of the graph: its table, primary key values and columns as text. */
+export type GraphNode = {
+  table: string;
+  key: unknown[];
+  row: Record<string, Cell>;
+};
+/** A foreign key between two records, from the row that holds it. */
+export type GraphEdge = {
+  from_table: string;
+  from: unknown[];
+  to_table: string;
+  to: unknown[];
+  label: string;
+};
 export type Reply = {
   ok: boolean;
   error?: string;
   request_id?: string;
   elapsed_ms?: number;
-  kind?: "Sources" | "Catalog" | "Rows" | "Done" | "Stats";
+  kind?: "Sources" | "Catalog" | "Rows" | "Done" | "Stats" | "Graph";
+  nodes?: GraphNode[];
+  edges?: GraphEdge[];
+  partial?: boolean;
+  statements?: string[];
   sources?: Source[];
   tables?: Table[];
   columns?: string[];
@@ -124,3 +142,6 @@ export type Sample = PgSample | RedisSample;
 export const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
 export const quoteTable = (name: string) =>
   name.split(".").map(quote).join(".");
+/** A value the server cut short for display; it cannot be sent back as the value. */
+export const cut = (cell: Cell) =>
+  cell !== null && /… \(\+\d+ characters\)$/.test(cell);

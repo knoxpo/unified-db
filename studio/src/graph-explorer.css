@@ -1,0 +1,425 @@
+.graph-explorer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+}
+.ge-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 56px;
+  flex-shrink: 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.ge-heading > div {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.ge-heading svg {
+  color: var(--muted);
+}
+.ge-heading h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+.ge-heading > span {
+  font-size: 12px;
+  color: var(--faint);
+}
+.ge-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  padding: 12px 16px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--line);
+}
+.ge-control {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+}
+.ge-control > span,
+.ge-key > span {
+  color: var(--faint);
+  font-size: 12px;
+}
+.ge-control .select-trigger {
+  min-width: 160px;
+  height: 31px;
+}
+.ge-hops .select-trigger {
+  min-width: 56px;
+}
+.ge-key {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 110px;
+}
+.ge-key small {
+  font-size: 10px;
+  color: var(--faint);
+  margin-left: 6px;
+}
+.ge-key input {
+  height: 31px;
+  width: 100%;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font: 12px var(--mono, monospace);
+}
+.ge-inbound {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  min-height: 31px;
+  padding-bottom: 1px;
+}
+.ge-inbound .ui-checkbox {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+}
+.ge-controls > button {
+  min-height: 31px;
+}
+.ge-schema {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  min-height: 34px;
+  padding: 8px 16px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  color: var(--faint);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.ge-schema > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ge-adjacency {
+  margin-left: auto;
+  color: #83a18f;
+}
+.ge-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 10px 16px;
+  font-size: 12px;
+  color: var(--warn);
+  line-height: 1.7;
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-line);
+  flex-shrink: 0;
+}
+.ge-warning svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.ge-workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+}
+.ge-canvas-scroll {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background-color: var(--surface-2);
+  background-image: radial-gradient(var(--green-soft) 0.7px, transparent 0.7px);
+  background-size: 16px 16px;
+  overscroll-behavior: contain;
+}
+.ge-diagram {
+  flex-shrink: 0;
+}
+.ge-edge {
+  stroke: var(--line-strong);
+  stroke-width: 1.3px;
+  fill: none;
+}
+.ge-edge:hover {
+  stroke: #568d70;
+  stroke-width: 2px;
+}
+.ge-diagram marker path {
+  fill: #91b39e;
+}
+.ge-node {
+  cursor: pointer;
+  outline: none;
+}
+.ge-node rect {
+  fill: var(--surface);
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.ge-node:hover rect {
+  fill: var(--surface-2);
+  stroke: #8bb89e;
+}
+.ge-node:focus-visible rect,
+.ge-node--selected rect {
+  fill: var(--green-soft);
+  stroke: #4c9b73;
+  stroke-width: 1.7;
+}
+.ge-node-table {
+  font: 11px var(--mono, monospace);
+  fill: var(--faint);
+}
+.ge-node-key {
+  font: 13px var(--mono, monospace);
+  fill: var(--text-2);
+}
+.ge-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  padding: 28px;
+  text-align: center;
+  color: var(--faint);
+}
+.ge-empty h2 {
+  font-size: 16px;
+  font-weight: 550;
+  color: #60816f;
+  margin: 16px 0 9px;
+}
+.ge-empty p {
+  max-width: 400px;
+  font-size: 13px;
+  line-height: 1.8;
+  color: var(--faint);
+  margin: 0;
+}
+.ge-inspector {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-height: 0;
+  width: 310px;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+}
+.ge-inspector-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 38px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-3);
+}
+.ge-inspector-heading > span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ge-inspector-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 15px;
+}
+.ge-inspector-body h2 {
+  font: 14px var(--mono, monospace);
+  color: var(--text-2);
+  margin: 0 0 18px;
+  overflow-wrap: anywhere;
+}
+.ge-inspector-body label {
+  color: var(--faint);
+  font-size: 12px;
+}
+.ge-inspector-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font: 12px/1.7 var(--mono, monospace);
+  margin: 7px 0 16px;
+}
+.ge-open-record {
+  margin: 10px;
+  flex-shrink: 0;
+}
+.ge-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 38px;
+  padding: 5px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--faint);
+  flex-shrink: 0;
+}
+.ge-limit-note {
+  margin-left: auto;
+}
+.ge-zoom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 11px var(--mono, monospace);
+}
+.ge-zoom > span {
+  min-width: 34px;
+  text-align: center;
+}
+@media (max-width: 1100px) {
+  .ge-controls {
+    gap: 8px;
+  }
+  .ge-control .select-trigger {
+    min-width: 130px;
+  }
+  .ge-hops .select-trigger {
+    min-width: 50px;
+  }
+  .ge-inspector {
+    width: 270px;
+  }
+  .ge-adjacency {
+    margin-left: 0;
+  }
+}
+@media (max-width: 760px) {
+  .ge-heading {
+    padding: 10px 12px;
+    min-height: 50px;
+  }
+  .ge-heading > span {
+    display: none;
+  }
+  .ge-controls {
+    padding: 10px 12px;
+    flex-wrap: wrap;
+    gap: 9px;
+  }
+  .ge-control {
+    flex: 1 1 100px;
+  }
+  .ge-hops {
+    flex: 0 0 56px;
+  }
+  .ge-control .select-trigger {
+    min-width: 0;
+    width: 100%;
+  }
+  .ge-key {
+    flex: 1 1 100%;
+    order: 4;
+  }
+  .ge-key input {
+    font-size: 16px;
+  }
+  .ge-inbound {
+    margin-left: auto;
+  }
+  .ge-controls > button {
+    margin-left: auto;
+  }
+  .ge-schema {
+    padding: 7px 12px;
+    font-size: 10px;
+  }
+  .ge-adjacency {
+    display: none !important;
+  }
+  .ge-inspector {
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 3;
+    width: min(310px, 100%);
+    box-shadow: -6px 0 20px var(--shadow);
+  }
+  .ge-footer {
+    padding: 5px 10px;
+    font-size: 10px;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+  .ge-limit-note {
+    display: none;
+  }
+  .ge-zoom {
+    margin-left: auto;
+  }
+}
+@media (max-height: 540px) {
+  .ge-empty {
+    padding: 14px;
+  }
+  .ge-empty > svg,
+  .ge-empty p {
+    display: none;
+  }
+  .ge-empty h2 {
+    margin: 0;
+    font-size: 14px;
+  }
+}
+.ge-preview {
+  margin: 0 16px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 12px;
+}
+.ge-preview summary {
+  padding: 7px 10px;
+  cursor: pointer;
+  color: var(--muted);
+}
+.ge-preview pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  border-top: 1px solid var(--line);
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.ge-preview p {
+  margin: 0;
+  padding: 6px 10px 8px;
+  color: var(--muted);
+}

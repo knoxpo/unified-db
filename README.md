@@ -73,8 +73,9 @@ needs [Bun](https://bun.sh)) on every datasource of the schema:
 - an entity diagram of a PostgreSQL datasource.
 
 It serves `127.0.0.1` only, behind a token in the URL it prints. Connection URLs stay in
-the `udb` process. There are no row-edit forms yet: writes go through the console, as
-written, and are not undone.
+the `udb` process. A record is inserted, edited or deleted one at a time by its primary
+key; anything wider goes through the console, as written, and is not undone. A graph view
+follows foreign keys between records and shows the statements it read.
 
 ## Limits
 

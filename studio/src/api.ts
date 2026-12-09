@@ -1,5 +1,5 @@
 import { studioFetch } from "./auth";
-import type { Reply } from "./types";
+import type { Cell, Reply } from "./types";
 
 export type Action =
   | { action: "sources" }
@@ -13,7 +13,23 @@ export type Action =
       sort: string | null;
       descending: boolean;
     }
-  | { action: "query"; datasource: string; query: string };
+  | { action: "query"; datasource: string; query: string }
+  | {
+      action: "insert" | "update" | "delete";
+      datasource: string;
+      table: string;
+      key?: Record<string, Cell>;
+      values?: Record<string, Cell>;
+    }
+  | {
+      action: "graph";
+      datasource: string;
+      table: string;
+      key?: Record<string, Cell>;
+      hops: number;
+      inbound: boolean;
+      outbound: boolean;
+    };
 
 async function post(path: string, body: unknown): Promise<Reply> {
   try {

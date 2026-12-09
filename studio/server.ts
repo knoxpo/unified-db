@@ -11,7 +11,16 @@ const headers = {
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
 /** What the browser may ask the database process to do. */
-const ACTIONS = ["sources", "catalog", "browse", "query"];
+const ACTIONS = [
+  "sources",
+  "catalog",
+  "browse",
+  "query",
+  "insert",
+  "update",
+  "delete",
+  "graph",
+];
 const MAX_BODY = 512 * 1024;
 
 function same(supplied: string, expected: string): boolean {

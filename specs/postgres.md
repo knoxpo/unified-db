@@ -80,13 +80,16 @@ on every datasource of the schema. The port defaults to 5555; 0 picks a free one
 - Run SQL, or one Redis command.
 - Watch the statistics `udb stats` prints, refreshed every two seconds.
 - An entity diagram for PostgreSQL.
+- Insert, edit and delete one record. Values travel as parameters; PostgreSQL converts
+  them to the column types.
+- A graph of records along foreign keys, with a preview of the statements read.
 - It serves 127.0.0.1 only, behind a token in the printed URL. Each datasource's URL is read
   from its `url env("NAME")` variable by the `udb` process and is never sent to the browser.
 
 Limits:
 
-- No row-edit forms. Writes go through the console, are not wrapped in a transaction and
-  are not undone.
+- Records are inserted, edited and deleted one at a time, found by their whole primary key (Redis: the key after the model's prefix). A table without a primary key, a key or value longer than 4,096 characters, and several rows at once are changed in the console, which runs as written and is not undone. A record change runs in a transaction that is kept only when it changed exactly one row; console statements are not wrapped.
+- The graph follows foreign keys from a start record, or from a table's first 25 rows: at most 3 hops, 25 rows for each relationship of a record, 200 records. It shows the statements it ran. It does not draw `@edge` traversals as such and has no query language of its own.
 - A console result shows at most 5,000 rows, and a value at most 4,096 characters.
 - Redis pages come from `SCAN`, which has no order, and a page looks through at most 20,000
   keys.

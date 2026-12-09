@@ -22,6 +22,10 @@ const MAX_CELL: usize = 4_096;
 /// The most keys one page of a Redis model looks through.
 const MAX_SCAN: usize = 20_000;
 const MAX_REQUEST: usize = 1024 * 1024;
+/// The most rows one relationship adds to one record of the graph.
+const GRAPH_FAN: usize = 25;
+const MAX_NODES: usize = 200;
+const MAX_HOPS: u64 = 3;
 /// The name of the one PostgreSQL database of a schema without a `datasource` block.
 const DEFAULT: &str = "default";
 /// Commands that would change what the shared connection is, or never answer.
@@ -127,6 +131,107 @@ pub fn browse_query(
             page * page_size
         ),
         columns,
+    ))
+}
+
+/// A row of `table` read from parameter `$n`, a JSON object of column values. PostgreSQL
+/// converts each value to its column's type, so no statement spells a type or a value.
+fn record(table: &Name, n: usize) -> String {
+    format!(
+        "jsonb_populate_record(NULL::{}, ${n}::text::jsonb)",
+        qualified(table)
+    )
+}
+
+fn find<'a>(tables: &'a BTreeMap<Name, Table>, table: &str) -> Result<(&'a Name, &'a Table)> {
+    tables
+        .iter()
+        .find(|(name, _)| shown(name) == table)
+        .ok_or_else(|| format!("the database has no table `{table}`"))
+}
+
+/// The statement of one record change: `insert` takes the new values as `$1`; `update` the
+/// changed values as `$1` and the key as `$2`; `delete` the key as `$1`. A row is found by
+/// its whole primary key, so a table without one is changed in the console instead.
+pub fn write_query(
+    tables: &BTreeMap<Name, Table>,
+    table: &str,
+    change: &str,
+    columns: &[String],
+) -> Result<String> {
+    let (name, found) = find(tables, table)?;
+    if let Some(unknown) = columns
+        .iter()
+        .find(|c| !found.columns.iter().any(|known| &known.name == *c))
+    {
+        return Err(format!("table `{table}` has no column `{unknown}`"));
+    }
+    let list = |names: &[String]| {
+        names
+            .iter()
+            .map(|c| ident(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let at = |n: usize| {
+        if found.primary_key.is_empty() {
+            return Err(format!(
+                "table `{table}` has no primary key to find one row by; change it in the SQL console"
+            ));
+        }
+        let key = list(&found.primary_key);
+        Ok(format!(
+            "WHERE ({key}) = (SELECT {key} FROM {})",
+            record(name, n)
+        ))
+    };
+    let (target, set) = (qualified(name), list(columns));
+    match change {
+        "insert" if columns.is_empty() => Ok(format!("INSERT INTO {target} DEFAULT VALUES")),
+        "insert" => Ok(format!(
+            "INSERT INTO {target} ({set}) SELECT {set} FROM {}",
+            record(name, 1)
+        )),
+        "update" if columns.is_empty() => Err("nothing was changed".into()),
+        "update" => Ok(format!(
+            "UPDATE {target} SET ({set}) = (SELECT {set} FROM {}) {}",
+            record(name, 1),
+            at(2)?
+        )),
+        "delete" => Ok(format!("DELETE FROM {target} {}", at(1)?)),
+        _ => Err("a record change is insert, update or delete".into()),
+    }
+}
+
+/// The form's values as the JSON object [`record`] reads. A value is text as PostgreSQL
+/// prints it or null; a JSON column's text is the JSON itself.
+fn record_json(found: &Table, values: &Value) -> Result<(Vec<String>, String)> {
+    let mut object = serde_json::Map::new();
+    let empty = serde_json::Map::new();
+    let values = match values {
+        Value::Null => &empty,
+        other => other
+            .as_object()
+            .ok_or("values are an object of column values")?,
+    };
+    for (column, value) in values {
+        let json = found
+            .columns
+            .iter()
+            .any(|c| &c.name == column && matches!(c.ty.as_str(), "json" | "jsonb"));
+        let value = match value {
+            Value::Null => Value::Null,
+            Value::String(text) if json => {
+                serde_json::from_str(text).map_err(|e| format!("`{column}` is not JSON: {e}"))?
+            }
+            Value::String(text) => text.as_str().into(),
+            _ => return Err(format!("`{column}` is text or null")),
+        };
+        object.insert(column.clone(), value);
+    }
+    Ok((
+        object.keys().cloned().collect(),
+        Value::Object(object).to_string(),
     ))
 }
 
@@ -553,6 +658,301 @@ impl Session {
         })
     }
 
+    /// One record change from the data view's form, in a transaction that keeps it only
+    /// when it changed exactly the one row.
+    fn write(&mut self, request: &Value, change: &str) -> Result<Value> {
+        let source = self.source(request)?;
+        let (name, redis) = (source.name.clone(), source.redis);
+        let table = request["table"]
+            .as_str()
+            .ok_or("a record change needs a table")?
+            .to_string();
+        if redis {
+            return self.write_hash(&name, &table, request, change);
+        }
+        if !self.tables.contains_key(&name) {
+            self.catalog(request)?;
+        }
+        let (_, found) = find(&self.tables[&name], &table)?;
+        let (columns, values) = record_json(found, &request["values"])?;
+        let (_, key) = record_json(found, &request["key"])?;
+        let query = write_query(&self.tables[&name], &table, change, &columns)?;
+        let mut work = sql(self.postgres(&name)?.transaction())?;
+        let affected = sql(match change {
+            "insert" if columns.is_empty() => work.execute(&query, &[]),
+            "insert" => work.execute(&query, &[&values]),
+            "update" => work.execute(&query, &[&values, &key]),
+            _ => work.execute(&query, &[&key]),
+        })?;
+        if affected != 1 {
+            return Err(format!(
+                "the change matched {affected} rows, so nothing was changed"
+            ));
+        }
+        sql(work.commit())?;
+        Ok(json!({"kind": "Done", "affected": affected}))
+    }
+
+    /// A record change on a Redis model: its hash under `table:key`.
+    fn write_hash(
+        &mut self,
+        name: &str,
+        table: &str,
+        request: &Value,
+        change: &str,
+    ) -> Result<Value> {
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or("no such datasource")?;
+        let model = source
+            .part
+            .models
+            .iter()
+            .find(|m| m.table == table)
+            .ok_or_else(|| format!("datasource `{name}` has no model stored as `{table}`"))?;
+        let ttl = model.ttl;
+        let fields: Vec<&str> = model.scalars().map(|(field, _)| field).collect();
+        let empty = serde_json::Map::new();
+        let values = request["values"].as_object().unwrap_or(&empty);
+        let (mut set, mut unset) = (Vec::new(), Vec::new());
+        for (field, value) in values {
+            if !fields.contains(&field.as_str()) {
+                return Err(format!("model `{table}` has no field `{field}`"));
+            }
+            match value {
+                Value::Null => unset.push(field.as_str()),
+                Value::String(text) => set.extend([field.as_str(), text.as_str()]),
+                _ => return Err(format!("`{field}` is text or null")),
+            }
+        }
+        let id = request["key"]["key"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("a record needs its key")?;
+        let key = format!("{table}:{id}");
+        self.redis(name, |redis| {
+            let exists = redis.command(&["EXISTS", &key])? == Reply::Int(1);
+            match change {
+                "insert" if exists => return Err(format!("`{key}` already exists")),
+                "insert" if set.is_empty() => return Err("a hash needs at least one field".into()),
+                "update" | "delete" if !exists => return Err(format!("`{key}` is gone")),
+                "delete" => {
+                    redis.command(&["DEL", &key])?;
+                }
+                "insert" | "update" => {
+                    if !set.is_empty() {
+                        let mut args = vec!["HSET", key.as_str()];
+                        args.extend(&set);
+                        redis.command(&args)?;
+                    }
+                    if !unset.is_empty() {
+                        let mut args = vec!["HDEL", key.as_str()];
+                        args.extend(&unset);
+                        redis.command(&args)?;
+                    }
+                    if let (true, Some(seconds)) = (change == "insert", ttl) {
+                        redis.command(&["EXPIRE", &key, &seconds.to_string()])?;
+                    }
+                }
+                _ => return Err("a record change is insert, update or delete".into()),
+            }
+            Ok(json!({"kind": "Done", "affected": 1}))
+        })
+    }
+
+    /// The records around a start record, following foreign keys: `outbound` to the rows a
+    /// record points at, `inbound` to the rows that point at it, up to [`MAX_HOPS`] steps.
+    /// Without a start key the table's first rows start it.
+    fn graph(&mut self, request: &Value) -> Result<Value> {
+        let source = self.source(request)?;
+        if source.redis {
+            return Err("a Redis datasource has no foreign keys to follow".into());
+        }
+        let name = source.name.clone();
+        let table = request["table"]
+            .as_str()
+            .ok_or("graph needs a table")?
+            .to_string();
+        let hops = request["hops"].as_u64().unwrap_or(1).clamp(1, MAX_HOPS);
+        let outbound = request["outbound"].as_bool().unwrap_or(true);
+        let inbound = request["inbound"].as_bool().unwrap_or(true);
+        // Read again each time: a foreign key added since the last look is an edge.
+        self.catalog(request)?;
+        let tables = self.tables[&name].clone();
+        let (start, found) = find(&tables, &table)?;
+        let select = |t: &Name| format!("SELECT to_jsonb(t)::text FROM {} t", qualified(t));
+        let pairs = |own: &[String], other: &[String], of: &Name| {
+            let own: Vec<String> = own.iter().map(|c| format!("t.{}", ident(c))).collect();
+            let other: Vec<String> = other.iter().map(|c| format!("r.{}", ident(c))).collect();
+            format!(
+                "WHERE ({}) = (SELECT {} FROM {} r)",
+                own.join(", "),
+                other.join(", "),
+                record(of, 1)
+            )
+        };
+        let order = match found.primary_key.is_empty() {
+            true => String::new(),
+            false => format!(
+                " ORDER BY {}",
+                found
+                    .primary_key
+                    .iter()
+                    .map(|c| ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        let client = self.postgres(&name)?;
+        let mut statements: Vec<String> = Vec::new();
+        let mut read =
+            |client: &mut Client, query: String, record: Option<&str>| -> Result<Vec<Value>> {
+                let rows = sql(match record {
+                    Some(record) => client.query(&query, &[&record]),
+                    None => client.query(&query, &[]),
+                })?;
+                if !statements.contains(&query) {
+                    statements.push(query);
+                }
+                rows.iter()
+                    .map(|r| {
+                        serde_json::from_str(r.get::<_, &str>(0))
+                            .map_err(|e| format!("PostgreSQL: {e}"))
+                    })
+                    .collect()
+            };
+        let first = match request["key"].as_object().filter(|key| !key.is_empty()) {
+            Some(_) => {
+                let (_, key) = record_json(found, &request["key"])?;
+                if found.primary_key.is_empty() {
+                    return Err(format!("table `{table}` has no primary key to start from"));
+                }
+                let query = format!(
+                    "{} {}",
+                    select(start),
+                    pairs(&found.primary_key, &found.primary_key, start)
+                );
+                read(client, query, Some(&key))?
+            }
+            None => read(
+                client,
+                format!("{}{order} LIMIT {GRAPH_FAN}", select(start)),
+                None,
+            )?,
+        };
+        // A record is known by its table and primary key, or the whole row without one.
+        let identity = |t: &Name, row: &Value| -> Vec<Value> {
+            match tables[t].primary_key.as_slice() {
+                [] => vec![row.clone()],
+                key => key.iter().map(|c| row[c].clone()).collect(),
+            }
+        };
+        let (mut nodes, mut edges, mut partial) = (Vec::new(), Vec::new(), false);
+        let mut seen: Vec<(Name, Vec<Value>)> = Vec::new();
+        let mut frontier: Vec<(Name, Value)> = Vec::new();
+        let mut add = |t: &Name, row: Value, frontier: &mut Vec<(Name, Value)>| -> bool {
+            let id = (t.clone(), identity(t, &row));
+            if seen.contains(&id) {
+                return true;
+            }
+            if seen.len() >= MAX_NODES {
+                return false;
+            }
+            let shown_row: serde_json::Map<String, Value> = row
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(column, value)| {
+                    let text = match value {
+                        Value::Null => None,
+                        Value::String(text) => Some(text.clone()),
+                        other => Some(other.to_string()),
+                    };
+                    (column.clone(), cell(text.as_deref()))
+                })
+                .collect();
+            nodes.push(json!({"table": shown(t), "key": id.1, "row": shown_row}));
+            seen.push(id);
+            frontier.push((t.clone(), row));
+            true
+        };
+        for row in first {
+            partial |= !add(start, row, &mut frontier);
+        }
+        // ponytail: one query for each record and relationship. Batch a hop into one query
+        // per relationship if graphs of hundreds of records feel slow.
+        for _ in 0..hops {
+            let mut next = Vec::new();
+            for (at, row) in std::mem::take(&mut frontier) {
+                let text = row.to_string();
+                let from = identity(&at, &row);
+                if outbound {
+                    for key in &tables[&at].foreign_keys {
+                        if !tables.contains_key(&key.parent) {
+                            continue;
+                        }
+                        let query = format!(
+                            "{} {} LIMIT 1",
+                            select(&key.parent),
+                            pairs(&key.parent_columns, &key.columns, &at)
+                        );
+                        for parent in read(client, query, Some(&text))? {
+                            let to = identity(&key.parent, &parent);
+                            if add(&key.parent, parent, &mut next) {
+                                edges.push(json!({
+                                    "from_table": shown(&at), "from": from,
+                                    "to_table": shown(&key.parent), "to": to,
+                                    "label": key.columns.join(", "),
+                                }));
+                            } else {
+                                partial = true;
+                            }
+                        }
+                    }
+                }
+                if inbound {
+                    for (child, definition) in &tables {
+                        for key in definition.foreign_keys.iter().filter(|k| k.parent == at) {
+                            let query = format!(
+                                "{} {} LIMIT {}",
+                                select(child),
+                                pairs(&key.columns, &key.parent_columns, &at),
+                                GRAPH_FAN + 1
+                            );
+                            let found = read(client, query, Some(&text))?;
+                            partial |= found.len() > GRAPH_FAN;
+                            for row in found.into_iter().take(GRAPH_FAN) {
+                                let to = identity(child, &row);
+                                if add(child, row, &mut next) {
+                                    edges.push(json!({
+                                        "from_table": shown(child), "from": to,
+                                        "to_table": shown(&at), "to": from,
+                                        "label": key.columns.join(", "),
+                                    }));
+                                } else {
+                                    partial = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        let mut unique: Vec<Value> = Vec::new();
+        for edge in edges {
+            if !unique.contains(&edge) {
+                unique.push(edge);
+            }
+        }
+        Ok(json!({
+            "kind": "Graph", "nodes": nodes, "edges": unique, "partial": partial,
+            "statements": statements,
+        }))
+    }
+
     fn stats(&mut self, request: &Value) -> Result<Value> {
         let source = self.source(request)?;
         let (name, redis) = (source.name.clone(), source.redis);
@@ -572,6 +972,8 @@ impl Session {
             Some("browse") => self.browse(request),
             Some("query") => self.query(request),
             Some("stats") => self.stats(request),
+            Some(change @ ("insert" | "update" | "delete")) => self.write(request, change),
+            Some("graph") => self.graph(request),
             _ => Err("unknown action".into()),
         };
         let mut reply = match result {
@@ -695,6 +1097,52 @@ mod tests {
             (("t_acme".to_string(), "logs".to_string()), logs),
         ]
         .into()
+    }
+
+    #[test]
+    fn a_record_change_names_only_catalog_columns_and_finds_one_row_by_its_key() {
+        let tables = tables();
+        let record = "jsonb_populate_record(NULL::\"public\".\"orders\", $";
+        assert_eq!(
+            write_query(&tables, "orders", "update", &["we\"ird".into()]).unwrap(),
+            format!(
+                "UPDATE \"public\".\"orders\" SET (\"we\"\"ird\") = (SELECT \"we\"\"ird\" FROM {record}1::text::jsonb)) \
+                 WHERE (\"id\") = (SELECT \"id\" FROM {record}2::text::jsonb))"
+            )
+        );
+        assert_eq!(
+            write_query(&tables, "orders", "delete", &[]).unwrap(),
+            format!(
+                "DELETE FROM \"public\".\"orders\" WHERE (\"id\") = (SELECT \"id\" FROM {record}1::text::jsonb))"
+            )
+        );
+        assert_eq!(
+            write_query(&tables, "t_acme.logs", "insert", &[]).unwrap(),
+            "INSERT INTO \"t_acme\".\"logs\" DEFAULT VALUES"
+        );
+        for (table, change, columns) in [
+            ("orders", "update", vec!["id = 1; --"]),
+            ("orders", "update", vec![]),
+            ("orders", "truncate", vec!["id"]),
+            ("orders\"", "insert", vec!["id"]),
+            // No primary key: no way to say which row.
+            ("t_acme.logs", "update", vec!["line"]),
+            ("t_acme.logs", "delete", vec![]),
+        ] {
+            let columns: Vec<String> = columns.into_iter().map(String::from).collect();
+            assert!(
+                write_query(&tables, table, change, &columns).is_err(),
+                "{table} {change}"
+            );
+        }
+        // A value is data: it travels as a parameter, and only a JSON column's text is parsed.
+        let (columns, values) = record_json(
+            &tables[&("public".into(), "orders".into())],
+            &json!({"id": "1'; DROP", "placed at": null}),
+        )
+        .unwrap();
+        assert_eq!(columns, ["id", "placed at"]);
+        assert_eq!(values, r#"{"id":"1'; DROP","placed at":null}"#);
     }
 
     #[test]
