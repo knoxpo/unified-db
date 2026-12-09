@@ -8,9 +8,9 @@
 //! login that pushes, and the app's login when it is the same) is not restricted: requests
 //! are restricted by switching to a role for the transaction, as the clients' `as` does.
 use crate::{MAX_IDENT, Name, Result, State, hash, ident, literal, logic, qualified};
-use db_schema::{Model, Op, Rule, Schema, logic::Expr};
 use postgres::GenericClient;
 use std::collections::{BTreeMap, BTreeSet};
+use udb_schema::{Model, Op, Rule, Schema, logic::Expr};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Access {
@@ -541,10 +541,10 @@ fn queries(e: &Expr) -> bool {
 /// hidden from a role when every role granting it that operation is denied the column.
 pub fn client_rules(
     schema: &Schema,
-) -> Result<BTreeMap<String, BTreeMap<String, db_schema::ClientRules>>> {
+) -> Result<BTreeMap<String, BTreeMap<String, udb_schema::ClientRules>>> {
     let client_only = schema
         .datasource()
-        .is_some_and(|d| d.rules == db_schema::RulesAt::Client);
+        .is_some_and(|d| d.rules == udb_schema::RulesAt::Client);
     let mut out = BTreeMap::new();
     for model in &schema.models {
         let sql = |e: &Option<Expr>| -> Result<Option<String>> {
@@ -588,7 +588,7 @@ pub fn client_rules(
                 }
             };
             let using = |op| any(applies(op).map(|(_, u, _)| u.clone()).collect());
-            let rules = db_schema::ClientRules {
+            let rules = udb_schema::ClientRules {
                 read: using(Op::Read),
                 create: any(applies(Op::Create).map(|(_, _, c)| c.clone()).collect()),
                 update: using(Op::Update),
@@ -648,7 +648,7 @@ mod tests {
     /// role granting the operation is denied it.
     #[test]
     fn client_rules_combine_as_the_database_would() {
-        let schema = db_schema::parse(SCHEMA).unwrap();
+        let schema = udb_schema::parse(SCHEMA).unwrap();
         let rules = client_rules(&schema).unwrap();
         let order = &rules["Order"];
         let me = "(SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)";
@@ -682,9 +682,9 @@ mod tests {
         }
         // A condition that queries another model is refused when only the client checks.
         let querying = SCHEMA.replace("where: id < 0", "where: exists(Order where Order.id == 1)");
-        let error = client_rules(&db_schema::parse(&querying).unwrap()).unwrap_err();
+        let error = client_rules(&udb_schema::parse(&querying).unwrap()).unwrap_err();
         assert!(error.to_string().contains("reads another model"), "{error}");
         let both = querying.replace("rules    \"client\"", "rules    \"both\"");
-        assert!(client_rules(&db_schema::parse(&both).unwrap()).is_ok());
+        assert!(client_rules(&udb_schema::parse(&both).unwrap()).is_ok());
     }
 }

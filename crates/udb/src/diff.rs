@@ -679,7 +679,7 @@ mod tests {
     use crate::desired;
 
     fn state(source: &str) -> State {
-        desired(&db_schema::parse(source).unwrap()).unwrap()
+        desired(&udb_schema::parse(source).unwrap()).unwrap()
     }
 
     #[test]

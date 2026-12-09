@@ -10,10 +10,10 @@ fuzz_target!(|data: &[u8]| {
     let Ok(source) = std::str::from_utf8(data) else {
         return;
     };
-    let Ok(schema) = db_schema::parse(source) else {
+    let Ok(schema) = udb_schema::parse(source) else {
         return;
     };
-    let printed = db_schema::print(&schema);
-    assert_eq!(db_schema::parse(&printed).as_ref(), Ok(&schema), "{printed}");
-    let _ = db_schema::generate::typescript(&schema);
+    let printed = udb_schema::print(&schema);
+    assert_eq!(udb_schema::parse(&printed).as_ref(), Ok(&schema), "{printed}");
+    let _ = udb_schema::generate::typescript(&schema);
 });

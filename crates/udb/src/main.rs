@@ -1,6 +1,7 @@
 //! `udb`: one schema language for several databases. PostgreSQL is migrated and read;
 //! Redis models are checked and get clients.
-use db_schema::cli::{self, App, Command, SHELLS, Style, UsageError};
+mod cli;
+use cli::{App, Command, SHELLS, Style, UsageError};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -252,10 +253,10 @@ fn load(
     path: &str,
     only: Option<&str>,
     one_url: bool,
-) -> Result<(String, db_schema::Schema, Vec<db_schema::Schema>)> {
+) -> Result<(String, udb_schema::Schema, Vec<udb_schema::Schema>)> {
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let schema =
-        db_schema::parse_at(&source, Path::new(path)).map_err(|e| format!("{path}:{e}"))?;
+        udb_schema::parse_at(&source, Path::new(path)).map_err(|e| format!("{path}:{e}"))?;
     let parts = udb::parts(&schema, only).map_err(|e| format!("{path}: {e}"))?;
     for part in &parts {
         desired(part).map_err(|e| format!("{path}: {e}"))?;
@@ -290,7 +291,7 @@ fn load_parts(
     path: &str,
     only: Option<&str>,
     one_url: bool,
-) -> Result<(String, Vec<db_schema::Schema>)> {
+) -> Result<(String, Vec<udb_schema::Schema>)> {
     let (source, _, parts) = load(path, only, one_url)?;
     if parts.is_empty() {
         return Err(format!("{path}: the schema has no postgresql datasource").into());
@@ -299,7 +300,7 @@ fn load_parts(
 }
 
 /// Says which datasource the output that follows is for, when the schema has several parts.
-fn heading(parts: &[db_schema::Schema], part: &db_schema::Schema) {
+fn heading(parts: &[udb_schema::Schema], part: &udb_schema::Schema) {
     if let (true, Some(d)) = (parts.len() > 1, part.datasource()) {
         println!("-- datasource {}", d.name);
     }
@@ -307,7 +308,7 @@ fn heading(parts: &[db_schema::Schema], part: &db_schema::Schema) {
 
 /// The parts of `schema` a client generator holds: the datasources its `datasources` option
 /// lists, else all of them; the whole schema when it declares none.
-fn selected(schema: &db_schema::Schema, list: Option<&str>) -> Result<Vec<db_schema::Schema>> {
+fn selected(schema: &udb_schema::Schema, list: Option<&str>) -> Result<Vec<udb_schema::Schema>> {
     let names: Vec<&str> = match list {
         Some(list) => list
             .split(',')
@@ -335,7 +336,7 @@ fn selected(schema: &db_schema::Schema, list: Option<&str>) -> Result<Vec<db_sch
     Ok(parts)
 }
 
-fn is_redis(part: &db_schema::Schema) -> bool {
+fn is_redis(part: &udb_schema::Schema) -> bool {
     part.datasource().is_some_and(|d| d.provider == "redis")
 }
 
@@ -385,11 +386,11 @@ fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Res
 
 /// The diagram files for a schema: `format` is mermaid or drawio, `list` the diagrams wanted.
 fn diagrams(
-    schema: &db_schema::Schema,
+    schema: &udb_schema::Schema,
     format: &str,
     list: Option<&str>,
 ) -> Result<Vec<(String, String)>> {
-    use db_schema::diagram::{Format, Kind, generate, kinds};
+    use udb_schema::diagram::{Format, Kind, generate, kinds};
     let format =
         Format::named(format).ok_or(format!("unknown format `{format}`; use mermaid or drawio"))?;
     let kinds = match list {
@@ -403,13 +404,13 @@ fn diagrams(
 /// Places the runtime and adapter files the user owns, saying what happened to each.
 fn place_owned(
     dir: &Path,
-    files: &[db_schema::owned::File],
+    files: &[udb_schema::owned::File],
     upgrade: bool,
     replace: bool,
 ) -> Result<()> {
-    use db_schema::owned::Placed;
+    use udb_schema::owned::Placed;
     let mut edited = false;
-    for (path, placed) in db_schema::owned::place(dir, files, upgrade, replace)? {
+    for (path, placed) in udb_schema::owned::place(dir, files, upgrade, replace)? {
         let what = match placed {
             Placed::Written => "wrote",
             Placed::Kept | Placed::Current => continue,
@@ -433,7 +434,7 @@ fn place_owned(
 /// changes run once. The whole run is recorded, with the schema file, in the migration history.
 fn commit(
     client: &mut postgres::Client,
-    schema: &db_schema::Schema,
+    schema: &udb_schema::Schema,
     source: &str,
     targets: &[Option<String>],
     mut make: impl FnMut(&udb::State, &udb::State) -> Result<diff::Plan>,
@@ -493,7 +494,7 @@ fn run(args: &[String]) -> Result<()> {
     }
     // The connection URL: --url, else the variable the schema's datasource names, else
     // DATABASE_URL.
-    let url_for = |schema: Option<&db_schema::Schema>| -> Result<String> {
+    let url_for = |schema: Option<&udb_schema::Schema>| -> Result<String> {
         if let Some(url) = &url {
             return Ok(String::clone(url));
         }
@@ -510,7 +511,7 @@ fn run(args: &[String]) -> Result<()> {
         })
     };
     // Connects, and refuses a server older than 17 or one the schema's datasource does not list.
-    let connect = |schema: Option<&db_schema::Schema>| -> Result<postgres::Client> {
+    let connect = |schema: Option<&udb_schema::Schema>| -> Result<postgres::Client> {
         let mut client = introspect::connect(&url_for(schema)?)?;
         let caps = introspect::caps(&mut client)?;
         if let Some(schema) = schema {
@@ -556,8 +557,8 @@ fn run(args: &[String]) -> Result<()> {
     match words.as_slice() {
         ["generate", file] => {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            let schema =
-                db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
+            let schema = udb_schema::parse_at(&source, Path::new(file))
+                .map_err(|e| format!("{file}:{e}"))?;
             // --out picks one Go client by hand; otherwise every generator block runs.
             type Job = (
                 String,
@@ -610,7 +611,7 @@ fn run(args: &[String]) -> Result<()> {
                 flags.contains(&"--yes"),
             );
             for (provider, dir, package, adapters, list, sources) in jobs {
-                let diagram = db_schema::DIAGRAM_PROVIDERS.contains(&provider.as_str());
+                let diagram = udb_schema::DIAGRAM_PROVIDERS.contains(&provider.as_str());
                 if diagram && sources.is_some() {
                     return Err(format!(
                         "{file}: generator {provider}: `datasources` picks what a client holds; a diagram draws the whole schema"
@@ -638,7 +639,7 @@ fn run(args: &[String]) -> Result<()> {
                         .collect(),
                     // One client file for one datasource; for several, one each and
                     // `unified_db.ts`, which opens them together.
-                    "typescript" => db_schema::generate::typescript_files(&parts, "./runtime")
+                    "typescript" => udb_schema::generate::typescript_files(&parts, "./runtime")
                         .map_err(|e| format!("{file}: {e}"))?,
                     "mermaid" | "drawio" => diagrams(&schema, &provider, list.as_deref())
                         .map_err(|e| format!("{file}: {e}"))?,
@@ -646,7 +647,7 @@ fn run(args: &[String]) -> Result<()> {
                         return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript, mermaid or drawio").into());
                     }
                 };
-                use db_schema::owned::{self, File};
+                use udb_schema::owned::{self, File};
                 let owned_files = match provider.as_str() {
                     "go" => vec![File {
                         path: "unified_db_runtime.go".into(),
@@ -685,8 +686,8 @@ fn run(args: &[String]) -> Result<()> {
                 return Err(usage("diagram needs --format and --out"));
             };
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            let schema =
-                db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
+            let schema = udb_schema::parse_at(&source, Path::new(file))
+                .map_err(|e| format!("{file}:{e}"))?;
             let files =
                 diagrams(&schema, format, wanted.as_deref()).map_err(|e| format!("{file}: {e}"))?;
             if files.is_empty() {
@@ -702,7 +703,7 @@ fn run(args: &[String]) -> Result<()> {
             {
                 return Err(format!("{file}: the schema declares no datasource `{name}`").into());
             }
-            let wanted = |d: Option<&db_schema::Datasource>| {
+            let wanted = |d: Option<&udb_schema::Datasource>| {
                 only.is_none_or(|name| d.is_some_and(|d| d.name == name))
             };
             for part in parts.iter().filter(|p| wanted(p.datasource())) {
@@ -724,11 +725,11 @@ fn run(args: &[String]) -> Result<()> {
             let source = fs::read_to_string(file)?;
             fs::write(
                 file,
-                db_schema::format_at(&source, Path::new(file))
+                udb_schema::format_at(&source, Path::new(file))
                     .map_err(|e| format!("{file}:{e}"))?,
             )?;
         }
-        ["lsp"] => db_schema::lsp::serve(io::stdin().lock(), io::stdout().lock())?,
+        ["lsp"] => udb_schema::lsp::serve(io::stdin().lock(), io::stdout().lock())?,
         ["info"] => {
             let mut client = introspect::connect(&url_for(None)?)?;
             let caps = introspect::caps(&mut client)?;
@@ -803,7 +804,7 @@ fn run(args: &[String]) -> Result<()> {
                 .into());
             }
             // A schema without a datasource block is one PostgreSQL database.
-            let sources: Vec<(String, db_schema::Schema)> = match schema.datasources.is_empty() {
+            let sources: Vec<(String, udb_schema::Schema)> = match schema.datasources.is_empty() {
                 true => vec![("default".into(), schema.clone())],
                 false => schema
                     .datasources

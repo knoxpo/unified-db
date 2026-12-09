@@ -50,7 +50,7 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&super::LANGUAGE.into()).unwrap();
         for path in [
-            "../../crates/db-schema/src/fixtures/shop.udb",
+            "../../crates/udb-schema/src/fixtures/shop.udb",
             "../../fuzz/corpus/schema/seed-blog",
         ] {
             let source = std::fs::read_to_string(path).unwrap();

@@ -5,11 +5,11 @@
 //! emitted as `"_v_name"` and every column is qualified by its table alias, so a variable
 //! can never be read as a column or the other way round.
 use crate::{Name, Result, hash, ident, literal, pg_type, qualified};
-use db_schema::{
+use std::{collections::BTreeMap, fmt::Write as _};
+use udb_schema::{
     Model, Schema, Type,
     logic::{BinaryOp, Event, Expr, QueryKind, Routine, RoutineKind, Stmt},
 };
-use std::{collections::BTreeMap, fmt::Write as _};
 
 /// A routine as PostgreSQL objects.
 #[derive(Debug, Clone)]

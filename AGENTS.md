@@ -7,7 +7,7 @@ production-ready release.
   introduce Python runtimes or helpers; shell scripts may orchestrate existing tools. The
   generated clients (`clients/`) and the Studio's web interface (`studio/`) are TypeScript
   and Go by nature; their database work stays in Rust behind `udb`.
-- One schema model (`db-schema`) is the source for every backend, generator and editor
+- One schema model (`udb-schema`) is the source for every backend, generator and editor
   feature. A backend never reinterprets the text.
 - Reject constructs a backend cannot honor exactly rather than approximating them, with an
   error at the schema position.

@@ -1,6 +1,6 @@
 //! Declarative schema language for Unified DB: parse, print, check and generate typed clients.
 mod caps;
-pub mod cli;
+
 mod deps;
 pub mod diagram;
 pub mod generate;

@@ -14,10 +14,12 @@ pub mod redis;
 pub mod stats;
 pub mod studio;
 
-use db_schema::{DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Shard, Type};
-use db_schema::{ReferentialAction, SearchSettings, StoragePolicy, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use udb_schema::{
+    DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Shard, Type,
+};
+use udb_schema::{ReferentialAction, SearchSettings, StoragePolicy, Value};
 
 pub type Result<T> = std::result::Result<T, String>;
 /// Schema (namespace) and object name.
@@ -272,7 +274,7 @@ fn json_string(text: &str) -> String {
 }
 
 /// A jsonpath predicate that holds when the value at `x` has the shape of `ty`: the rules of
-/// `db_schema::lower::json_schema`. A nullable member may be absent or `null`; an object
+/// `udb_schema::lower::json_schema`. A nullable member may be absent or `null`; an object
 /// has no members beyond the declared ones.
 ///
 /// Every clause starts with a type test. jsonpath comparisons between different types are
@@ -307,7 +309,7 @@ fn shape(schema: &Schema, ty: &Type, nullable: bool, x: &str) -> Result<String> 
                 .type_def(name)
                 .ok_or_else(|| format!("unknown type {name}"))?;
             // The value at `member` has a member's type and bounds (nulls aside).
-            let valid = |f: &db_schema::TypeField, member: &str| -> Result<String> {
+            let valid = |f: &udb_schema::TypeField, member: &str| -> Result<String> {
                 let mut valid = vec![shape(schema, &f.ty, false, member)?];
                 let number = |v: f64| match f.ty {
                     Type::Int => (v as i64).to_string(),
@@ -968,7 +970,7 @@ mod tests {
     use super::*;
 
     fn state(source: &str) -> Result<State> {
-        desired(&db_schema::parse(source).map_err(|e| e.to_string())?)
+        desired(&udb_schema::parse(source).map_err(|e| e.to_string())?)
     }
 
     /// PostgreSQL is pushed only the models of a postgresql datasource: a redis one has no
@@ -976,7 +978,7 @@ mod tests {
     #[test]
     fn only_the_models_of_a_postgresql_datasource_become_tables() {
         let source = include_str!("../../../clients/typescript/test/kv/cache.udb");
-        let schema = db_schema::parse(source).unwrap();
+        let schema = udb_schema::parse(source).unwrap();
         let parts = parts(&schema, None).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].datasource().unwrap().name, "main");
@@ -999,7 +1001,7 @@ mod tests {
         assert!(missing.contains("no datasource `archive`"), "{missing}");
 
         // A schema without a datasource is one part, itself, as before.
-        let plain = db_schema::parse("model A {\n  id Int @id\n}\n").unwrap();
+        let plain = udb_schema::parse("model A {\n  id Int @id\n}\n").unwrap();
         assert_eq!(super::parts(&plain, None).unwrap(), [plain]);
     }
 

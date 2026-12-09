@@ -2,7 +2,6 @@
 //! which runs `udb _studio-session FILE` and talks to it in lines of JSON: one request,
 //! one reply. Connection URLs are read from the environment here and never sent on.
 use crate::{Name, Result, Table, ident, introspect, qualified, redis::Redis, redis::Reply, stats};
-use db_schema::{Schema, StoragePolicy};
 use postgres::{Client, SimpleQueryMessage};
 use serde_json::{Value, json};
 use std::{
@@ -11,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
+use udb_schema::{Schema, StoragePolicy};
 
 /// Page sizes the data view offers.
 const PAGE_SIZES: [u64; 3] = [25, 50, 100];
@@ -232,7 +232,7 @@ impl Session {
     pub fn open(file: &str) -> Result<Self> {
         let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
         let schema =
-            db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
+            udb_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
         let sources = match schema.datasources.is_empty() {
             true => vec![Source {
                 name: DEFAULT.into(),
@@ -359,7 +359,7 @@ impl Session {
                 .map(|m| {
                     let columns: Vec<Value> = m
                         .scalars()
-                        .map(|(field, s)| json!({"name": field, "data_type": db_schema::type_name(&s.ty), "nullable": s.nullable}))
+                        .map(|(field, s)| json!({"name": field, "data_type": udb_schema::type_name(&s.ty), "nullable": s.nullable}))
                         .collect();
                     json!({
                         "name": m.table, "model": m.name, "columns": columns,

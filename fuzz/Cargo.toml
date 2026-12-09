@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.13"
-db-schema = { path = "../crates/db-schema" }
+udb-schema = { path = "../crates/udb-schema" }
 
 [workspace]
 members = ["."]

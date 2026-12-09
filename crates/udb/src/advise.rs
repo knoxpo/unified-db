@@ -5,11 +5,11 @@
 //! check the reasoning, edit the schema file, and see the result with `udb diff` before
 //! anything changes.
 use crate::{Name, Partitioning, Result, State, range_pieces};
-use db_schema::StoragePolicy;
-use db_schema::{DefaultValue, Model, PartitionBy, Schema, Type};
 use postgres::GenericClient;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use udb_schema::StoragePolicy;
+use udb_schema::{DefaultValue, Model, PartitionBy, Schema, Type};
 
 /// Rows or bytes from which a table is large enough that splitting it pays.
 const LARGE_ROWS: f64 = 10_000_000.0;
@@ -526,7 +526,7 @@ mod tests {
     /// and cost is named.
     #[test]
     fn advice_follows_size_write_pattern_and_keys() {
-        let schema = db_schema::parse(
+        let schema = udb_schema::parse(
             "model Org { id Int @id }\n\
              model Order { id Int @id orgId Int placedAt Timestamp @default(now()) org Org @relation(fields: [orgId], references: [id]) items Item[] @@unique([orgId, id]) }\n\
              model Item { id Int @id orderId Int orgId Int order Order @relation(fields: [orderId], references: [id]) org Org @relation(fields: [orgId], references: [id]) }\n\

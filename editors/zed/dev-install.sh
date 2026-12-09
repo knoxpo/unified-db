@@ -15,7 +15,7 @@ root=$(cd "$here/../.." && pwd)
 grammar="$root/editors/tree-sitter-udb"
 
 echo "== language server"
-cargo install -q --locked --path "$root/crates/udb" --bin udb
+cargo install -q --locked --force --path "$root/crates/udb" --bin udb
 command -v udb >/dev/null || echo "warning: ~/.cargo/bin is not on PATH; Zed will not find udb"
 
 echo "== grammar"

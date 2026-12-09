@@ -578,7 +578,7 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   carrying a second command is refused; twelve wrongly shaped JSON documents are refused.
   Without `UDB_PG_URL` these tests print a notice and do nothing.
 - `UDB_PG_URL=... node --test test/client.test.ts` in `clients/typescript`, on a database
-  that `udb push crates/db-schema/src/fixtures/shop.udb` created: the generated client's
+  that `udb push crates/udb-schema/src/fixtures/shop.udb` created: the generated client's
   end-to-end test passes. The CI workflow gives `UDB_PG_URL` and `UDB_REDIS_URL` to the Rust
   tests only, and has not run on a hosted runner yet.
 - Run on 2026-12-09 against `postgres:17-alpine` and `pgvector/pgvector:pg17`: the client and

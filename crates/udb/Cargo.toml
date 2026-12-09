@@ -11,7 +11,7 @@ name = "udb"
 path = "src/main.rs"
 
 [dependencies]
-db-schema = { path = "../db-schema" }
+udb-schema = { path = "../udb-schema" }
 postgres = "0.19"
 tokio-postgres-rustls = "0.13"
 rustls.workspace = true

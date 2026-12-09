@@ -1,4 +1,4 @@
-//! Shared command-line surface for `unified-db` and `udb`: one static command table per
+//! Command-line surface of `udb`: one static command table per
 //! binary drives the help pages, the "did you mean" hint and the shell completion scripts,
 //! so the three cannot drift apart. Styling only reaches help, version, completion and
 //! error output; a command's own output is never touched.
@@ -26,6 +26,7 @@ impl Style {
     pub fn for_stderr() -> Self {
         Self::new(std::io::stderr().is_terminal())
     }
+    #[cfg(test)]
     pub fn plain() -> Self {
         Style { on: false }
     }

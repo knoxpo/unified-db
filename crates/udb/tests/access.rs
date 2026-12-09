@@ -4,7 +4,7 @@ use postgres::{Client, Config, NoTls, error::SqlState};
 use udb::{State, desired, diff, introspect};
 
 fn state(source: &str) -> State {
-    desired(&db_schema::parse(source).unwrap()).unwrap()
+    desired(&udb_schema::parse(source).unwrap()).unwrap()
 }
 
 /// Roles are shared by every database on the server, so each test names its own and drops
@@ -311,7 +311,7 @@ fn policies_compile_conditions_with_qualified_columns_and_auth_settings() {
 #[test]
 fn tenant_tables_get_their_policies_and_schema_usage_in_the_tenant_schema() {
     let source = "role member\nauth {\n  userId Int\n}\nmodel Note {\n  id Int @id\n  owner Int\n  @@tenant\n  @@allow(all, member, where: owner == auth.userId)\n}\n";
-    let schema = db_schema::parse(source).unwrap();
+    let schema = udb_schema::parse(source).unwrap();
     let state = udb::desired_for(&schema, Some("acme")).unwrap();
     let note = &state.access.tables[&("t_acme".to_string(), "Note".to_string())];
     assert!(
@@ -333,10 +333,10 @@ fn tenant_tables_get_their_policies_and_schema_usage_in_the_tenant_schema() {
 #[test]
 fn a_deny_that_an_inherited_role_would_undo_is_refused() {
     let source = "role staff\nrole intern inherits staff\nmodel Pay {\n  id Int @id\n  amount Int @deny(read, intern)\n  @@allow(read, [staff, intern])\n}\n";
-    let error = desired(&db_schema::parse(source).unwrap()).unwrap_err();
+    let error = desired(&udb_schema::parse(source).unwrap()).unwrap_err();
     assert!(error.contains("intern inherits staff"), "{error}");
     let fixed = source.replace("@deny(read, intern)", "@deny(read, [intern, staff])");
-    desired(&db_schema::parse(&fixed).unwrap()).unwrap();
+    desired(&udb_schema::parse(&fixed).unwrap()).unwrap();
 }
 
 #[test]

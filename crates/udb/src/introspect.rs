@@ -273,8 +273,8 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
     for row in shards {
         if let Some(table) = state.tables.get_mut(&(row.get(0), row.get(1))) {
             table.shard = Some(match row.get::<_, Option<String>>(3) {
-                Some(column) if row.get::<_, String>(2) == "h" => db_schema::Shard::Key(column),
-                _ => db_schema::Shard::Reference,
+                Some(column) if row.get::<_, String>(2) == "h" => udb_schema::Shard::Key(column),
+                _ => udb_schema::Shard::Reference,
             });
         }
     }
@@ -297,7 +297,7 @@ pub fn apply(
 }
 
 /// Refuses a server whose major version the schema's datasource does not list.
-pub fn check_version(schema: &db_schema::Schema, caps: &Caps) -> Result<()> {
+pub fn check_version(schema: &udb_schema::Schema, caps: &Caps) -> Result<()> {
     let Some(source) = schema.datasource() else {
         return Ok(());
     };
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn a_datasource_version_list_refuses_other_servers() {
         let schema = |version: &str| {
-            db_schema::parse(&format!(
+            udb_schema::parse(&format!(
                 "datasource db {{\n  provider \"postgresql\"\n  {version}\n}}\nmodel A {{\n  id Int @id\n}}\n"
             ))
             .unwrap()
@@ -340,7 +340,7 @@ mod tests {
             "the server is PostgreSQL 18; the schema's datasource `db` is for version 17, 19 only"
         );
         assert!(check_version(&schema(""), &server(18)).is_ok());
-        let plain = db_schema::parse("model A {\n  id Int @id\n}\n").unwrap();
+        let plain = udb_schema::parse("model A {\n  id Int @id\n}\n").unwrap();
         assert!(check_version(&plain, &server(18)).is_ok());
     }
 }

@@ -1,5 +1,5 @@
 /// Tree-sitter grammar for Unified DB schema files (`.udb`).
-/// Mirrors the tokenizer and parser in crates/db-schema/src/parse.rs, which is the
+/// Mirrors the tokenizer and parser in crates/udb-schema/src/parse.rs, which is the
 /// authority. Which attributes, arguments and types are valid is checked there, not here.
 
 const commaSep = (rule) => optional(commaSep1(rule));

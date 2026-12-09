@@ -1,5 +1,5 @@
 // Run with `node --test`. The end-to-end part needs UDB_PG_URL to name an empty database
-// that `udb push` gave crates/db-schema/src/fixtures/shop.udb.
+// that `udb push` gave crates/udb-schema/src/fixtures/shop.udb.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Orm, UnifiedDbError, decode, encode, parse, stringify } from "../runtime/orm.ts";

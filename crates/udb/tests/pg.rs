@@ -31,7 +31,7 @@ fn database_at(variable: &str, name: &str) -> Option<(Client, impl FnOnce())> {
 }
 
 fn state(source: &str) -> State {
-    desired(&db_schema::parse(source).unwrap()).unwrap()
+    desired(&udb_schema::parse(source).unwrap()).unwrap()
 }
 
 /// Applies the plan in one transaction and asserts the database then matches exactly.
@@ -895,7 +895,7 @@ model Item {
   @@tenant
 }
 "#;
-    let schema = db_schema::parse(source).unwrap();
+    let schema = udb_schema::parse(source).unwrap();
     let shared = udb::desired_for(&schema, None).unwrap();
     assert_eq!(
         shared.tables.keys().cloned().collect::<Vec<_>>(),
@@ -973,7 +973,7 @@ model Item {
 
     // A new column pushed to every tenant in one transaction, as push --all-tenants does.
     let changed =
-        db_schema::parse(&source.replace("  planId Int\n", "  planId Int\n  note   Text?\n"))
+        udb_schema::parse(&source.replace("  planId Int\n", "  planId Int\n  note   Text?\n"))
             .unwrap();
     let mut transaction = client.transaction().unwrap();
     let mut statements = 0;
@@ -1017,7 +1017,7 @@ model Item {
 
     let routine =
         format!("{source}\nprocedure close(id: Int) {{\n  delete Order where Order.id == id\n}}\n");
-    let error = udb::desired_for(&db_schema::parse(&routine).unwrap(), Some("acme")).unwrap_err();
+    let error = udb::desired_for(&udb_schema::parse(&routine).unwrap(), Some("acme")).unwrap_err();
     assert!(
         error.contains("a routine cannot use a tenant model"),
         "{error}"
@@ -1037,7 +1037,7 @@ fn stats_measure_plain_tables_and_the_server() {
     let Some((mut client, drop)) = database("stats") else {
         return;
     };
-    let schema = db_schema::parse("model Note {\n  id Int @id\n  body Text\n}\n").unwrap();
+    let schema = udb_schema::parse("model Note {\n  id Int @id\n  body Text\n}\n").unwrap();
     push(&mut client, &desired(&schema).unwrap());
     client
         .batch_execute(
@@ -1090,7 +1090,7 @@ model Event {
   @@partition(range: at, every: month, ahead: 1)
 }
 "#;
-    let schema = db_schema::parse(source).unwrap();
+    let schema = udb_schema::parse(source).unwrap();
     push(&mut client, &desired(&schema).unwrap());
     client
         .batch_execute(
@@ -1109,7 +1109,7 @@ model Event {
     );
     // Next month's piece goes missing, as when upkeep has not run.
     let rule = udb::RangeRule {
-        every: db_schema::Period::Month,
+        every: udb_schema::Period::Month,
         ahead: 1,
         keep: None,
         date: false,

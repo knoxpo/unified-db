@@ -1,8 +1,8 @@
 //! Generates a typed Go client for PostgreSQL: one file of models and one of runtime, in the
 //! caller's package, over database/sql: it imports only the standard library.
 use crate::{Result, ident, qualified, search_parts};
-use db_schema::{Arity, Model, Schema, Shard, Type};
 use std::fmt::Write as _;
+use udb_schema::{Arity, Model, Schema, Shard, Type};
 
 pub const MARKER: &str = "// @generated";
 const RUNTIME: &str = include_str!("runtime.go");
@@ -262,7 +262,7 @@ const GO_TAKEN: [&str; 27] = [
 /// A method on the client per function and procedure. A function's result is a pointer, nil
 /// when the function returns null. Triggers are run by the database and get none.
 fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
-    use db_schema::logic::RoutineKind;
+    use udb_schema::logic::RoutineKind;
     for routine in &schema.routines {
         let method = exported(&routine.name);
         let clash = method == "Tx"
@@ -808,9 +808,9 @@ pub fn generate(schema: &Schema, package: &str) -> Result<Vec<(&'static str, Str
 }
 
 /// The runtime a Go client runs on, as package `package`: written once as
-/// `unified_db_runtime.go` and then the user's (see `db_schema::owned`).
+/// `unified_db_runtime.go` and then the user's (see `udb_schema::owned`).
 pub fn runtime(package: &str) -> Result<String> {
-    if !db_schema::valid_name(package) {
+    if !udb_schema::valid_name(package) {
         return Err(format!("{package} is not a Go package name"));
     }
     Ok(RUNTIME.replacen("package runtime", &format!("package {package}"), 1))
@@ -824,18 +824,18 @@ mod tests {
 
     /// The body `udb generate` writes for a TypeScript runtime or adapter file.
     fn owned_body(path: &str) -> String {
-        let mut all = db_schema::owned::typescript_runtime();
+        let mut all = udb_schema::owned::typescript_runtime();
         all.extend(
-            db_schema::owned::typescript_adapters("node-postgres, bun, postgres-js, node-redis")
+            udb_schema::owned::typescript_adapters("node-postgres, bun, postgres-js, node-redis")
                 .unwrap(),
         );
-        all.push(db_schema::owned::typescript_kv());
+        all.push(udb_schema::owned::typescript_kv());
         all.into_iter().find(|f| f.path == path).unwrap().body
     }
 
     fn files(source: &str) -> Result<Vec<(&'static str, String)>> {
         generate(
-            &db_schema::parse(source).map_err(|e| e.to_string())?,
+            &udb_schema::parse(source).map_err(|e| e.to_string())?,
             "blog",
         )
     }
@@ -845,7 +845,7 @@ mod tests {
         let files = files(BLOG).unwrap();
         // The runtime is owned: written once with its header, and here never edited.
         assert_eq!(
-            db_schema::owned::with_header(&runtime("blog").unwrap()),
+            udb_schema::owned::with_header(&runtime("blog").unwrap()),
             include_str!("../../../clients/go/unified_db_runtime.go"),
             "regenerate: udb generate clients/go/blog.udb --out clients/go --package blog --upgrade-runtime --yes"
         );
@@ -864,7 +864,7 @@ mod tests {
     fn tenant_tables_are_named_without_a_schema() {
         let source = "model Plan { id Int @id orders Order[] }\n\
             model Order { id Int @id planId Int plan Plan @relation(fields: [planId], references: [id]) @@tenant }";
-        let go = &generate(&db_schema::parse(source).unwrap(), "app").unwrap()[0].1;
+        let go = &generate(&udb_schema::parse(source).unwrap(), "app").unwrap()[0].1;
         assert!(go.contains(r#"name: "\"Order\"""#), "{go}");
         assert!(go.contains(r#"name: "\"public\".\"Plan\"""#), "{go}");
         assert!(!go.contains(r#"\"public\".\"Order\""#), "{go}");
@@ -882,7 +882,7 @@ mod tests {
     fn shard_limits_key_sharded_tables_to_one_key() {
         let source = "model Country { id Int @id @@shard(reference) }\n\
             model Order { customerId Int @map(\"customer_id\") id Int @@id([customerId, id]) @@shard(key: customerId) }";
-        let go = &generate(&db_schema::parse(source).unwrap(), "app").unwrap()[0].1;
+        let go = &generate(&udb_schema::parse(source).unwrap(), "app").unwrap()[0].1;
         let at = go.find("func (d *DB) Shard(value any) *DB {").expect(go);
         let method = &go[at..at + go[at..].find("\n}\n").unwrap()];
         assert!(
@@ -890,7 +890,7 @@ mod tests {
             "{method}"
         );
         assert!(!method.contains("Country"), "{method}");
-        let plain = &generate(&db_schema::parse(BLOG).unwrap(), "blog").unwrap()[0].1;
+        let plain = &generate(&udb_schema::parse(BLOG).unwrap(), "blog").unwrap()[0].1;
         assert!(!plain.contains("Shard("));
         let runtime = include_str!("runtime.go");
         assert_eq!(runtime.matches("= t.scoped(").count(), 4);
@@ -904,7 +904,7 @@ mod tests {
     fn traversals_between_two_models_take_one_step_and_keep_equal_keys() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/store/schema.udb");
-        let go = &generate(&db_schema::parse_file(&path).unwrap(), "store").unwrap()[0].1;
+        let go = &generate(&udb_schema::parse_file(&path).unwrap(), "store").unwrap()[0].1;
         let method = |name: &str| {
             let at = go.find(&format!("func (d *DB) {name}(")).unwrap();
             go[at..at + go[at..].find("\n}\n").unwrap()].to_string()
@@ -926,7 +926,7 @@ mod tests {
         // A file, so its import of ./types.udb resolves.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/store/schema.udb");
-        let schema = db_schema::parse_file(&path).unwrap();
+        let schema = udb_schema::parse_file(&path).unwrap();
         let providers: Vec<(&str, &str)> = schema
             .generators
             .iter()
@@ -966,7 +966,7 @@ mod tests {
             .map(|(name, _)| schema.narrow(name))
             .collect();
         let dir = path.parent().unwrap();
-        for (name, body) in db_schema::generate::typescript_files(&parts, "./runtime").unwrap() {
+        for (name, body) in udb_schema::generate::typescript_files(&parts, "./runtime").unwrap() {
             assert_eq!(
                 body,
                 std::fs::read_to_string(dir.join("typescript").join(&name)).unwrap_or_default(),
@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(crate::parts(&schema, None).unwrap(), parts[..2]);
         let store = &parts[0];
         // The diagrams, in both formats.
-        use db_schema::diagram::{self, Format, Kind};
+        use udb_schema::diagram::{self, Format, Kind};
         for format in [Format::Mermaid, Format::Drawio] {
             for file in diagram::generate(&schema, format, &Kind::ALL).unwrap() {
                 let checked_in = path.parent().unwrap().join("diagrams").join(&file.path);
@@ -1043,7 +1043,7 @@ mod tests {
         for (file, body) in owned {
             assert_eq!(
                 std::fs::read_to_string(dir.join(file)).unwrap(),
-                db_schema::owned::with_header(&body),
+                udb_schema::owned::with_header(&body),
                 "{file}: {regenerate} --upgrade-runtime --yes"
             );
         }
@@ -1100,7 +1100,7 @@ mod tests {
         let client = format!(
             "datasource db {{\n  provider \"postgresql\"\n  rules    \"client\"\n}}\n{identity}"
         );
-        let mut schema = db_schema::parse(&client).unwrap();
+        let mut schema = udb_schema::parse(&client).unwrap();
         schema.client_rules = crate::access::client_rules(&schema).unwrap();
         let models = &generate(&schema, "blog").unwrap()[0].1;
         for expected in [
@@ -1148,7 +1148,7 @@ mod tests {
         assert!(files(file).unwrap_err().contains("no Go type"));
         let reserved = "model Query {\n  id Int @id\n}";
         assert!(files(reserved).unwrap_err().contains("rename"));
-        let schema = db_schema::parse("model T {\n  id Int @id\n}").unwrap();
+        let schema = udb_schema::parse("model T {\n  id Int @id\n}").unwrap();
         assert!(generate(&schema, "not a package").is_err());
     }
 }
