@@ -471,7 +471,7 @@ pub fn client_query(
     let mut near: Vec<(&udb_schema::Model, u64, &str)> = Vec::new();
     let mut seen = vec![model.name.as_str()];
     let mut frontier = vec![model];
-    for distance in 1..hops {
+    for distance in 1..=hops {
         let mut next = Vec::new();
         for at in frontier {
             for (via, r) in at
@@ -508,19 +508,24 @@ pub fn client_query(
     let further =
         |call: &dyn Fn(&udb_schema::Model, &udb_schema::Traversal, u64) -> String| -> String {
             near.iter()
-            .map(|(at, distance, via)| {
-                let left = hops - distance;
-                format!(
-                    "// Graph: {} is {distance} hop{} away through `{via}`. From each one the query reads:\n{}\n",
-                    at.name,
-                    if *distance == 1 { "" } else { "s" },
-                    at.traversals
-                        .iter()
-                        .map(|t| call(at, t, if t.model == at.name { left } else { 1 }))
-                        .collect::<String>()
-                )
-            })
-            .collect()
+                .map(|(at, distance, via)| {
+                    let left = hops - distance;
+                    // A model the graph ends on has no hop left: its reach is the next step.
+                    let then = match left {
+                        0 => "The graph ends there; to walk on from each one",
+                        _ => "From each one the query reads",
+                    };
+                    format!(
+                        "// Graph: {} is {distance} hop{} away through `{via}`. {then}:\n{}\n",
+                        at.name,
+                        if *distance == 1 { "" } else { "s" },
+                        at.traversals
+                            .iter()
+                            .map(|t| call(at, t, if t.model == at.name { left.max(1) } else { 1 }))
+                            .collect::<String>()
+                    )
+                })
+                .collect()
         };
 
     let name = lower(&model.name);
@@ -1687,8 +1692,19 @@ mod tests {
             go.contains("addOns, err := db.ReachProductAddOns(ctx, product.Id, 2)"),
             "{go}"
         );
-        // One hop ends on the products themselves: no hop is left to walk an edge with.
-        let (ts, _) = client_query(&schema, "categories", None, 1, true, true).unwrap();
+        // One hop ends on the products: their reach is shown as the step after the graph.
+        let (ts, go) = client_query(&schema, "categories", None, 1, true, true).unwrap();
+        assert!(ts.contains("// Graph: Product is 1 hop away through `products`. The graph ends there; to walk on from each one:\n"), "{ts}");
+        assert!(
+            ts.contains("await db.product.reach(\"addOns\", [product.id], { hops: 1 });"),
+            "{ts}"
+        );
+        assert!(
+            go.contains("suppliers, err := db.ReachProductSuppliers(ctx, product.Id, 1)"),
+            "{go}"
+        );
+        // Outbound only, a category leads to no model with a traversal: nothing to reach.
+        let (ts, _) = client_query(&schema, "categories", None, 1, true, false).unwrap();
         assert!(
             !ts.contains("reach(") && ts.contains("within 1 hop:"),
             "{ts}"
