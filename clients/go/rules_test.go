@@ -82,6 +82,16 @@ func TestAsAppliesClientCheckedRules(t *testing.T) {
 		}
 		return nil
 	}))
+	// A transaction opened inside As applies the same rules: it is never an unchecked client.
+	must(as(ann.Id, func(tx *DB) error {
+		return tx.Tx(ctx, func(inner *DB) error {
+			posts, err := inner.Post.FindMany(ctx, Query{Where: ours})
+			if err != nil || len(posts) != 1 || posts[0].Id != 9101 {
+				t.Fatalf("a nested transaction sees %v, %v", posts, err)
+			}
+			return nil
+		})
+	}))
 	// A new or changed row must pass the rule; a denied column or operation is refused.
 	refused(as(ann.Id, func(tx *DB) error {
 		_, err := tx.Post.Create(ctx, PostCreate{Id: 9103, AuthorId: bob.Id, Title: "x", Body: "x", Meta: PostMeta{Tags: []string{}, Minutes: 1}})

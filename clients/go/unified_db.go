@@ -235,9 +235,16 @@ func New(q Querier) *DB {
 }
 
 // Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.
-// Use tx, not the outer client, inside.
+// Use tx, not the outer client, inside. Inside As with client-checked rules, tx applies
+// the same role's rules.
 func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
-	return inTx(ctx, d.q, func(tx Querier) error { return work(New(tx)) })
+	return inTx(ctx, d.q, func(tx Querier) error {
+		inner := New(tx)
+		if d.role != "" {
+			inner.checkedAs(d.role)
+		}
+		return work(inner)
+	})
 }
 
 // LoadUserPosts fills Posts with the Post records of every record, in one query.

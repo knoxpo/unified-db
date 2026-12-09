@@ -752,7 +752,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         w,
         "// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.\nfunc New(q Querier) *DB {{\n\treturn &DB{{\n\t\tq: q,\n{tables}\t}}\n}}\n"
     );
-    w += "// Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.\n// Use tx, not the outer client, inside.\nfunc (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {\n\treturn inTx(ctx, d.q, func(tx Querier) error { return work(New(tx)) })\n}\n";
+    w += "// Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.\n// Use tx, not the outer client, inside. Inside As with client-checked rules, tx applies\n// the same role's rules.\nfunc (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {\n\treturn inTx(ctx, d.q, func(tx Querier) error {\n\t\tinner := New(tx)\n\t\tif d.role != \"\" {\n\t\t\tinner.checkedAs(d.role)\n\t\t}\n\t\treturn work(inner)\n\t})\n}\n";
     // Shard, when a model is spread over Citus nodes by a key: every such table gets key = value.
     let mut sharded = String::new();
     for m in &schema.models {
@@ -1109,6 +1109,8 @@ mod tests {
             "\t\t\"owner\": {read: \"\", create: \"\", update: \"\", updateCheck: \"\", delete: \"\", denyRead: []string{}, denyUpdate: []string{}},",
             "model: \"User\"}",
             "func (d *DB) checkedAs(role string) *DB {\n\td.role = role\n\td.User.role = role\n",
+            // A transaction opened inside As keeps the role: it never hands back an unchecked client.
+            "inner := New(tx)\n\t\tif d.role != \"\" {\n\t\t\tinner.checkedAs(d.role)\n\t\t}\n\t\treturn work(inner)",
         ] {
             assert!(models.contains(expected), "{expected}\n{models}");
         }
