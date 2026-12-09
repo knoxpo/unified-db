@@ -1,4 +1,4 @@
-// udb:owned d9cb63b02364a66d — written by `udb generate`; this file is yours to edit.
+// udb:owned 08615ac3b023be43 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -541,6 +541,153 @@ func queryOne[T any](ctx context.Context, q Querier, sql string, values ...any) 
 		return nil, err
 	}
 	return out, rows.Close()
+}
+
+// Redis is the connection an action's redis writes are made over. Multi runs the commands as
+// one MULTI/EXEC transaction, each a command name and its arguments. Over go-redis:
+//
+//	func (r conn) Multi(ctx context.Context, commands [][]string) error {
+//		_, err := r.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+//			for _, c := range commands {
+//				args := make([]any, len(c))
+//				for i, a := range c {
+//					args[i] = a
+//				}
+//				p.Do(ctx, args...)
+//			}
+//			return nil
+//		})
+//		return err
+//	}
+type Redis interface {
+	Multi(ctx context.Context, commands [][]string) error
+}
+
+// ActionError says a redis write an action queued failed. It is made after the action's
+// PostgreSQL transaction commits and is not part of it: PostgreSQL stays committed and the
+// writes before Step stay made.
+type ActionError struct {
+	Action string
+	// Step is the write that failed, counted from 1, of Steps; Write names it, as "set Session".
+	Step, Steps int
+	Write       string
+	Err         error
+}
+
+func (e *ActionError) Error() string {
+	return fmt.Sprintf("action %s: redis step %d of %d (%s) failed; postgres is committed: %v", e.Action, e.Step, e.Steps, e.Write, e.Err)
+}
+func (e *ActionError) Unwrap() error { return e.Err }
+
+// actionStore is a redis model an action writes: where its rows are stored, its columns in
+// order, and its @@ttl in seconds or 0.
+type actionStore struct {
+	table  string
+	fields []string
+	ttl    int64
+}
+
+// runAction runs an action's function in one transaction. The function returns its result and
+// the redis writes it queued, each value already the text to store; read takes the result in
+// that transaction. The writes are checked before the commit and made after it, in order, each
+// row in one MULTI. stores is nil for an action that writes nothing to redis, which may run
+// inside Tx as part of it.
+func runAction(ctx context.Context, d *DB, name, sql string, values []any, redis Redis, stores map[string]actionStore, read func(q Querier, result []byte) error) error {
+	if d.role != "" {
+		return errUnchecked
+	}
+	if stores != nil {
+		if _, ok := d.q.(beginner); !ok {
+			return fmt.Errorf("action %s writes redis after its transaction commits: call it on a client over a *sql.DB or *sql.Conn, not inside Tx or As", name)
+		}
+		if redis == nil {
+			return fmt.Errorf("action %s writes redis: pass a Redis", name)
+		}
+	}
+	var steps [][][]string
+	var writes []string
+	err := inTx(ctx, d.q, func(tx Querier) error {
+		text, err := queryOne[string](ctx, tx, sql, values...)
+		if err != nil {
+			return err
+		}
+		var out struct {
+			Result json.RawMessage `json:"result"`
+			Ops    []struct {
+				Model string    `json:"model"`
+				Key   *string   `json:"key"`
+				Set   *[]string `json:"set"`
+			} `json:"ops"`
+		}
+		if text == nil || json.Unmarshal([]byte(*text), &out) != nil {
+			return fmt.Errorf("action %s returned no result", name)
+		}
+		if read != nil {
+			if err := read(tx, out.Result); err != nil {
+				return err
+			}
+		}
+		for _, op := range out.Ops {
+			store, ok := stores[op.Model]
+			if !ok || op.Key == nil {
+				return fmt.Errorf("action %s returned a write this client cannot make (%s)", name, op.Model)
+			}
+			at := store.table + ":" + *op.Key
+			if op.Set == nil {
+				steps, writes = append(steps, [][]string{{"DEL", at}}), append(writes, "delete "+op.Model)
+				continue
+			}
+			if len(*op.Set) != len(store.fields) {
+				return fmt.Errorf("action %s returned a %s row of another shape", name, op.Model)
+			}
+			hset := []string{"HSET", at}
+			for i, field := range store.fields {
+				hset = append(hset, field, (*op.Set)[i])
+			}
+			commands := [][]string{{"DEL", at}, hset}
+			if store.ttl > 0 {
+				commands = append(commands, []string{"EXPIRE", at, strconv.FormatInt(store.ttl, 10)})
+			}
+			steps, writes = append(steps, commands), append(writes, "set "+op.Model)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for i, commands := range steps {
+		if err := redis.Multi(ctx, commands); err != nil {
+			return &ActionError{Action: name, Step: i + 1, Steps: len(steps), Write: writes[i], Err: err}
+		}
+	}
+	return nil
+}
+
+// actionRows reads the rows an action returned, each a JSON array of its columns as text, with
+// sql, which casts each back to its column's type. one: result is a single row, or null.
+func actionRows[M any](ctx context.Context, q Querier, dests func(*M) []any, sql string, result []byte, one bool) ([]M, error) {
+	doc := string(result)
+	if doc == "" || doc == "null" {
+		return nil, nil
+	}
+	if one {
+		doc = "[" + doc + "]"
+	}
+	return queryAll(ctx, q, dests, nil, sql, doc)
+}
+
+// actionValue reads the value an action returned, text or null, with sql, which casts it back.
+func actionValue[T any](ctx context.Context, q Querier, sql string, result []byte) (*T, error) {
+	var text *string
+	if len(result) > 0 {
+		if err := json.Unmarshal(result, &text); err != nil {
+			return nil, err
+		}
+	}
+	if text == nil {
+		return nil, nil
+	}
+	return queryOne[T](ctx, q, sql, *text)
 }
 
 // mark stands for one argument inside a Cond until the statement is numbered.

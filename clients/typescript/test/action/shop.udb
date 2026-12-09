@@ -82,3 +82,9 @@ action welcome(token: Text, customerId: Int) {
   set Session { token: token, customerId: customerId, tier: "standard", ok: false, score: 0 }
   set Session { token: concat(token, "-2"), customerId: customerId, tier: "standard", ok: false, score: 0 }
 }
+
+generator go {
+  output      "../../../go/action"
+  package     "action"
+  datasources "main"
+}

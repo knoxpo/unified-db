@@ -282,7 +282,10 @@ fn laid_out(source: &str, routines: bool) -> String {
         }
         let routine = depth == 0
             && token.kind == Kind::Ident
-            && matches!(token.text, "function" | "procedure" | "trigger" | "policy");
+            && matches!(
+                token.text,
+                "function" | "procedure" | "trigger" | "action" | "policy"
+            );
         if routine {
             let start = offset(token);
             while i < tokens.len() && tokens[i].text != "{" {

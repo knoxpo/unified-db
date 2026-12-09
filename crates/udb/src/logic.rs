@@ -504,6 +504,7 @@ impl<'a> Compiler<'a> {
                     let value = match kind {
                         RoutineKind::Action {
                             returns: Some(Returns::Value(ty)),
+                            ..
                         } => Self::result(Some(format!(
                             "(({})::{})::text",
                             self.expr(value)?,
@@ -512,6 +513,7 @@ impl<'a> Compiler<'a> {
                         // A row variable that found nothing is a row of nulls: no row.
                         RoutineKind::Action {
                             returns: Some(Returns::Row(model)),
+                            ..
                         } => {
                             let (model, Expr::Var(name)) = (self.model(model)?, value) else {
                                 return Err("an action returns a row variable".into());
@@ -802,7 +804,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         RoutineKind::Function { returns } => ('f', Some(routine_type(returns).map_err(context)?)),
         RoutineKind::Procedure => ('p', None),
         // Every path ends by returning the result and the redis writes queued on the way.
-        RoutineKind::Action { returns } => {
+        RoutineKind::Action { returns, .. } => {
             if returns.is_none() {
                 let _ = writeln!(body, "  {}", Compiler::result(None));
             }

@@ -435,6 +435,102 @@ handling and integer division.
 
 Formatting keeps a routine's text exactly as written, comments included.
 
+## Actions
+
+An action is an operation a client runs by name, written in the routine language. It is the
+one declaration that may name models of two datasources: it runs in one PostgreSQL datasource
+and may write rows of redis models.
+
+```
+action signIn(customerId: Int, token: Text): Customer {
+  let c = one(Customer where id == customerId)
+  if (c == null) {
+    raise "no such customer"
+  }
+  set Session { token: token, customerId: c.id, tier: c.tier }
+  return c
+}
+
+action paidOrders(customerId: Int): Order[] {
+  return all(Order where Order.customerId == customerId && status == "paid")
+}
+
+action signOut(token: Text) {
+  delete Session where token == token
+}
+```
+
+| Part | Forms |
+| --- | --- |
+| Declaration | `action name(p: Type, …) { … }`; with a result, `: Type`, `: Model` (one row, or none) or `: Model[]`; then `in datasource` to name the PostgreSQL datasource it runs in |
+| Statements | every routine statement, and `set RedisModel { f: e, … }`, `delete RedisModel where key == e`, `return row` for `: Model` (a variable from `let row = one(Model where …)`), `return all(Model where c)` for `: Model[]` (in primary key order) |
+
+How it runs:
+
+- `udb push` compiles an action to one function in its PostgreSQL datasource
+  ([postgres.md](postgres.md)). Everything in the body is evaluated there, the values a `set`
+  stores included. A `set` or `delete` of a redis model writes nothing: it adds the write to a
+  list. The function returns the result and that list.
+- A client calls the function in one transaction and commits it. Then it makes the redis
+  writes in the order the action reached them: a `set` replaces the whole row and starts its
+  `@@ttl` anew, in one `MULTI` (`DEL`, `HSET`, `EXPIRE`), as the key-value client's `set`
+  does; a `delete` is one `DEL`. A column `set` leaves out is null.
+- **The two are not one transaction.** If the action raises, PostgreSQL commits nothing and
+  redis is not touched. If a redis write fails, PostgreSQL is already committed, the writes
+  before it stay made and the ones after it are not tried; the error names the action and the
+  step and says PostgreSQL is committed. Nothing is retried and nothing is undone. Between the
+  commit and the last write a reader sees PostgreSQL's new state and redis's old one.
+- What redis could not take is refused in the database, before the commit: a null key, a null
+  value for a required column, a value that is not one of an enum's, a Float that is not
+  finite.
+- A value reaches redis as the text the key-value client stores for it, so a row an action
+  writes is read by that client exactly. The bytes are the same too, except that a Float may
+  spell its exponent differently (`1e-07` for `1e-7`).
+
+Refused where it is written, with a line and column:
+
+- A model of a second PostgreSQL datasource: `` `Audit` is in datasource `other` and this
+  action already uses `main`; an action runs in one postgresql database``. Likewise a second
+  redis datasource.
+- A redis model anywhere but `set` and `delete`: `` `Session` is in redis datasource `cache`;
+  an action can only `set` it or `delete` it by its key``. An action cannot read redis.
+- `set` outside an action, `set` on a PostgreSQL model, a `set` that leaves out a required
+  column, a `delete` of a redis model by anything but `key == value`.
+- A redis model with a column an action cannot hand over. It takes `Bool`, `Int`, `Float`,
+  `Text`, `Varchar`, an enum, `Timestamp` and `Uuid`, and a key of `Text`, `Varchar`, `Int`,
+  `Uuid` or an enum: `` `Blob.v` is Json; an action cannot write it to redis yet``.
+- A result `: Model` whose model has a `File` or `Vector` column.
+- An action with a result that can end without `return`; `return` with a value in one
+  without; a row of another model; a routine that calls an action (`` `a` is an action; a
+  client calls it``); an action named like another routine.
+- An action that names no PostgreSQL model in a schema with no PostgreSQL datasource; or in
+  one with several, unless it says which: `action signOut(token: Text) in store { … }`. `in`
+  takes a declared PostgreSQL datasource, and every PostgreSQL model the action names is in it.
+
+Limits:
+
+- An action that writes redis cannot be called inside a client transaction or `as`: nothing
+  has committed there when it returns. The client refuses it. An action that only uses
+  PostgreSQL can, and is part of that transaction. Inside client-checked `as` no action runs,
+  as no routine does.
+- Under database rules an action runs as its caller, so row rules apply to what it reads and
+  writes.
+- `all` takes no order or limit. A `@@tenant` model is refused at push, as in any routine.
+- The list of writes is built in memory in the database; an action that queues very many is
+  slow.
+
+Clients (`examples/store` calls one from both):
+
+- TypeScript: `db.action.signIn(1, "t"): Promise<Customer | null>`, `Promise<Order[]>`,
+  `Promise<T | null>` for a value, `Promise<void>`. The PostgreSQL client takes the redis
+  connection as `createClient(adapter, { redis })`; the `unified_db.ts` that opens every
+  datasource passes the redis datasource's adapter itself. A failed redis write is a
+  `UnifiedDbError` with code `Transport`.
+- Go: `db.SignIn(ctx, redis, 1, "t") (*Customer, error)`, `([]Order, error)`, `(*T, error)`,
+  `error`. `redis` is a `Redis`, one method (`Multi(ctx, commands [][]string) error`) the
+  program implements over its own driver; an action that writes none does not take it. A
+  failed redis write is an `*ActionError`.
+
 ## Function defaults
 
 A field may default to a function of the schema that takes no parameters and returns the
@@ -661,7 +757,9 @@ source` says which one holds a model.
 - Nothing crosses from one datasource to another, because no statement or transaction spans
   two databases. Refused: a relation, edge or traversal to a model in another datasource; a
   rule condition that reads one; a function, procedure or trigger that uses models of two.
-  A plain column holding another model's key is allowed; nothing checks it.
+  A plain column holding another model's key is allowed; nothing checks it. The one
+  exception is an action (see Actions): it runs in one PostgreSQL datasource and queues
+  writes to a redis one, which its client makes after the commit and outside it.
 - A model may use only what its datasource supports. One table says what each provider
   takes, so the parser, the language server and every command refuse the same thing in the
   same words: `model `Session`: @@index is not supported on datasource `cache` (redis)`.

@@ -1,6 +1,6 @@
 (comment) @comment
 
-["enum" "model" "type" "generator" "datasource" "function" "procedure" "trigger" "import" "from"] @keyword
+["enum" "model" "type" "generator" "datasource" "function" "procedure" "trigger" "action" "import" "from"] @keyword
 
 (import_declaration name: (identifier) @type)
 
@@ -50,6 +50,7 @@
 ; Routines
 (function_declaration name: (identifier) @function)
 (procedure_declaration name: (identifier) @function)
+(action_declaration name: (identifier) @function)
 (trigger_declaration name: (identifier) @function)
 (trigger_declaration model: (identifier) @type)
 (parameter name: (identifier) @variable.parameter)

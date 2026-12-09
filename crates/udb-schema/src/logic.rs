@@ -36,6 +36,8 @@ pub enum RoutineKind {
     /// queues writes to redis models, which the client makes after that database commits.
     Action {
         returns: Option<Returns>,
+        /// `in NAME`: the postgresql datasource it runs in, for one whose models do not say.
+        source: Option<String>,
     },
     /// Runs once per row. A `before` trigger may change `new`; an `after` trigger may not.
     Trigger {
@@ -1631,7 +1633,31 @@ pub(crate) fn routines(
                         _ => Some(Returns::Value(c.ty()?)),
                     },
                 };
-                RoutineKind::Action { returns }
+                // `in NAME` says which postgresql datasource runs it.
+                let source = match c.eat_word("in") {
+                    false => None,
+                    true => {
+                        let (source_pos, source) = (c.p.pos(), c.p.ident()?);
+                        match schema.datasources.iter().find(|d| d.name == source) {
+                            Some(found) if found.provider != "redis" => Some(source),
+                            Some(_) => {
+                                return at(
+                                    source_pos,
+                                    format!(
+                                        "datasource `{source}` is redis; an action runs in a postgresql one"
+                                    ),
+                                );
+                            }
+                            None => {
+                                return at(
+                                    source_pos,
+                                    format!("datasource `{source}` is not declared"),
+                                );
+                            }
+                        }
+                    }
+                };
+                RoutineKind::Action { returns, source }
             } else {
                 RoutineKind::Procedure
             }
@@ -1754,8 +1780,11 @@ pub(crate) fn routines(
             c.result = Some(Ty::of(returns));
         }
         c.actions = &actions;
-        if let RoutineKind::Action { returns } = &header.kind {
+        if let RoutineKind::Action { returns, source } = &header.kind {
             c.action = Some(returns.clone());
+            c.host = (schema.datasources.iter())
+                .find(|d| Some(&d.name) == source.as_ref())
+                .map(|d| d.name.as_str());
             match returns {
                 Some(Returns::Value(ty)) => c.result = Some(Ty::of(ty)),
                 Some(Returns::Row(name) | Returns::Rows(name)) => {
@@ -1776,7 +1805,13 @@ pub(crate) fn routines(
             }
         }
         let body = c.block()?;
-        let valued = matches!(&header.kind, RoutineKind::Action { returns: Some(_) });
+        let valued = matches!(
+            &header.kind,
+            RoutineKind::Action {
+                returns: Some(_),
+                ..
+            }
+        );
         if (c.result.is_some() || valued) && !returns(&body) {
             return at(
                 header.pos,
@@ -1794,7 +1829,7 @@ pub(crate) fn routines(
                     Some("needs a postgresql datasource to run in")
                 }
                 (Some(_), Some(_)) => Some(
-                    "uses no postgresql model, so which postgresql datasource runs it is unknown",
+                    "uses no postgresql model, so which postgresql datasource runs it is unknown; name one after the parameters: `in NAME`",
                 ),
                 _ => None,
             };
@@ -2103,14 +2138,18 @@ pub fn routine_text(routine: &Routine) -> String {
             )
         }
         RoutineKind::Procedure => format!("procedure {}({params}) {{\n", routine.name),
-        RoutineKind::Action { returns } => {
+        RoutineKind::Action { returns, source } => {
+            let source = match source {
+                Some(source) => format!(" in {source}"),
+                None => String::new(),
+            };
             let returns = match returns {
                 None => String::new(),
                 Some(Returns::Value(ty)) => format!(": {}", crate::print::type_name(ty)),
                 Some(Returns::Row(model)) => format!(": {model}"),
                 Some(Returns::Rows(model)) => format!(": {model}[]"),
             };
-            format!("action {}({params}){returns} {{\n", routine.name)
+            format!("action {}({params}){returns}{source} {{\n", routine.name)
         }
         RoutineKind::Trigger {
             before,
@@ -2142,13 +2181,21 @@ pub fn routine_text(routine: &Routine) -> String {
     out + "}\n"
 }
 
-/// The postgresql datasource an action runs in: that of its postgresql models, else the
-/// schema's only one. None when the schema declares no datasource, or for another routine.
+/// The postgresql datasource an action runs in: the one it names with `in`, else that of its
+/// postgresql models, else the schema's only one. None when the schema declares no
+/// datasource, or for another routine.
 pub fn action_host<'a>(schema: &'a Schema, routine: &Routine) -> Option<&'a str> {
-    if !matches!(routine.kind, RoutineKind::Action { .. }) {
+    let RoutineKind::Action { source, .. } = &routine.kind else {
         return None;
-    }
+    };
     let hosts = |d: &&Datasource| d.provider != "redis";
+    if let Some(named) = schema
+        .datasources
+        .iter()
+        .find(|d| Some(&d.name) == source.as_ref())
+    {
+        return Some(&named.name);
+    }
     let named = models(routine)
         .iter()
         .filter_map(|name| schema.model(name))
@@ -2168,7 +2215,7 @@ pub(crate) fn calls(routine: &Routine) -> std::collections::BTreeSet<String> {
 }
 
 /// The models `routine` reads or writes, a trigger's own included.
-pub(crate) fn models(routine: &Routine) -> std::collections::BTreeSet<String> {
+pub fn models(routine: &Routine) -> std::collections::BTreeSet<String> {
     refs(routine).models
 }
 
@@ -2308,9 +2355,11 @@ fn refs(routine: &Routine) -> Refs {
         RoutineKind::Function { returns }
         | RoutineKind::Action {
             returns: Some(Returns::Value(returns)),
+            ..
         } => out.ty(returns),
         RoutineKind::Action {
             returns: Some(Returns::Row(model) | Returns::Rows(model)),
+            ..
         } => {
             out.models.insert(model.clone());
         }

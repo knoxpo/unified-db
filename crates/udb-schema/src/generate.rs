@@ -169,7 +169,7 @@ fn ts_actions(schema: &Schema, model: &dyn Fn(&str) -> Result<String>) -> Result
     use crate::logic::{Returns, RoutineKind};
     let mut out = String::new();
     for routine in &schema.routines {
-        let RoutineKind::Action { returns } = &routine.kind else {
+        let RoutineKind::Action { returns, .. } = &routine.kind else {
             continue;
         };
         let (mut params, mut values, mut marks) = (Vec::new(), Vec::new(), Vec::new());
@@ -781,8 +781,12 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
         ),
     };
     // The redis models the actions write, and the connection they are written over.
-    let (redis_option, redis_set, stores) = match schema.action_models.is_empty() {
-        true => ("", "", String::new()),
+    let (redis_option, open, stores) = match schema.action_models.is_empty() {
+        true => (
+            "",
+            "  return new UnifiedDb(await connect(await adapter, SCHEMA, options));\n",
+            String::new(),
+        ),
         false => {
             let mut stores = serde_json::Map::new();
             for m in &schema.action_models {
@@ -795,7 +799,7 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             }
             (
                 "; /** The Redis connection the actions write to, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter>",
-                "  orm.redis = await options.redis;\n",
+                "  const orm = await connect(await adapter, SCHEMA, options);\n  orm.redis = await options.redis;\n  return new UnifiedDb(orm);\n",
                 format!(
                     "\n\n/** The redis models the actions write: where a row is stored and its columns in order. */\nconst REDIS_MODELS: Record<string, rt.ActionStore> = {};",
                     serde_json::Value::Object(stores)
@@ -811,7 +815,7 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
          {as_method}{shard_method}\
          \x20 close(): void {{\n    (this.orm.client as {{ close?(): void }}).close?.();\n  }}\n}}\n\n\
          /**\n * A client over PostgreSQL through an adapter from ./adapters, such as\n * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.\n */\n\
-         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string{shard_option}{redis_option} }} = {{}}): Promise<UnifiedDb> {{\n  const orm = await connect(await adapter, SCHEMA, options);\n{redis_set}  return new UnifiedDb(orm);\n}}{auth_type}{stores}"
+         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string{shard_option}{redis_option} }} = {{}}): Promise<UnifiedDb> {{\n{open}}}{auth_type}{stores}"
     );
     Ok(out)
 }

@@ -285,3 +285,99 @@ function sumBelow(n: Int): Int {
               (identifier)))))
       (return_statement
         (identifier)))))
+
+==================
+An action with a row result, a redis write and rows
+==================
+
+action signIn(customerId: Int, token: Text): Customer {
+  let c = one(Customer where id == customerId)
+  set Session { token: token, customerId: c.id }
+  delete Session where token == token
+  return c
+}
+
+action paid(customerId: Int): Order[] {
+  return all(Order where Order.customerId == customerId)
+}
+
+action signOut(token: Text) in store {
+  return;
+}
+
+---
+
+(source_file
+  (action_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier)))
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (type
+      (identifier))
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (identifier)
+          (where_clause
+            (binary_expression
+              (identifier)
+              (identifier)))))
+      (set_statement
+        (identifier)
+        (record
+          (record_field
+            (identifier)
+            (identifier))
+          (record_field
+            (identifier)
+            (member_expression
+              (identifier)
+              (identifier)))))
+      (delete_statement
+        (identifier)
+        (where_clause
+          (binary_expression
+            (identifier)
+            (identifier))))
+      (return_statement
+        (identifier))))
+  (action_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (type
+      (identifier)
+      (array_suffix))
+    (block
+      (return_statement
+        (call_expression
+          (identifier)
+          (identifier)
+          (where_clause
+            (binary_expression
+              (member_expression
+                (identifier)
+                (identifier))
+              (identifier)))))))
+  (action_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (identifier)
+    (block
+      (return_statement))))

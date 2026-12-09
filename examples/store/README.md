@@ -5,7 +5,7 @@
 | Datasource | Database | Holds |
 | --- | --- | --- |
 | `identity` | PostgreSQL 17 | accounts and how they sign in |
-| `store` | PostgreSQL 19 with pgvector | the store: tables, typed JSON, search, vectors, a graph of four edges, database logic (a function, two procedures, five triggers), access rules for three roles, identifiers made by the built-in crypto plugin |
+| `store` | PostgreSQL 19 with pgvector | the store: tables, typed JSON, search, vectors, a graph of four edges, database logic (a function, two procedures, five triggers, three actions), access rules for three roles, identifiers made by the built-in crypto plugin |
 | `tasks` | Redis 8 | background tasks and caches of every kind, as keys, some with an expiry |
 
 Each model says where it lives with `model Name in source`. A TypeScript program and a Go
@@ -22,7 +22,7 @@ TypeScript program, `typescript/sources.ts`, uses all three together.
 | `access.udb` | Roles, and the enum of role names a customer's `role` column holds |
 | `models.udb` | `auth from Customer` (who a request runs as), the tables, their graph edges and the access rules on each: they refer to one another, so they share a file |
 | `storage.udb` | A partitioned history table |
-| `logic.udb` | The function, procedures and triggers |
+| `logic.udb` | The function, procedures, triggers and actions |
 | `typescript/main.ts`, `go/main.go` | The two programs over `store` |
 | `typescript/sources.ts` | One program over all three datasources |
 | `typescript/unified_db_identity.ts`, `unified_db_store.ts`, `unified_db_tasks.ts` | A generated client per datasource; the `tasks` one is a key-value client |
@@ -99,6 +99,10 @@ its expected file. Running it again is fine: the programs start by clearing thei
   - `touchProduct`, `auditStock`, `keepOrderTotal`, `checkRating`, `promoteGold` (triggers):
     a stamp, an audit row per stock change, a total kept in step with items, a refused
     rating, and a customer promoted once paid orders reach 1000 cents.
+- **Actions**, named operations a client runs: `ordersOf` returns rows
+  (`db.action.ordersOf(1)` / `db.OrdersOf(ctx, 1)`); `signIn` reads the customer in the store
+  and writes the session to Redis, and `signOut` deletes it (`sources.ts`). The store commits
+  first and Redis is written after it: the two are not one transaction.
 - **A graph of four edges**, each an edge model with `@edge(from, …)` and `@edge(to, …)` ends:
   `Follows` (customer to customer), `Wishes` (customer to product), `Pairs` (product to its
   add-ons) and `Supplies` (supplier to product, with `leadDays`). The models at the ends

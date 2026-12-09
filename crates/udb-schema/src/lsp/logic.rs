@@ -1,4 +1,4 @@
-//! Editor help for routines (functions, procedures, triggers) and generator blocks: what
+//! Editor help for routines (functions, procedures, triggers, actions) and generator blocks: what
 //! they declare, hover text and completion. Like the rest of the server it reads tokens, not
 //! the parse, so it keeps working while the file has an error.
 use super::{Block, CLASS, Document, Entry, FIELD, KEYWORD, Kind, PROPERTY, Token, entries};
@@ -59,7 +59,7 @@ pub(super) fn declarations<'a>(
         let named = code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident);
         let keyword = matches!(
             token.text,
-            "function" | "procedure" | "trigger" | "generator" | "datasource"
+            "function" | "procedure" | "trigger" | "action" | "generator" | "datasource"
         );
         if depth > 0 || !keyword || !named {
             depth = match token.text {
@@ -140,7 +140,7 @@ pub(super) fn declarations<'a>(
 }
 
 /// Keywords, built-ins and generator settings, with what they mean.
-const WORDS: [(&str, &str); 52] = [
+const WORDS: [(&str, &str); 53] = [
     (
         "env",
         "`env(\"NAME\")`: the environment variable holding a value, read when a command runs. In a datasource, `url env(\"DATABASE_URL\")` names the variable holding the connection URL; `--url` overrides it.",
@@ -172,6 +172,10 @@ const WORDS: [(&str, &str); 52] = [
         "`trigger name before|after insert, update, delete on Model [when (condition)] { … }` runs once per changed row. `new` is the row being written, `old` the row before.",
     ),
     (
+        "action",
+        "`action name(param: Type, …)[: Type | Model | Model[]] [in datasource] { … }` is run by a client: `db.action.name(…)` in TypeScript, `db.Name(ctx, …)` in Go. It runs in one PostgreSQL database and may `set` and `delete` rows of a redis model; the client makes those writes after the database commits, and they are not part of that transaction.",
+    ),
+    (
         "let",
         "Declares a variable: `let x = value`, `let x: Type = value`, or `let row = one(Model where …)`.",
     ),
@@ -190,7 +194,7 @@ const WORDS: [(&str, &str); 52] = [
     ("in", "Names the model a `for` loop reads."),
     (
         "return",
-        "Ends the routine. A function returns a value on every path; a procedure or trigger returns none.",
+        "Ends the routine. A function returns a value on every path; a procedure or trigger returns none. An action with a result returns a value, a row variable (`: Model`) or `all(Model where …)` (`: Model[]`).",
     ),
     (
         "raise",
@@ -204,10 +208,13 @@ const WORDS: [(&str, &str); 52] = [
         "update",
         "`update Model set { field: value, … } where condition`. In `set` and `where` a bare name is a variable when one exists, else a field of `Model`.",
     ),
-    ("delete", "`delete Model where condition`."),
+    (
+        "delete",
+        "`delete Model where condition`. In an action, `delete RedisModel where key == value` removes one redis row after the database commits.",
+    ),
     (
         "set",
-        "The new values of an `update`: `set { field: value, … }`.",
+        "The new values of an `update`: `set { field: value, … }`. In an action, `set RedisModel { field: value, … }` writes the whole row of a redis model after the database commits; a column left out is null.",
     ),
     (
         "where",
@@ -588,6 +595,7 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
             | "function"
             | "procedure"
             | "trigger"
+            | "action"
     );
     top.then(|| word_doc(token.text)).flatten()
 }
@@ -629,6 +637,12 @@ pub(super) fn top_level() -> Vec<Entry> {
                 "trigger ${1:name} ${2:before} ${3:update} on ${4:Model} {\n  $0\n}".into(),
             ),
             doc: "Runs once per changed row of a model. Runs on PostgreSQL.",
+        },
+        Entry {
+            label: "action".into(),
+            kind: KEYWORD,
+            insert: Some("action ${1:name}(${2:id}: ${3:Int}) {\n  $0\n}".into()),
+            doc: "An operation a client runs: one PostgreSQL database, then writes to redis.",
         },
         Entry {
             label: "generator".into(),
@@ -760,7 +774,7 @@ pub(super) fn in_routine(document: &Document, before: &[Token], line: usize) -> 
         document
             .routines
             .iter()
-            .filter(|r| r.kind != "trigger")
+            .filter(|r| !matches!(r.kind, "trigger" | "action"))
             .map(|r| Entry {
                 label: r.name.text.to_string(),
                 kind: FUNCTION,

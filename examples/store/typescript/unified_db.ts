@@ -8,7 +8,7 @@ import { createClient as open_tasks } from "./unified_db_tasks.ts";
  * databases: no transaction spans two of them.
  */
 export async function createClient(adapters: { "store": Parameters<typeof open_store>[0]; "identity": Parameters<typeof open_identity>[0]; "tasks": Parameters<typeof open_tasks>[0] }) {
-  const clients = await Promise.all([open_store(adapters["store"]), open_identity(adapters["identity"]), open_tasks(adapters["tasks"])] as const);
+  const clients = await Promise.all([open_store(adapters["store"], { redis: adapters["tasks"] }), open_identity(adapters["identity"]), open_tasks(adapters["tasks"])] as const);
   return {
     "store": clients[0],
     "identity": clients[1],

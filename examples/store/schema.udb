@@ -8,7 +8,7 @@
 //   access.udb    roles and the auth values a request carries
 //   models.udb    the store's tables, their graph edges and who may see them
 //   storage.udb   a partitioned history table
-//   logic.udb     a function, procedures and triggers
+//   logic.udb     a function, procedures, triggers and actions
 //   identity.udb  accounts and how they sign in
 //   tasks.udb     background tasks and caches, as keys
 
@@ -17,6 +17,7 @@ import { customer, staff, admin } from "./access.udb"
 import { StockEvent } from "./storage.udb"
 import { orderTotal, restock, payOrder } from "./logic.udb"
 import { touchProduct, auditStock, keepOrderTotal, checkRating, promoteGold } from "./logic.udb"
+import { signIn, signOut, ordersOf } from "./logic.udb"
 import { Account } from "./identity.udb"
 import { Task, SessionCache, ProductCache, RateLimit } from "./tasks.udb"
 

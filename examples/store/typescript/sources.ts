@@ -1,7 +1,8 @@
 // The three datasources of the store together: accounts in PostgreSQL 17 (identity), the
 // store in PostgreSQL 19 and tasks and caches in Redis 8. main.ts shows the store in depth;
 // this shows one program reaching all three. They are separate databases: no transaction
-// spans two, and a row of one refers to another's only by a plain column.
+// spans two, and a row of one refers to another's only by a plain column. An action is
+// the one call that uses two: it runs in the store and then writes Redis.
 // Run: IDENTITY_DATABASE_URL=... STORE_DATABASE_URL=... TASKS_REDIS_URL=... node sources.ts
 import { createClient as redis } from "redis";
 import { nodePostgres } from "./adapters/node-postgres.ts";
@@ -29,6 +30,7 @@ try {
   await store.customer.deleteMany({ where: { id: 900 } });
   await tasks.task.delete("task-1");
   await tasks.sessionCache.delete("t-zed");
+  await tasks.sessionCache.delete("t-zed-2");
   await tasks.productCache.delete(1);
   await tasks.rateLimit.delete("zed");
 
@@ -48,6 +50,15 @@ try {
   show("session", (await tasks.sessionCache.get("t-zed"))?.customerId);
   const left = await tasks.sessionCache.ttl("t-zed");
   show("session expires", typeof left === "number" && left > 0 && left <= 1800);
+
+  // An action reaches two datasources in one call: it reads the customer in the store and
+  // queues the session, which is written to Redis once the store has committed. The two are
+  // not one transaction; an action that raises writes neither.
+  const signedIn = await store.action.signIn(900, "t-zed-2");
+  show("signed in", signedIn?.name, (await tasks.sessionCache.get("t-zed-2"))?.customerId);
+  await store.action.signOut("t-zed-2");
+  show("signed out", await tasks.sessionCache.get("t-zed-2"));
+  show("unknown customer refused", await refused(store.action.signIn(901, "t-nobody")), await tasks.sessionCache.get("t-nobody"));
 
   // A background task: kept until it is deleted, and a write replaces the whole row.
   await tasks.task.set({ id: "task-1", kind: "email", status: "queued", payload: { to: account.email }, attempts: 0 });

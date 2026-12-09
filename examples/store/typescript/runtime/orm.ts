@@ -1,10 +1,21 @@
-// udb:owned adff925865e2eb5e — written by `udb generate`; this file is yours to edit.
+// udb:owned 67f9085c7312cfc3 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
 // only ever travel as parameters; names come only from the schema model.
 import { UnifiedDbError, decode, encode, parse, requestId, stringify } from "./values.ts";
 import type { Executor, Type, Value } from "./values.ts";
+import type { RedisAdapter } from "./kv.ts";
+export type { RedisAdapter } from "./kv.ts";
+
+/** What an action returns: nothing, a value of a schema type, a row of a model or its rows. */
+export type ActionResult = null | { value: Type } | { row: string } | { rows: string };
+/** A redis model an action writes: where its rows are stored and its columns in order. */
+export interface ActionStore {
+  table: string;
+  fields: string[];
+  ttl?: number;
+}
 
 export * from "./values.ts";
 
@@ -223,6 +234,8 @@ export class Orm {
   private warned = new Set<string>();
   /** Inside `as` with client-checked rules: the role whose rules every statement applies. */
   private checking: string | null = null;
+  /** The Redis connection the schema's actions write to after their transaction commits. */
+  redis?: RedisAdapter;
   private tx: unknown;
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -336,6 +349,7 @@ export class Orm {
     orm.shardValue = shard;
     orm.warned = this.warned;
     orm.checking = this.checking;
+    orm.redis = this.redis;
     return orm;
   }
   /**
@@ -503,6 +517,72 @@ export class Orm {
   executeRaw(sql: string, params: Value[] = []): Promise<number> {
     this.unchecked("executeRaw");
     return this.write(async () => (await this.run(sql, params)).affected);
+  }
+
+  /**
+   * Runs an action of the schema: its function `sql` in one transaction, which returns the
+   * result and the redis writes it queued, each value already the text to store. Once that
+   * transaction has committed the writes are made in order, each row in one MULTI. They are
+   * not part of the transaction: if one fails, the error says which, the ones before it stay
+   * made and PostgreSQL stays committed.
+   */
+  async action(name: string, sql: string, params: Value[], returns: ActionResult, stores?: Record<string, ActionStore>): Promise<unknown> {
+    this.unchecked(`action \`${name}\``);
+    if (stores && this.scoped) {
+      throw invalid(`action \`${name}\` writes redis after its transaction commits; call it outside a transaction`);
+    }
+    const redis = this.redis;
+    if (stores && !redis) {
+      throw new UnifiedDbError("Configuration", `action \`${name}\` writes redis: pass \`redis\` to createClient`);
+    }
+    const reader = this.client.textReader?.bind(this.client);
+    if (!reader) throw new UnifiedDbError("Configuration", "actions run on PostgreSQL");
+    const bad = (what: string) => new UnifiedDbError("Protocol", `action \`${name}\` returned ${what}`);
+    const row = (model: string, cells: unknown): unknown => {
+      const scalars = [...this.info(model).scalars];
+      if (!Array.isArray(cells) || cells.length !== scalars.length) throw bad(`a row that is not a ${model}`);
+      return Object.fromEntries(scalars.map(([field, s], i) => [field, decode(reader(s.ty)(cells[i] as string | null))]));
+    };
+    const [result, steps] = await this.write(async () => {
+      const text = decode((await this.run(sql, params)).rows[0]?.[0] ?? "Null");
+      if (typeof text !== "string") throw bad("no result");
+      // Every leaf is a string or null, so plain JSON.parse reads it.
+      const out = JSON.parse(text) as { result?: unknown; ops?: { model: string; key: string; set?: string[] }[] };
+      const found = out.result ?? null;
+      let result: unknown = undefined;
+      if (returns === null) result = undefined;
+      else if ("value" in returns) result = decode(reader(returns.value)(found as string | null));
+      else if ("row" in returns) result = found === null ? null : row(returns.row, found);
+      else if (Array.isArray(found)) result = found.map((cells) => row(returns.rows, cells));
+      else throw bad("no rows");
+      // Checked while the transaction can still roll back.
+      const steps: { what: string; commands: string[][] }[] = [];
+      for (const op of out.ops ?? []) {
+        const store = stores?.[op.model];
+        if (!store || typeof op.key !== "string") throw bad(`a write this client cannot make (${String(op.model)})`);
+        const at = `${store.table}:${op.key}`;
+        if (op.set === undefined) {
+          steps.push({ what: `delete ${op.model}`, commands: [["DEL", at]] });
+          continue;
+        }
+        if (!Array.isArray(op.set) || op.set.length !== store.fields.length) throw bad(`a ${op.model} row of another shape`);
+        const commands = [["DEL", at], ["HSET", at, ...store.fields.flatMap((field, i) => [field, String(op.set![i])])]];
+        if (store.ttl !== undefined) commands.push(["EXPIRE", at, String(store.ttl)]);
+        steps.push({ what: `set ${op.model}`, commands });
+      }
+      return [result, steps] as const;
+    });
+    for (const [i, step] of steps.entries()) {
+      try {
+        await redis!.multi(step.commands);
+      } catch (error) {
+        throw new UnifiedDbError(
+          "Transport",
+          `action \`${name}\`: redis step ${i + 1} of ${steps.length} (${step.what}) failed; postgres is committed: ${(error as Error)?.message ?? String(error)}`,
+        );
+      }
+    }
+    return result;
   }
 
   // ---- arguments to the internal description ----

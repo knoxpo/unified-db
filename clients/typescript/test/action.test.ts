@@ -115,6 +115,12 @@ test("an action returns what the model API reads and writes redis as the key-val
     assert.deepEqual(redis.rows.get("asession:s1"), written.rows.get("asession:s1"));
     assert.deepEqual(redis.log.slice(0, 3), written.log);
     assert.deepEqual(redis.log[2], ["EXPIRE", "asession:s1", "60"]);
+    // The Go client is held to the same text (clients/go/action/action_test.go).
+    assert.deepEqual(redis.log[1], [
+      "HSET", "asession:s1", "token", `{"Text":"s1"}`, "customerId", `{"Int":1}`, "tier", `{"Text":"gold"}`,
+      "note", `{"Text":"Ann \\"A\\" é"}`, "seenAt", `{"Timestamp":${BigInt(joined.getTime()) * 1000n}}`,
+      "ref", `{"Uuid":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}`, "ok", `{"Bool":true}`, "score", `{"Float":1.5}`,
+    ]);
 
     // A delete by key, and a row whose nullable columns are left out.
     await db.main.action.signOut("s1");

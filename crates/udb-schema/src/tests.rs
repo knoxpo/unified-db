@@ -2057,12 +2057,17 @@ fn an_action_spans_one_postgresql_and_one_redis_datasource() {
         kinds,
         [
             &RoutineKind::Action {
-                returns: Some(Returns::Row("Customer".into()))
+                returns: Some(Returns::Row("Customer".into())),
+                source: None
             },
             &RoutineKind::Action {
-                returns: Some(Returns::Rows("Order".into()))
+                returns: Some(Returns::Rows("Order".into())),
+                source: None
             },
-            &RoutineKind::Action { returns: None },
+            &RoutineKind::Action {
+                returns: None,
+                source: None
+            },
         ]
     );
     assert!(
@@ -2087,6 +2092,21 @@ fn an_action_spans_one_postgresql_and_one_redis_datasource() {
         "{json}"
     );
 
+    // With several postgresql datasources, one that names no postgresql model says where it
+    // runs; it goes to that part, with the redis model it writes.
+    let named = format!(
+        "{TWO_SOURCES}datasource other {{\n  provider \"postgresql\"\n}}\n\nmodel Audit in other {{\n  id Int @id\n}}\n\naction signOut(token: Text) in other {{\n  delete Session where token == token\n}}\n"
+    );
+    let named = parse(&named).unwrap();
+    assert_eq!(parse(&print(&named)).unwrap(), named);
+    assert_eq!(action_host(&named, &named.routines[0]), Some("other"));
+    assert!(named.narrow("main").routines.is_empty());
+    let other = named.narrow("other");
+    assert_eq!(
+        (other.routines.len(), other.action_models[0].name.as_str()),
+        (1, "Session")
+    );
+
     // Without a datasource the schema's one database runs the action.
     let plain = "model A {\n  id Int @id\n}\naction ids(): A[] {\n  return all(A)\n}\n";
     let plain = parse(plain).unwrap();
@@ -2103,7 +2123,25 @@ fn an_action_is_refused_at_the_word_that_cannot_be_honored() {
         "datasource cache {\n  provider \"redis\"\n}\n\nmodel S in cache {\n  k Text @id\n}\n";
     let two = TWO_SOURCES;
     // (what precedes the action, the action, the message, the line within the action)
-    let cases: [(&str, &str, &str, usize); 16] = [
+    let cases: [(&str, &str, &str, usize); 19] = [
+        (
+            &other,
+            "action a(k: Text) in nowhere {\n  delete Blob where k == k\n}",
+            "datasource `nowhere` is not declared",
+            1,
+        ),
+        (
+            &other,
+            "action a(k: Text) in cache {\n  delete Blob where k == k\n}",
+            "datasource `cache` is redis; an action runs in a postgresql one",
+            1,
+        ),
+        (
+            &other,
+            "action a(): Int in other {\n  return count(Customer)\n}",
+            "`Customer` is in datasource `main` and this action already uses `other`; an action runs in one postgresql database",
+            2,
+        ),
         (
             two,
             "action a(): Int {\n  return count(Session)\n}",

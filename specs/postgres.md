@@ -470,6 +470,7 @@ PL/pgSQL in `public`:
 | `function f(…): T` | `CREATE OR REPLACE FUNCTION "public"."f"(…) RETURNS t LANGUAGE plpgsql` |
 | `procedure p(…)` | `CREATE OR REPLACE PROCEDURE "public"."p"(…)` |
 | `trigger t … on M` | a function `"public"."t"()` returning `trigger`, and `CREATE TRIGGER "t" … ON table FOR EACH ROW [WHEN (…)]` |
+| `action a(…)[: R]` | `CREATE OR REPLACE FUNCTION "public"."a"(…) RETURNS jsonb LANGUAGE plpgsql` |
 
 - Every name comes from the schema through quoting and every text value through a literal;
   no schema-file text is pasted into SQL. Parameters and variables are `"_v_name"` and every
@@ -483,6 +484,21 @@ PL/pgSQL in `public`:
 - `one(…)` and `for` read rows in primary key order.
 - Names keep their case: call `orderTotal` from SQL as `"orderTotal"`. The generated clients
   quote it.
+
+Actions. An action's function returns `{"result": …, "ops": […]}`:
+
+- `result` is absent without a result type; otherwise a value as text, a row as an array of
+  its columns as text in field order (null when the row variable found none), or an array of
+  such rows in primary key order. A client reads each text as the column's type: the
+  TypeScript client with the reader it uses for `include`, the Go client by sending the
+  array back in a second statement of the same transaction that casts each element.
+- `ops` are the redis writes in order: `{"model", "key", "set": […]}` with one string per
+  column in field order, each the text to store, or without `set` for a delete. A client
+  checks them against the models it was generated with before it commits.
+- The function also pins `TimeZone`, `DateStyle`, `IntervalStyle`, `bytea_output` and
+  `extra_float_digits`, so the text is the same whatever the caller's session has set.
+- It is a function like any other for migration: replaced in place, dropped first on a
+  signature change, dropped with `--prune` when removed.
 
 Migration. A function or trigger is managed only when its comment starts with `udb:`;
 every other function and trigger (an extension's, one made by hand) is never touched. The
@@ -559,6 +575,8 @@ and sent as parameters.
   `db.fn.restock(productId, amount): Promise<void>`.
 - A name the target language cannot use (a Go or JavaScript keyword, `ctx`, a method the Go
   client already has) is refused with a message. Triggers get no call.
+- Actions are `db.action.name(…)` in TypeScript and `db.Name(ctx, [redis,] …)` in Go
+  ([schema-language.md](schema-language.md), Actions).
 
 `examples/store` runs the same program in both languages against one schema.
 

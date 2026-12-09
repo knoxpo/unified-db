@@ -98,7 +98,7 @@ pub(super) fn index<'a>(document: &Document<'a>) -> Index<'a> {
             "model" | "type" if code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident) => {
                 i = block_body(document, &mut index, i + 1);
             }
-            "function" | "procedure" | "trigger"
+            "function" | "procedure" | "trigger" | "action"
                 if document
                     .routines
                     .iter()

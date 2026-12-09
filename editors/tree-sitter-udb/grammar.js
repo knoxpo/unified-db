@@ -27,6 +27,7 @@ export default grammar({
           $.function_declaration,
           $.procedure_declaration,
           $.trigger_declaration,
+          $.action_declaration,
           $.generator_declaration,
           $.datasource_declaration,
           $.import_declaration,
@@ -107,6 +108,16 @@ export default grammar({
         optional(seq("when", "(", field("condition", $._expression), ")")),
         field("body", $.block),
       ),
+    // `action signIn(id: Int): Customer { … }`: run by a client; the result is optional.
+    action_declaration: ($) =>
+      seq(
+        "action",
+        field("name", $.identifier),
+        field("parameters", $.parameters),
+        optional(seq(":", field("returns", $.type))),
+        optional(seq("in", field("datasource", $.identifier))),
+        field("body", $.block),
+      ),
     trigger_event: (_) => choice("insert", "update", "delete"),
     parameters: ($) => seq("(", commaSep($.parameter), ")"),
     parameter: ($) => seq(field("name", $.identifier), ":", field("type", $.type)),
@@ -123,6 +134,7 @@ export default grammar({
         $.insert_statement,
         $.update_statement,
         $.delete_statement,
+        $.set_statement,
         $.call_expression,
       ),
     let_statement: ($) =>
@@ -159,6 +171,8 @@ export default grammar({
     update_statement: ($) =>
       seq("update", field("model", $.identifier), "set", field("values", $.record), $.where_clause),
     delete_statement: ($) => seq("delete", field("model", $.identifier), $.where_clause),
+    // In an action: the whole row of a redis model.
+    set_statement: ($) => seq("set", field("model", $.identifier), field("values", $.record)),
     record: ($) => seq("{", commaSep($.record_field), optional(","), "}"),
     record_field: ($) => seq(field("name", $.identifier), ":", field("value", $._expression)),
     where_clause: ($) => seq("where", field("condition", $._expression)),

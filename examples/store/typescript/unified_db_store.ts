@@ -677,6 +677,19 @@ export class UnifiedDb {
       await this.orm.executeRaw("CALL \"public\".\"payOrder\"($1)", [rt.encode("Int", orderId, "orderId")]);
     },
   };
+  /**
+   * The schema's actions. Each runs in one PostgreSQL transaction. The redis writes it queues are
+   * made after that commits, in order: they are not part of it, and one that fails leaves
+   * PostgreSQL committed and says which it was. Such an action cannot run inside `transaction` or `as`.
+   */
+  readonly action = {
+    signIn: async (customerId: rt.IntInput, token: string): Promise<Customer | null> =>
+      (await this.orm.action("signIn", "SELECT \"public\".\"signIn\"($1, $2)::text", [rt.encode("Int", customerId, "customerId"), rt.encode("Text", token, "token")], { row: "Customer" }, REDIS_MODELS)) as Customer | null,
+    signOut: async (token: string): Promise<void> =>
+      (await this.orm.action("signOut", "SELECT \"public\".\"signOut\"($1)::text", [rt.encode("Text", token, "token")], null, REDIS_MODELS)) as void,
+    ordersOf: async (customerId: rt.IntInput): Promise<Order[]> =>
+      (await this.orm.action("ordersOf", "SELECT \"public\".\"ordersOf\"($1)::text", [rt.encode("Int", customerId, "customerId")], { rows: "Order" })) as Order[],
+  };
   constructor(orm: rt.Orm) {
     this.orm = orm;
     this.customer = new rt.Delegate(orm, "Customer");
@@ -709,9 +722,14 @@ export class UnifiedDb {
  * A client over PostgreSQL through an adapter from ./adapters, such as
  * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.
  */
-export async function createClient(adapter: Adapter | Promise<Adapter>, options: { tenant?: string } = {}): Promise<UnifiedDb> {
-  return new UnifiedDb(await connect(await adapter, SCHEMA, options));
+export async function createClient(adapter: Adapter | Promise<Adapter>, options: { tenant?: string; /** The Redis connection the actions write to, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter> } = {}): Promise<UnifiedDb> {
+  const orm = await connect(await adapter, SCHEMA, options);
+  orm.redis = await options.redis;
+  return new UnifiedDb(orm);
 }
 
 /** Who a request runs as: the key of the `Customer` it runs as; its role and `auth` values are read from that row. */
 export type Auth = { userId: rt.IntInput };
+
+/** The redis models the actions write: where a row is stored and its columns in order. */
+const REDIS_MODELS: Record<string, rt.ActionStore> = {"SessionCache":{"fields":["token","customerId"],"table":"session","ttl":1800}};

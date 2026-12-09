@@ -3,6 +3,9 @@ logins: 1
 second password refused: true
 session: 900
 session expires: true
+signed in: Zed, 900
+signed out: null
+unknown customer refused: true, null
 task: email, queued, zed@example.com
 task after work: done, kept
 unknown task kind refused: true

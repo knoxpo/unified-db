@@ -368,7 +368,7 @@
     },
     "routine": {
       "name": "meta.routine.udb",
-      "begin": "^\\s*\\b(function|procedure|trigger)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "begin": "^\\s*\\b(function|procedure|trigger|action)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "beginCaptures": {
         "1": {
           "name": "keyword.declaration.routine.udb"

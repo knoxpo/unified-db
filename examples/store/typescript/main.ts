@@ -142,6 +142,9 @@ try {
     })
     .catch(() => {});
   show("price after rollback", (await db.product.findUnique({ where: { id: 1 } }))?.price);
+
+  // An action: a named operation the schema declares, run in the database in one call.
+  show("ann orders by action", ...(await db.action.ordersOf(1)).map((o) => o.id));
 } finally {
   db.close();
 }

@@ -1,8 +1,9 @@
 // Database logic, compiled to PL/pgSQL by `udb push`. Importing the models brings the rest
 // of them, and the types and roles they use.
 
-import { Product, Order, OrderItem, Review } from "./models.udb"
+import { Customer, Product, Order, OrderItem, Review } from "./models.udb"
 import { StockEvent } from "./storage.udb"
+import { SessionCache } from "./tasks.udb"
 
 // The total of an order from its items; 0 when it has none.
 function orderTotal(orderId: Int): Int {
@@ -67,4 +68,25 @@ trigger promoteGold after update on Order when (old.status != new.status) {
   if (spent != null && spent >= 1000) {
     update Customer set { tier: "gold" } where id == new.customerId
   }
+}
+
+// Actions are run by a client. Each runs in the store database; a `set` or `delete` of a
+// redis model is queued, and the client makes it after the store commits. The two are not
+// one transaction: a session that fails to write leaves the store as the action left it.
+action signIn(customerId: Int, token: Text): Customer {
+  let customer = one(Customer where id == customerId)
+  if (customer == null) {
+    raise "no such customer"
+  }
+  set SessionCache { token: token, customerId: customer.id }
+  return customer
+}
+
+action signOut(token: Text) in store {
+  delete SessionCache where token == token
+}
+
+// A read the model API could make too, kept in the schema under a name.
+action ordersOf(customerId: Int): Order[] {
+  return all(Order where Order.customerId == customerId)
 }

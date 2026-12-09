@@ -95,7 +95,11 @@ await db.session.delete("abc"); // false when there was none
 
 ## Not built
 
-- A Go client for a redis datasource.
+- A Go client for a redis datasource. The Go PostgreSQL client makes the redis writes of
+  an action ([schema-language.md](schema-language.md), Actions) over a `Redis` the program
+  supplies; it has no model API for redis.
+- Reading redis from an action, and writing columns of types other than those listed under
+  Actions.
 - Secondary indexes, scans, counters, lists, sets, streams and publish/subscribe.
 - Defaults, relations and references checked across datasources.
 - Checking the server's version, or its persistence setting.

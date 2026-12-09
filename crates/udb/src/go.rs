@@ -1,13 +1,13 @@
 //! Generates a typed Go client for PostgreSQL: one file of models and one of runtime, in the
 //! caller's package, over database/sql: it imports only the standard library.
-use crate::{Result, ident, qualified, search_parts};
+use crate::{Result, ident, pg_type, qualified, search_parts};
 use std::fmt::Write as _;
 use udb_schema::{Arity, Model, Schema, Shard, Type};
 
 pub const MARKER: &str = "// @generated";
 const RUNTIME: &str = include_str!("runtime.go");
 /// Names the runtime declares; a model, enum or type with one of them would not compile.
-const RESERVED: [&str; 22] = [
+const RESERVED: [&str; 24] = [
     "DB",
     "New",
     "Querier",
@@ -30,6 +30,8 @@ const RESERVED: [&str; 22] = [
     "Interval",
     "InTenant",
     "SQLState",
+    "Redis",
+    "ActionError",
 ];
 
 /// An exported Go name: the schema name with its first letter in upper case.
@@ -270,7 +272,12 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
             || ["Load", "Reach"].iter().any(|p| method.starts_with(p))
             || schema.models.iter().any(|m| exported(&m.name) == method);
         let returns = match &routine.kind {
-            RoutineKind::Trigger { .. } | RoutineKind::Action { .. } => continue,
+            RoutineKind::Trigger { .. } => continue,
+            RoutineKind::Action { .. } if clash => None,
+            RoutineKind::Action { .. } => {
+                action(schema, routine, &method, methods)?;
+                continue;
+            }
             RoutineKind::Function { returns } => Some(returns),
             RoutineKind::Procedure => None,
         };
@@ -316,6 +323,136 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
         };
     }
     Ok(())
+}
+
+/// A method on the client for an action. One that writes redis takes the connection to write
+/// over; a result is read back through the database, which casts each text to its type.
+fn action(
+    schema: &Schema,
+    routine: &udb_schema::logic::Routine,
+    method: &str,
+    methods: &mut String,
+) -> Result<()> {
+    use udb_schema::logic::{Returns, RoutineKind};
+    let RoutineKind::Action { returns, .. } = &routine.kind else {
+        return Ok(());
+    };
+    // An enum is named with its schema; the function runs without `public` on its path.
+    let cast = |ty: &Type| match ty {
+        Type::Enum(name) => Ok(qualified(&("public".to_string(), name.clone()))),
+        other => pg_type(other),
+    };
+    let writes = udb_schema::logic::models(routine)
+        .iter()
+        .any(|name| schema.action_models.iter().any(|m| m.name == *name));
+    let (mut params, mut args, mut marks) = (String::new(), Vec::new(), Vec::new());
+    if writes {
+        params += ", redis Redis";
+    }
+    for (i, param) in routine.params.iter().enumerate() {
+        let taken = ["redis", "out", "err", "q", "result", "rows"];
+        if GO_TAKEN.contains(&param.name.as_str()) || taken.contains(&param.name.as_str()) {
+            return Err(format!(
+                "{}: `{}` cannot name a parameter in Go; rename it",
+                routine.name, param.name
+            ));
+        }
+        let _ = write!(params, ", {} {}", param.name, column_type(&param.ty)?.0);
+        args.push(param.name.clone());
+        marks.push(format!("${}", i + 1));
+    }
+    let function = qualified(&("public".to_string(), routine.name.clone()));
+    let sql = quoted(&format!("SELECT {function}({})::text", marks.join(", ")))?;
+    let (redis, stores) = match writes {
+        true => ("redis", "actionStores"),
+        false => ("nil", "nil"),
+    };
+    let run = format!(
+        "runAction(ctx, d, {}, {sql}, []any{{{}}}, {redis}, {stores}, ",
+        quoted(&routine.name)?,
+        args.join(", ")
+    );
+    let after = match writes {
+        true => {
+            "\n// Its redis writes are made after its transaction commits and are not part of it: one that\n// fails is an *ActionError, with PostgreSQL committed. Call it on a client over a *sql.DB,\n// not inside Tx or As."
+        }
+        false => "",
+    };
+    let doc = |note: &str| format!("// {method} runs the action {}.{note}{after}", routine.name);
+    let rows = |name: &String| -> Result<(String, String)> {
+        let model = schema
+            .model(name)
+            .ok_or_else(|| format!("unknown model {name}"))?;
+        let columns = model
+            .scalars()
+            .enumerate()
+            .map(|(i, (_, s))| Ok(format!("(e->>{i})::{}", cast(&s.ty)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let select = format!(
+            "SELECT {} FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS t(e, n) ORDER BY n",
+            columns.join(", ")
+        );
+        Ok((exported(name), quoted(&select)?))
+    };
+    let _ = match returns {
+        None => writeln!(
+            methods,
+            "{}\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\nreturn {run}nil)\n}}\n",
+            doc("")
+        ),
+        Some(Returns::Value(ty)) => {
+            let go = column_type(ty)?.0;
+            let select = quoted(&format!("SELECT ($1::text)::{}", cast(ty)?))?;
+            writeln!(
+                methods,
+                "{}\nfunc (d *DB) {method}(ctx context.Context{params}) (*{go}, error) {{\nvar out *{go}\nerr := {run}func(q Querier, result []byte) (err error) {{\nout, err = actionValue[{go}](ctx, q, {select}, result)\nreturn err\n}})\nreturn out, err\n}}\n",
+                doc(" The result is nil when it returns null.")
+            )
+        }
+        Some(Returns::Row(name)) => {
+            let (go, select) = rows(name)?;
+            writeln!(
+                methods,
+                "{}\nfunc (d *DB) {method}(ctx context.Context{params}) (*{go}, error) {{\nvar out *{go}\nerr := {run}func(q Querier, result []byte) error {{\nrows, err := actionRows(ctx, q, dests{go}, {select}, result, true)\nif len(rows) == 1 {{\nout = &rows[0]\n}}\nreturn err\n}})\nreturn out, err\n}}\n",
+                doc(" The result is nil when it found no row.")
+            )
+        }
+        Some(Returns::Rows(name)) => {
+            let (go, select) = rows(name)?;
+            writeln!(
+                methods,
+                "{}\nfunc (d *DB) {method}(ctx context.Context{params}) ([]{go}, error) {{\nvar out []{go}\nerr := {run}func(q Querier, result []byte) (err error) {{\nout, err = actionRows(ctx, q, dests{go}, {select}, result, false)\nreturn err\n}})\nreturn out, err\n}}\n",
+                doc("")
+            )
+        }
+    };
+    Ok(())
+}
+
+/// The redis models the actions write, for the runtime to turn their queued writes into
+/// commands; empty when no action writes one.
+fn action_stores(schema: &Schema) -> Result<String> {
+    if schema.action_models.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::from(
+        "\n// actionStores are the redis models the actions write: where a row is stored, its columns\n// in order and its @@ttl.\nvar actionStores = map[string]actionStore{\n",
+    );
+    for m in &schema.action_models {
+        let fields = m
+            .scalars()
+            .map(|(name, _)| quoted(name))
+            .collect::<Result<Vec<_>>>()?;
+        let _ = writeln!(
+            out,
+            "\t{}: {{table: {}, fields: []string{{{}}}, ttl: {}}},",
+            quoted(&m.name)?,
+            quoted(&m.table)?,
+            fields.join(", "),
+            m.ttl.unwrap_or(0)
+        );
+    }
+    Ok(out + "}\n")
 }
 
 /// With roles: a constant per role, an `Auth` holding a role and the schema's auth values,
@@ -781,6 +918,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         w += methods.trim_end();
         w += "\n";
     }
+    w += &action_stores(schema)?;
     // Go refuses an unused import, so only what the body names is imported.
     let mut imports = vec!["\"context\""];
     for (package, import) in [
@@ -1143,6 +1281,39 @@ mod tests {
         ] {
             assert!(generated.contains(expected), "{expected}");
         }
+
+        // An action is a method; one that writes redis takes the connection and the stores.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../clients/typescript/test/action/shop.udb");
+        let shop = udb_schema::parse_file(&path).unwrap().narrow("main");
+        let generated = generate(&shop, "action").unwrap().remove(0).1;
+        assert_eq!(
+            dense(&generated),
+            dense(include_str!("../../../clients/go/action/unified_db.go")),
+            "regenerate: udb generate clients/typescript/test/action/shop.udb"
+        );
+        assert_eq!(
+            udb_schema::owned::with_header(&runtime("action").unwrap()),
+            include_str!("../../../clients/go/action/unified_db_runtime.go"),
+            "regenerate: udb generate clients/typescript/test/action/shop.udb --upgrade-runtime --yes"
+        );
+        for expected in [
+            "func (d *DB) SignIn(ctx context.Context, redis Redis, customerId int64, token string, ref string) (*Customer, error) {",
+            "func (d *DB) Orders(ctx context.Context, customerId int64) ([]Order, error) {",
+            "func (d *DB) Spent(ctx context.Context, customerId int64) (*float64, error) {",
+            "func (d *DB) SignOut(ctx context.Context, redis Redis, token string) error {",
+            "[]any{customerId}, nil, nil, func(",
+            "\"Session\": {table: \"asession\", fields: []string{\"token\", \"customerId\", \"tier\", \"note\", \"seenAt\", \"ref\", \"ok\", \"score\"}, ttl: 60},",
+        ] {
+            assert!(generated.contains(expected), "{expected}");
+        }
+        let clash =
+            "model A {\n  id Int @id\n}\naction visit(redis: Int): Int {\n  return redis\n}";
+        let error = files(clash).unwrap_err();
+        assert!(
+            error.contains("`redis` cannot name a parameter in Go"),
+            "{error}"
+        );
 
         let file = "model Doc {\n  id Int @id\n  body File\n}";
         assert!(files(file).unwrap_err().contains("no Go type"));

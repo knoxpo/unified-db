@@ -307,4 +307,7 @@ func main() {
 	bolt, err = db.Product.FindFirst(ctx, store.Query{Where: store.ProductCols.Id.Eq(1)})
 	check(err)
 	show("price after rollback", bolt.Price)
+
+	// An action: a named operation the schema declares, run in the database in one call.
+	show("ann orders by action", orderIDs(db.OrdersOf(ctx, 1))...)
 }
