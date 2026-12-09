@@ -168,13 +168,14 @@ test("as applies client-checked rules without database roles", { skip: !url && "
     const schema = {
       enums: [],
       models: [model],
-      roles: [{ name: "member" }, { name: "viewer" }],
+      roles: [{ name: "member" }, { name: "viewer" }, { name: "auditor" }],
       auth: [{ name: "userId", ty: "Int", nullable: false }],
       datasource: { provider: "postgresql", rules: "client" },
       client_rules: {
         Note: {
           member: { read: mine, create: mine, update: mine, update_check: mine, delete: null },
           viewer: { read: "TRUE", create: null, update: null, update_check: null, delete: null, deny_read: ["secret"] },
+          auditor: { read: "TRUE", create: null, update: null, update_check: null, delete: "TRUE", deny_read: ["secret"] },
         },
       },
     };
@@ -209,6 +210,10 @@ test("as applies client-checked rules without database roles", { skip: !url && "
       assert.deepEqual(ids(await db.as(viewer, (tx) => tx.findMany("Note", { select: { id: true }, orderBy: { id: "asc" } }))), [1, 2, 3, 4]);
       await assert.rejects(db.as(viewer, (tx) => tx.count("Note", { where: { secret: "s2" } })), /secret/);
       await assert.rejects(db.as(viewer, (tx) => tx.create("Note", { data: { id: 6, owner: 9, body: "f" } })), /may not create `Note`/);
+      // A delete filtering on a hidden column could tell its values by which rows go: the
+      // filter is evaluated over the readable columns only, so it fails and nothing goes.
+      await assert.rejects(db.as({ role: "auditor", userId: 9 }, (tx) => tx.deleteMany("Note", { where: { secret: "s2" } })), /secret/);
+      assert.equal(await db.count("Note"), 4);
       // What the client cannot see into is refused inside `as`.
       await assert.rejects(db.as(member, (tx) => tx.queryRaw(`SELECT * FROM "${notes}"`)), /not checked by the client/);
       // No role switch happened: the database has no such role.

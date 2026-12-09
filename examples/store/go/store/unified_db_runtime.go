@@ -1,4 +1,4 @@
-// udb:owned 32bdbdfd1895d742 — written by `udb generate`; this file is yours to edit.
+// udb:owned d9cb63b02364a66d — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -994,9 +994,9 @@ func (t Table[M, C]) Update(ctx context.Context, where Cond, set ...Assign) ([]M
 	return found, err
 }
 
-// rows is `(key) IN (…)`: the rows where selects among those the table's role may read. The
-// condition is evaluated over the readable columns only, as PostgreSQL requires read access
-// to every column a write's condition names.
+// rows is `(key) IN (…)`: the rows where selects among those the table's role may read. Its
+// columns are unqualified, so a column the readable rows lack would resolve to the write's
+// own table: callers refuse a role that has hidden columns on the table.
 func (t Table[M, C]) rows(where Cond) (Cond, error) {
 	where, err := t.checked(where)
 	if err != nil {
@@ -1021,6 +1021,12 @@ func (t Table[M, C]) Delete(ctx context.Context, where Cond) (int64, error) {
 		_, rule, err := rules(t.role, t.model, "delete")
 		if err != nil {
 			return 0, err
+		}
+		// Conditions name columns unqualified: a hidden column, absent from the readable rows,
+		// would resolve to the table being deleted from and reveal its values through which
+		// rows go. So, as for Update, a role with hidden columns here may not delete.
+		if len(rule.denyRead) > 0 {
+			return 0, fmt.Errorf("permission denied: role %q may not delete from %s, which hides columns from it", t.role, t.model)
 		}
 		rows, err := t.rows(where)
 		if err != nil {
@@ -1109,7 +1115,7 @@ func related(local []string, model, table string, remote []string, cond Cond) Co
 // for not at all.
 type ruleSet struct {
 	read, create, update, updateCheck, delete string
-	denyRead, denyUpdate                    []string
+	denyRead, denyUpdate                      []string
 }
 
 // tableRules are one model's table and its rules per role.

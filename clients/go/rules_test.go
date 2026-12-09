@@ -53,15 +53,20 @@ func TestAsAppliesClientCheckedRules(t *testing.T) {
 	clientRules = map[string]tableRules{
 		"Post": {name: `"public"."posts"`, base: `"posts"`, columns: db.Post.columns, roles: map[string]ruleSet{
 			"reader": {read: mine, create: mine, update: mine, updateCheck: mine, denyUpdate: []string{`"views"`}},
+			// May delete any post, but not see views: a delete filtering on views must not reveal them.
+			"auditor": {read: "TRUE", delete: "TRUE", denyRead: []string{`"views"`}},
 		}},
 		"User": {name: `"public"."users"`, base: `"users"`, columns: db.User.columns, roles: map[string]ruleSet{
 			"reader": {read: `("users"."id" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::uuid))`},
 		}},
 	}
-	as := func(user string, fn func(*DB) error) error {
-		return asRole(ctx, conn, "client", []string{"reader"}, func(*DB) (string, [][2]string, error) {
-			return "reader", [][2]string{{"udb.userid", user}}, nil
+	asRoleNamed := func(user, role string, fn func(*DB) error) error {
+		return asRole(ctx, conn, "client", []string{"reader", "auditor"}, func(*DB) (string, [][2]string, error) {
+			return role, [][2]string{{"udb.userid", user}}, nil
 		}, fn)
+	}
+	as := func(user string, fn func(*DB) error) error {
+		return asRoleNamed(user, "reader", fn)
 	}
 	ours := PostCols.Id.In(9101, 9102)
 
@@ -111,6 +116,15 @@ func TestAsAppliesClientCheckedRules(t *testing.T) {
 		}
 		return err
 	}))
+	// A delete filtering on a hidden column could tell its values by which rows go: refused,
+	// and nothing is deleted.
+	refused(asRoleNamed(ann.Id, "auditor", func(tx *DB) error {
+		_, err := tx.Post.Delete(ctx, ours.And(PostCols.Views.Gt(-1)))
+		return err
+	}), "hides columns from it")
+	if n, err := db.Post.Count(ctx, ours); err != nil || n != 2 {
+		t.Fatalf("posts after a refused delete: %d, %v", n, err)
+	}
 	// What the client cannot see into is refused.
 	refused(as(ann.Id, func(tx *DB) error {
 		_, err := tx.Post.FindMany(ctx, Query{Where: Raw(`"id" = ?`, 9102)})
