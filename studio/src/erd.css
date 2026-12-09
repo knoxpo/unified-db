@@ -90,3 +90,16 @@
   border: 0;
   padding: 24px 14px;
 }
+.erd-node.enum {
+  cursor: grab;
+}
+.erd-node.enum .erd-box {
+  stroke-dasharray: 3 4;
+  fill: var(--surface);
+}
+.erd-node.enum .erd-column {
+  fill: var(--text-2);
+}
+.erd-link.enum path {
+  stroke-dasharray: 3 4;
+}

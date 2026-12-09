@@ -130,6 +130,30 @@ fn records_are_changed_one_row_at_a_time_and_followed_along_foreign_keys() {
         format!("udb_st_author_{}", std::process::id()),
         format!("udb_st_post_{}", std::process::id()),
     );
+    let _ = ask(
+        json!({"action": "query", "query": "DROP TYPE IF EXISTS udb_st_mood; CREATE TYPE udb_st_mood AS ENUM ('calm', 'loud'); CREATE TABLE IF NOT EXISTS _udb_st_probe (id int)"}),
+    );
+    let catalog = ask(json!({"action": "catalog"}));
+    assert!(
+        catalog["enums"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "udb_st_mood", "values": ["calm", "loud"]})),
+        "{catalog}"
+    );
+    // udb's own tables are marked, so the diagram and the graph can leave them out.
+    let system: Vec<&str> = catalog["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["system"] == true)
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        system.contains(&"_udb_st_probe") && system.iter().all(|n| n.starts_with("_udb_")),
+        "{system:?}"
+    );
+    ask(json!({"action": "query", "query": "DROP TABLE _udb_st_probe; DROP TYPE udb_st_mood"}));
     let made = ask(json!({"action": "query", "query": format!(
         "CREATE TABLE {author} (id int PRIMARY KEY, name text NOT NULL, extra jsonb, born date);
          CREATE TABLE {post} (id int PRIMARY KEY, author int REFERENCES {author}, title text)"

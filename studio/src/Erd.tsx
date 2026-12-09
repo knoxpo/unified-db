@@ -97,7 +97,8 @@ export function Erd({
     <div className="erd">
       <div className="erd-toolbar" role="toolbar" aria-label="Diagram controls">
         <span>
-          {tables.length} collections · {links.length} relationships
+          {tables.filter((t) => t.kind !== "enum").length} tables ·{" "}
+          {links.filter((l) => l.kind !== "enum").length} relationships
         </span>
         <Button
           className="icon bordered"
@@ -187,8 +188,10 @@ export function Erd({
             const current = drag.current;
             drag.current = null;
             if (!current) return;
-            if (current.node && !current.moved) onOpen(current.node);
-            else if (current.node)
+            if (current.node && !current.moved) {
+              if (columnsOf.get(current.node)?.kind !== "enum")
+                onOpen(current.node);
+            } else if (current.node)
               savePositions(localStorage, storageKey, moved);
           }}
         >
@@ -213,12 +216,16 @@ export function Erd({
                   d={`M${x1 + d1 * 12},${y1} C${x1 + d1 * bend},${y1} ${x2 + d2 * bend},${y2} ${x2 + d2 * 10},${y2}`}
                 />
                 {/* Crow's foot on the many side, a bar on the one side. */}
-                <path
-                  d={`M${x1 + d1 * 12},${y1} L${x1},${y1 - 6} M${x1 + d1 * 12},${y1} L${x1},${y1} M${x1 + d1 * 12},${y1} L${x1},${y1 + 6}`}
-                />
-                <path
-                  d={`M${x2},${y2} L${x2 + d2 * 10},${y2} M${x2 + d2 * 7},${y2 - 6} L${x2 + d2 * 7},${y2 + 6}`}
-                />
+                {link.kind !== "enum" && (
+                  <>
+                    <path
+                      d={`M${x1 + d1 * 12},${y1} L${x1},${y1 - 6} M${x1 + d1 * 12},${y1} L${x1},${y1} M${x1 + d1 * 12},${y1} L${x1},${y1 + 6}`}
+                    />
+                    <path
+                      d={`M${x2},${y2} L${x2 + d2 * 10},${y2} M${x2 + d2 * 7},${y2 - 6} L${x2 + d2 * 7},${y2 + 6}`}
+                    />
+                  </>
+                )}
               </g>
             );
           })}
@@ -226,22 +233,28 @@ export function Erd({
             const table = columnsOf.get(node.name)!;
             const foreign = new Set(
               links
-                .filter((link) => link.from === node.name)
+                .filter(
+                  (link) => link.from === node.name && link.kind !== "enum",
+                )
                 .flatMap((link) => link.fromColumns),
             );
             return (
               <g
                 key={node.name}
-                className={`erd-node${table.edge ? " edge" : ""}`}
+                className={`erd-node${table.edge ? " edge" : ""}${table.kind === "enum" ? " enum" : ""}`}
                 data-erd-node={node.name}
                 transform={`translate(${node.x},${node.y})`}
                 tabIndex={0}
                 role="button"
-                aria-label={`Open ${node.name}, ${table.columns.length} columns`}
+                aria-label={
+                  table.kind === "enum"
+                    ? `Enum ${node.name}: ${table.columns.map((c) => c.name).join(", ")}`
+                    : `Open ${node.name}, ${table.columns.length} columns`
+                }
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    onOpen(node.name);
+                    if (table.kind !== "enum") onOpen(node.name);
                   }
                 }}
               >
@@ -255,9 +268,9 @@ export function Erd({
                 <text className="erd-title" x={12} y={20}>
                   {node.name}
                 </text>
-                {table.edge && (
+                {(table.edge || table.kind === "enum") && (
                   <text className="erd-tag" x={node.width - 12} y={20}>
-                    edge
+                    {table.kind === "enum" ? "enum" : "edge"}
                   </text>
                 )}
                 {table.columns.map((column, index) => {
@@ -289,8 +302,8 @@ export function Erd({
       )}
       <p className="erd-legend">
         ◆ primary key · ◇ foreign key · three-pronged end = many, bar = one ·
-        drag a box to move it, drag the background to pan, click a box to open
-        it
+        dashed box = enum and its values · drag a box to move it, drag the
+        background to pan, click a box to open it
       </p>
     </div>
   );

@@ -7,6 +7,10 @@ export type ForeignKey = {
 /** A PostgreSQL table, or a Redis model: the hashes under one key prefix. */
 export type Table = {
   name: string;
+  /** A box of the diagram that is an enum and its values, not a table. */
+  kind?: "enum";
+  /** One of udb's own tables, such as the migration history. */
+  system?: boolean;
   namespace?: string;
   /** The schema file's model stored here, when there is one. */
   model?: string | null;
@@ -62,6 +66,7 @@ export type Reply = {
   statements?: string[];
   sources?: Source[];
   tables?: Table[];
+  enums?: { name: string; values: string[] }[];
   columns?: string[];
   rows?: Cell[][];
   more?: boolean;

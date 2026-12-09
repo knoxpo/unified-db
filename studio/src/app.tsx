@@ -67,6 +67,7 @@ import {
 import { request } from "./api";
 import { DataTable, type DataColumn } from "./DataTable";
 import { Erd } from "./Erd";
+import { enumTables } from "./erd-layout";
 import { GraphExplorer } from "./GraphExplorer";
 import { LocalGate } from "./LocalGate";
 import { Monitor } from "./Monitor";
@@ -313,7 +314,11 @@ function DataView({
   source,
   table,
   onConsole,
+  tables,
+  onChoose,
 }: {
+  tables: Table[];
+  onChoose: (table: string) => void;
   source: Source;
   table: Table;
   onConsole: () => void;
@@ -449,7 +454,15 @@ function DataView({
           <span className="table-heading-icon">
             <Table2 size={20} />
           </span>
-          <h1 title={table.name}>{table.name}</h1>
+          <h1 className="table-picker" title={table.name}>
+            <Select
+              label="Table"
+              value={table.name}
+              onChange={onChoose}
+              options={tables.map((t) => ({ value: t.name, label: t.name }))}
+              searchable
+            />
+          </h1>
           <span
             className={`storage-badge ${table.storage === "MemoryOnly" ? "volatile" : ""}`}
           >
@@ -1136,10 +1149,18 @@ function Studio() {
     };
   }, [source?.name, turn]);
   const tables = catalog?.ok ? (catalog.tables ?? []) : [];
-  const table = tables.find((t) => t.name === tableName) ?? tables[0];
+  const table =
+    tables.find((t) => t.name === tableName) ??
+    tables.find((t) => !t.system) ??
+    tables[0];
   const shownTables = tables.filter((t) =>
     t.name.toLowerCase().includes(tableSearch.toLowerCase()),
   );
+  // udb's own tables stay out of the diagram and the graph; enums in use join the diagram.
+  const diagramTables = useMemo(() => {
+    const own = tables.filter((t) => !t.system);
+    return [...own, ...enumTables(own, catalog?.enums ?? [])];
+  }, [catalog]);
   const reload = useCallback(() => setTurn((t) => t + 1), []);
   const workspaces = [
     { id: "overview", label: "Overview", icon: Activity },
@@ -1415,6 +1436,8 @@ function Studio() {
               key={`${source.name}:${table.name}`}
               source={source}
               table={table}
+              tables={tables}
+              onChoose={choose}
               onConsole={() => (
                 setTableName(table.name),
                 setWorkspace("console")
@@ -1448,7 +1471,7 @@ function Studio() {
               </div>
               <div className="diagram-area">
                 <Erd
-                  tables={tables}
+                  tables={diagramTables}
                   storageKey={`unified-studio.erd.${source.name}`}
                   onOpen={choose}
                 />
@@ -1459,8 +1482,8 @@ function Studio() {
             <GraphExplorer
               key={source.name}
               datasource={source.name}
-              tables={tables}
-              initial={table?.name}
+              tables={tables.filter((t) => !t.system)}
+              initial={table && !table.system ? table.name : undefined}
               onOpen={choose}
             />
           )}

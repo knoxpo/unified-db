@@ -36,7 +36,7 @@ browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts 
 | Data    | a table's rows, sorted by a column, 25/50/100 a page; insert, edit, delete one record   | the hashes under a model's key prefix, with TTL |
 | Console | SQL; the last statement's rows                                                          | one command                                     |
 | Monitor | connections, transactions, rows, cache hits, size, replicas, tables, slowest statements | memory, commands, clients, key hits, keys, CPU  |
-| Diagram | tables and foreign keys                                                                 | –                                               |
+| Diagram | tables, foreign keys and the enums in use; udb's own tables are left out                | –                                               |
 | Graph   | records and the foreign keys between them, with the statements read                     | –                                               |
 
 ## Limits

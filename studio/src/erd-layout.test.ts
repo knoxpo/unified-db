@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
 import type { NativeTable } from "./types";
 import {
+  boxWidth,
+  enumTables,
   erdLayout,
   erdLinks,
+  typeLabel,
   loadPositions,
   savePositions,
 } from "./erd-layout";
@@ -87,4 +90,56 @@ test("saved positions round-trip and corrupt ones are dropped", () => {
   expect(loadPositions(storage, "k")).toEqual({ b: { x: 3, y: 4 } });
   data.set("studio-erd:k", "{nope");
   expect(loadPositions(storage, "k")).toEqual({});
+});
+
+test("an enum in use is a box of its values, linked from the column that has its type", () => {
+  const column = (name: string, data_type: string) => ({
+    name,
+    data_type,
+    nullable: false,
+  });
+  const orders = {
+    name: "orders",
+    columns: [
+      column("id", "bigint"),
+      column("status", '"OrderStatus"'),
+      column("tags", '"Tag"[]'),
+      column("placed_at", "timestamp(3) with time zone"),
+    ],
+    primary_key: ["id"],
+    storage: "Durable" as const,
+  };
+  const boxes = enumTables(
+    [orders],
+    [
+      { name: "OrderStatus", values: ["open", "paid"] },
+      { name: "Tag", values: ["a"] },
+      { name: "Unused", values: ["x"] },
+    ],
+  );
+  expect(boxes.map((b) => [b.name, b.columns.map((c) => c.name)])).toEqual([
+    ["OrderStatus", ["open", "paid"]],
+    ["Tag", ["a"]],
+  ]);
+  expect(
+    erdLinks([orders, ...boxes]).map((l) => [l.fromColumns[0], l.to, l.kind]),
+  ).toEqual([
+    ["status", "OrderStatus", "enum"],
+    ["tags", "Tag", "enum"],
+  ]);
+  // Types read as PostgreSQL's short names, and a box is wide enough for its longest row.
+  expect(orders.columns.map((c) => typeLabel(c.data_type))).toEqual([
+    "bigint",
+    "OrderStatus",
+    "Tag[]",
+    "timestamptz",
+  ]);
+  const wide = {
+    ...orders,
+    columns: [
+      column("a_rather_long_column_name", "timestamp without time zone"),
+    ],
+  };
+  expect(boxWidth(wide)).toBeGreaterThan((25 + 9) * 7.4);
+  expect(boxWidth(orders)).toBe(230);
 });

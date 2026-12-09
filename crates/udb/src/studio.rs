@@ -481,7 +481,13 @@ impl Session {
             .iter()
             .map(|m| (m.table.clone(), m.name.clone()))
             .collect();
-        let live = introspect::state(self.postgres(&name)?)?.tables;
+        let state = introspect::state(self.postgres(&name)?)?;
+        let enums: Vec<Value> = state
+            .enums
+            .iter()
+            .map(|(name, values)| json!({"name": name, "values": values}))
+            .collect();
+        let live = state.tables;
         let tables: Vec<Value> = live
             .iter()
             .map(|(table, found)| {
@@ -503,11 +509,13 @@ impl Session {
                     "name": shown(table), "namespace": table.0, "columns": columns,
                     "model": (table.0 == "public").then(|| models.get(&table.1)).flatten(),
                     "primary_key": found.primary_key, "foreign_keys": keys, "storage": storage,
+                    // udb's own bookkeeping, such as the migration history.
+                    "system": table.1.starts_with("_udb_"),
                 })
             })
             .collect();
         self.tables.insert(name, live);
-        Ok(json!({"kind": "Catalog", "tables": tables}))
+        Ok(json!({"kind": "Catalog", "tables": tables, "enums": enums}))
     }
 
     fn browse(&mut self, request: &Value) -> Result<Value> {

@@ -21,20 +21,78 @@ export type ErdLink = {
   /** The referenced collection: the "one" side. */
   to: string;
   toColumns: string[];
-  kind: "foreign-key" | "edge";
+  kind: "foreign-key" | "edge" | "enum";
 };
 
-export const typeLabel = (type: unknown): string =>
-  typeof type === "string"
-    ? type
-    : type && typeof type === "object"
-      ? (Object.keys(type)[0] ?? "?")
-      : "?";
+const SHORT: [RegExp, string][] = [
+  [/^timestamp(\(\d+\))? with time zone/, "timestamptz"],
+  [/^timestamp(\(\d+\))? without time zone/, "timestamp"],
+  [/^time(\(\d+\))? with time zone/, "timetz"],
+  [/^time(\(\d+\))? without time zone/, "time"],
+  [/^character varying/, "varchar"],
+  [/^double precision/, "float8"],
+];
+/** A column type as the diagram spells it: PostgreSQL's short names, an enum without quotes. */
+export const typeLabel = (type: unknown): string => {
+  if (typeof type !== "string") return "?";
+  let label = type.replaceAll('"', "");
+  for (const [long, short] of SHORT) label = label.replace(long, short);
+  return label;
+};
+const enumOf = (type: string) =>
+  type.replaceAll('"', "").replace(/(\[\])+$/, "");
+
+/** The enums some column uses, as boxes that list their values. */
+export function enumTables(
+  tables: NativeTable[],
+  enums: { name: string; values: string[] }[],
+): NativeTable[] {
+  const used = new Set(
+    tables.flatMap((t) => t.columns.map((c) => enumOf(c.data_type))),
+  );
+  return enums
+    .filter((e) => used.has(e.name))
+    .map((e) => ({
+      name: e.name,
+      kind: "enum" as const,
+      columns: e.values.map((value) => ({
+        name: value,
+        data_type: "",
+        nullable: false,
+      })),
+      primary_key: [],
+      storage: "Durable" as const,
+    }));
+}
+
+// ponytail: widths from character counts of the monospace rows, not measured text.
+export function boxWidth(table: NativeTable): number {
+  const rows = table.columns.map(
+    (c) => c.name.length + typeLabel(c.data_type).length + 6,
+  );
+  return Math.max(
+    BOX_WIDTH,
+    table.name.length * 8.5 + 70,
+    ...rows.map((n) => n * 7.4 + 24),
+  );
+}
 
 export function erdLinks(tables: NativeTable[]): ErdLink[] {
   const known = new Set(tables.map((table) => table.name));
+  const enums = new Set(
+    tables.filter((t) => t.kind === "enum").map((t) => t.name),
+  );
   const links: ErdLink[] = [];
   for (const table of tables) {
+    for (const column of table.kind === "enum" ? [] : table.columns)
+      if (enums.has(enumOf(column.data_type)))
+        links.push({
+          from: table.name,
+          fromColumns: [column.name],
+          to: enumOf(column.data_type),
+          toColumns: [],
+          kind: "enum",
+        });
     for (const key of table.foreign_keys ?? [])
       links.push({
         from: table.name,
@@ -91,20 +149,23 @@ export function erdLayout(tables: NativeTable[]): ErdNode[] {
   for (const table of [...tables].sort((a, b) => a.name.localeCompare(b.name)))
     (columns[rank(table.name)] ??= []).push(table);
   const nodes: ErdNode[] = [];
+  let x = 0;
   columns.forEach((column, index) => {
     let y = 0;
+    const width = Math.max(BOX_WIDTH, ...(column ?? []).map(boxWidth));
     for (const table of column ?? []) {
       const height = HEADER + Math.max(1, table.columns.length) * ROW + 6;
       nodes.push({
         name: table.name,
-        x: index * (BOX_WIDTH + GAP_X),
+        x,
         y,
-        width: BOX_WIDTH,
+        width,
         height,
         rank: index,
       });
       y += height + GAP_Y;
     }
+    x += width + GAP_X;
   });
   return nodes;
 }
