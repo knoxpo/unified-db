@@ -41,6 +41,33 @@ if ! git -C "$root" diff --quiet -- editors/tree-sitter-udb; then
   echo "note: grammar changes are not committed; Zed loads them now, but its own Rebuild uses $rev"
 fi
 
+echo "== icon themes"
+# Zed draws file icons only from the active icon theme, so the .udb icon is merged into a
+# copy of each installed one: "Catppuccin Mocha" becomes "Catppuccin Mocha + UDB". The copies
+# are generated (not committed); rerun this script after an icon theme updates.
+installed=
+for dir in "$HOME/Library/Application Support/Zed/extensions/installed" "$HOME/.local/share/zed/extensions/installed"; do
+  [ -d "$dir" ] && installed=$dir
+done
+rm -rf "$here/icons/merged" "$here"/icon_themes/merged-*.json
+if command -v jq >/dev/null; then
+  for theme in "$installed"/*/icon_themes/*.json; do
+    [ -f "$theme" ] || continue
+    ext=$(basename "$(dirname "$(dirname "$theme")")")
+    [ "$ext" = unified-db-schema ] && continue
+    mkdir -p "$here/icons/merged/$ext"
+    cp -R "$installed/$ext/icons/." "$here/icons/merged/$ext/"
+    jq --arg to "./icons/merged/$ext/" '
+      walk(if type == "string" and startswith("./icons/") then $to + ltrimstr("./icons/") else . end)
+      | .name += " + UDB"
+      | .themes |= map(.name += " + UDB" | .file_suffixes.udb = "udb" | .file_icons.udb = {path: "./icons/udb.svg"})
+    ' "$theme" > "$here/icon_themes/merged-$ext-$(basename "$theme")" &&
+      echo "$ext: pick the theme with \" + UDB\" after its name in the icon theme selector"
+  done
+else
+  echo "note: jq is not installed; pick \"Unified DB Icons\" or install jq and rerun"
+fi
+
 if [ "${1:-}" = "--restart" ]; then
   echo "== restarting Zed"
   osascript -e 'quit app "Zed"' 2>/dev/null || true

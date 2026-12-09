@@ -50,7 +50,11 @@
         "extensions": [
           ".udb"
         ],
-        "configuration": "./language-configuration.json"
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/udb.svg",
+          "dark": "./icons/udb.svg"
+        }
       }
     ],
     "grammars": [

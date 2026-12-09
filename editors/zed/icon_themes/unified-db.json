@@ -1,0 +1,19 @@
+{
+  "$schema": "https://zed.dev/schema/icon_themes/v0.3.0.json",
+  "name": "Unified DB Icons",
+  "author": "Unified DB contributors",
+  "themes": [
+    {
+      "name": "Unified DB Icons",
+      "appearance": "dark",
+      "file_suffixes": { "udb": "udb" },
+      "file_icons": { "udb": { "path": "./icons/udb.svg" } }
+    },
+    {
+      "name": "Unified DB Icons Light",
+      "appearance": "light",
+      "file_suffixes": { "udb": "udb" },
+      "file_icons": { "udb": { "path": "./icons/udb.svg" } }
+    }
+  ]
+}

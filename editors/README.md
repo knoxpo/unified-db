@@ -18,6 +18,14 @@ line. The packages here only colour text and start that command.
 | `tree-sitter-udb/` | Tree-sitter grammar and highlight queries (used by Zed; usable by Neovim and Helix) |
 | `zed/` | Zed extension: language configuration, queries, launcher compiled to WebAssembly |
 | `vscode/` | VS Code extension: TextMate grammar, language configuration, launcher (also loads in Cursor) |
+| `icons/` | The `.udb` file icon (`udb.svg`); `vscode/icons/` and `zed/icons/` hold copies, since each package ships its own files |
+
+VS Code shows the icon on `.udb` files with any file icon theme that leaves the language
+without one of its own. Zed takes file icons only from the active icon theme, so `zed/dev-install.sh` (needs `jq`)
+also writes a copy of each installed icon theme with the `.udb` icon added: pick the one
+named like yours with ` + UDB` after it (`icon theme selector: toggle`), such as **Catppuccin
+Mocha + UDB**. The copies are generated, not committed; rerun the script after an icon theme
+updates. Without another icon theme, pick **Unified DB Icons**.
 
 ## What the server does
 

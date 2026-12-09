@@ -1,3 +1,5 @@
 target/
 *.wasm
 grammars/
+icons/merged/
+icon_themes/merged-*.json
