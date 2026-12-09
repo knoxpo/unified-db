@@ -3,7 +3,7 @@
 //! the parse, so it keeps working while the file has an error.
 use super::{Block, CLASS, Document, Entry, FIELD, KEYWORD, Kind, PROPERTY, Token, entries};
 
-const FUNCTION: u8 = 3;
+pub(super) const FUNCTION: u8 = 3;
 const VARIABLE: u8 = 6;
 
 /// A routine as written: enough to describe it and to resolve the names inside it.
@@ -140,7 +140,11 @@ pub(super) fn declarations<'a>(
 }
 
 /// Keywords, built-ins and generator settings, with what they mean.
-const WORDS: [(&str, &str); 51] = [
+const WORDS: [(&str, &str); 52] = [
+    (
+        "env",
+        "`env(\"NAME\")`: the environment variable holding a value, read when a command runs. In a datasource, `url env(\"DATABASE_URL\")` names the variable holding the connection URL; `--url` overrides it.",
+    ),
     ("model", "A collection: a table on PostgreSQL."),
     (
         "datasource",
@@ -363,6 +367,108 @@ fn word(text: &str) -> Option<&'static str> {
         .map(|(_, doc)| *doc)
 }
 
+/// A line of code using each word, shown under its documentation.
+const EXAMPLES: [(&str, &str); 33] = [
+    ("let", "let total = orderTotal(orderId)"),
+    (
+        "if",
+        "if (amount <= 0) {\n  raise \"amount must be positive\"\n}",
+    ),
+    (
+        "for",
+        "for (item in OrderItem where OrderItem.orderId == orderId) {\n  total = total + item.qty\n}",
+    ),
+    ("return", "return coalesce(total, 0)"),
+    ("raise", "raise \"not enough stock\""),
+    (
+        "insert",
+        "insert StockEvent { productId: new.id, delta: new.stock - old.stock }",
+    ),
+    (
+        "update",
+        "update Product set { stock: stock + amount } where id == productId",
+    ),
+    ("delete", "delete Review where productId == id"),
+    (
+        "when",
+        "trigger audit after update on Product when (old.stock != new.stock) { … }",
+    ),
+    ("one", "let order = one(Order where id == orderId)"),
+    (
+        "count",
+        "if (count(OrderItem where orderId == id) == 0) {\n  raise \"empty order\"\n}",
+    ),
+    (
+        "exists",
+        "if (exists(Review where productId == id && rating < 2)) { … }",
+    ),
+    (
+        "sum",
+        "let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)",
+    ),
+    (
+        "min",
+        "let cheapest = min(Product.price where Product.categoryId == id)",
+    ),
+    (
+        "max",
+        "let latest = max(Order.createdAt where Order.customerId == id)",
+    ),
+    (
+        "avg",
+        "let rating = avg(Review.rating where Review.productId == id)",
+    ),
+    (
+        "now",
+        "update Order set { paidAt: now() } where id == orderId",
+    ),
+    ("coalesce", "return coalesce(total, 0)"),
+    (
+        "length",
+        "if (length(name) > 80) {\n  raise \"name too long\"\n}",
+    ),
+    ("lower", "let key = lower(email)"),
+    ("upper", "let code = upper(country)"),
+    ("abs", "let change = abs(new.stock - old.stock)"),
+    ("round", "let gross = round(price * 1.2)"),
+    ("concat", "let label = concat(first, \" \", last)"),
+    ("substring", "let prefix = substring(code, 0, 3)"),
+    ("padStart", "let id = padStart(toHex(n), 8, \"0\")"),
+    ("toHex", "let id = padStart(toHex(n), 8, \"0\")"),
+    ("hex", "let token = hex(randomBytes(16))"),
+    ("byteAt", "let first = byteAt(randomBytes(4), 0)"),
+    ("randomBytes", "let token = hex(randomBytes(16))"),
+    ("epochSeconds", "let stamp = epochSeconds()"),
+    ("env", "datasource db {\n  url env(\"DATABASE_URL\")\n}"),
+    (
+        "new",
+        "trigger touch before update on Product {\n  new.updatedAt = now()\n}",
+    ),
+];
+
+/// A word's documentation as markdown, and its signature when it has one. A documentation
+/// that starts with "`signature`: " shows the signature as code; an example follows when
+/// there is one.
+pub(super) fn rich(name: &str, doc: &str) -> (Option<String>, String) {
+    let signed = doc
+        .strip_prefix('`')
+        .and_then(|rest| rest.split_once("`: "))
+        .filter(|(sig, _)| sig.starts_with(name) && !sig.contains('`'));
+    let (detail, mut text) = match signed {
+        Some((sig, rest)) => (Some(sig.to_string()), format!("```udb\n{sig}\n```\n{rest}")),
+        None => (None, doc.to_string()),
+    };
+    if let Some((_, example)) = EXAMPLES.iter().find(|(n, _)| *n == name) {
+        text.push_str(&format!("\n\n**Example**\n```udb\n{example}\n```"));
+    }
+    (detail, text)
+}
+
+/// A word's documentation as markdown.
+fn word_doc(name: &str) -> Option<String> {
+    word(name).map(|doc| rich(name, doc).1)
+}
+
 /// The model block named `name`.
 fn model<'d, 'a>(document: &'d Document<'a>, name: &str) -> Option<&'d Block<'a>> {
     document
@@ -448,7 +554,8 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
         return settings(generator)
             .iter()
             .find(|(name, _)| *name == token.text)
-            .map(|(_, doc)| doc.to_string());
+            .map(|(_, doc)| doc.to_string())
+            .or_else(|| (token.text == "env").then(|| word_doc("env")).flatten());
     }
     if let Some(routine) = routine {
         // A variable or parameter: what it holds.
@@ -456,7 +563,7 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
             let holds = row.map_or("a value".to_string(), |m| format!("a row of `{m}`"));
             return Some(format!("`{name}` — {holds}, in `{}`", routine.name.text));
         }
-        return word(token.text).map(str::to_string);
+        return word_doc(token.text);
     }
     // In a model or type: one of its fields, wherever it is named.
     if let Some(block) = document.blocks.iter().find(|b| {
@@ -478,7 +585,7 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
             | "procedure"
             | "trigger"
     );
-    top.then(|| word(token.text)).flatten().map(str::to_string)
+    top.then(|| word_doc(token.text)).flatten()
 }
 
 /// Where a routine named `name` is declared.
@@ -812,15 +919,7 @@ pub(super) fn no_argument_result(header: &str) -> Option<String> {
 pub(super) fn imported_hover(document: &Document, name: &str) -> Option<String> {
     let (source, _, path) = importing(document, name)?;
     let other = Document::new(&source);
-    let (text, line) = if let Some(routine) = other.routines.iter().find(|r| r.name.text == name) {
-        (
-            format!("```udb\n{}\n```", routine.header),
-            routine.name.line,
-        )
-    } else {
-        let block = other.blocks.iter().find(|b| b.name.text == name)?;
-        (super::block_text(block), block.name.line)
-    };
+    let (text, line) = super::declared(&other, name)?;
     Some(super::with_docs(
         format!("{text}\n\nfrom \"{path}\""),
         other.docs(line),

@@ -1638,18 +1638,73 @@ fn diagnostics(source: &str, uri: Option<&str>) -> Json {
     }])
 }
 
-/// A model, type or enum in one line: its kind, name and member names.
-fn block_text(block: &Block) -> String {
-    let names: Vec<&str> = block.fields.iter().map(|(name, _)| name.text).collect();
-    match (block.model, block.typed) {
-        (true, _) => format!("model `{}` — fields: {}", block.name.text, names.join(", ")),
-        (_, true) if block.name.text == "auth" => format!(
-            "`auth` — values the client sets for each transaction: {}",
-            names.join(", ")
-        ),
-        (_, true) => format!("type `{}` — fields: {}", block.name.text, names.join(", ")),
-        _ => format!("enum `{}` — {}", block.name.text, names.join(", ")),
+/// Lines of a declaration shown in a hover; a longer one ends in `…`.
+const SHOWN_LINES: usize = 24;
+
+/// A model, type, enum or `auth` block as declared, comments left out, then what it is.
+fn block_text(document: &Document, block: &Block) -> String {
+    let lines: Vec<&str> = (block.name.line..=block.end.max(block.name.line))
+        .filter_map(|l| document.lines.get(l))
+        .map(|line| line[..code_end(line)].trim_end())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut shown = lines.clone();
+    if lines.len() > SHOWN_LINES {
+        shown.truncate(SHOWN_LINES - 2);
+        shown.extend(["  …", lines[lines.len() - 1]]);
     }
+    let count = block.fields.len();
+    let plural = if count == 1 { "" } else { "s" };
+    let what = match (block.model, block.typed) {
+        (true, _) => format!("model with {count} field{plural}: a table on PostgreSQL"),
+        (_, true) if block.name.text == "auth" => {
+            "values the client sets for each transaction; rules read them as `auth.name`".into()
+        }
+        (_, true) => format!("type with {count} field{plural}: a JSON value the database checks"),
+        _ => format!("enum with {count} value{plural}"),
+    };
+    format!("```udb\n{}\n```\n{what}", shown.join("\n"))
+}
+
+/// A model, type, enum or routine declared in `document`: its text and the line its
+/// documentation sits above.
+fn declared(document: &Document, name: &str) -> Option<(String, usize)> {
+    if let Some(block) = document.block(name) {
+        return Some((block_text(document, block), block.name.line));
+    }
+    let routine = document.routines.iter().find(|r| r.name.text == name)?;
+    Some((
+        format!("```udb\n{}\n```", routine.header),
+        routine.name.line,
+    ))
+}
+
+/// What completion shows for each declaration in reach: this file's and its imports'.
+fn declarations(document: &Document) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for (source, path, names) in logic::imported_sources(document) {
+        let other = Document::new(&source);
+        for name in names {
+            if let Some((text, line)) = declared(&other, &name) {
+                let text = with_docs(format!("{text}\n\nfrom \"{path}\""), other.docs(line));
+                out.insert(name, text);
+            }
+        }
+    }
+    let names = document.blocks.iter().map(|b| b.name.text);
+    for name in names.chain(document.routines.iter().map(|r| r.name.text)) {
+        if let Some((text, line)) = declared(document, name) {
+            out.insert(name.to_string(), with_docs(text, document.docs(line)));
+        }
+    }
+    out
+}
+
+/// The first line of a declaration's code block, for completion's one-line detail.
+fn first_code_line(text: &str) -> Option<String> {
+    let code = text.strip_prefix("```udb\n")?;
+    let line = code.lines().next()?.trim_end();
+    Some(line.trim_end_matches('{').trim_end().to_string())
 }
 
 /// A value of an enum, declared here or imported: at its declaration or where it is used,
@@ -1712,7 +1767,7 @@ fn hover(source: &str, uri: Option<&str>, position: &Json) -> Json {
     .or_else(|| {
         document
             .block(token.text)
-            .map(|block| with_docs(block_text(block), document.docs(block.name.line)))
+            .map(|block| with_docs(block_text(&document, block), document.docs(block.name.line)))
     })
     .or_else(|| {
         document
@@ -1844,14 +1899,32 @@ fn formatting(source: &str, uri: Option<&str>) -> Json {
 }
 
 fn completion(source: &str, uri: Option<&str>, position: &Json, snippets: bool) -> Json {
-    let document = Document::new(source);
+    let document = Document::new(source).at(uri.and_then(file_path));
     let (line, col) = document.cursor(position);
-    let items: Vec<Json> = complete_in(source, uri.and_then(file_path), line, col)
+    let found = complete_in(source, uri.and_then(file_path), line, col);
+    // Models, enums, types and routines show their declaration; built once, only when needed.
+    let named = |kind: u8| matches!(kind, CLASS | ENUM | STRUCT | logic::FUNCTION);
+    let declared = if found.iter().any(|e| e.doc.is_empty() && named(e.kind)) {
+        declarations(&document)
+    } else {
+        Default::default()
+    };
+    let items: Vec<Json> = found
         .into_iter()
         .map(|entry| {
             let mut item = json!({"label": entry.label, "kind": entry.kind});
-            if !entry.doc.is_empty() {
-                item["documentation"] = json!({"kind": "markdown", "value": entry.doc});
+            let (detail, doc) = match entry.doc {
+                "" if named(entry.kind) => match declared.get(&entry.label) {
+                    Some(text) => (first_code_line(text), text.clone()),
+                    None => (None, String::new()),
+                },
+                doc => logic::rich(&entry.label, doc),
+            };
+            if let Some(detail) = detail {
+                item["detail"] = detail.into();
+            }
+            if !doc.is_empty() {
+                item["documentation"] = json!({"kind": "markdown", "value": doc});
             }
             match entry.insert {
                 Some(insert) if snippets => {

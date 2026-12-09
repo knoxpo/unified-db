@@ -571,8 +571,16 @@ fn type_blocks_format_and_describe_like_models() {
         "type Geo {\n  lat Float\n  lon Float?\n}\n\nmodel M {\n  id Int @id\n  at Geo\n}\n";
     assert_eq!(format(source).unwrap(), formatted);
     let position = json!({"line": 7, "character": 6});
-    let text = hover(formatted, None, &position)["contents"]["value"].to_string();
-    assert!(text.contains("type `Geo` — fields: lat, lon"), "{text}");
+    let text = hover(formatted, None, &position)["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.starts_with(
+            "```udb\ntype Geo {\n  lat Float\n  lon Float?\n}\n```\ntype with 2 fields"
+        ),
+        "{text}"
+    );
     let outline = symbols(formatted);
     assert_eq!(outline[0]["kind"], 23);
     assert_eq!(outline[0]["children"][1]["name"], "lon");
@@ -790,7 +798,7 @@ fn imported_names_hover_jump_and_complete_across_files() {
     };
     assert!(
         hover_text("  total Money", 9)
-            .contains("type `Money` — fields: amount\n\nfrom \"./lib/billing.udb\"")
+            .contains("```udb\ntype Money {\n  amount Int\n}\n```\ntype with 1 field: a JSON value the database checks\n\nfrom \"./lib/billing.udb\"")
     );
     assert!(hover_text("return cents", 8).contains("function cents(amount: Int): Int"));
     assert!(hover_text("@default(nanoid", 10).contains("from \"udb:crypto\""));
@@ -1283,4 +1291,79 @@ fn roles_auth_and_rules_complete_hover_jump_and_format() {
         "role customer\nrole staff\nrole admin inherits staff, customer\n\nauth {\n  userId Int\n  region Text?\n}\n\nmodel Order {\n  id         Int @id\n  customerId Int\n  @@allow(read, customer, where: customerId == auth.userId)\n}\n\npolicy p on Order {\n  roles staff\n  allow read, update\n  where id > 1\n}\n"
     );
     assert_eq!(format(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn hover_and_completion_show_declarations_and_documented_builtins() {
+    let source = "enum Tier {\n  free // cheap\n  gold\n}\n\n/// What a customer buys.\nmodel Order {\n  id Int @id\n  total Int // cents\n  tier Tier\n}\n\ndatasource db {\n  provider \"postgresql\"\n  url env(\"DATABASE_URL\")\n}\n\nfunction orderTotal(orderId: Int): Int {\n  let total = sum(Order.total where Order.id == orderId)\n  return coalesce(total, 0)\n}\n";
+    let mark = |needle: &str, offset: usize| {
+        let i = source.find(needle).unwrap() + offset;
+        format!("{}‸{}", &source[..i], &source[i..])
+    };
+    // A model reads as declared, its comments left out, and its `///` documentation after.
+    let order = hover_at(&mark("  tier Tier", 8));
+    assert_eq!(
+        order, "```udb\nenum Tier {\n  free\n  gold\n}\n```\nenum with 2 values",
+        "{order}"
+    );
+    let order = hover_at(&mark("Order.total", 2));
+    assert!(
+        order.starts_with(
+            "```udb\nmodel Order {\n  id Int @id\n  total Int\n  tier Tier\n}\n```\nmodel with 3 fields"
+        ) && order.ends_with("What a customer buys."),
+        "{order}"
+    );
+    // Built-in functions show their signature as code, then an example.
+    let sum = hover_at(&mark("sum(", 1));
+    assert!(
+        sum.starts_with("```udb\nsum(Model.field where …)\n```\nthe sum over")
+            && sum.contains("**Example**\n```udb\nlet total = sum("),
+        "{sum}"
+    );
+    let env = hover_at(&mark("env(", 1));
+    assert!(
+        env.starts_with("```udb\nenv(\"NAME\")\n```") && env.contains("**Example**"),
+        "{env}"
+    );
+
+    // Completion: the same text as documentation, and a one-line detail.
+    let at = source.find("  return").unwrap() + 2;
+    let line = source[..at].matches('\n').count();
+    let items = completion(source, None, &json!({"line": line, "character": 2}), true);
+    let item = |label: &str| {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["label"] == label)
+            .unwrap_or_else(|| panic!("{label}: {items}"))
+            .clone()
+    };
+    assert_eq!(item("sum")["detail"], "sum(Model.field where …)");
+    assert!(
+        item("sum")["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("**Example**")
+    );
+    assert_eq!(item("Order")["detail"], "model Order");
+    assert!(
+        item("Order")["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("```udb\nmodel Order {")
+    );
+    assert_eq!(
+        item("orderTotal")["detail"],
+        "function orderTotal(orderId: Int): Int"
+    );
+
+    // A long model ends in `…` before its closing brace.
+    let fields: String = (0..40).map(|i| format!("  f{i} Int\n")).collect();
+    let long = format!("model Big {{\n  id Int @id\n{fields}}}\n");
+    let shown = hover_at(&format!("model B‸{}", &long["model B".len()..]));
+    assert!(
+        shown.contains("  f19 Int\n  …\n}\n```") && !shown.contains("f20"),
+        "{shown}"
+    );
 }

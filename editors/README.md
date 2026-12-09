@@ -45,11 +45,14 @@ line. The packages here only colour text and start that command.
   after `=`. In a routine: statements,
   built-ins, functions and procedures, variables, `new`/`old` in a trigger, models after
   `insert`/`update`/`delete`/`in`, and a model's fields after `new.`, `old.`, a row
-  variable or `Model.`.
+  variable or `Model.`. Each item carries a one-line detail (a built-in's signature, a
+  model's or routine's first line) and the same documentation hover shows.
 - **Hover**: attributes; a field's declaration wherever it is named (in its model, in an
-  attribute list, as `Model.field`, `new.field` or `row.field`); models, enums and types;
-  a routine's signature at its declaration and at calls; a variable and what it holds;
-  generator blocks and settings; the routine language's keywords and built-ins; an enum
+  attribute list, as `Model.field`, `new.field` or `row.field`); models, enums, types and
+  the `auth` block as declared, imported ones with the file they come from; a routine's
+  signature at its declaration and at calls; a variable and what it holds; generator blocks
+  and settings; the routine language's keywords and built-ins, with their signature and an
+  example (`sum`, `coalesce`, `env`, …); an enum
   value where it is declared or used; a role and the `auth` block. Each shows its `///` documentation: the `///` lines
   right above the declaration, or a `///` comment at the end of its line.
 - **Go to definition** for models, enums, types, routines and generators; **outline** with
