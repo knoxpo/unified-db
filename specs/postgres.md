@@ -15,7 +15,12 @@ udb diff FILE --url URL    print the SQL push would run
 udb push FILE --url URL [--accept-data-loss] [--prune]
 udb generate FILE          every client the file's generator blocks name
 udb generate FILE --out DIR [--package NAME]    one Go client, by hand
+udb help [COMMAND]         the full help of a command; also COMMAND --help
+udb completions bash|zsh|fish    a shell completion script
 ```
+
+A wrong command line exits 2 and names the nearest command; a command that ran and
+failed exits 1.
 
 Without `--url`, the URL comes from the variable a `datasource` block names with `url
 env("NAME")`, else from `DATABASE_URL`. A datasource's `version` list refuses a server of

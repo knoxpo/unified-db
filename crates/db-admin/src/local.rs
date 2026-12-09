@@ -4,36 +4,208 @@ mod daemon;
 #[cfg(unix)]
 mod profile;
 
+#[cfg_attr(not(unix), allow(unused_imports))]
+use db_schema::cli::{App, Command, SHELLS, UsageError};
 use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const HELP: &str = "Unified DB — local database, terminal interface, and web Studio
-
-  unified-db                 Start the local database and open its interface
-  unified-db start           Start in the background (initialize on first use)
-  unified-db ui              Start if needed and open the connected interface
-  unified-db studio          Start if needed and open the Bun/React web interface
-  unified-db status          Check authenticated connectivity and database status
-  unified-db sql SQL [JSON]  Run one SQL statement; optional tagged parameter array
-  unified-db schema ...      Validate, format, pull, diff or push a schema file
-  unified-db generate FILE --out DIR   Write a typed client (--lang rust|typescript)
-  unified-db stop            Stop gracefully, preserving durable records
-  unified-db restart         Stop and start the local server
-  unified-db init            Create a private local profile without starting it
-
-Options: --home DIR (default: $UNIFIED_DB_HOME or ~/.unified-db)
-         --port PORT (new profiles only; default 6432)
-         --web-port PORT (Studio only; default 5555; 0 chooses a free port)
-         --no-open (Studio only; print URL without opening a browser)
-Examples: unified-db sql 'SELECT 1;'
-          unified-db --home ./test-db --port 7432 start
-
-Local profiles generate their own TLS certificates and encryption key in Rust.
-The interface supports SQL and connection/server settings. No config is needed
-for the default local profile. The database remains experimental.";
+/// The `unified-db` command line: help pages, completions and the unknown-command hint all
+/// come from this table.
+pub static APP: App = App {
+    bin: "unified-db",
+    logo: "UNIFIED DB",
+    name: "Unified DB",
+    tagline: "experimental local database, terminal interface, and web Studio",
+    version: env!("CARGO_PKG_VERSION"),
+    commands: &[
+        Command::new(
+            "start",
+            "",
+            "Start in the background (initialize on first use)",
+        )
+        .flags(&[("--port PORT", "Port for a new profile (default 6432)")])
+        .examples(&[
+            "unified-db start",
+            "unified-db --home ./test-db --port 7432 start",
+        ])
+        .notes(&[
+            "Local profiles generate their own TLS certificates and encryption key.",
+            "No config is needed for the default profile.",
+        ]),
+        Command::new("ui", "", "Start if needed and open the terminal interface").notes(&[
+            "Needs an interactive terminal; `unified-db` with no command does the same.",
+            "`tui` is another name for this command.",
+        ]),
+        Command::new("tui", "", "Start if needed and open the terminal interface").hidden(),
+        Command::new("studio", "", "Start if needed and open the web Studio")
+            .flags(&[
+                (
+                    "--web-port PORT",
+                    "Studio port (default 5555; 0 chooses a free port)",
+                ),
+                ("--no-open", "Print the URL without opening a browser"),
+            ])
+            .examples(&[
+                "unified-db studio",
+                "unified-db studio --web-port 0 --no-open",
+            ]),
+        Command::new(
+            "status",
+            "",
+            "Check authenticated connectivity and database status",
+        )
+        .notes(&["Fails when the local server is not running."]),
+        Command::new("sql", "SQL [PARAMETERS_JSON]", "Run one SQL statement")
+            .examples(&[
+                "unified-db sql 'SELECT 1;'",
+                "unified-db sql 'SELECT * FROM users WHERE id = $1;' '[{\"Int\":7}]'",
+            ])
+            .notes(&[
+                "PARAMETERS_JSON is an optional tagged parameter array.",
+                "The result is JSON on standard output; the request id goes to standard error.",
+            ]),
+        Command::new(
+            "schema",
+            "",
+            "Validate, format, pull, diff or push a schema file",
+        )
+        .subcommands(&[
+            Command::new("validate", "FILE", "Check a schema file without connecting"),
+            Command::new(
+                "format",
+                "FILE",
+                "Rewrite a schema file with standard spacing",
+            )
+            .notes(&["Comments are kept."]),
+            Command::new(
+                "lsp",
+                "",
+                "Serve the Language Server Protocol on stdin and stdout",
+            ),
+            Command::new(
+                "pull",
+                "[FILE]",
+                "Write the database's schema to a new FILE, or print it",
+            ),
+            Command::new("diff", "FILE", "Show what push would change")
+                .notes(&["Runs the push and rolls it back; nothing is kept."]),
+            Command::new(
+                "push",
+                "FILE [--accept-data-loss] [--prune]",
+                "Make the database match FILE in one transaction",
+            )
+            .flags(&[
+                ("--accept-data-loss", "Run a push that can lose data"),
+                (
+                    "--prune",
+                    "Also drop what the database has and FILE does not",
+                ),
+            ])
+            .examples(&[
+                "unified-db schema diff app.udb",
+                "unified-db schema push app.udb",
+            ]),
+            Command::new("history", "", "List the pushes recorded in the database"),
+            Command::new(
+                "rollback",
+                "[--accept-data-loss]",
+                "Push the schema recorded before the latest push",
+            )
+            .flags(&[("--accept-data-loss", "Run a rollback that can lose data")]),
+        ])
+        .examples(&[
+            "unified-db schema validate app.udb",
+            "unified-db schema push app.udb",
+        ]),
+        Command::new(
+            "generate",
+            "FILE --out DIR",
+            "Write a typed client or diagrams for a schema",
+        )
+        .flags(&[
+            ("--out DIR", "Directory to write into"),
+            (
+                "--lang LANG",
+                "rust (default), typescript, mermaid or drawio",
+            ),
+            (
+                "--diagrams LIST",
+                "With mermaid or drawio: er, class, usecase, sequence (default all)",
+            ),
+            (
+                "--emit-ir",
+                "Also write DIR/schema.json, the language-neutral schema model",
+            ),
+        ])
+        .examples(&[
+            "unified-db generate app.udb --out src/db",
+            "unified-db generate app.udb --out web/db --lang typescript",
+            "unified-db generate app.udb --out docs --lang mermaid --diagrams er,class",
+        ])
+        .notes(&[
+            "Offline: reads only the schema file.",
+            "rust: DIR/unified_db.rs, for a crate that depends on db-orm.",
+            "typescript: DIR/unified_db.ts and DIR/runtime/, written once and then yours to edit.",
+            "mermaid: one .mmd file per diagram. drawio: DIR/schema.drawio with a page each.",
+        ]),
+        Command::new("stop", "", "Stop gracefully, preserving durable records"),
+        Command::new("restart", "", "Stop and start the local server"),
+        Command::new(
+            "init",
+            "",
+            "Create a private local profile without starting it",
+        )
+        .flags(&[("--port PORT", "Port for the new profile (default 6432)")]),
+        Command::new(
+            "completions",
+            "bash|zsh|fish",
+            "Print a shell completion script",
+        )
+        .subcommands(SHELLS)
+        .examples(&[
+            "unified-db completions zsh > \"${fpath[1]}/_unified-db\"",
+            "unified-db completions bash > ~/.local/share/bash-completion/completions/unified-db",
+            "unified-db completions fish > ~/.config/fish/completions/unified-db.fish",
+            "source <(unified-db completions zsh)",
+        ])
+        .notes(&["Start a new shell after installing. The last example loads it for one session."]),
+        Command::new("help", "[command]", "Show help for a command"),
+        Command::new("_serve", "", "Run the local server in the foreground").hidden(),
+    ],
+    flags: &[
+        (
+            "--home DIR",
+            "Database home (default: $UNIFIED_DB_HOME or ~/.unified-db)",
+        ),
+        ("--port PORT", "Port for a new profile (default 6432)"),
+        (
+            "--web-port PORT",
+            "Studio port (default 5555; 0 chooses a free port)",
+        ),
+        (
+            "--no-open",
+            "Studio: print the URL without opening a browser",
+        ),
+        ("-h, --help", "Show this help"),
+        ("-V, --version", "Print version"),
+    ],
+    examples: &[
+        "unified-db",
+        "unified-db sql 'SELECT 1;'",
+        "unified-db --home ./test-db --port 7432 start",
+    ],
+    exit_codes: &[
+        ("0", "Command completed"),
+        (
+            "1",
+            "Command failed: cannot connect, rejected schema, SQL error",
+        ),
+        ("2", "Usage error: unknown command, bad flag, missing value"),
+    ],
+};
 
 #[cfg(unix)]
 fn lock_file(path: &Path) -> Result<File> {
@@ -92,10 +264,6 @@ impl Options {
                     }
                     port = Some(value);
                 }
-                "--help" | "-h" | "help" => {
-                    command = Some("help".into());
-                    break;
-                }
                 value if command.is_none() => {
                     command = Some(value.to_string());
                     if matches!(value, "sql" | "schema" | "generate") {
@@ -104,9 +272,7 @@ impl Options {
                     }
                 }
                 _ => {
-                    return Err(
-                        format!("Unexpected argument {argument}. Use unified-db --help").into(),
-                    );
+                    return Err(UsageError(format!("unexpected argument '{argument}'")).into());
                 }
             }
         }
@@ -133,31 +299,16 @@ impl Options {
 pub fn run(arguments: &[String]) -> Result<()> {
     use db_client::{Client, request_id};
     use db_core::wire::Operation;
-    let options = Options::parse(arguments)?;
-    if options.command == "help" {
-        println!("{HELP}");
+    let style = db_schema::cli::Style::for_stdout();
+    if let Some(text) = APP.builtin(&style, arguments)? {
+        db_schema::cli::emit(&text);
         return Ok(());
     }
-    if !matches!(
-        options.command.as_str(),
-        "init"
-            | "start"
-            | "stop"
-            | "restart"
-            | "status"
-            | "ui"
-            | "tui"
-            | "studio"
-            | "sql"
-            | "schema"
-            | "generate"
-            | "_serve"
-    ) {
-        return Err(format!(
-            "Unknown command '{}'. Use unified-db --help",
-            options.command
-        )
-        .into());
+    let options = Options::parse(arguments)?;
+    // No command and no terminal to open the interface in.
+    if options.command == "help" {
+        db_schema::cli::emit(&APP.root_help(&style));
+        return Ok(());
     }
     let profile = profile::Profile::at(&options.root)?;
     if options.command == "_serve" {
@@ -242,9 +393,6 @@ pub fn run(arguments: &[String]) -> Result<()> {
                 options.arguments.first().map(String::as_str),
                 Some("validate" | "format" | "lsp")
             );
-            if options.arguments.is_empty() {
-                return Err(crate::schema::USAGE.into());
-            }
             let config = if offline {
                 None
             } else {
@@ -264,7 +412,10 @@ pub fn run(arguments: &[String]) -> Result<()> {
         }
         "sql" => {
             if !(1..=2).contains(&options.arguments.len()) {
-                return Err("usage: unified-db sql SQL [PARAMETERS_JSON]".into());
+                return Err(UsageError(
+                    "sql takes one statement and an optional parameter array".into(),
+                )
+                .into());
             }
             let config = profile.client().map_err(|error| {
                 format!("Local profile unavailable: {error}. Run 'unified-db start' first")
@@ -292,7 +443,7 @@ pub fn run(arguments: &[String]) -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
-        _ => unreachable!(),
+        other => return Err(UsageError(format!("unknown command '{other}'")).into()),
     }
     Ok(())
 }

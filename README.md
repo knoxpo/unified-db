@@ -59,6 +59,17 @@ unified-db ui
 unified-db stop
 ```
 
+Every command has its own help page, and the shell can complete commands and flags:
+
+```sh
+unified-db --help
+unified-db help schema push        # same as: unified-db schema push --help
+unified-db completions zsh > "${fpath[1]}/_unified-db"   # or bash, fish
+```
+
+A wrong command line (unknown command, bad flag) exits 2 and names the nearest
+command; a command that ran and failed exits 1.
+
 `init` creates the profile without starting it. `start` reuses an existing ready instance. `stop` waits for graceful shutdown;
 `restart` stops and starts it, preserving durable rows. Memory-only rows have
 their normal restart semantics. `status` verifies the authenticated native

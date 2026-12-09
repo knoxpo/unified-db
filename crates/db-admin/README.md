@@ -14,6 +14,8 @@ unified-db [--home DIR] [--port PORT] [COMMAND]
 unified-db start | stop | restart | status | init | ui
 unified-db sql SQL [PARAMETERS_JSON]
 unified-db studio [--web-port PORT] [--no-open]
+unified-db help [COMMAND] | COMMAND --help | --version
+unified-db completions bash|zsh|fish
 ```
 
 The default local profile is `$UNIFIED_DB_HOME` or `~/.unified-db`. First start

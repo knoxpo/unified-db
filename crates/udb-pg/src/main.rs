@@ -1,4 +1,6 @@
-//! `udb`: schema file commands against PostgreSQL.
+//! `udb`: one schema language for several databases. PostgreSQL is migrated and read;
+//! Redis models are checked and get clients.
+use db_schema::cli::{self, App, Command, SHELLS, Style, UsageError};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -8,43 +10,209 @@ use udb_pg::{LEDGER, desired, diff, introspect};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
-  validate FILE     Check a schema file for PostgreSQL without connecting
-  format FILE       Rewrite a schema file with standard spacing; comments are kept
-  lsp               Serve the Language Server Protocol on standard input and output
-  info              Show the server version and optional capabilities
-  diff FILE         Print the SQL that push would run
-  push FILE [--accept-data-loss] [--prune]
-                    Make the database match FILE in one transaction
-  partitions FILE [--accept-data-loss]
-                    Make the range partitions the date now needs; with the flag, also drop
-                    those older than keep. Safe to run from cron
-  tenants           List the tenants: schemas t_<tenant> made by push --tenant
-  advise FILE [--json]
-                    Propose partitions and tenant schemas from the schema file and, with a
-                    URL, the database's own statistics. Only reads
-  generate FILE     Write the clients the file's generator blocks name (go, typescript,
-                    rust), each into its output directory, relative to FILE. The runtime
-                    and adapter files beside them are written once and are then yours
-  generate FILE --upgrade-runtime [--yes]
-                    Also replace runtime and adapter files nobody edited; with --yes, the
-                    edited ones too, keeping each edited copy as FILE.bak
-  generate FILE --out DIR [--package NAME]
-                    Write only a typed Go client (package NAME, default db) into DIR
-  diagram FILE --format mermaid|drawio --out DIR [--diagrams LIST]
-                    Write diagrams of the schema into DIR: er, class, usecase, sequence
-                    (LIST, comma separated; default all). Mermaid: one .mmd file each;
-                    drawio: schema.drawio with a page each. A generator block named
-                    mermaid or drawio does the same from generate
-  diff, push and partitions take --tenant NAME (the shared tables and that tenant's
-  @@tenant tables) or --all-tenants (the shared tables and every tenant, one transaction);
-  without either they cover the shared tables only.
-The connection URL comes from --url, else the variable a datasource block names with
-  url env(\"NAME\"), else DATABASE_URL. A datasource's version list refuses other servers.
-A schema with several datasources: validate, diff, push, partitions and advise cover each
-  postgresql one in turn, or the one --datasource NAME picks; each reads its own
-  url env(\"NAME\"), and --url needs --datasource. A redis datasource is checked by
-  validate and has nothing to push.";
+const TENANT_ONE: &str =
+    "--tenant NAME covers the shared tables and that tenant's @@tenant tables; --all-tenants the";
+const TENANT_ALL: &str =
+    "shared tables and every tenant in one transaction; neither, the shared tables only.";
+
+/// The `udb` command line: help pages, completions and the unknown-command hint all come
+/// from this table.
+static APP: App = App {
+    bin: "udb",
+    logo: "UNIFIED DB\nORM",
+    name: "Unified DB ORM",
+    tagline: "one schema language for every database · PostgreSQL and Redis today",
+    version: env!("CARGO_PKG_VERSION"),
+    commands: &[
+        Command::new(
+            "validate",
+            "FILE",
+            "Check a schema file for its datasources without connecting",
+        )
+        .notes(&["A redis datasource is checked too; it has nothing to push."]),
+        Command::new(
+            "format",
+            "FILE",
+            "Rewrite a schema file with standard spacing",
+        )
+        .notes(&["Comments are kept."]),
+        Command::new(
+            "lsp",
+            "",
+            "Serve the Language Server Protocol on stdin and stdout",
+        ),
+        Command::new(
+            "info",
+            "",
+            "Show the server version and optional capabilities",
+        ),
+        Command::new("diff", "FILE", "Print the SQL that push would run")
+            .flags(&[
+                (
+                    "--tenant NAME",
+                    "Cover one tenant as well as the shared tables",
+                ),
+                (
+                    "--all-tenants",
+                    "Cover every tenant as well as the shared tables",
+                ),
+            ])
+            .notes(&[TENANT_ONE, TENANT_ALL]),
+        Command::new(
+            "push",
+            "FILE [--accept-data-loss] [--prune]",
+            "Make the database match FILE in one transaction",
+        )
+        .flags(&[
+            ("--accept-data-loss", "Run a push that can lose data"),
+            (
+                "--prune",
+                "Also drop what the database has and FILE does not",
+            ),
+            (
+                "--tenant NAME",
+                "Cover one tenant as well as the shared tables",
+            ),
+            (
+                "--all-tenants",
+                "Cover every tenant as well as the shared tables",
+            ),
+        ])
+        .examples(&[
+            "udb diff schema.udb",
+            "udb push schema.udb",
+            "udb push schema.udb --tenant acme",
+        ])
+        .notes(&[
+            TENANT_ONE,
+            TENANT_ALL,
+            "Each datasource is its own database: one transaction and one history each.",
+        ]),
+        Command::new(
+            "partitions",
+            "FILE [--accept-data-loss]",
+            "Make the range partitions the date now needs",
+        )
+        .flags(&[
+            ("--accept-data-loss", "Also drop partitions older than keep"),
+            (
+                "--tenant NAME",
+                "Cover one tenant as well as the shared tables",
+            ),
+            (
+                "--all-tenants",
+                "Cover every tenant as well as the shared tables",
+            ),
+        ])
+        .notes(&["Safe to run from cron.", TENANT_ONE, TENANT_ALL]),
+        Command::new(
+            "tenants",
+            "",
+            "List the tenants: schemas t_<tenant> made by push --tenant",
+        ),
+        Command::new(
+            "advise",
+            "FILE [--json]",
+            "Propose partitions and tenant schemas",
+        )
+        .flags(&[("--json", "Print the advice as JSON")])
+        .notes(&[
+            "Reads the schema file and, with a URL, the database's own statistics. Only reads.",
+        ]),
+        Command::new(
+            "generate",
+            "FILE",
+            "Write the clients the file's generator blocks name",
+        )
+        .flags(&[
+            (
+                "--upgrade-runtime",
+                "Also replace runtime and adapter files nobody edited",
+            ),
+            (
+                "--yes",
+                "With --upgrade-runtime: replace edited ones too, keeping FILE.bak",
+            ),
+            ("--out DIR", "Write only a typed Go client into DIR"),
+            (
+                "--package NAME",
+                "With --out: the Go package name (default db)",
+            ),
+        ])
+        .examples(&[
+            "udb generate schema.udb",
+            "udb generate schema.udb --upgrade-runtime",
+            "udb generate schema.udb --out ./db --package store",
+        ])
+        .notes(&[
+            "Generators: go, typescript, rust, mermaid, drawio.",
+            "Each writes into its output directory, relative to FILE.",
+            "The runtime and adapter files beside the clients are written once and are then yours.",
+        ]),
+        Command::new(
+            "diagram",
+            "FILE --format mermaid|drawio --out DIR",
+            "Write diagrams of the schema into DIR",
+        )
+        .flags(&[
+            (
+                "--format FORMAT",
+                "mermaid (one .mmd file each) or drawio (schema.drawio, a page each)",
+            ),
+            ("--out DIR", "Directory to write into"),
+            (
+                "--diagrams LIST",
+                "er, class, usecase, sequence; comma separated (default all)",
+            ),
+        ])
+        .examples(&["udb diagram schema.udb --format mermaid --out docs --diagrams er,class"])
+        .notes(&["A generator block named mermaid or drawio does the same from generate."]),
+        Command::new(
+            "completions",
+            "bash|zsh|fish",
+            "Print a shell completion script",
+        )
+        .subcommands(SHELLS)
+        .examples(&[
+            "udb completions zsh > \"${fpath[1]}/_udb\"",
+            "udb completions bash > ~/.local/share/bash-completion/completions/udb",
+            "udb completions fish > ~/.config/fish/completions/udb.fish",
+            "source <(udb completions zsh)",
+        ])
+        .notes(&["Start a new shell after installing. The last example loads it for one session."]),
+        Command::new("help", "[command]", "Show help for a command"),
+    ],
+    flags: &[
+        (
+            "--url URL",
+            "Connection URL; else the datasource's url env(\"NAME\"), else DATABASE_URL",
+        ),
+        (
+            "--datasource NAME",
+            "With several datasources: the one to cover (--url needs it)",
+        ),
+        ("-h, --help", "Show this help"),
+        ("-V, --version", "Print version"),
+    ],
+    examples: &[
+        "udb validate schema.udb",
+        "udb push schema.udb --url postgres://localhost/app",
+        "udb generate schema.udb",
+    ],
+    exit_codes: &[
+        ("0", "Command completed"),
+        (
+            "1",
+            "Command failed: invalid schema, database error, refused data loss",
+        ),
+        ("2", "Usage error: unknown command, bad flag, missing value"),
+    ],
+};
+
+/// A wrong command line for a command the table knows.
+fn usage(message: impl Into<String>) -> Box<dyn std::error::Error> {
+    UsageError(message.into()).into()
+}
 
 /// A schema file, its schema, and the parts of it PostgreSQL holds: one per postgresql
 /// datasource, or the one `only` names (`udb_pg::parts`), each checked. `one_url` says --url
@@ -267,19 +435,25 @@ fn commit(
 }
 
 fn run(args: &[String]) -> Result<()> {
+    let style = Style::for_stdout();
+    if let Some(text) = APP.builtin(&style, args)? {
+        cli::emit(&text);
+        return Ok(());
+    }
+    let missing = |flag: &str| usage(format!("{flag} needs a value"));
     let (mut url, mut flags, mut words) = (None, Vec::new(), Vec::new());
     let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
     let (mut format, mut wanted, mut only) = (None, None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--url" => url = Some(args.next().ok_or(USAGE)?.clone()),
-            "--out" => out = Some(args.next().ok_or(USAGE)?.clone()),
-            "--package" => package = args.next().ok_or(USAGE)?.clone(),
-            "--format" => format = Some(args.next().ok_or(USAGE)?.clone()),
-            "--diagrams" => wanted = Some(args.next().ok_or(USAGE)?.clone()),
-            "--tenant" => tenant = Some(args.next().ok_or(USAGE)?.clone()),
-            "--datasource" => only = Some(args.next().ok_or(USAGE)?.clone()),
+            "--url" => url = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--out" => out = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--package" => package = args.next().ok_or_else(|| missing(arg))?.clone(),
+            "--format" => format = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--diagrams" => wanted = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--tenant" => tenant = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
+            "--datasource" => only = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             flag if flag.starts_with("--") => flags.push(flag),
             word => words.push(word),
         }
@@ -322,9 +496,15 @@ fn run(args: &[String]) -> Result<()> {
     };
     let tenant_ok = matches!(words.first(), Some(&("push" | "partitions" | "diff")));
     let all = flags.contains(&"--all-tenants");
-    if flags.iter().any(|flag| !allowed.contains(flag)) || (tenant.is_some() && (!tenant_ok || all))
-    {
-        return Err(USAGE.into());
+    let command = words.first().copied().unwrap_or_default();
+    if let Some(flag) = flags.iter().find(|flag| !allowed.contains(flag)) {
+        return Err(usage(format!("{command} does not take {flag}")));
+    }
+    if tenant.is_some() && (!tenant_ok || all) {
+        return Err(usage(match all {
+            true => "--tenant and --all-tenants cannot be combined".to_string(),
+            false => format!("{command} does not take --tenant"),
+        }));
     }
     if let Some(tenant) = &tenant {
         udb_pg::tenant_schema(tenant)?;
@@ -471,12 +651,12 @@ fn run(args: &[String]) -> Result<()> {
             }
         }
         ["diagram", file] => {
+            let (Some(format), Some(out)) = (&format, &out) else {
+                return Err(usage("diagram needs --format and --out"));
+            };
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             let schema =
                 db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
-            let (Some(format), Some(out)) = (&format, &out) else {
-                return Err(USAGE.into());
-            };
             let files =
                 diagrams(&schema, format, wanted.as_deref()).map_err(|e| format!("{file}: {e}"))?;
             if files.is_empty() {
@@ -629,7 +809,10 @@ fn run(args: &[String]) -> Result<()> {
                 })?;
             }
         }
-        _ => return Err(USAGE.into()),
+        [] => cli::emit(&APP.root_help(&style)),
+        _ => {
+            return Err(usage(format!("wrong arguments for {command}")));
+        }
     }
     Ok(())
 }
@@ -638,6 +821,14 @@ fn main() -> ExitCode {
     match run(&env::args().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // A wrong command line exits 2; a command that ran and failed exits 1.
+            if let Some(usage) = error.downcast_ref::<UsageError>() {
+                eprint!(
+                    "{}",
+                    APP.usage_error(&Style::for_stderr(), &usage.to_string())
+                );
+                return ExitCode::from(2);
+            }
             // A database error's Display is only "db error"; the detail is in its source.
             let detail = error
                 .downcast_ref::<postgres::Error>()
