@@ -2212,3 +2212,29 @@ fn an_action_is_refused_at_the_word_that_cannot_be_honored() {
         assert!(error.column > 0, "{action}\n-> {error}");
     }
 }
+
+/// The clients the TypeScript action tests run are what the generator writes today: an
+/// `action` member per action on the postgresql client, which is handed the redis adapter.
+#[test]
+fn the_typescript_action_test_clients_are_current() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../clients/typescript/test/action");
+    let schema = parse_file(&dir.join("shop.udb")).unwrap();
+    let parts = [schema.narrow("main"), schema.narrow("cache")];
+    let files = crate::generate::typescript_files(&parts, "../../runtime").unwrap();
+    assert_eq!(files.len(), 3);
+    for (name, text) in files {
+        let held = std::fs::read_to_string(dir.join(&name)).unwrap();
+        assert!(
+            held == text,
+            "{name} is stale: regenerate it from test/action/shop.udb"
+        );
+    }
+    let main = std::fs::read_to_string(dir.join("unified_db_main.ts")).unwrap();
+    assert!(main.contains("signOut: async (token: string): Promise<void> =>"));
+    assert!(main.contains("orders: async (customerId: rt.IntInput): Promise<Order[]> =>"));
+    // Only an action that writes redis is given the stores.
+    assert!(main.contains("{ rows: \"Order\" })) as Order[]"));
+    assert!(main.contains("null, REDIS_MODELS)) as void"));
+    assert!(!main.contains("asession\\\"") && main.contains("\"table\":\"asession\",\"ttl\":60"));
+}

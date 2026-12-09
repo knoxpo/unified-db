@@ -673,7 +673,8 @@ impl<'a> Compiler<'a> {
 }
 
 /// The text a client stores in redis for a column of type `ty`: its wire value as compact
-/// JSON, from the column's text form in `raw`. Byte for byte what the key-value clients write.
+/// JSON, from the column's text form in `raw`. It reads back as what the key-value clients
+/// write, and is the same bytes except that a Float may spell its exponent differently.
 fn tagged(ty: &Type, raw: &str) -> Result<String> {
     let wrap = |tag: &str, value: String| format!("'{{\"{tag}\":' || {value} || '}}'");
     let value = match ty {

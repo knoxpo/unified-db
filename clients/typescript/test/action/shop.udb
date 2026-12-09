@@ -1,0 +1,84 @@
+// Actions over two datasources: customers and orders in PostgreSQL, sessions in Redis.
+datasource main {
+  provider "postgresql"
+  url      env("UDB_PG_URL")
+}
+
+datasource cache {
+  provider "redis"
+  url      env("UDB_REDIS_URL")
+}
+
+enum Tier {
+  standard
+  gold
+}
+
+model Customer in main {
+  id     Int        @id
+  name   Text
+  tier   Tier
+  joined Timestamp?
+
+  @@map("action_customers")
+}
+
+model Order in main {
+  id         Int   @id
+  customerId Int   @map("customer_id")
+  total      Float
+
+  @@map("action_orders")
+}
+
+// One hash per session at `asession:<token>`, removed a minute after it was last written.
+model Session in cache {
+  token      Text       @id
+  customerId Int
+  tier       Tier
+  note       Text?
+  seenAt     Timestamp?
+  ref        Uuid?
+  ok         Bool
+  score      Float
+
+  @@map("asession")
+  @@ttl(60)
+}
+
+action signIn(customerId: Int, token: Text, ref: Uuid): Customer {
+  let c = one(Customer where id == customerId)
+  if (c == null) {
+    raise "no such customer"
+  }
+  set Session { token: token, customerId: c.id, tier: c.tier, note: c.name, seenAt: c.joined, ref: ref, ok: true, score: 1.5 }
+  return c
+}
+
+action signOut(token: Text) {
+  delete Session where token == token
+}
+
+action find(customerId: Int): Customer {
+  let c = one(Customer where id == customerId)
+  return c
+}
+
+action orders(customerId: Int): Order[] {
+  return all(Order where Order.customerId == customerId)
+}
+
+action spent(customerId: Int): Float {
+  return coalesce(sum(Order.total where Order.customerId == customerId), 0.0)
+}
+
+action place(id: Int, customerId: Int, total: Float): Int {
+  insert Order { id: id, customerId: customerId, total: total }
+  return count(Order where Order.customerId == customerId)
+}
+
+action welcome(token: Text, customerId: Int) {
+  insert Order { id: 0 - customerId, customerId: customerId, total: 0 }
+  set Session { token: token, customerId: customerId, tier: "standard", ok: false, score: 0 }
+  set Session { token: concat(token, "-2"), customerId: customerId, tier: "standard", ok: false, score: 0 }
+}
