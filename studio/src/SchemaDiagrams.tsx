@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleHelp, Copy, RefreshCw } from "lucide-react";
+import {
+  CircleHelp,
+  Copy,
+  Maximize,
+  Minus,
+  Plus,
+  RefreshCw,
+} from "lucide-react";
 import { Button } from "@ui-sdk/react/button";
 import { Tabs, TabsList, TabsTab } from "@ui-sdk/react/tabs";
 import { request } from "./api";
@@ -85,6 +92,29 @@ export function SchemaDiagrams({
           </TabsList>
         </Tabs>
         <div>
+          {(
+            [
+              ["in", "Zoom in", Plus],
+              ["out", "Zoom out", Minus],
+              ["fit", "Fit diagram", Maximize],
+            ] as const
+          ).map(([zoom, label, Icon]) => (
+            <Button
+              key={zoom}
+              className="icon bordered"
+              aria-label={label}
+              title={label}
+              disabled={!shown}
+              onClick={() =>
+                frame.current?.contentWindow?.postMessage(
+                  { zoom },
+                  location.origin,
+                )
+              }
+            >
+              <Icon size={15} />
+            </Button>
+          ))}
           <Button
             className="button compact"
             disabled={!shown}
@@ -116,6 +146,10 @@ export function SchemaDiagrams({
       {reply?.ok && !diagrams.length && (
         <p className="schema-note">This datasource's models draw no diagram.</p>
       )}
+      <p className="schema-note schema-diagram-hint">
+        Drag to pan · scroll or pinch to zoom · with the diagram focused: + − 0
+        and the arrow keys
+      </p>
       <iframe
         ref={frame}
         className="schema-diagram-frame"

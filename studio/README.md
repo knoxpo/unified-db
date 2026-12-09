@@ -50,7 +50,8 @@ browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts 
 - Consoles (up to 12 a datasource) and the last 50 runs are kept in the browser's storage.
 - Schema diagrams are the Mermaid text `udb generate` writes, drawn by the `mermaid` package in a
   frame of its own (`/diagram-frame.html`): it alone allows inline styles, and may load this
-  Studio's scripts and nothing else. They show the schema file, not the live database.
+  Studio's scripts and nothing else. They show the schema file, not the live database. Drag pans, the wheel or a pinch zooms at
+  the pointer, and the bar has zoom and fit buttons.
 - Redis pages come from `SCAN`: no order, and a page looks through at most 20,000 keys.
 - Redis commands that change or block the shared connection (`SELECT`, `AUTH`, `HELLO`,
   `SUBSCRIBE`, `MONITOR`, `CLIENT`, …) are refused; use `redis-cli` for them.
