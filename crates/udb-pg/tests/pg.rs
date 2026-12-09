@@ -1031,6 +1031,53 @@ model Item {
 
 /// `udb advise` reads statistics without changing anything: a partitioned table counts its
 /// pieces, rows in the default piece and missing range pieces are reported as upkeep.
+/// A plain table is measured like a partitioned one, and the server reading names this
+/// database and its own connection.
+#[test]
+fn stats_measure_plain_tables_and_the_server() {
+    let Some((mut client, drop)) = database("stats") else {
+        return;
+    };
+    let schema = db_schema::parse("model Note {\n  id Int @id\n  body Text\n}\n").unwrap();
+    push(&mut client, &desired(&schema).unwrap());
+    client
+        .batch_execute(
+            "INSERT INTO \"Note\" SELECT g, repeat('x', 100) FROM generate_series(1, 40) g; \
+             ANALYZE \"Note\"; SELECT pg_stat_force_next_flush()",
+        )
+        .unwrap();
+    client.batch_execute("SELECT 1").unwrap();
+    let live = introspect::state(&mut client).unwrap();
+    let note = udb_pg::advise::stats(&mut client, &live).unwrap().tables
+        [&("public".to_string(), "Note".to_string())];
+    assert_eq!(note.rows, Some(40.0));
+    assert!(note.bytes > 0, "a plain table has a size");
+    assert_eq!((note.inserts, note.updates, note.deletes), (40, 0, 0));
+
+    let sample = udb_pg::stats::postgres(&mut client).unwrap();
+    assert!(sample.database.starts_with("udb_test_stats_"));
+    assert!(sample.database_bytes > 0 && sample.uptime_seconds >= 0);
+    let c = &sample.connections;
+    assert!(
+        c.active >= 1 && c.total >= c.active && c.max >= c.total,
+        "{c:?}"
+    );
+    assert!(sample.commits > 0 && sample.rows_inserted >= 40);
+    assert!(
+        sample
+            .cache_hit_ratio
+            .is_some_and(|r| (0.0..=1.0).contains(&r))
+    );
+    let table = sample.tables.iter().find(|t| t.name == "Note").unwrap();
+    assert_eq!((table.schema.as_str(), table.stats.inserts), ("public", 40));
+    // The extension is not installed in a fresh database, which is said, not guessed.
+    assert!(sample.statements.is_none());
+    let json = serde_json::to_value(udb_pg::stats::Sample::Postgresql(Box::new(sample))).unwrap();
+    assert_eq!(json["provider"], "postgresql");
+    assert!(json["tables"][0]["bytes"].is_i64());
+    drop();
+}
+
 #[test]
 fn advise_reads_statistics_and_reports_partition_upkeep() {
     let Some((mut client, drop)) = database("advise") else {

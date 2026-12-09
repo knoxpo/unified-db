@@ -45,14 +45,15 @@ pub struct Stats {
 }
 
 /// Reads table sizes and write counts. A partitioned table counts its pieces.
+/// `pg_partition_tree` is empty for a plain table, so the table itself is always counted.
 pub fn stats(client: &mut impl GenericClient, live: &State) -> Result<Stats> {
     let query = "SELECT n.nspname::text, c.relname::text, \
            CASE WHEN c.relkind = 'p' THEN (SELECT sum(greatest(l.reltuples, 0))::float8 FROM pg_partition_tree(c.oid) t JOIN pg_class l ON l.oid = t.relid WHERE t.isleaf) \
                 WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::float8 END, \
-           (SELECT coalesce(sum(pg_total_relation_size(t.relid)), 0)::int8 FROM pg_partition_tree(c.oid) t), \
-           (SELECT coalesce(sum(s.n_tup_ins), 0)::int8 FROM pg_partition_tree(c.oid) t JOIN pg_stat_user_tables s ON s.relid = t.relid), \
-           (SELECT coalesce(sum(s.n_tup_upd), 0)::int8 FROM pg_partition_tree(c.oid) t JOIN pg_stat_user_tables s ON s.relid = t.relid), \
-           (SELECT coalesce(sum(s.n_tup_del), 0)::int8 FROM pg_partition_tree(c.oid) t JOIN pg_stat_user_tables s ON s.relid = t.relid) \
+           (SELECT coalesce(sum(pg_total_relation_size(t.relid)), 0)::int8 FROM (SELECT c.oid AS relid UNION SELECT relid FROM pg_partition_tree(c.oid)) t), \
+           (SELECT coalesce(sum(s.n_tup_ins), 0)::int8 FROM (SELECT c.oid AS relid UNION SELECT relid FROM pg_partition_tree(c.oid)) t JOIN pg_stat_user_tables s ON s.relid = t.relid), \
+           (SELECT coalesce(sum(s.n_tup_upd), 0)::int8 FROM (SELECT c.oid AS relid UNION SELECT relid FROM pg_partition_tree(c.oid)) t JOIN pg_stat_user_tables s ON s.relid = t.relid), \
+           (SELECT coalesce(sum(s.n_tup_del), 0)::int8 FROM (SELECT c.oid AS relid UNION SELECT relid FROM pg_partition_tree(c.oid)) t JOIN pg_stat_user_tables s ON s.relid = t.relid) \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition \
            AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'";

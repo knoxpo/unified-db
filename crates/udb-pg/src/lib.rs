@@ -9,6 +9,8 @@ pub mod diff;
 pub mod go;
 pub mod introspect;
 pub mod logic;
+pub mod redis;
+pub mod stats;
 
 use db_schema::{DefaultValue, Model, Partition, PartitionBy, Period, Schema, Search, Shard, Type};
 use db_schema::{ReferentialAction, SearchSettings, StoragePolicy, Value};

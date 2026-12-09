@@ -40,6 +40,7 @@ fn root_help_lists_every_command() {
             "partitions",
             "tenants",
             "advise",
+            "stats",
             "generate",
             "diagram",
             "completions",

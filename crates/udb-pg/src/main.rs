@@ -120,6 +120,21 @@ static APP: App = App {
             "Reads the schema file and, with a URL, the database's own statistics. Only reads.",
         ]),
         Command::new(
+            "stats",
+            "FILE [--json]",
+            "Show what each datasource's server reports about itself",
+        )
+        .flags(&[("--json", "Print the readings as JSON")])
+        .examples(&[
+            "udb stats schema.udb",
+            "udb stats schema.udb --datasource tasks --json",
+        ])
+        .notes(&[
+            "PostgreSQL: connections, transactions, cache hits, sizes, replicas, tables and, with",
+            "pg_stat_statements installed, the slowest statements. Redis: memory, clients, commands, keys.",
+            "Only reads. The host's own CPU, memory and disk are not visible to a database connection.",
+        ]),
+        Command::new(
             "generate",
             "FILE",
             "Write the clients the file's generator blocks name",
@@ -490,7 +505,7 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"push") => &["--accept-data-loss", "--prune", "--all-tenants"],
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
         Some(&"diff") => &["--all-tenants"],
-        Some(&"advise") => &["--json"],
+        Some(&("advise" | "stats")) => &["--json"],
         Some(&"generate") => &["--upgrade-runtime", "--yes"],
         _ => &[],
     };
@@ -751,6 +766,59 @@ fn run(args: &[String]) -> Result<()> {
                 match flags.contains(&"--json") {
                     true => println!("{}", serde_json::to_string_pretty(&advice)?),
                     false => print!("{}", udb_pg::advise::text(&advice)),
+                }
+            }
+        }
+        ["stats", file] => {
+            let (_, schema, _) = load(file, None, one_url)?;
+            if let Some(name) = only
+                && !schema.datasources.iter().any(|d| d.name == name)
+            {
+                return Err(format!("{file}: the schema declares no datasource `{name}`").into());
+            }
+            if one_url && only.is_none() && schema.datasources.len() > 1 {
+                return Err(format!(
+                    "{file}: --url names one server and the schema has {} datasources; add --datasource NAME",
+                    schema.datasources.len()
+                )
+                .into());
+            }
+            // A schema without a datasource block is one PostgreSQL database.
+            let sources: Vec<(String, db_schema::Schema)> = match schema.datasources.is_empty() {
+                true => vec![("default".into(), schema.clone())],
+                false => schema
+                    .datasources
+                    .iter()
+                    .filter(|d| only.is_none_or(|name| d.name == name))
+                    .map(|d| (d.name.clone(), schema.narrow(&d.name)))
+                    .collect(),
+            };
+            let mut readings = Vec::new();
+            for (name, part) in &sources {
+                let part = (!schema.datasources.is_empty()).then_some(part);
+                let sample = match part.is_some_and(is_redis) {
+                    true => udb_pg::redis::Redis::connect(&url_for(part)?)
+                        .and_then(|mut redis| udb_pg::stats::redis(&mut redis))
+                        .map(udb_pg::stats::Sample::Redis),
+                    false => udb_pg::stats::postgres(&mut connect(part)?)
+                        .map(|s| udb_pg::stats::Sample::Postgresql(Box::new(s))),
+                }
+                .map_err(|e| format!("datasource {name}: {e}"))?;
+                readings.push((name, sample));
+            }
+            match flags.contains(&"--json") {
+                true => {
+                    let all: Vec<_> = readings
+                        .iter()
+                        .map(|(name, sample)| serde_json::json!({"datasource": name, "stats": sample}))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&all)?);
+                }
+                false => {
+                    for (name, sample) in &readings {
+                        println!("datasource {name}");
+                        print!("{}", udb_pg::stats::text(sample));
+                    }
                 }
             }
         }

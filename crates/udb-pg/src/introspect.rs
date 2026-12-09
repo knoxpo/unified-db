@@ -26,21 +26,25 @@ fn sql<T>(result: std::result::Result<T, postgres::Error>) -> Result<T> {
 /// Connects with TLS when the server offers it, verified against the system's root
 /// certificates. `sslmode=require` in the URL refuses a plaintext connection.
 pub fn connect(url: &str) -> Result<Client> {
+    sql(Client::connect(
+        url,
+        tokio_postgres_rustls::MakeRustlsConnect::new(tls()?),
+    ))
+}
+
+/// TLS for a client: servers are verified against the system's root certificates.
+pub(crate) fn tls() -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|e| e.to_string())?
     .with_root_certificates(roots)
-    .with_no_client_auth();
-    sql(Client::connect(
-        url,
-        tokio_postgres_rustls::MakeRustlsConnect::new(config),
-    ))
+    .with_no_client_auth())
 }
 
 /// Refuses servers older than PostgreSQL 17.
