@@ -1,7 +1,7 @@
 //! The Studio's session against real servers: `UDB_PG_URL` (PostgreSQL 17+) and
 //! `UDB_REDIS_URL`. It only reads, except for one Redis key of its own that it removes.
 use serde_json::{Value, json};
-use udb_pg::studio::Session;
+use udb::studio::Session;
 
 fn session(directory: &tempfile::TempDir) -> Session {
     let file = directory.path().join("schema.udb");

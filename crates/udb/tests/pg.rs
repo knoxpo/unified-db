@@ -1,7 +1,7 @@
 //! Runs against a real PostgreSQL 17+ server named by `UDB_PG_URL`. Each test creates and
 //! drops its own database, so the server's existing databases are not touched.
 use postgres::{Client, Config, NoTls};
-use udb_pg::{State, desired, diff, introspect};
+use udb::{State, desired, diff, introspect};
 
 fn database(name: &str) -> Option<(Client, impl FnOnce())> {
     database_at("UDB_PG_URL", name)
@@ -896,7 +896,7 @@ model Item {
 }
 "#;
     let schema = db_schema::parse(source).unwrap();
-    let shared = udb_pg::desired_for(&schema, None).unwrap();
+    let shared = udb::desired_for(&schema, None).unwrap();
     assert_eq!(
         shared.tables.keys().cloned().collect::<Vec<_>>(),
         [("public".to_string(), "Plan".to_string())]
@@ -905,7 +905,7 @@ model Item {
     for tenant in ["acme", "bob"] {
         push(
             &mut client,
-            &udb_pg::desired_for(&schema, Some(tenant)).unwrap(),
+            &udb::desired_for(&schema, Some(tenant)).unwrap(),
         );
     }
     let live = introspect::state(&mut client).unwrap();
@@ -927,7 +927,7 @@ model Item {
     );
     // The shared-only push and each tenant's push, with pruning, plan nothing for the others.
     for target in [None, Some("acme"), Some("bob")] {
-        let wanted = udb_pg::desired_for(&schema, target).unwrap();
+        let wanted = udb::desired_for(&schema, target).unwrap();
         assert!(
             diff::plan(&wanted, &live, true)
                 .unwrap()
@@ -978,7 +978,7 @@ model Item {
     let mut transaction = client.transaction().unwrap();
     let mut statements = 0;
     for target in [None, Some("acme"), Some("bob")] {
-        let wanted = udb_pg::desired_for(&changed, target).unwrap();
+        let wanted = udb::desired_for(&changed, target).unwrap();
         let plan =
             diff::plan(&wanted, &introspect::state(&mut transaction).unwrap(), true).unwrap();
         statements += plan.statements.len();
@@ -991,7 +991,7 @@ model Item {
     );
     let live = introspect::state(&mut client).unwrap();
     for tenant in ["acme", "bob"] {
-        let wanted = udb_pg::desired_for(&changed, Some(tenant)).unwrap();
+        let wanted = udb::desired_for(&changed, Some(tenant)).unwrap();
         assert!(
             diff::plan(&wanted, &live, true)
                 .unwrap()
@@ -1006,7 +1006,7 @@ model Item {
         .unwrap();
     let live = introspect::state(&mut client).unwrap();
     for target in [None, Some("acme")] {
-        let wanted = udb_pg::desired_for(&changed, target).unwrap();
+        let wanted = udb::desired_for(&changed, target).unwrap();
         let error = diff::plan(&wanted, &live, false).unwrap_err();
         assert!(
             error.contains("public.Item has the name of a @@tenant table"),
@@ -1017,14 +1017,13 @@ model Item {
 
     let routine =
         format!("{source}\nprocedure close(id: Int) {{\n  delete Order where Order.id == id\n}}\n");
-    let error =
-        udb_pg::desired_for(&db_schema::parse(&routine).unwrap(), Some("acme")).unwrap_err();
+    let error = udb::desired_for(&db_schema::parse(&routine).unwrap(), Some("acme")).unwrap_err();
     assert!(
         error.contains("a routine cannot use a tenant model"),
         "{error}"
     );
     for bad in ["Acme", "", "a-b", "x".repeat(41).as_str()] {
-        assert!(udb_pg::desired_for(&schema, Some(bad)).is_err(), "{bad}");
+        assert!(udb::desired_for(&schema, Some(bad)).is_err(), "{bad}");
     }
     drop();
 }
@@ -1048,13 +1047,13 @@ fn stats_measure_plain_tables_and_the_server() {
         .unwrap();
     client.batch_execute("SELECT 1").unwrap();
     let live = introspect::state(&mut client).unwrap();
-    let note = udb_pg::advise::stats(&mut client, &live).unwrap().tables
+    let note = udb::advise::stats(&mut client, &live).unwrap().tables
         [&("public".to_string(), "Note".to_string())];
     assert_eq!(note.rows, Some(40.0));
     assert!(note.bytes > 0, "a plain table has a size");
     assert_eq!((note.inserts, note.updates, note.deletes), (40, 0, 0));
 
-    let sample = udb_pg::stats::postgres(&mut client).unwrap();
+    let sample = udb::stats::postgres(&mut client).unwrap();
     assert!(sample.database.starts_with("udb_test_stats_"));
     assert!(sample.database_bytes > 0 && sample.uptime_seconds >= 0);
     let c = &sample.connections;
@@ -1072,7 +1071,7 @@ fn stats_measure_plain_tables_and_the_server() {
     assert_eq!((table.schema.as_str(), table.stats.inserts), ("public", 40));
     // The extension is not installed in a fresh database, which is said, not guessed.
     assert!(sample.statements.is_none());
-    let json = serde_json::to_value(udb_pg::stats::Sample::Postgresql(Box::new(sample))).unwrap();
+    let json = serde_json::to_value(udb::stats::Sample::Postgresql(Box::new(sample))).unwrap();
     assert_eq!(json["provider"], "postgresql");
     assert!(json["tables"][0]["bytes"].is_i64());
     drop();
@@ -1100,7 +1099,7 @@ model Event {
         )
         .unwrap();
     let before = introspect::state(&mut client).unwrap();
-    let stats = udb_pg::advise::stats(&mut client, &before).unwrap();
+    let stats = udb::advise::stats(&mut client, &before).unwrap();
     let event = stats.tables[&("public".to_string(), "Event".to_string())];
     assert_eq!(event.rows, Some(51.0), "the pieces' rows are summed");
     assert!(event.bytes > 0);
@@ -1109,14 +1108,14 @@ model Event {
         [("public".to_string(), "Event".to_string())]
     );
     // Next month's piece goes missing, as when upkeep has not run.
-    let rule = udb_pg::RangeRule {
+    let rule = udb::RangeRule {
         every: db_schema::Period::Month,
         ahead: 1,
         keep: None,
         date: false,
     };
     let today = before.today.as_deref().unwrap();
-    let next = udb_pg::range_pieces("Event", &rule, today).unwrap()[1]
+    let next = udb::range_pieces("Event", &rule, today).unwrap()[1]
         .0
         .clone();
     client
@@ -1125,8 +1124,8 @@ model Event {
         ))
         .unwrap();
     let live = introspect::state(&mut client).unwrap();
-    let stats = udb_pg::advise::stats(&mut client, &live).unwrap();
-    let advice = udb_pg::advise::advise(&schema, Some(&live), Some(&stats));
+    let stats = udb::advise::stats(&mut client, &live).unwrap();
+    let advice = udb::advise::advise(&schema, Some(&live), Some(&stats));
     let reasons: Vec<&str> = advice.iter().map(|a| a.reason.as_str()).collect();
     assert!(
         reasons

@@ -1,6 +1,6 @@
 # Schema files on PostgreSQL
 
-Status: experimental. `udb` (crate `crates/udb-pg`) pushes a `.udb` schema file onto
+Status: experimental. `udb` (crate `crates/udb`) pushes a `.udb` schema file onto
 PostgreSQL 17 or later, and the generated TypeScript and Go clients run against it. The
 schema language is in [schema-language.md](schema-language.md); Redis datasources are in
 [redis.md](redis.md).
@@ -69,7 +69,7 @@ about itself. It only reads.
 - Text output escapes control characters in anything the server supplied.
 - Not reported: the host's CPU, memory and disk. A database connection cannot see them.
 
-Source: `crates/udb-pg/src/stats.rs`.
+Source: `crates/udb/src/stats.rs`.
 
 ## Studio
 
@@ -93,7 +93,7 @@ Limits:
 - Redis commands that change or block the shared connection (`SELECT`, `AUTH`, `HELLO`,
   `SUBSCRIBE`, `MONITOR`, `CLIENT`, …) are refused.
 
-Source: `crates/udb-pg/src/studio.rs`.
+Source: `crates/udb/src/studio.rs`.
 
 ## Mapping
 
@@ -158,7 +158,7 @@ Source: `crates/udb-pg/src/studio.rs`.
   kind (a rewrite of every row); changing or removing a list group or the hash count.
 
 Evidence: `partitioned_tables_push_place_rows_and_keep_their_window` in
-`crates/udb-pg/tests/pg.rs`, run on PostgreSQL 17 and 19, checks that a push then plans
+`crates/udb/tests/pg.rs`, run on PostgreSQL 17 and 19, checks that a push then plans
 nothing, that rows land in their piece, that `EXPLAIN` of a range query reads one piece,
 that keys stay unique across pieces, that upkeep drops an old piece only with consent and
 then plans nothing, and that each refused change is refused. `examples/store` partitions
@@ -184,10 +184,10 @@ then plans nothing, and that each refused change is refused. `examples/store` pa
   without a tenant would resolve to it.
 - Refused: routines over tenant models; a tenant table whose name a shared table has.
 
-Evidence: `tenant_tables_are_copied_per_tenant_and_kept_apart` in `crates/udb-pg/tests/pg.rs`
+Evidence: `tenant_tables_are_copied_per_tenant_and_kept_apart` in `crates/udb/tests/pg.rs`
 (two tenants, keys across schemas, isolation under the search path, pruning per tenant, a
 change pushed to every tenant in one transaction, refusals) and
-`tenant_tables_are_named_without_a_schema` in `crates/udb-pg/src/go.rs`. The commands were also
+`tenant_tables_are_named_without_a_schema` in `crates/udb/src/go.rs`. The commands were also
 run by hand on PostgreSQL 19 with a tenant model that is also range partitioned.
 
 ## Shards
@@ -222,11 +222,11 @@ Evidence: `sharded_tables_push_to_citus_and_route_by_key` (reference and distrib
 in the Citus catalog, a key between shards enforced, a query on the key planned as one task,
 a column and partition pieces added in one later push, a key change refused) and
 `a_server_without_citus_refuses_a_sharded_push_and_keeps_nothing` in
-`crates/udb-pg/tests/pg.rs`, on Citus 13 (PostgreSQL 17, one node holding every shard) and
+`crates/udb/tests/pg.rs`, on Citus 13 (PostgreSQL 17, one node holding every shard) and
 PostgreSQL 17. Not run: a cluster with worker nodes, rebalancing.
 
 The client scoping is checked by `clients/typescript/test/shard.test.ts` (without a server)
-and `shard_limits_key_sharded_tables_to_one_key` in `crates/udb-pg/src/go.rs`, and was run by
+and `shard_limits_key_sharded_tables_to_one_key` in `crates/udb/src/go.rs`, and was run by
 hand against Citus 13 with generated Go and TypeScript clients.
 
 ## Access
@@ -278,7 +278,7 @@ Access):
 - Push needs a login that may create roles. Not built: restrictive policies, forced row
   security, logins per end user.
 
-Evidence: `crates/udb-pg/tests/access.rs` on PostgreSQL 17 and 19 (rules enforced per role,
+Evidence: `crates/udb/tests/access.rs` on PostgreSQL 17 and 19 (rules enforced per role,
 `@deny`, inheritance, one changed policy replaced alone, rules removed, a foreign role refused,
 removed roles and models, foreign row security kept, tenant tables);
 `clients/typescript/test/access.test.ts` (node-postgres, postgres.js), including the role and values read from an identity row and client-checked rules with no database role; `clients/go/rules_test.go` (client-checked rules on pgx); `examples/store/run.sh` passed on Node, Bun and Go with the datasource set to `rules "client"` (0 policies in the database) and to `"both"`, 2026-12-09;
@@ -308,8 +308,8 @@ what it costs, a confidence and the statistics behind it. The rules:
   the window needs that are missing, and no `keep` on a large table.
 
 Not used yet: `pg_stat_statements` (which columns queries filter on) and shard keys.
-Evidence: `advice_follows_size_write_pattern_and_keys` in `crates/udb-pg/src/advise.rs` and
-`advise_reads_statistics_and_reports_partition_upkeep` in `crates/udb-pg/tests/pg.rs`, run on
+Evidence: `advice_follows_size_write_pattern_and_keys` in `crates/udb/src/advise.rs` and
+`advise_reads_statistics_and_reports_partition_upkeep` in `crates/udb/tests/pg.rs`, run on
 PostgreSQL 17 and 19.
 
 ## Not built
@@ -573,7 +573,7 @@ statement.
 
 Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
 
-- `UDB_PG_URL=... cargo test -p udb-pg`: the three demo schemas push and then plan nothing, their memory-only
+- `UDB_PG_URL=... cargo test -p udb`: the three demo schemas push and then plan nothing, their memory-only
   models as unlogged tables; renames keep rows; data loss is reported; a statement
   carrying a second command is refused; twelve wrongly shaped JSON documents are refused.
   Without `UDB_PG_URL` these tests print a notice and do nothing.
@@ -593,8 +593,8 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
 Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:pg17` and
 `pgvector/pgvector:pg19` (pgvector 0.8.7):
 
-- The `udb-pg` tests and the generated client's end-to-end test pass on 19.0.
-- `UDB_PGVECTOR_URL=... cargo test -p udb-pg` on pgvector 19: a vector schema pushes, plans
+- The `udb` tests and the generated client's end-to-end test pass on 19.0.
+- `UDB_PGVECTOR_URL=... cargo test -p udb` on pgvector 19: a vector schema pushes, plans
   nothing afterwards, answers a nearest-neighbor query, refuses a wrong dimension, and a
   metric change rebuilds only the index. On plain 19.0 the same push is refused and leaves
   no table.
@@ -613,7 +613,7 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
   every integer above 1,114,111 alike, so records with large ids received another record's
   related rows. Fixed on 2026-12-08; the relations test fails on the old runtime
   (`managers Eve Eve`) and passes on the fixed one, with a unit test over colliding shapes.
-- Routines, 2026-12-08, on 17.10 and 19.0: `UDB_PG_URL=... cargo test -p udb-pg` pushes a
+- Routines, 2026-12-08, on 17.10 and 19.0: `UDB_PG_URL=... cargo test -p udb` pushes a
   schema with a function, three procedures and three triggers and then plans nothing;
   triggers are observed firing on insert, update and delete; a raised message arrives as
   written (with a `%` in it); a parameter named like a column is the parameter; a body change
@@ -629,7 +629,7 @@ Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:
   `pgvector/pgvector:pg17` it pushes 60 statements (the extension included) with the same
   result, and regenerating leaves the checked-in clients unchanged. A Rust test fails when the checked-in store clients
   drift from the generators. CI runs neither Node nor Go nor PostgreSQL.
-- Imports, plugins and other keys, 2026-12-08, on 17.10 and 19.0: `cargo test -p udb-pg`
+- Imports, plugins and other keys, 2026-12-08, on 17.10 and 19.0: `cargo test -p udb`
   pushes a schema importing `udb:crypto` with `@default(nanoid())` and
   `@default(objectId())`: pgcrypto is enabled first, the default functions are created
   before the table, inserted rows get a 21-character nanoid and a 24-digit objectId whose

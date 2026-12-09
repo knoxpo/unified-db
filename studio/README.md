@@ -26,7 +26,7 @@ browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts 
   time. Two processes run: one for the page's requests and one for statistics, so a long
   statement does not stall the charts. A process that fails or takes over two minutes is
   stopped and replaced.
-- All database work is in `crates/udb-pg/src/studio.rs`. Connection URLs are read there
+- All database work is in `crates/udb/src/studio.rs`. Connection URLs are read there
   from each datasource's `url env("NAME")` variable and never sent to this directory's code.
 
 ## What it shows
@@ -58,5 +58,5 @@ bun run format:check
 bun test               # server and bridge with a stand-in database process; pure helpers
 ```
 
-There are no component render tests. The Rust side is tested in `crates/udb-pg`
+There are no component render tests. The Rust side is tested in `crates/udb`
 (`src/studio.rs`, `tests/studio.rs`).

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use udb_pg::{LEDGER, desired, diff, introspect};
+use udb::{LEDGER, desired, diff, introspect};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -246,7 +246,7 @@ fn usage(message: impl Into<String>) -> Box<dyn std::error::Error> {
 }
 
 /// A schema file, its schema, and the parts of it PostgreSQL holds: one per postgresql
-/// datasource, or the one `only` names (`udb_pg::parts`), each checked. `one_url` says --url
+/// datasource, or the one `only` names (`udb::parts`), each checked. `one_url` says --url
 /// was given, which names a single database.
 fn load(
     path: &str,
@@ -256,7 +256,7 @@ fn load(
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let schema =
         db_schema::parse_at(&source, Path::new(path)).map_err(|e| format!("{path}:{e}"))?;
-    let parts = udb_pg::parts(&schema, only).map_err(|e| format!("{path}: {e}"))?;
+    let parts = udb::parts(&schema, only).map_err(|e| format!("{path}: {e}"))?;
     for part in &parts {
         desired(part).map_err(|e| format!("{path}: {e}"))?;
     }
@@ -325,7 +325,7 @@ fn selected(schema: &db_schema::Schema, list: Option<&str>) -> Result<Vec<db_sch
         let mut part = schema.narrow(name);
         // With rules checked by the clients, each gets the rules compiled to SQL.
         if part.datasource().is_some_and(|d| d.rules.client()) {
-            part.client_rules = udb_pg::access::client_rules(&part)?;
+            part.client_rules = udb::access::client_rules(&part)?;
         }
         parts.push(part);
     }
@@ -436,12 +436,12 @@ fn commit(
     schema: &db_schema::Schema,
     source: &str,
     targets: &[Option<String>],
-    mut make: impl FnMut(&udb_pg::State, &udb_pg::State) -> Result<diff::Plan>,
+    mut make: impl FnMut(&udb::State, &udb::State) -> Result<diff::Plan>,
 ) -> Result<()> {
     let mut transaction = client.transaction()?;
     let mut applied = Vec::new();
     for target in targets {
-        let wanted = udb_pg::desired_for(schema, target.as_deref())?;
+        let wanted = udb::desired_for(schema, target.as_deref())?;
         let plan = make(&wanted, &introspect::state(&mut transaction)?)?;
         introspect::apply(&mut transaction, &plan)?;
         applied.extend(plan.statements);
@@ -541,7 +541,7 @@ fn run(args: &[String]) -> Result<()> {
         }));
     }
     if let Some(tenant) = &tenant {
-        udb_pg::tenant_schema(tenant)?;
+        udb::tenant_schema(tenant)?;
     }
     // Which plans a command makes: the shared tables, one tenant, or all of them.
     let targets = |client: &mut postgres::Client| -> Result<Vec<Option<String>>> {
@@ -631,7 +631,7 @@ fn run(args: &[String]) -> Result<()> {
                     )),
                 };
                 let files: Vec<(String, String)> = match provider.as_str() {
-                    "go" => udb_pg::go::generate(one()?, &package)
+                    "go" => udb::go::generate(one()?, &package)
                         .map_err(|e| format!("{file}: {e}"))?
                         .into_iter()
                         .map(|(name, content)| (name.to_string(), content))
@@ -650,7 +650,7 @@ fn run(args: &[String]) -> Result<()> {
                 let owned_files = match provider.as_str() {
                     "go" => vec![File {
                         path: "unified_db_runtime.go".into(),
-                        body: udb_pg::go::runtime(&package)?,
+                        body: udb::go::runtime(&package)?,
                     }],
                     "typescript" => {
                         // The default adapters are for the kinds of datasource the client has.
@@ -749,7 +749,7 @@ fn run(args: &[String]) -> Result<()> {
                     if let Some(t) = &target {
                         println!("-- tenant {t}");
                     }
-                    let wanted = udb_pg::desired_for(schema, target.as_deref())?;
+                    let wanted = udb::desired_for(schema, target.as_deref())?;
                     let plan = diff::plan(&wanted, &live, false)?;
                     for statement in &plan.statements {
                         println!("{statement};");
@@ -772,19 +772,19 @@ fn run(args: &[String]) -> Result<()> {
                     Ok(_) => {
                         let mut client = connect(Some(schema))?;
                         let live = introspect::state(&mut client)?;
-                        let stats = udb_pg::advise::stats(&mut client, &live)?;
+                        let stats = udb::advise::stats(&mut client, &live)?;
                         Some((live, stats))
                     }
                     Err(_) => None,
                 };
-                let advice = udb_pg::advise::advise(
+                let advice = udb::advise::advise(
                     schema,
                     found.as_ref().map(|f| &f.0),
                     found.as_ref().map(|f| &f.1),
                 );
                 match flags.contains(&"--json") {
                     true => println!("{}", serde_json::to_string_pretty(&advice)?),
-                    false => print!("{}", udb_pg::advise::text(&advice)),
+                    false => print!("{}", udb::advise::text(&advice)),
                 }
             }
         }
@@ -816,11 +816,11 @@ fn run(args: &[String]) -> Result<()> {
             for (name, part) in &sources {
                 let part = (!schema.datasources.is_empty()).then_some(part);
                 let sample = match part.is_some_and(is_redis) {
-                    true => udb_pg::redis::Redis::connect(&url_for(part)?)
-                        .and_then(|mut redis| udb_pg::stats::redis(&mut redis))
-                        .map(udb_pg::stats::Sample::Redis),
-                    false => udb_pg::stats::postgres(&mut connect(part)?)
-                        .map(|s| udb_pg::stats::Sample::Postgresql(Box::new(s))),
+                    true => udb::redis::Redis::connect(&url_for(part)?)
+                        .and_then(|mut redis| udb::stats::redis(&mut redis))
+                        .map(udb::stats::Sample::Redis),
+                    false => udb::stats::postgres(&mut connect(part)?)
+                        .map(|s| udb::stats::Sample::Postgresql(Box::new(s))),
                 }
                 .map_err(|e| format!("datasource {name}: {e}"))?;
                 readings.push((name, sample));
@@ -836,7 +836,7 @@ fn run(args: &[String]) -> Result<()> {
                 false => {
                     for (name, sample) in &readings {
                         println!("datasource {name}");
-                        print!("{}", udb_pg::stats::text(sample));
+                        print!("{}", udb::stats::text(sample));
                     }
                 }
             }
@@ -847,10 +847,10 @@ fn run(args: &[String]) -> Result<()> {
                 Some(Ok(port)) => port,
                 Some(Err(_)) => return Err(usage("--port is a number from 0 to 65535")),
             };
-            udb_pg::studio::launch(file, port, !flags.contains(&"--no-open"))?;
+            udb::studio::launch(file, port, !flags.contains(&"--no-open"))?;
         }
         ["_studio-session", file] => {
-            udb_pg::studio::serve(file, io::stdin().lock(), io::stdout().lock())?;
+            udb::studio::serve(file, io::stdin().lock(), io::stdout().lock())?;
         }
         ["tenants"] => {
             for tenant in tenants(&mut connect(None)?)? {

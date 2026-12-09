@@ -1,10 +1,10 @@
 [package]
-name = "udb-pg"
+name = "udb"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Schema migrations from .udb files onto PostgreSQL 17 and later"
+description = "The udb command line: .udb schema files on PostgreSQL and Redis"
 
 [[bin]]
 name = "udb"

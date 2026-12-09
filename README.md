@@ -17,7 +17,7 @@ generates typed clients, reports server statistics and opens a Studio on the dat
 Rust 1.93 or later.
 
 ```sh
-cargo build -p udb-pg          # the udb binary, in target/debug/udb
+cargo build -p udb          # the udb binary, in target/debug/udb
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

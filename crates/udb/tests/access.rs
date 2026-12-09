@@ -1,7 +1,7 @@
 //! Roles, privileges and row-level security on a live PostgreSQL: `UDB_PG_URL` names a
 //! server whose user may create databases and roles. Without it the tests print a notice.
 use postgres::{Client, Config, NoTls, error::SqlState};
-use udb_pg::{State, desired, diff, introspect};
+use udb::{State, desired, diff, introspect};
 
 fn state(source: &str) -> State {
     desired(&db_schema::parse(source).unwrap()).unwrap()
@@ -312,7 +312,7 @@ fn policies_compile_conditions_with_qualified_columns_and_auth_settings() {
 fn tenant_tables_get_their_policies_and_schema_usage_in_the_tenant_schema() {
     let source = "role member\nauth {\n  userId Int\n}\nmodel Note {\n  id Int @id\n  owner Int\n  @@tenant\n  @@allow(all, member, where: owner == auth.userId)\n}\n";
     let schema = db_schema::parse(source).unwrap();
-    let state = udb_pg::desired_for(&schema, Some("acme")).unwrap();
+    let state = udb::desired_for(&schema, Some("acme")).unwrap();
     let note = &state.access.tables[&("t_acme".to_string(), "Note".to_string())];
     assert!(
         note.policies["allow_all_member"]
@@ -326,7 +326,7 @@ fn tenant_tables_get_their_policies_and_schema_usage_in_the_tenant_schema() {
             .contains(&("t_acme".to_string(), "member".to_string()))
     );
     // Without a tenant there is no tenant table, so nothing to protect but the role.
-    let shared = udb_pg::desired_for(&schema, None).unwrap();
+    let shared = udb::desired_for(&schema, None).unwrap();
     assert!(shared.access.tables.is_empty() && shared.access.roles.contains_key("member"));
 }
 

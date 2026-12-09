@@ -5,7 +5,7 @@ change without a compatibility promise.
 
 One schema file describes collections, relations, graph edges and indexes. The `udb`
 binary checks it, makes a database match it, and generates typed clients from it. The
-crates are `db-schema` (language, model, TypeScript and diagram generators) and `udb-pg`
+crates are `db-schema` (language, model, TypeScript and diagram generators) and `udb`
 (the `udb` commands, the PostgreSQL planner and the Go generator). A schema targets
 PostgreSQL 17 or later ([postgres.md](postgres.md)) and Redis 7 or later
 ([redis.md](redis.md)).

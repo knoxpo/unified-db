@@ -10,7 +10,7 @@ cd "$(dirname "$0")"
 : "${STORE_DATABASE_URL:?set STORE_DATABASE_URL to a PostgreSQL 19 database with the pgvector extension}"
 : "${TASKS_REDIS_URL:?set TASKS_REDIS_URL to a Redis 8 server}"
 UDB=${UDB:-../../target/debug/udb}
-[ -x "$UDB" ] || (cd ../.. && cargo build -q -p udb-pg)
+[ -x "$UDB" ] || (cd ../.. && cargo build -q -p udb)
 
 # Each postgresql datasource reads its own URL variable; nothing is pushed to Redis.
 "$UDB" push schema.udb

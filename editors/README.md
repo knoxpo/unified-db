@@ -75,7 +75,7 @@ field.
 
 ## Install from this checkout
 
-Put `udb` on `PATH` first (`cargo install --path crates/udb-pg --bin udb`).
+Put `udb` on `PATH` first (`cargo install --path crates/udb --bin udb`).
 
 **VS Code**
 

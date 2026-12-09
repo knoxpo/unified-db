@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/db-schema", "crates/udb-pg"]
+members = ["crates/db-schema", "crates/udb"]
 resolver = "2"
 
 [workspace.package]

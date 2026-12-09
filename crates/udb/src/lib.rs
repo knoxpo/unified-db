@@ -1,4 +1,5 @@
-//! Schema migrations from `.udb` files onto PostgreSQL 17 and later.
+//! `.udb` schema files on their datasources: migrations onto PostgreSQL 17 and later, and
+//! statistics and the Studio's database side for PostgreSQL and Redis.
 //!
 //! A schema file lowers to a [`State`]; the live database introspects into the same shape;
 //! [`diff::plan`] turns the difference into SQL that runs in one transaction. Constructs

@@ -1,6 +1,6 @@
 //! Runs against a real Redis 7+ server named by `UDB_REDIS_URL`. It writes and removes one
 //! key of its own and touches nothing else.
-use udb_pg::redis::{Redis, Reply};
+use udb::redis::{Redis, Reply};
 
 #[test]
 fn commands_round_trip_and_info_reads_as_a_sample() {
@@ -28,7 +28,7 @@ fn commands_round_trip_and_info_reads_as_a_sample() {
     assert!(wrong.contains("WRONGTYPE"), "{wrong}");
     assert_eq!(redis.command(&["DEL", &key]).unwrap(), Reply::Int(1));
 
-    let sample = udb_pg::stats::redis(&mut redis).unwrap();
+    let sample = udb::stats::redis(&mut redis).unwrap();
     assert!(!sample.version.is_empty() && sample.connected_clients >= 1);
     assert!(sample.used_memory_bytes > 0 && sample.total_commands >= 5);
     assert!(Redis::connect("redis://127.0.0.1:1").is_err());
