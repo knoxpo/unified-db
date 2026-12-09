@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { highlightSql, highlightTs } from "./highlight";
+import { highlightSql, highlightClient } from "./highlight";
 
 const classes = (tokens: { text: string; cls?: string }[], text: string) =>
   tokens.find((t) => t.text === text)?.cls ?? "";
@@ -19,7 +19,7 @@ test("highlighting loses no text and marks SQL keywords, strings and numbers", (
 
 test("the client query keeps its text, and a quote inside a string stays in it", () => {
   const ts = `// note\nconst records = await db.post.findMany({\n  where: { title: "a\\"; drop" },\n  take: 25,\n});\n`;
-  const tokens = highlightTs(ts);
+  const tokens = highlightClient(ts);
   expect(tokens.map((t) => t.text).join("")).toBe(ts);
   expect(classes(tokens, '"a\\"; drop"')).toBe("tok-string");
   expect(classes(tokens, "await")).toBe("tok-keyword");

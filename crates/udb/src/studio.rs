@@ -354,9 +354,10 @@ pub fn graph_query(
     ))
 }
 
-/// The generated TypeScript client's reading of the same graph: the start records with
-/// their relations included `hops` deep, and one `reach` a traversal over an edge model.
-/// `None` when no model of the schema is stored in the table.
+/// The generated clients' reading of the same graph, as TypeScript and as Go. A client
+/// walks a graph with `reach`, over the traversals a model declares on edge models; plain
+/// foreign keys are relations, read with `include` (TypeScript) or a loader (Go). `None`
+/// when no model of the schema is stored in the table.
 pub fn client_query(
     schema: &Schema,
     table: &str,
@@ -364,12 +365,19 @@ pub fn client_query(
     hops: u64,
     outbound: bool,
     inbound: bool,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let model = schema
         .models
         .iter()
         .find(|m| table == m.table || table == format!("{}.{}", m.namespace, m.table))?;
-    let accessor = |name: &str| {
+    let upper = |name: &str| {
+        let mut letters = name.chars();
+        letters
+            .next()
+            .map(|first| first.to_uppercase().chain(letters).collect::<String>())
+            .unwrap_or_default()
+    };
+    let lower = |name: &str| {
         let mut letters = name.chars();
         letters
             .next()
@@ -386,8 +394,7 @@ pub fn client_query(
         depth: usize,
     ) -> String {
         let pad = "  ".repeat(depth);
-        let entries: Vec<String> = at
-            .relations()
+        at.relations()
             .filter(|(_, r)| if r.owns_key() { outbound } else { inbound })
             .map(|(name, r)| {
                 let inner = schema
@@ -404,9 +411,9 @@ pub fn client_query(
                     ),
                 }
             })
-            .collect();
-        entries.concat()
+            .collect()
     }
+    // A value as both languages write it: a number bare, anything else a quoted string.
     let value = |field: &str, text: &Value| -> String {
         let numeric = model
             .scalar(field)
@@ -416,88 +423,165 @@ pub fn client_query(
             _ => text.to_string(),
         }
     };
-    // The request names columns; the client names fields.
-    let field_of = |column: &str| {
+    // The request names columns; the clients name fields.
+    let filter: Option<Vec<(String, String)>> = key.map(|key| {
+        key.iter()
+            .filter_map(|(column, text)| {
+                let field = model.scalars().find(|(_, s)| &s.column == column)?.0;
+                Some((field.to_string(), value(field, text)))
+            })
+            .collect()
+    });
+    let relations: Vec<&str> = model
+        .relations()
+        .filter(|(_, r)| if r.owns_key() { outbound } else { inbound })
+        .map(|(name, _)| name)
+        .collect();
+    // The start record's key for `reach`: written out, or the first record read.
+    let start = |each: &dyn Fn(&str) -> String| -> Vec<String> {
         model
-            .scalars()
-            .find(|(_, s)| s.column == column)
-            .map(|(field, _)| field.to_string())
+            .primary_key
+            .iter()
+            .map(|f| {
+                filter
+                    .as_ref()
+                    .and_then(|pairs| pairs.iter().find(|(field, _)| field == f))
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_else(|| each(f))
+            })
+            .collect()
     };
-    let name = accessor(&model.name);
+    // A traversal that ends on another model cannot be walked on from there.
+    let steps = |t: &udb_schema::Traversal| if t.model == model.name { hops } else { 1 };
+    let why = match model.traversals.is_empty() {
+        true => format!(
+            "// {} declares no traversal over an edge model, so there is nothing to\n// reach: its foreign keys are relations.\n",
+            model.name
+        ),
+        false => "// Graph: traversals over edge models, from one record's key.\n".to_string(),
+    };
+
+    let name = lower(&model.name);
+    let mut ts = why.clone();
+    let from = start(&|f| format!("records[0].{f}")).join(", ");
+    for t in &model.traversals {
+        ts.push_str(&format!(
+            "const {} = await db.{name}.reach(\"{}\", [{from}], {{ hops: {} }});\n",
+            t.name,
+            t.name,
+            steps(t)
+        ));
+    }
+    if !model.traversals.is_empty() {
+        ts.push_str("\n// Relations: the foreign keys of the same records.\n");
+    }
     let included = include(schema, model, hops, outbound, inbound, 1);
     let included = match included.is_empty() {
         true => String::new(),
         false => format!("  include: {{\n{included}  }},\n"),
     };
-    let mut out = String::new();
-    let start = match key {
-        Some(key) => {
-            let filter: Vec<String> = key
+    let head = match &filter {
+        Some(pairs) => format!(
+            "  where: {{ {} }},\n",
+            pairs
                 .iter()
-                .filter_map(|(column, text)| {
-                    Some(format!(
-                        "{}: {}",
-                        field_of(column)?,
-                        value(&field_of(column)?, text)
-                    ))
-                })
-                .collect();
-            out.push_str(&format!(
-                "const records = await db.{name}.findMany({{\n  where: {{ {} }},\n{included}}});\n",
-                filter.join(", ")
-            ));
-            Some(format!(
-                "[{}]",
-                model
-                    .primary_key
-                    .iter()
-                    .filter_map(|f| {
-                        let column = &model.scalar(f)?.column;
-                        Some(value(f, key.get(column)?))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        }
+                .map(|(f, v)| format!("{f}: {v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         None => {
             let order: Vec<String> = model
                 .primary_key
                 .iter()
                 .map(|f| format!("{f}: \"asc\""))
                 .collect();
-            let order = match order.is_empty() {
-                true => String::new(),
-                false => format!("  orderBy: {{ {} }},\n", order.join(", ")),
-            };
-            out.push_str(&format!(
-                "const records = await db.{name}.findMany({{\n{order}  take: {GRAPH_FAN},\n{included}}});\n"
-            ));
-            None
+            match order.is_empty() {
+                true => format!("  take: {GRAPH_FAN},\n"),
+                false => format!(
+                    "  orderBy: {{ {} }},\n  take: {GRAPH_FAN},\n",
+                    order.join(", ")
+                ),
+            }
         }
     };
-    if !model.traversals.is_empty() {
-        out.push_str("\n// Edge models are walked by traversal, from one record's key.\n");
-        let from = start.unwrap_or_else(|| {
-            format!(
-                "[{}]",
-                model
-                    .primary_key
-                    .iter()
-                    .map(|f| format!("records[0].{f}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        });
-        for t in &model.traversals {
-            // A traversal that ends on another model cannot be walked on from there.
-            let steps = if t.model == model.name { hops } else { 1 };
-            out.push_str(&format!(
-                "const {} = await db.{name}.reach(\"{}\", {from}, {{ hops: {steps} }});\n",
-                t.name, t.name
-            ));
+    let read = format!("const records = await db.{name}.findMany({{\n{head}{included}}});\n");
+    // `reach` from the first record needs the records first.
+    let ts = match (filter.is_some(), model.traversals.is_empty()) {
+        (false, false) => format!("{read}\n{ts}").replacen(
+            "\n// Relations: the foreign keys of the same records.\n",
+            "",
+            1,
+        ),
+        _ => format!("{ts}{read}"),
+    };
+
+    let package = schema
+        .generators
+        .iter()
+        .find(|g| g.provider == "go")
+        .and_then(|g| g.options.get("package").cloned())
+        .unwrap_or_else(|| "db".into());
+    let db = if package == "db" { "client" } else { "db" };
+    let (model_name, cols) = (
+        upper(&model.name),
+        format!("{package}.{}Cols", upper(&model.name)),
+    );
+    let query = match &filter {
+        Some(pairs) => {
+            let mut conditions = pairs
+                .iter()
+                .map(|(f, v)| format!("{cols}.{}.Eq({v})", upper(f)));
+            let first = conditions
+                .next()
+                .unwrap_or_else(|| format!("{package}.All()"));
+            let rest: String = conditions.map(|c| format!(".\n\t\tAnd({c})")).collect();
+            format!("\tWhere: {first}{rest},\n")
         }
+        None => {
+            let order: Vec<String> = model
+                .primary_key
+                .iter()
+                .map(|f| format!("{cols}.{}.Asc()", upper(f)))
+                .collect();
+            match order.is_empty() {
+                true => format!("\tLimit: {GRAPH_FAN},\n"),
+                false => format!(
+                    "\tOrderBy: []{package}.OrderBy{{{}}},\n\tLimit:   {GRAPH_FAN},\n",
+                    order.join(", ")
+                ),
+            }
+        }
+    };
+    let read =
+        format!("records, err := {db}.{model_name}.FindMany(ctx, {package}.Query{{\n{query}}})\n");
+    let mut loads: String = relations
+        .iter()
+        .map(|r| format!("err = {db}.Load{model_name}{}(ctx, records)\n", upper(r)))
+        .collect();
+    if hops > 1 && !relations.is_empty() {
+        loads.push_str("// A further hop: call the loaders of the records just loaded.\n");
     }
-    Some(out)
+    let from = start(&|f| format!("records[0].{}", upper(f))).join(", ");
+    let reaches: String = model
+        .traversals
+        .iter()
+        .map(|t| {
+            format!(
+                "{}, err := {db}.Reach{model_name}{}(ctx, {from}, {})\n",
+                t.name,
+                upper(&t.name),
+                steps(t)
+            )
+        })
+        .collect();
+    let go = match (filter.is_some(), model.traversals.is_empty()) {
+        (_, true) => format!("{why}{read}{loads}"),
+        (true, false) => format!(
+            "{why}{reaches}\n// Relations: the foreign keys of the same records.\n{read}{loads}"
+        ),
+        (false, false) => format!("{read}{loads}\n{why}{reaches}"),
+    };
+    Some((ts, go))
 }
 
 /// A console line as Redis arguments: words, with `"…"` and `'…'` holding spaces. Inside
@@ -1175,7 +1259,8 @@ impl Session {
         }
         Ok(json!({
             "kind": "Graph", "nodes": nodes, "edges": edges, "partial": partial,
-            "statements": [statement], "client": client_text,
+            "statements": [statement],
+            "client": client_text.map(|(typescript, go)| json!({"typescript": typescript, "go": go})),
         }))
     }
 
@@ -1436,24 +1521,51 @@ mod tests {
             .join("../../examples/store/schema.udb");
         let schema = udb_schema::parse_file(&path).unwrap();
         let key = json!({"id": "1"});
-        let ann = client_query(&schema, "customers", key.as_object(), 2, true, true).unwrap();
+        let (ts, go) = client_query(&schema, "customers", key.as_object(), 2, true, true).unwrap();
+        // Reach comes first. Customer to customer can go on; a wishlist ends on products.
         assert!(
-            ann.contains("where: { id: 1 }") && ann.contains("    orders: {\n      include: {"),
-            "{ann}"
-        );
-        // Customer to customer can go on; a wishlist ends on products, so it is one step.
-        assert!(
-            ann.contains("db.customer.reach(\"following\", [1], { hops: 2 })"),
-            "{ann}"
+            ts.starts_with("// Graph: traversals over edge models"),
+            "{ts}"
         );
         assert!(
-            ann.contains("db.customer.reach(\"wishlist\", [1], { hops: 1 })"),
-            "{ann}"
+            ts.contains("db.customer.reach(\"following\", [1], { hops: 2 })"),
+            "{ts}"
         );
-        let first = client_query(&schema, "customers", None, 1, true, true).unwrap();
         assert!(
-            first.contains("reach(\"following\", [records[0].id], { hops: 1 })"),
-            "{first}"
+            ts.contains("db.customer.reach(\"wishlist\", [1], { hops: 1 })"),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("where: { id: 1 }") && ts.contains("    orders: {\n      include: {"),
+            "{ts}"
+        );
+        // The Go client's own names: the generator block's package, a method a traversal.
+        assert!(
+            go.contains("following, err := db.ReachCustomerFollowing(ctx, 1, 2)"),
+            "{go}"
+        );
+        assert!(
+            go.contains("wishlist, err := db.ReachCustomerWishlist(ctx, 1, 1)"),
+            "{go}"
+        );
+        assert!(go.contains("Where: store.CustomerCols.Id.Eq(1),"), "{go}");
+        assert!(
+            go.contains("err = db.LoadCustomerOrders(ctx, records)"),
+            "{go}"
+        );
+        // Without a start key the records are read first, and reach starts from one of them.
+        let (ts, go) = client_query(&schema, "customers", None, 1, true, true).unwrap();
+        assert!(
+            ts.starts_with("const records = await db.customer.findMany({"),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("reach(\"following\", [records[0].id], { hops: 1 })"),
+            "{ts}"
+        );
+        assert!(
+            go.contains("db.ReachCustomerFollowing(ctx, records[0].Id, 1)"),
+            "{go}"
         );
     }
 
@@ -1464,24 +1576,35 @@ mod tests {
              model Post {\n  id Int @id\n  title Text\n  authorId Int @map(\"author\")\n  author Author @relation(fields: [authorId], references: [id])\n  @@map(\"posts\")\n}\n",
         )
         .unwrap();
-        let all = client_query(&schema, "Author", None, 2, true, true).unwrap();
+        let why = "// Author declares no traversal over an edge model, so there is nothing to\n// reach: its foreign keys are relations.\n";
+        let (ts, go) = client_query(&schema, "Author", None, 2, true, true).unwrap();
         assert_eq!(
-            all,
-            "const records = await db.author.findMany({\n  orderBy: { id: \"asc\" },\n  take: 25,\n  include: {\n    posts: {\n      include: {\n        author: true,\n      },\n    },\n  },\n});\n"
+            ts,
+            format!(
+                "{why}const records = await db.author.findMany({{\n  orderBy: {{ id: \"asc\" }},\n  take: 25,\n  include: {{\n    posts: {{\n      include: {{\n        author: true,\n      }},\n    }},\n  }},\n}});\n"
+            )
         );
-        // The request names the column; the client names the field, and a number is bare.
+        assert_eq!(
+            go,
+            format!(
+                "{why}records, err := client.Author.FindMany(ctx, db.Query{{\n\tOrderBy: []db.OrderBy{{db.AuthorCols.Id.Asc()}},\n\tLimit:   25,\n}})\nerr = client.LoadAuthorPosts(ctx, records)\n// A further hop: call the loaders of the records just loaded.\n"
+            )
+        );
+        // The request names the column; the clients name the field, and a number is bare.
         let key = json!({"author": "7", "id": "3"});
-        let one = client_query(&schema, "posts", key.as_object(), 1, true, false).unwrap();
-        assert_eq!(
-            one,
-            "const records = await db.post.findMany({\n  where: { authorId: 7, id: 3 },\n  include: {\n    author: true,\n  },\n});\n"
-        );
-        // Text stays a quoted string, whatever it holds; a direction with nothing drops include.
+        let (ts, go) = client_query(&schema, "posts", key.as_object(), 1, true, false).unwrap();
+        assert!(ts.ends_with("const records = await db.post.findMany({\n  where: { authorId: 7, id: 3 },\n  include: {\n    author: true,\n  },\n});\n"), "{ts}");
+        assert!(go.ends_with("records, err := client.Post.FindMany(ctx, db.Query{\n\tWhere: db.PostCols.AuthorId.Eq(7).\n\t\tAnd(db.PostCols.Id.Eq(3)),\n})\nerr = client.LoadPostAuthor(ctx, records)\n"), "{go}");
+        // Text stays a quoted string, whatever it holds; a direction with nothing reads no relation.
         let text = json!({"title": "a\"; drop"});
-        let quoted = client_query(&schema, "posts", text.as_object(), 1, false, true).unwrap();
-        assert_eq!(
-            quoted,
-            "const records = await db.post.findMany({\n  where: { title: \"a\\\"; drop\" },\n});\n"
+        let (ts, go) = client_query(&schema, "posts", text.as_object(), 1, false, true).unwrap();
+        assert!(
+            ts.ends_with("findMany({\n  where: { title: \"a\\\"; drop\" },\n});\n"),
+            "{ts}"
+        );
+        assert!(
+            go.ends_with("Where: db.PostCols.Title.Eq(\"a\\\"; drop\"),\n})\n"),
+            "{go}"
         );
         assert!(client_query(&schema, "not_in_schema", None, 1, true, true).is_none());
     }

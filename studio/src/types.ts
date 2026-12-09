@@ -73,7 +73,7 @@ export type Reply = {
   partial?: boolean;
   statements?: string[];
   /** The generated client's reading of the same graph; null without a model. */
-  client?: string | null;
+  client?: { typescript: string; go: string } | null;
   sources?: Source[];
   tables?: Table[];
   enums?: { name: string; values: string[] }[];

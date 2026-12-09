@@ -16,8 +16,13 @@ import {
 } from "lucide-react";
 import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from "@ui-sdk/react/segmented-control";
 import { request } from "./api";
-import { highlightSql, highlightTs, type Token } from "./highlight";
+import { highlightSql, highlightClient, type Token } from "./highlight";
 import { Select } from "./Select";
 import type { Cell, GraphEdge, GraphNode, Reply, Table } from "./types";
 import "./graph-explorer.css";
@@ -102,16 +107,19 @@ function Code({
   note,
   text,
   tokens,
+  switcher,
 }: {
   title: string;
   note: string;
   text: string;
   tokens: Token[];
+  switcher?: React.ReactNode;
 }) {
   return (
     <div className="ge-code">
       <div className="ge-code-heading">
         <strong>{title}</strong>
+        {switcher}
         <span>{note}</span>
         <Button
           className="icon"
@@ -158,6 +166,7 @@ export function GraphExplorer({
   const [selected, setSelected] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [showQueries, setShowQueries] = useState(true);
+  const [language, setLanguage] = useState<"typescript" | "go">("typescript");
   const marker = useId().replaceAll(":", "");
   const table = tables.find((t) => t.name === tableName);
   const data: GraphData | null = reply?.ok
@@ -488,14 +497,31 @@ export function GraphExplorer({
                 tokens={highlightSql(reply.statements[0])}
               />
               <Code
-                title="udb client · TypeScript"
+                title="udb client"
                 note={
                   reply.client
-                    ? "The same records, nested under each relation"
+                    ? "reach walks edge models; relations are foreign keys"
                     : "No model of the schema is stored in this table"
                 }
-                text={reply.client ?? ""}
-                tokens={highlightTs(reply.client ?? "")}
+                text={reply.client?.[language] ?? ""}
+                tokens={highlightClient(reply.client?.[language] ?? "")}
+                switcher={
+                  <SegmentedControl
+                    aria-label="Client language"
+                    className="dt-density"
+                    value={language}
+                    onValueChange={(value) => {
+                      if (value === "typescript" || value === "go")
+                        setLanguage(value);
+                    }}
+                  >
+                    <SegmentedControlIndicator />
+                    <SegmentedControlItem value="typescript">
+                      TypeScript
+                    </SegmentedControlItem>
+                    <SegmentedControlItem value="go">Go</SegmentedControlItem>
+                  </SegmentedControl>
+                }
               />
             </div>
           )}

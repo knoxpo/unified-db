@@ -21,10 +21,10 @@ export function highlightSql(code: string): Token[] {
   return tokens;
 }
 
-// ponytail: a few patterns, enough for the client calls the Studio writes itself. Use a
-// real TypeScript grammar if this ever colours code somebody else wrote.
+// ponytail: a few patterns, enough for the TypeScript and Go client calls the Studio writes itself. Use a
+// real grammar if this ever colours code somebody else wrote.
 const TS =
-  /(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*")|\b(const|await|for|of|true|false|null)\b|\b(\d+(?:\.\d+)?)\b|(?<=\.)([A-Za-z_]\w*)(?=\()|([A-Za-z_]\w*)(?=\s*:)/g;
+  /(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*")|\b(const|await|for|of|true|false|null|nil|err|ctx)\b|\b(\d+(?:\.\d+)?)\b|(?<=\.)([A-Za-z_]\w*)(?=\()|([A-Za-z_]\w*)(?=\s*:)/g;
 const TS_CLASSES = [
   "tok-comment",
   "tok-string",
@@ -33,7 +33,7 @@ const TS_CLASSES = [
   "tok-variableName tok-function",
   "tok-propertyName",
 ];
-export function highlightTs(code: string): Token[] {
+export function highlightClient(code: string): Token[] {
   const tokens: Token[] = [];
   let at = 0;
   for (const match of code.matchAll(TS)) {
