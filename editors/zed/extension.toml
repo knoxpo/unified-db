@@ -12,7 +12,7 @@ repository = "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
 # commit that contains editors/tree-sitter-udb. See editors/README.md.
 [grammars.udb]
 repository = "file:///Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db"
-rev = "08c3fc3f452b1d2c805ffd96e4bc2ef08516b6dd"
+rev = "bbb491c53d69f47fd8583b63e4bd942a0a393732"
 path = "editors/tree-sitter-udb"
 
 [language_servers.unified-db-schema]
