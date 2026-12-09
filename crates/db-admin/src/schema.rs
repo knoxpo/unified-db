@@ -339,18 +339,31 @@ pub const GENERATE_USAGE: &str =
   runtime it runs on (DIR/runtime/, the native client in runtime/native.ts), which is written
   once and is then yours to edit; nothing to install. Connect with
   new UnifiedDb(await connect(\"client.json\", SCHEMA)). --emit-ir also writes
-  DIR/schema.json, the language-neutral schema model every generator consumes.";
+  DIR/schema.json, the language-neutral schema model every generator consumes.
+usage: generate FILE --out DIR --lang mermaid|drawio [--diagrams LIST]
+  Writes diagrams of the schema: er, class, usecase, sequence (LIST, comma separated; default
+  all). mermaid: one .mmd file each. drawio: DIR/schema.drawio with a page each.";
 
-const MARKER: &str = "// @generated";
+const MARKER: &str = "@generated";
+
+/// Whether a file is one a generator wrote: the marker is in its first line.
+fn generated(path: &Path) -> Result<bool> {
+    Ok(fs::read_to_string(path)?
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(MARKER)))
+}
 
 /// `generate FILE --out DIR [--lang LANG] [--emit-ir]`: offline, reads only the schema file.
 pub fn generate(args: &[String]) -> Result<()> {
     let (mut file, mut out, mut lang, mut emit_ir) = (None, None, "rust", false);
+    let mut diagrams = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => out = Some(args.next().ok_or(GENERATE_USAGE)?),
             "--lang" => lang = args.next().ok_or(GENERATE_USAGE)?,
+            "--diagrams" => diagrams = Some(args.next().ok_or(GENERATE_USAGE)?),
             "--emit-ir" => emit_ir = true,
             value if !value.starts_with("--") && file.is_none() => file = Some(value),
             _ => return Err(GENERATE_USAGE.into()),
@@ -361,6 +374,35 @@ pub fn generate(args: &[String]) -> Result<()> {
         Path::new(out.ok_or(GENERATE_USAGE)?),
     );
     let schema = load(file)?;
+    if let Some(format) = db_schema::diagram::Format::named(lang) {
+        let kinds = match diagrams {
+            Some(list) => db_schema::diagram::kinds(list)?,
+            None => db_schema::diagram::Kind::ALL.to_vec(),
+        };
+        let files = db_schema::diagram::generate(&schema, format, &kinds)
+            .map_err(|error| format!("{file}: {error}"))?;
+        // Checked before any is written, so nothing is half replaced.
+        for item in &files {
+            let target = out.join(&item.path);
+            if target.exists() && !generated(&target)? {
+                return Err(format!(
+                    "{} exists and was not generated; refusing to replace it",
+                    target.display()
+                )
+                .into());
+            }
+        }
+        fs::create_dir_all(out)?;
+        for item in files {
+            let target = out.join(&item.path);
+            fs::write(&target, item.body)?;
+            println!("wrote {}", target.display());
+        }
+        return Ok(());
+    }
+    if diagrams.is_some() {
+        return Err(GENERATE_USAGE.into());
+    }
     let (name, source) = match lang {
         "rust" => ("unified_db.rs", db_schema::generate::rust(&schema)),
         "typescript" | "ts" => ("unified_db.ts", db_schema::generate::typescript(&schema)),
@@ -370,7 +412,7 @@ pub fn generate(args: &[String]) -> Result<()> {
     fs::create_dir_all(out)?;
     let target = out.join(name);
     // Only a file this command wrote is replaced.
-    if target.exists() && !fs::read_to_string(&target)?.starts_with(MARKER) {
+    if target.exists() && !generated(&target)? {
         return Err(format!(
             "{} exists and was not generated; refusing to replace it",
             target.display()

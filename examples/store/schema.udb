@@ -24,3 +24,12 @@ generator go {
   output  "./go/store"
   package "store"
 }
+
+// Diagrams of this schema. diagrams: which to draw (default: er, class, usecase, sequence).
+generator mermaid {
+  output "./diagrams"
+}
+
+generator drawio {
+  output "./diagrams"
+}

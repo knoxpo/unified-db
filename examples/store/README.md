@@ -17,6 +17,7 @@ same steps against the same database and print the same lines.
 | `typescript/main.ts`, `go/main.go` | The two programs |
 | `typescript/unified_db.ts`, `go/store/unified_db.go` | Generated clients, rewritten by each `udb generate` |
 | `typescript/runtime/`, `typescript/adapters/`, `go/store/unified_db_runtime.go` | The runtime and the database adapters, written once by `udb generate` and then this project's own code: no client package is installed |
+| `diagrams/` | The schema drawn by `udb generate`: `er.mmd`, `class.mmd`, `usecase.mmd` and a `sequence-MODEL.mmd` per model with access rules (Mermaid), and the same as pages of `schema.drawio` |
 | `expected.txt` | What both programs print |
 | `run.sh` | Push, generate, run both, compare with `expected.txt` |
 
@@ -37,7 +38,7 @@ DATABASE_URL=postgres://postgres:example@127.0.0.1:55460/postgres examples/store
 ```
 
 `run.sh` builds `udb` if needed, runs `udb push schema.udb`, runs `udb generate schema.udb`
-(which writes both clients from the `generator` blocks), installs `pg` for the node-postgres
+(which writes both clients and the diagrams from the `generator` blocks), installs `pg` for the node-postgres
 adapter once, and runs the TypeScript program on Node, again on Bun with `UDB_ADAPTER=bun`
 when Bun is installed, and the Go program. It exits non-zero if any output differs from
 `expected.txt`. Running it again is fine: both programs start by clearing their rows.

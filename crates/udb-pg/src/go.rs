@@ -869,7 +869,12 @@ mod tests {
             .collect();
         assert_eq!(
             providers,
-            [("typescript", "./typescript"), ("go", "./go/store")]
+            [
+                ("typescript", "./typescript"),
+                ("go", "./go/store"),
+                ("mermaid", "./diagrams"),
+                ("drawio", "./diagrams")
+            ]
         );
         let regenerate = "regenerate: udb generate examples/store/schema.udb";
         assert_eq!(
@@ -877,6 +882,19 @@ mod tests {
             include_str!("../../../examples/store/typescript/unified_db.ts"),
             "{regenerate}"
         );
+        // The diagrams, in both formats.
+        use db_schema::diagram::{self, Format, Kind};
+        for format in [Format::Mermaid, Format::Drawio] {
+            for file in diagram::generate(&schema, format, &Kind::ALL).unwrap() {
+                let checked_in = path.parent().unwrap().join("diagrams").join(&file.path);
+                assert_eq!(
+                    file.body,
+                    std::fs::read_to_string(&checked_in).unwrap_or_default(),
+                    "{}: {regenerate}",
+                    file.path
+                );
+            }
+        }
         let go = generate(&schema, "store").unwrap();
         let dense = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(

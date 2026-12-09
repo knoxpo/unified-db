@@ -523,10 +523,51 @@ generator go {
 }
 ```
 
-`provider` defaults to the block's name: `typescript`, `go` or `rust`. `output` is a
+`provider` defaults to the block's name: `typescript`, `go` or `rust` for a client, `mermaid`
+or `drawio` for diagrams (below). `output` is a
 directory relative to the schema file. Other keys are options; `package` names the Go
 package (default `db`). `udb generate FILE` runs every block. Generators and routines are
 not part of the schema model that generated clients embed.
+
+### Diagrams
+
+Two more providers write diagrams of the schema instead of a client:
+
+```
+generator mermaid {
+  output   "./diagrams"
+  diagrams "er, usecase"     // default: er, class, usecase, sequence
+}
+
+generator drawio {
+  output "./diagrams"
+}
+```
+
+`mermaid` writes one `.mmd` file per diagram; `drawio` writes `schema.drawio` with a page
+per diagram. Both say the same thing. `udb diagram FILE --format mermaid|drawio --out DIR
+[--diagrams LIST]` and `unified-db generate FILE --out DIR --lang mermaid|drawio
+[--diagrams LIST]` write them without a block. Only a file whose first line carries
+`@generated` is replaced.
+
+| Diagram | File (Mermaid) | Shows |
+| --- | --- | --- |
+| `er` | `er.mmd` | Each model as a table: fields with `PK`, `FK`, `UK`; one crow's-foot link per relation, from the side holding the foreign key. An edge model links to both its ends |
+| `class` | `class.mmd` | The same as UML classes with multiplicities, plus enums and JSON types, and what kind of table a model is (`edge`, `memory`, `tenant`, `partitioned`, `sharded`) |
+| `usecase` | `usecase.mmd` | Roles as actors, `inherits` as an arrow to the parent; one use case per operation on a model that a rule allows, linked to each role the rule names, labelled with its `where` and `check`. A field `@deny` is noted on the use case |
+| `sequence` | `sequence-MODEL.mmd` | For each model with rules, each allowed operation: role, client, database, the rules that let it in, the triggers the write fires (before, then after) and the models those triggers write |
+
+Limits, stated rather than approximated:
+
+- A model without rules has no use case and no sequence: nothing may reach it.
+- Sequences show access to models. Function and procedure bodies are not drawn.
+- `er` in Mermaid has no enums, JSON types or table kinds; `class` has them. A Mermaid
+  attribute type is one word, so `Decimal(10,2)?` is the word `Decimal` with the full type
+  beside it.
+- Mermaid has no use case diagram; `usecase.mmd` is a flowchart drawn as one.
+- Relation fields, indexes, checks and defaults are not drawn.
+- The draw.io pages are laid out on a plain grid; rearrange them in draw.io.
+- A sequence file whose model no longer has rules is not removed.
 
 ## Commands
 
@@ -540,6 +581,7 @@ unified-db schema push schema.udb [--accept-data-loss] [--prune]
 unified-db schema history                   # recorded pushes, oldest first
 unified-db schema rollback [--accept-data-loss]  # push the schema before the latest push
 unified-db generate schema.udb --out src [--lang rust|typescript] [--emit-ir]
+unified-db generate schema.udb --out docs --lang mermaid|drawio [--diagrams er,class,usecase,sequence]
 ```
 
 `db-admin` has the same commands with an explicit client configuration:

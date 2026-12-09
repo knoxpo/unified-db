@@ -31,6 +31,11 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
                     edited ones too, keeping each edited copy as FILE.bak
   generate FILE --out DIR [--package NAME]
                     Write only a typed Go client (package NAME, default db) into DIR
+  diagram FILE --format mermaid|drawio --out DIR [--diagrams LIST]
+                    Write diagrams of the schema into DIR: er, class, usecase, sequence
+                    (LIST, comma separated; default all). Mermaid: one .mmd file each;
+                    drawio: schema.drawio with a page each. A generator block named
+                    mermaid or drawio does the same from generate
   diff, push and partitions take --tenant NAME (the shared tables and that tenant's
   @@tenant tables) or --all-tenants (the shared tables and every tenant, one transaction);
   without either they cover the shared tables only.
@@ -55,11 +60,16 @@ fn tenants(client: &mut impl postgres::GenericClient) -> Result<Vec<String>> {
 }
 
 /// Writes generated files into `dir`. Only a file this tool wrote, which starts with the
-/// `// @generated` marker, is replaced; checking all first means nothing is half written.
+/// `@generated` marker in its first line, is replaced; checking all first means nothing is half written.
 fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Result<()> {
     for (name, _) in &files {
         let target = dir.join(name);
-        if target.exists() && !fs::read_to_string(&target)?.starts_with(udb_pg::go::MARKER) {
+        let generated = |text: String| {
+            text.lines()
+                .next()
+                .is_some_and(|l| l.contains("@generated"))
+        };
+        if target.exists() && !generated(fs::read_to_string(&target)?) {
             return Err(format!(
                 "{} exists and was not generated; refusing to replace it",
                 target.display()
@@ -81,6 +91,23 @@ fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Res
         println!("wrote {}", target.display());
     }
     Ok(())
+}
+
+/// The diagram files for a schema: `format` is mermaid or drawio, `list` the diagrams wanted.
+fn diagrams(
+    schema: &db_schema::Schema,
+    format: &str,
+    list: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    use db_schema::diagram::{Format, Kind, generate, kinds};
+    let format =
+        Format::named(format).ok_or(format!("unknown format `{format}`; use mermaid or drawio"))?;
+    let kinds = match list {
+        Some(list) => kinds(list)?,
+        None => Kind::ALL.to_vec(),
+    };
+    let files = generate(schema, format, &kinds).map_err(|e| e.to_string())?;
+    Ok(files.into_iter().map(|f| (f.path, f.body)).collect())
 }
 
 /// Places the runtime and adapter files the user owns, saying what happened to each.
@@ -151,12 +178,15 @@ fn commit(
 fn run(args: &[String]) -> Result<()> {
     let (mut url, mut flags, mut words) = (env::var("DATABASE_URL").ok(), Vec::new(), Vec::new());
     let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
+    let (mut format, mut wanted) = (None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--url" => url = Some(args.next().ok_or(USAGE)?.clone()),
             "--out" => out = Some(args.next().ok_or(USAGE)?.clone()),
             "--package" => package = args.next().ok_or(USAGE)?.clone(),
+            "--format" => format = Some(args.next().ok_or(USAGE)?.clone()),
+            "--diagrams" => wanted = Some(args.next().ok_or(USAGE)?.clone()),
             "--tenant" => tenant = Some(args.next().ok_or(USAGE)?.clone()),
             flag if flag.starts_with("--") => flags.push(flag),
             word => words.push(word),
@@ -200,8 +230,9 @@ fn run(args: &[String]) -> Result<()> {
             let schema =
                 db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
             // --out picks one Go client by hand; otherwise every generator block runs.
-            let jobs: Vec<(String, PathBuf, String, Option<String>)> = match out {
-                Some(out) => vec![("go".into(), PathBuf::from(out), package, None)],
+            type Job = (String, PathBuf, String, Option<String>, Option<String>);
+            let jobs: Vec<Job> = match out {
+                Some(out) => vec![("go".into(), PathBuf::from(out), package, None, None)],
                 None if schema.generators.is_empty() => {
                     return Err(format!(
                         "{file}: no generator block; add one, such as generator go {{ output \"./db\" }}, or pass --out"
@@ -224,6 +255,7 @@ fn run(args: &[String]) -> Result<()> {
                                 base.join(g.output.trim_start_matches("./")),
                                 package,
                                 g.options.get("adapters").cloned(),
+                                g.options.get("diagrams").cloned(),
                             )
                         })
                         .collect()
@@ -233,7 +265,7 @@ fn run(args: &[String]) -> Result<()> {
                 flags.contains(&"--upgrade-runtime"),
                 flags.contains(&"--yes"),
             );
-            for (provider, dir, package, adapters) in jobs {
+            for (provider, dir, package, adapters, list) in jobs {
                 let files: Vec<(String, String)> = match provider.as_str() {
                     "go" => udb_pg::go::generate(&schema, &package)
                         .map_err(|e| format!("{file}: {e}"))?
@@ -249,8 +281,10 @@ fn run(args: &[String]) -> Result<()> {
                         "unified_db.rs".into(),
                         db_schema::generate::rust(&schema).map_err(|e| format!("{file}: {e}"))?,
                     )],
+                    "mermaid" | "drawio" => diagrams(&schema, &provider, list.as_deref())
+                        .map_err(|e| format!("{file}: {e}"))?,
                     other => {
-                        return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript or rust").into());
+                        return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript, rust, mermaid or drawio").into());
                     }
                 };
                 use db_schema::owned::{self, File};
@@ -274,6 +308,20 @@ fn run(args: &[String]) -> Result<()> {
                 write_generated(&dir, files, provider == "go")?;
                 place_owned(&dir, &owned_files, upgrade, replace)?;
             }
+        }
+        ["diagram", file] => {
+            let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            let schema =
+                db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
+            let (Some(format), Some(out)) = (&format, &out) else {
+                return Err(USAGE.into());
+            };
+            let files =
+                diagrams(&schema, format, wanted.as_deref()).map_err(|e| format!("{file}: {e}"))?;
+            if files.is_empty() {
+                println!("{file}: nothing to draw");
+            }
+            write_generated(Path::new(out), files, false)?;
         }
         ["validate", file] => {
             let (_, schema) = load(file)?;

@@ -687,6 +687,33 @@ fn the_orm_runtime_works_over_the_native_protocol() {
             .starts_with("// @generated")
     );
 
+    // Diagrams are generated the same way, and never replace a file somebody else wrote.
+    let diagrams = |list: &str| {
+        local.command(&[
+            "generate",
+            file.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--lang",
+            "mermaid",
+            "--diagrams",
+            list,
+        ])
+    };
+    assert!(success(diagrams("er")).contains("er.mmd"));
+    let er = fs::read_to_string(out.join("er.mmd")).unwrap();
+    assert!(er.starts_with("%% @generated") && er.contains("erDiagram"));
+    success(diagrams("er"));
+    fs::write(out.join("class.mmd"), "classDiagram\n").unwrap();
+    let refused = diagrams("er,class");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("was not generated"));
+    assert_eq!(
+        fs::read_to_string(out.join("class.mmd")).unwrap(),
+        "classDiagram\n"
+    );
+    assert!(!diagrams("er,flow").status.success());
+
     // The emitted schema model is all a client in any language needs to describe the data.
     let client = Client::connect(&local.client()).unwrap();
     let mut orm = Orm::from_json(
