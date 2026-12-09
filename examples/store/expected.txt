@@ -3,7 +3,6 @@ products: 4
 bolt thread: M6x1.0
 bad specs: new row for relation "products" violates check constraint "products_chk_98c2304d"
 customers: Ann standard, Bob standard, Cy standard
-sessions: 1
 order total from trigger: 1750
 order total from function: 1750
 order ref: 24, true

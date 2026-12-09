@@ -2387,12 +2387,13 @@ fn imported_identity_brings_its_model_and_roles() {
 }
 
 /// A datasource names the database, the major versions a schema may be applied to and the
-/// variable holding the URL; it survives printing, and an imported file's is ignored.
+/// variable holding the URL; it survives printing, and a model written without `in` does not
+/// bring its file's datasource along.
 #[test]
 fn a_datasource_names_the_database_its_versions_and_url_variable() {
     let source = "datasource db {\n  provider \"postgresql\"\n  version  \"17, 19\"\n  url      env(\"STORE_DB\")\n}\n\nmodel A {\n  id Int @id\n}\n";
     let schema = parse(source).unwrap();
-    let d = schema.datasource.as_ref().unwrap();
+    let d = schema.datasource().unwrap();
     assert_eq!(
         (
             d.provider.as_str(),
@@ -2408,7 +2409,7 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
             &format!("  rules    \"{written}\"\n}}\n\nmodel"),
         );
         let parsed = parse(&text).unwrap();
-        assert_eq!(parsed.datasource.as_ref().unwrap().rules, rules);
+        assert_eq!(parsed.datasource().unwrap().rules, rules);
         assert_eq!(parse(&print(&parsed)).unwrap(), parsed);
     }
     let printed = print(&schema);
@@ -2425,7 +2426,7 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
     let cases = [
         (
             source.replace("\"postgresql\"", "\"mysql\""),
-            "provider `mysql`: only \"postgresql\" is supported",
+            "provider `mysql`: use \"postgresql\" or \"redis\"",
         ),
         (
             with("  version \"16\""),
@@ -2454,7 +2455,7 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
         ),
         (
             format!("{source}datasource other {{\n  provider \"postgresql\"\n}}\n"),
-            "a schema has one `datasource` block",
+            "model `A`: the schema has several datasources; write `model A in NAME`",
         ),
     ];
     for (text, expected) in cases {
@@ -2472,7 +2473,7 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
     assert!(
         parse_file(&dir.path().join("main.udb"))
             .unwrap()
-            .datasource
+            .datasource()
             .is_none()
     );
 }
@@ -2528,4 +2529,204 @@ fn typescript_clients_get_as_and_an_auth_type_only_with_roles() {
     let without =
         crate::generate::typescript(&parse("model A {\n  id Int @id\n}\n").unwrap()).unwrap();
     assert!(!without.contains("as<T>") && !without.contains("type Auth"));
+}
+
+const TWO_SOURCES: &str = "datasource main {\n  provider \"postgresql\"\n  version \"17\"\n  url env(\"MAIN_DB\")\n}\n\ndatasource cache {\n  provider \"redis\"\n  url env(\"CACHE_URL\")\n}\n\nenum Tier {\n  standard\n  gold\n}\n\nmodel Customer in main {\n  id Int @id\n  tier Tier\n  orders Order[]\n}\n\nmodel Order in main {\n  id Int @id\n  customerId Int\n  customer Customer @relation(fields: [customerId], references: [id])\n}\n\nmodel Session in cache {\n  token Text @id\n  customerId Int\n  tier Tier\n\n  @@ttl(3600)\n}\n";
+
+/// A schema may declare several datasources. Each model says which one holds it with `in`,
+/// that survives printing, and `narrow` gives one datasource its models with the enums and
+/// types all of them share.
+#[test]
+fn models_are_placed_in_one_of_several_datasources() {
+    let schema = parse(TWO_SOURCES).unwrap();
+    assert_eq!(schema.datasources.len(), 2);
+    assert!(schema.datasource().is_none());
+    let of = |model: &str| {
+        let m = schema.model(model).unwrap();
+        schema.datasource_of(m).unwrap().name.as_str()
+    };
+    assert_eq!(
+        (of("Customer"), of("Order"), of("Session")),
+        ("main", "main", "cache")
+    );
+    assert_eq!(schema.model("Session").unwrap().ttl, Some(3600));
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+
+    let names = |s: &Schema| s.models.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+    let (main, cache) = (schema.narrow("main"), schema.narrow("cache"));
+    assert_eq!(names(&main), ["Customer", "Order"]);
+    assert_eq!(names(&cache), ["Session"]);
+    assert_eq!(main.datasource().unwrap().provider, "postgresql");
+    assert_eq!(cache.datasource().unwrap().provider, "redis");
+    assert_eq!((main.enums.len(), cache.enums.len()), (1, 1));
+    main.validate().unwrap();
+    cache.validate().unwrap();
+    // A narrowed schema embeds its one datasource; the whole one embeds none.
+    assert!(
+        serde_json::to_string(&cache)
+            .unwrap()
+            .contains("\"provider\":\"redis\"")
+    );
+    assert!(
+        !serde_json::to_string(&schema)
+            .unwrap()
+            .contains("\"datasource\"")
+    );
+
+    // With one datasource a model need not name it, as before.
+    let one = parse("datasource db {\n  provider \"postgresql\"\n}\nmodel A {\n  id Int @id\n}\n")
+        .unwrap();
+    assert_eq!(one.datasource_of(&one.models[0]).unwrap().name, "db");
+    assert_eq!(one.narrow("db"), one);
+}
+
+/// A model must be in a declared datasource, and what it refers to must be in the same one:
+/// no statement or transaction spans two databases.
+#[test]
+fn a_model_and_what_it_reaches_stay_in_one_datasource() {
+    let cases = [
+        (
+            TWO_SOURCES.replace("model Order in main", "model Order"),
+            "model `Order`: the schema has several datasources; write `model Order in NAME`",
+        ),
+        (
+            TWO_SOURCES.replace("model Order in main", "model Order in archive"),
+            "model `Order`: datasource `archive` is not declared",
+        ),
+        (
+            TWO_SOURCES
+                .replace(
+                    "datasource cache {\n  provider \"redis\"",
+                    "datasource cache {\n  provider \"postgresql\"",
+                )
+                .replace(
+                    "  @@ttl(3600)\n",
+                    "  customer Customer @relation(fields: [customerId], references: [id])\n",
+                )
+                .replace(
+                    "  orders Order[]\n",
+                    "  orders Order[]\n  sessions Session[]\n",
+                ),
+            "`Session` is in datasource `cache`; a relation, edge or rule stays inside one datasource, and this model is in `main`",
+        ),
+        (
+            format!("{TWO_SOURCES}type Note in main {{\n  text Text\n}}\n"),
+            "a type is in no datasource",
+        ),
+        (
+            TWO_SOURCES.replace(
+                "provider \"redis\"",
+                "provider \"redis\"\n  rules \"client\"",
+            ),
+            "a redis datasource has no access rules, so it takes no `rules`",
+        ),
+        (
+            TWO_SOURCES.replace("provider \"redis\"", "provider \"redis\"\n  version \"6\""),
+            "version `6`: list Redis major versions, 7 or later",
+        ),
+        (
+            TWO_SOURCES.replace("datasource cache", "datasource main"),
+            "`main` is declared twice",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
+    }
+    // The refusal points at the model.
+    let error = parse(&TWO_SOURCES.replace("model Order in main", "model Order")).unwrap_err();
+    assert_eq!(error.line, 23, "{error}");
+}
+
+/// A model asks only for what its datasource can do: a redis model is one hash found by its
+/// key, with an optional expiry, and `@@ttl` is refused anywhere else.
+#[test]
+fn a_model_uses_only_what_its_datasource_supports() {
+    let session =
+        |line: &str| TWO_SOURCES.replace("  @@ttl(3600)\n", &format!("  @@ttl(3600)\n{line}\n"));
+    let field = |line: &str| {
+        TWO_SOURCES.replace("  token Text @id\n", &format!("  token Text @id\n{line}\n"))
+    };
+    let on_cache = |what: &str| {
+        format!("model `Session`: {what} is not supported on datasource `cache` (redis)")
+    };
+    let cases = [
+        (session("  @@index([customerId])"), on_cache("@@index")),
+        (session("  @@unique([customerId, tier])"), on_cache("@unique")),
+        (session("  @@check(\"token IS NOT NULL\")"), on_cache("@@check")),
+        (session("  @@tenant"), on_cache("@@tenant")),
+        (session("  @@storage(MemoryOnly)"), on_cache("@@storage(MemoryOnly)")),
+        (session("  @@namespace(\"web\")"), on_cache("@@namespace")),
+        (session("  @@id([token, customerId])").replace("token Text @id", "token Text"), on_cache("a primary key of several fields")),
+        (field("  seen Timestamp @default(now())"), on_cache("@default")),
+        (field("  embedding Vector(3)"), on_cache("a Vector, File or Unsupported column")),
+        (
+            TWO_SOURCES.replace("model Order in main {\n  id Int @id\n", "model Order in main {\n  id Int @id\n\n  @@ttl(60)\n"),
+            "model `Order`: @@ttl is not supported on datasource `main` (postgresql)".to_string(),
+        ),
+        (
+            "model A {\n  id Int @id\n\n  @@ttl(60)\n}\n".to_string(),
+            "model `A`: @@ttl needs a redis datasource".to_string(),
+        ),
+        (
+            "model A {\n  id Int @id\n\n  @@ttl(0)\n}\n".to_string(),
+            "@@ttl takes whole seconds, 1 or more".to_string(),
+        ),
+        (
+            format!("{TWO_SOURCES}trigger stamp before insert on Session {{\n  new.customerId = 1\n}}\n"),
+            "routine `stamp`: functions, procedures and triggers are not supported on datasource `cache` (redis)".to_string(),
+        ),
+        (
+            format!("{TWO_SOURCES}function both(): Int {{\n  return count(Order) + count(Session)\n}}\n"),
+            "routine `both`: uses models of datasources `cache` and `main`; a routine runs inside one database".to_string(),
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(&expected), "{expected}: {error}");
+    }
+    // The native engine stores neither several datasources nor a redis one.
+    let error = lower(&parse(TWO_SOURCES).unwrap()).unwrap_err();
+    assert!(error.message.contains("at most one datasource"), "{error}");
+}
+
+/// Importing a model written `in source` brings that datasource; a datasource can be named in
+/// an import too, and two different ones of one name are refused.
+#[test]
+fn an_imported_model_brings_the_datasource_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "sources.udb",
+        "datasource main {\n  provider \"postgresql\"\n}\ndatasource cache {\n  provider \"redis\"\n}\n",
+    );
+    write(
+        "cache.udb",
+        "import { cache } from \"./sources.udb\"\nmodel Session in cache {\n  token Text @id\n}\n",
+    );
+    write(
+        "main.udb",
+        "import { Session } from \"./cache.udb\"\nimport { main } from \"./sources.udb\"\nmodel Customer in main {\n  id Int @id\n}\n",
+    );
+    let schema = parse_file(&dir.path().join("main.udb")).unwrap();
+    let mut names: Vec<&str> = schema.datasources.iter().map(|d| d.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["cache", "main"]);
+    assert_eq!(schema.narrow("cache").models[0].name, "Session");
+
+    write(
+        "other.udb",
+        "datasource cache {\n  provider \"redis\"\n  version \"8\"\n}\nmodel Token in cache {\n  id Text @id\n}\n",
+    );
+    write(
+        "clash.udb",
+        "import { Session } from \"./cache.udb\"\nimport { Token } from \"./other.udb\"\n",
+    );
+    let error = parse_file(&dir.path().join("clash.udb")).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("`cache` comes with this import and differs from one imported already"),
+        "{error}"
+    );
 }

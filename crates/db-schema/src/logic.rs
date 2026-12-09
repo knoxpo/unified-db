@@ -1811,7 +1811,39 @@ pub fn routine_text(routine: &Routine) -> String {
 
 /// The routines `routine` calls by name, built-ins aside.
 pub(crate) fn calls(routine: &Routine) -> std::collections::BTreeSet<String> {
-    fn expr(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+    refs(routine).calls
+}
+
+/// The models `routine` reads or writes, a trigger's own included.
+pub(crate) fn models(routine: &Routine) -> std::collections::BTreeSet<String> {
+    refs(routine).models
+}
+
+/// The enums and declared types `routine` names in a parameter, its result or a `let`.
+pub(crate) fn types(routine: &Routine) -> std::collections::BTreeSet<String> {
+    refs(routine).types
+}
+
+#[derive(Default)]
+struct Refs {
+    calls: std::collections::BTreeSet<String>,
+    models: std::collections::BTreeSet<String>,
+    types: std::collections::BTreeSet<String>,
+}
+impl Refs {
+    fn ty(&mut self, ty: &Type) {
+        match ty {
+            Type::Enum(name) | Type::Composite(name) => {
+                self.types.insert(name.clone());
+            }
+            Type::Array(inner) => self.ty(inner),
+            _ => {}
+        }
+    }
+}
+
+fn refs(routine: &Routine) -> Refs {
+    fn expr(e: &Expr, out: &mut Refs) {
         match e {
             Expr::Call {
                 name,
@@ -1819,29 +1851,45 @@ pub(crate) fn calls(routine: &Routine) -> std::collections::BTreeSet<String> {
                 builtin,
             } => {
                 if !builtin {
-                    out.insert(name.clone());
+                    out.calls.insert(name.clone());
                 }
                 args.iter().for_each(|a| expr(a, out));
+            }
+            Expr::Column { model, .. } => {
+                out.models.insert(model.clone());
             }
             Expr::Not(inner) | Expr::Neg(inner) => expr(inner, out),
             Expr::Binary { left, right, .. } => {
                 expr(left, out);
                 expr(right, out);
             }
-            Expr::Query { value, filter, .. } => [value, filter]
-                .into_iter()
-                .flatten()
-                .for_each(|e| expr(e, out)),
+            Expr::Query {
+                model,
+                value,
+                filter,
+                ..
+            } => {
+                out.models.insert(model.clone());
+                [value, filter]
+                    .into_iter()
+                    .flatten()
+                    .for_each(|e| expr(e, out));
+            }
             _ => {}
         }
     }
-    fn body(stmts: &[Stmt], out: &mut std::collections::BTreeSet<String>) {
+    fn body(stmts: &[Stmt], out: &mut Refs) {
         for s in stmts {
             match s {
-                Stmt::Let { value, .. }
-                | Stmt::Assign { value, .. }
-                | Stmt::SetNew { value, .. } => expr(value, out),
-                Stmt::LetRow { filter, .. } => filter.iter().for_each(|f| expr(f, out)),
+                Stmt::Let { ty, value, .. } => {
+                    out.ty(ty);
+                    expr(value, out);
+                }
+                Stmt::Assign { value, .. } | Stmt::SetNew { value, .. } => expr(value, out),
+                Stmt::LetRow { model, filter, .. } => {
+                    out.models.insert(model.clone());
+                    filter.iter().for_each(|f| expr(f, out));
+                }
                 Stmt::If {
                     cond,
                     then,
@@ -1852,10 +1900,12 @@ pub(crate) fn calls(routine: &Routine) -> std::collections::BTreeSet<String> {
                     body(otherwise, out);
                 }
                 Stmt::For {
+                    model,
                     filter,
                     body: inner,
                     ..
                 } => {
+                    out.models.insert(model.clone());
                     filter.iter().for_each(|f| expr(f, out));
                     body(inner, out);
                 }
@@ -1871,25 +1921,38 @@ pub(crate) fn calls(routine: &Routine) -> std::collections::BTreeSet<String> {
                 }
                 Stmt::Return(value) => value.iter().for_each(|v| expr(v, out)),
                 Stmt::Raise(_) => {}
-                Stmt::Insert { values, .. } => values.iter().for_each(|(_, v)| expr(v, out)),
-                Stmt::Update { values, filter, .. } => {
+                Stmt::Insert { model, values } => {
+                    out.models.insert(model.clone());
+                    values.iter().for_each(|(_, v)| expr(v, out));
+                }
+                Stmt::Update {
+                    model,
+                    values,
+                    filter,
+                } => {
+                    out.models.insert(model.clone());
                     values.iter().for_each(|(_, v)| expr(v, out));
                     expr(filter, out);
                 }
-                Stmt::Delete { filter, .. } => expr(filter, out),
+                Stmt::Delete { model, filter } => {
+                    out.models.insert(model.clone());
+                    expr(filter, out);
+                }
                 Stmt::Call { name, args } => {
-                    out.insert(name.clone());
+                    out.calls.insert(name.clone());
                     args.iter().for_each(|a| expr(a, out));
                 }
             }
         }
     }
-    let mut out = std::collections::BTreeSet::new();
-    if let RoutineKind::Trigger {
-        when: Some(when), ..
-    } = &routine.kind
-    {
-        expr(when, &mut out);
+    let mut out = Refs::default();
+    routine.params.iter().for_each(|p| out.ty(&p.ty));
+    if let RoutineKind::Function { returns } = &routine.kind {
+        out.ty(returns);
+    }
+    if let RoutineKind::Trigger { model, when, .. } = &routine.kind {
+        out.models.insert(model.clone());
+        when.iter().for_each(|w| expr(w, &mut out));
     }
     body(&routine.body, &mut out);
     out

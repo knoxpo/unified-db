@@ -1,12 +1,13 @@
-// The store example in TypeScript. go/main.go does the same steps and prints the same lines.
-// Run: DATABASE_URL=postgres://... node main.ts, or with Bun's built-in driver:
+// The store example in TypeScript, on the `store` datasource alone. go/main.go does the same
+// steps and prints the same lines; sources.ts uses all three datasources together.
+// Run: STORE_DATABASE_URL=postgres://... node main.ts, or with Bun's built-in driver:
 // UDB_ADAPTER=bun bun main.ts (README.md has the steps before it).
-// unified_db.ts is generated; runtime/ and adapters/ were written once by udb generate and
-// belong to this project: no client package is installed.
-import { createClient } from "./unified_db.ts";
+// unified_db_store.ts is generated; runtime/ and adapters/ were written once by udb generate
+// and belong to this project: no client package is installed.
+import { createClient } from "./unified_db_store.ts";
 
-const url = process.env.DATABASE_URL;
-if (!url) throw new Error("set DATABASE_URL");
+const url = process.env.STORE_DATABASE_URL;
+if (!url) throw new Error("set STORE_DATABASE_URL");
 const adapter =
   process.env.UDB_ADAPTER === "bun"
     ? (await import("./adapters/bun.ts")).bunSql(url)
@@ -28,7 +29,6 @@ const refused = async (work: Promise<unknown>) => {
 try {
   // Start clean so the example can run again. Deleting customers cascades to their orders,
   // items, reviews and follows.
-  await db.sessionCache.deleteMany();
   await db.stockEvent.deleteMany();
   await db.customer.deleteMany();
   await db.product.deleteMany();
@@ -67,9 +67,7 @@ try {
   await db.supplies.createMany({
     data: [{ supplierId: 1, productId: 1, leadDays: 7 }, { supplierId: 1, productId: 2, leadDays: 7 }, { supplierId: 2, productId: 1, leadDays: 3 }, { supplierId: 2, productId: 3, leadDays: 5 }],
   });
-  await db.sessionCache.create({ data: { token: "t-ann", customerId: 1 } });
   show("customers", ...(await db.customer.findMany({ orderBy: { id: "asc" } })).map((c) => `${c.name} ${c.tier}`));
-  show("sessions", await db.sessionCache.count());
 
   // An order: the keepOrderTotal trigger keeps its total, and orderTotal computes the same.
   await db.order.create({ data: { id: 100, customerId: 1 } });

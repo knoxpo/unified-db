@@ -224,6 +224,8 @@ export default grammar({
       seq(
         "model",
         field("name", $.identifier),
+        // `model Session in cache {`: the datasource that holds it.
+        optional(seq("in", field("datasource", $.identifier))),
         "{",
         repeat(choice($.field, $.model_attribute)),
         "}",

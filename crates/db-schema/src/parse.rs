@@ -159,6 +159,8 @@ struct RawField {
 }
 struct RawModel {
     name: String,
+    /// `model Name in source`.
+    source: Option<String>,
     fields: Vec<RawField>,
     attrs: Vec<Attr>,
     pos: Pos,
@@ -282,6 +284,14 @@ impl Parser {
     fn block(&mut self) -> Result<RawModel> {
         let pos = self.pos();
         let name = self.ident()?;
+        // `model Name in source {`
+        let source = match self.peek() {
+            Some(Tok::Ident(word)) if word == "in" => {
+                self.i += 1;
+                Some(self.ident()?)
+            }
+            _ => None,
+        };
         self.expect('{')?;
         let (mut fields, mut attrs) = (Vec::new(), Vec::new());
         while !self.eat('}') {
@@ -334,6 +344,7 @@ impl Parser {
         }
         Ok(RawModel {
             name,
+            source,
             fields,
             attrs,
             pos,
@@ -900,6 +911,8 @@ fn build_model(
     let mut model = Model {
         table: raw.name.clone(),
         name: raw.name,
+        datasource: raw.source,
+        ttl: None,
         namespace: "public".into(),
         storage: StoragePolicy::Durable,
         was: None,
@@ -1218,6 +1231,13 @@ fn build_model(
             }
             "partition" => model.partition = Some(partition(&mut args, pos)?),
             "tenant" => model.tenant = true,
+            "ttl" => {
+                let seconds = args.need("seconds")?;
+                model.ttl = match number::<u64>(&seconds) {
+                    Ok(seconds) if seconds > 0 => Some(seconds),
+                    _ => return at(pos, "@@ttl takes whole seconds, 1 or more"),
+                }
+            }
             "shard" => model.shard = Some(shard(&mut args, pos)?),
             "allow" => {
                 let ops = op_names(&name_list(args.need("ops")?)?)?;
@@ -1452,7 +1472,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
     let (mut policy_starts, mut roles, mut raw_auth) = (Vec::new(), Vec::new(), None);
     let mut raw_identity: Option<RawIdentity> = None;
-    let mut datasource: Option<Datasource> = None;
+    let mut datasources: Vec<Datasource> = Vec::new();
     let mut positions = Vec::new();
     let mut statements: Vec<Import> = Vec::new();
     let mut declared = BTreeSet::new();
@@ -1588,9 +1608,6 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
             }
             // `datasource db { provider "postgresql"  version "17"  url env("VAR")  rules "both" }`
             "datasource" => {
-                if datasource.is_some() {
-                    return at(pos, "a schema has one `datasource` block");
-                }
                 let name = parser.ident()?;
                 parser.expect('{')?;
                 let mut source = Datasource {
@@ -1601,6 +1618,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     rules: RulesAt::Database,
                 };
                 let mut seen = BTreeSet::new();
+                let (mut versions, mut version_pos, mut rules_pos) = (Vec::new(), pos, None);
                 while !parser.eat('}') {
                     let (key_pos, key) = (parser.pos(), parser.ident()?);
                     if !seen.insert(key.clone()) {
@@ -1630,29 +1648,24 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     };
                     parser.i += 1;
                     match key.as_str() {
-                        "provider" if value == "postgresql" => source.provider = value,
+                        "provider" if crate::caps::PROVIDERS.contains(&value.as_str()) => {
+                            source.provider = value
+                        }
                         "provider" => {
                             return at(
                                 key_pos,
-                                format!("provider `{value}`: only \"postgresql\" is supported"),
+                                format!("provider `{value}`: use \"postgresql\" or \"redis\""),
                             );
                         }
+                        // Checked below, once the provider is known whatever the order.
                         "version" => {
                             for part in value.split(',').map(str::trim) {
-                                match part.parse::<u32>() {
-                                    Ok(major) if major >= 17 => source.versions.push(major),
-                                    _ => {
-                                        return at(
-                                            key_pos,
-                                            format!(
-                                                "version `{part}`: list PostgreSQL major versions, 17 or later, such as \"17, 19\""
-                                            ),
-                                        );
-                                    }
-                                }
+                                versions.push((part.parse::<u32>().ok(), part.to_string()));
                             }
+                            version_pos = key_pos;
                         }
                         "rules" => {
+                            rules_pos = Some(key_pos);
                             source.rules = match value.as_str() {
                                 "database" => RulesAt::Database,
                                 "client" => RulesAt::Client,
@@ -1680,7 +1693,39 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 if source.provider.is_empty() {
                     return at(pos, "a datasource needs `provider \"postgresql\"`");
                 }
-                datasource = Some(source);
+                let (floor, example) = match source.provider.as_str() {
+                    "redis" => (7, "7, 8"),
+                    _ => (17, "17, 19"),
+                };
+                for (major, part) in versions {
+                    match major {
+                        Some(major) if major >= floor => source.versions.push(major),
+                        _ => {
+                            return at(
+                                version_pos,
+                                format!(
+                                    "version `{part}`: list {} major versions, {floor} or later, such as \"{example}\"",
+                                    match floor {
+                                        7 => "Redis",
+                                        _ => "PostgreSQL",
+                                    }
+                                ),
+                            );
+                        }
+                    }
+                }
+                if let Some(rules_pos) = rules_pos
+                    && !crate::caps::of(&source).rules
+                {
+                    return at(
+                        rules_pos,
+                        format!(
+                            "a {} datasource has no access rules, so it takes no `rules`",
+                            source.provider
+                        ),
+                    );
+                }
+                datasources.push(source);
             }
             // `role name inherits a, b`
             "role" => {
@@ -1855,6 +1900,8 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 crate::deps::model(found)
             } else if let Some(found) = s.roles.iter().find(|r| r.name == name) {
                 crate::deps::role(found)
+            } else if s.datasources.iter().any(|d| d.name == name) {
+                crate::deps::Needs::default()
             } else {
                 let name_pos = name_pos.unwrap_or(pos);
                 return at(name_pos, format!("`{name}` is not declared in \"{path}\""));
@@ -1882,6 +1929,10 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         }
         for found in s.roles.iter().filter(|r| take.contains_key(&r.name)) {
             admit_all(&found.name, join(&mut imported.roles, found, |r| &r.name))?;
+        }
+        for found in s.datasources.iter().filter(|d| take.contains_key(&d.name)) {
+            let joined = join(&mut imported.datasources, found, |d| &d.name);
+            admit_all(&found.name, joined)?;
         }
         // The routines wanted and, transitively, what they call; each is read from the file
         // that declares it, which may be one this file imports.
@@ -1956,6 +2007,12 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         positions.push((format!("type `{}`", raw.name), raw.pos));
         if let Some(attr) = raw.attrs.first() {
             return at(attr.pos, "a type holds fields only");
+        }
+        if raw.source.is_some() {
+            return at(
+                raw.pos,
+                "a type is in no datasource: every datasource shares it",
+            );
         }
         let (mut fields, mut extra) = (Vec::new(), None);
         for field in raw.fields {
@@ -2086,9 +2143,9 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         imported.auth = auth;
         imported.identity = identity;
     }
+    imported.datasources.extend(datasources);
     let mut schema = Schema {
         generators,
-        datasource,
         ..imported
     };
     let mut known = Vec::new();

@@ -1,0 +1,37 @@
+// Two datasources in one schema: customers in PostgreSQL, sessions and counters in Redis.
+datasource main {
+  provider "postgresql"
+  url      env("UDB_PG_URL")
+}
+
+datasource cache {
+  provider "redis"
+  url      env("UDB_REDIS_URL")
+}
+
+enum Tier {
+  standard
+  gold
+}
+
+model Customer in main {
+  id   Int  @id
+  name Text
+}
+
+// One hash per session at `session:<token>`, removed a minute after it was last written.
+model Session in cache {
+  token      Text       @id
+  customerId Int
+  tier       Tier
+  tags       Text[]
+  seenAt     Timestamp?
+
+  @@map("session")
+  @@ttl(60)
+}
+
+model Counter in cache {
+  id   Int @id
+  hits Int
+}

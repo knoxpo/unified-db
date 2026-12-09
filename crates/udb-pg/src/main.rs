@@ -40,14 +40,104 @@ const USAGE: &str = "usage: udb COMMAND [FILE] [--url URL]
   @@tenant tables) or --all-tenants (the shared tables and every tenant, one transaction);
   without either they cover the shared tables only.
 The connection URL comes from --url, else the variable a datasource block names with
-  url env(\"NAME\"), else DATABASE_URL. A datasource's version list refuses other servers.";
+  url env(\"NAME\"), else DATABASE_URL. A datasource's version list refuses other servers.
+A schema with several datasources: validate, diff, push, partitions and advise cover each
+  postgresql one in turn, or the one --datasource NAME picks; each reads its own
+  url env(\"NAME\"), and --url needs --datasource. A redis datasource is checked by
+  validate and has nothing to push.";
 
-fn load(path: &str) -> Result<(String, db_schema::Schema)> {
+/// A schema file, its schema, and the parts of it PostgreSQL holds: one per postgresql
+/// datasource, or the one `only` names (`udb_pg::parts`), each checked. `one_url` says --url
+/// was given, which names a single database.
+fn load(
+    path: &str,
+    only: Option<&str>,
+    one_url: bool,
+) -> Result<(String, db_schema::Schema, Vec<db_schema::Schema>)> {
     let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let schema =
         db_schema::parse_at(&source, Path::new(path)).map_err(|e| format!("{path}:{e}"))?;
-    desired(&schema).map_err(|e| format!("{path}: {e}"))?;
-    Ok((source, schema))
+    let parts = udb_pg::parts(&schema, only).map_err(|e| format!("{path}: {e}"))?;
+    for part in &parts {
+        desired(part).map_err(|e| format!("{path}: {e}"))?;
+    }
+    // With several datasources DATABASE_URL would name none of them in particular.
+    if let (true, false, Some(d)) = (
+        schema.datasources.len() > 1,
+        one_url,
+        parts
+            .iter()
+            .filter_map(|p| p.datasource())
+            .find(|d| d.url_env.is_none()),
+    ) {
+        return Err(format!(
+            "{path}: datasource `{}` needs `url env(\"NAME\")`: the schema has several, so DATABASE_URL names none of them",
+            d.name
+        )
+        .into());
+    }
+    if one_url && parts.len() > 1 {
+        return Err(format!(
+            "{path}: --url names one database and the schema has {} PostgreSQL datasources; add --datasource NAME",
+            parts.len()
+        )
+        .into());
+    }
+    Ok((source, schema, parts))
+}
+
+/// `load` for a command that needs a database: a schema with nothing for PostgreSQL is refused.
+fn load_parts(
+    path: &str,
+    only: Option<&str>,
+    one_url: bool,
+) -> Result<(String, Vec<db_schema::Schema>)> {
+    let (source, _, parts) = load(path, only, one_url)?;
+    if parts.is_empty() {
+        return Err(format!("{path}: the schema has no postgresql datasource").into());
+    }
+    Ok((source, parts))
+}
+
+/// Says which datasource the output that follows is for, when the schema has several parts.
+fn heading(parts: &[db_schema::Schema], part: &db_schema::Schema) {
+    if let (true, Some(d)) = (parts.len() > 1, part.datasource()) {
+        println!("-- datasource {}", d.name);
+    }
+}
+
+/// The parts of `schema` a client generator holds: the datasources its `datasources` option
+/// lists, else all of them; the whole schema when it declares none.
+fn selected(schema: &db_schema::Schema, list: Option<&str>) -> Result<Vec<db_schema::Schema>> {
+    let names: Vec<&str> = match list {
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect(),
+        None if schema.datasources.is_empty() => return Ok(vec![schema.clone()]),
+        None => schema.datasources.iter().map(|d| d.name.as_str()).collect(),
+    };
+    let mut parts = Vec::new();
+    for name in names {
+        if !schema.datasources.iter().any(|d| d.name == name) {
+            return Err(format!("datasources: the schema declares no datasource `{name}`").into());
+        }
+        let mut part = schema.narrow(name);
+        // With rules checked by the clients, each gets the rules compiled to SQL.
+        if part.datasource().is_some_and(|d| d.rules.client()) {
+            part.client_rules = udb_pg::access::client_rules(&part)?;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err("datasources: name at least one datasource".into());
+    }
+    Ok(parts)
+}
+
+fn is_redis(part: &db_schema::Schema) -> bool {
+    part.datasource().is_some_and(|d| d.provider == "redis")
 }
 
 /// Tenant schemas the database has, as tenant names.
@@ -179,7 +269,7 @@ fn commit(
 fn run(args: &[String]) -> Result<()> {
     let (mut url, mut flags, mut words) = (None, Vec::new(), Vec::new());
     let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
-    let (mut format, mut wanted) = (None, None);
+    let (mut format, mut wanted, mut only) = (None, None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -189,6 +279,7 @@ fn run(args: &[String]) -> Result<()> {
             "--format" => format = Some(args.next().ok_or(USAGE)?.clone()),
             "--diagrams" => wanted = Some(args.next().ok_or(USAGE)?.clone()),
             "--tenant" => tenant = Some(args.next().ok_or(USAGE)?.clone()),
+            "--datasource" => only = Some(args.next().ok_or(USAGE)?.clone()),
             flag if flag.starts_with("--") => flags.push(flag),
             word => words.push(word),
         }
@@ -200,7 +291,7 @@ fn run(args: &[String]) -> Result<()> {
             return Ok(String::clone(url));
         }
         let named = schema
-            .and_then(|s| s.datasource.as_ref())
+            .and_then(|s| s.datasource())
             .and_then(|d| d.url_env.as_deref());
         let var = named.unwrap_or("DATABASE_URL");
         env::var(var).map_err(|_| match named {
@@ -220,6 +311,7 @@ fn run(args: &[String]) -> Result<()> {
         }
         Ok(client)
     };
+    let (only, one_url) = (only.as_deref(), url.is_some());
     let allowed: &[&str] = match words.first() {
         Some(&"push") => &["--accept-data-loss", "--prune", "--all-tenants"],
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
@@ -250,17 +342,26 @@ fn run(args: &[String]) -> Result<()> {
     match words.as_slice() {
         ["generate", file] => {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            let mut schema =
+            let schema =
                 db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
-            // With rules checked by the clients, each gets the rules compiled to SQL.
-            if schema.datasource.as_ref().is_some_and(|d| d.rules.client()) {
-                schema.client_rules =
-                    udb_pg::access::client_rules(&schema).map_err(|e| format!("{file}: {e}"))?;
-            }
             // --out picks one Go client by hand; otherwise every generator block runs.
-            type Job = (String, PathBuf, String, Option<String>, Option<String>);
+            type Job = (
+                String,
+                PathBuf,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            );
             let jobs: Vec<Job> = match out {
-                Some(out) => vec![("go".into(), PathBuf::from(out), package, None, None)],
+                Some(out) => vec![(
+                    "go".into(),
+                    PathBuf::from(out),
+                    package,
+                    None,
+                    None,
+                    only.map(str::to_string),
+                )],
                 None if schema.generators.is_empty() => {
                     return Err(format!(
                         "{file}: no generator block; add one, such as generator go {{ output \"./db\" }}, or pass --out"
@@ -284,6 +385,7 @@ fn run(args: &[String]) -> Result<()> {
                                 package,
                                 g.options.get("adapters").cloned(),
                                 g.options.get("diagrams").cloned(),
+                                g.options.get("datasources").cloned(),
                             )
                         })
                         .collect()
@@ -293,21 +395,40 @@ fn run(args: &[String]) -> Result<()> {
                 flags.contains(&"--upgrade-runtime"),
                 flags.contains(&"--yes"),
             );
-            for (provider, dir, package, adapters, list) in jobs {
+            for (provider, dir, package, adapters, list, sources) in jobs {
+                let diagram = db_schema::DIAGRAM_PROVIDERS.contains(&provider.as_str());
+                if diagram && sources.is_some() {
+                    return Err(format!(
+                        "{file}: generator {provider}: `datasources` picks what a client holds; a diagram draws the whole schema"
+                    )
+                    .into());
+                }
+                // A client holds the models of the datasources it names, each as its own part.
+                let parts = match diagram {
+                    true => Vec::new(),
+                    false => selected(&schema, sources.as_deref())
+                        .map_err(|e| format!("{file}: generator {provider}: {e}"))?,
+                };
+                // The Go and Rust clients read one PostgreSQL database.
+                let one = || match parts.as_slice() {
+                    [part] if !is_redis(part) => Ok(part),
+                    _ => Err(format!(
+                        "{file}: the {provider} client reads one postgresql datasource; name it with `datasources \"NAME\"`"
+                    )),
+                };
                 let files: Vec<(String, String)> = match provider.as_str() {
-                    "go" => udb_pg::go::generate(&schema, &package)
+                    "go" => udb_pg::go::generate(one()?, &package)
                         .map_err(|e| format!("{file}: {e}"))?
                         .into_iter()
                         .map(|(name, content)| (name.to_string(), content))
                         .collect(),
-                    "typescript" => vec![(
-                        "unified_db.ts".into(),
-                        db_schema::generate::typescript(&schema)
-                            .map_err(|e| format!("{file}: {e}"))?,
-                    )],
+                    // One client file for one datasource; for several, one each and
+                    // `unified_db.ts`, which opens them together.
+                    "typescript" => db_schema::generate::typescript_files(&parts, "./runtime")
+                        .map_err(|e| format!("{file}: {e}"))?,
                     "rust" => vec![(
                         "unified_db.rs".into(),
-                        db_schema::generate::rust(&schema).map_err(|e| format!("{file}: {e}"))?,
+                        db_schema::generate::rust(one()?).map_err(|e| format!("{file}: {e}"))?,
                     )],
                     "mermaid" | "drawio" => diagrams(&schema, &provider, list.as_deref())
                         .map_err(|e| format!("{file}: {e}"))?,
@@ -322,9 +443,21 @@ fn run(args: &[String]) -> Result<()> {
                         body: udb_pg::go::runtime(&package)?,
                     }],
                     "typescript" => {
-                        let names = adapters
-                            .unwrap_or_else(|| owned::DEFAULT_TYPESCRIPT_ADAPTERS.join(","));
+                        // The default adapters are for the kinds of datasource the client has.
+                        let names = adapters.unwrap_or_else(|| {
+                            let mut names = Vec::new();
+                            if parts.iter().any(|p| !is_redis(p)) {
+                                names.extend(owned::DEFAULT_TYPESCRIPT_ADAPTERS);
+                            }
+                            if parts.iter().any(is_redis) {
+                                names.push("node-redis");
+                            }
+                            names.join(",")
+                        });
                         let mut all = owned::typescript_runtime();
+                        if parts.iter().any(is_redis) {
+                            all.push(owned::typescript_kv());
+                        }
                         all.extend(
                             owned::typescript_adapters(&names)
                                 .map_err(|e| format!("{file}: {e}"))?,
@@ -352,11 +485,30 @@ fn run(args: &[String]) -> Result<()> {
             write_generated(Path::new(out), files, false)?;
         }
         ["validate", file] => {
-            let (_, schema) = load(file)?;
-            println!(
-                "{file}: valid for PostgreSQL, {} tables",
-                schema.models.len()
-            );
+            // The whole schema is checked; --datasource only picks what is reported.
+            let (_, schema, parts) = load(file, None, false)?;
+            if let Some(name) = only
+                && !schema.datasources.iter().any(|d| d.name == name)
+            {
+                return Err(format!("{file}: the schema declares no datasource `{name}`").into());
+            }
+            let wanted = |d: Option<&db_schema::Datasource>| {
+                only.is_none_or(|name| d.is_some_and(|d| d.name == name))
+            };
+            for part in parts.iter().filter(|p| wanted(p.datasource())) {
+                heading(&parts, part);
+                println!("{file}: valid for PostgreSQL, {} tables", part.models.len());
+            }
+            // A redis datasource has no tables: its models are checked, and never pushed.
+            for d in schema.datasources.iter().filter(|d| d.provider == "redis") {
+                if wanted(Some(d)) {
+                    println!(
+                        "{file}: datasource {}: valid for Redis, {} models stored as keys",
+                        d.name,
+                        schema.narrow(&d.name).models.len()
+                    );
+                }
+            }
         }
         ["format", file] => {
             let source = fs::read_to_string(file)?;
@@ -378,46 +530,52 @@ fn run(args: &[String]) -> Result<()> {
             println!("vector extension available: {}", caps.vector);
         }
         ["diff", file] => {
-            let (_, schema) = load(file)?;
-            let mut client = connect(Some(&schema))?;
-            let live = introspect::state(&mut client)?;
-            for target in targets(&mut client)? {
-                if let Some(t) = &target {
-                    println!("-- tenant {t}");
-                }
-                let wanted = udb_pg::desired_for(&schema, target.as_deref())?;
-                let plan = diff::plan(&wanted, &live, false)?;
-                for statement in &plan.statements {
-                    println!("{statement};");
-                }
-                for line in plan.destructive {
-                    eprintln!("data loss: {line}");
-                }
-                for note in plan.notes {
-                    eprintln!("note: {note}");
+            let (_, parts) = load_parts(file, only, one_url)?;
+            for schema in &parts {
+                heading(&parts, schema);
+                let mut client = connect(Some(schema))?;
+                let live = introspect::state(&mut client)?;
+                for target in targets(&mut client)? {
+                    if let Some(t) = &target {
+                        println!("-- tenant {t}");
+                    }
+                    let wanted = udb_pg::desired_for(schema, target.as_deref())?;
+                    let plan = diff::plan(&wanted, &live, false)?;
+                    for statement in &plan.statements {
+                        println!("{statement};");
+                    }
+                    for line in plan.destructive {
+                        eprintln!("data loss: {line}");
+                    }
+                    for note in plan.notes {
+                        eprintln!("note: {note}");
+                    }
                 }
             }
         }
         ["advise", file] => {
-            let (_, schema) = load(file)?;
-            // Statistics when a database is named; the schema alone otherwise.
-            let found = match url_for(Some(&schema)) {
-                Ok(_) => {
-                    let mut client = connect(Some(&schema))?;
-                    let live = introspect::state(&mut client)?;
-                    let stats = udb_pg::advise::stats(&mut client, &live)?;
-                    Some((live, stats))
+            let (_, parts) = load_parts(file, only, one_url)?;
+            for schema in &parts {
+                heading(&parts, schema);
+                // Statistics when a database is named; the schema alone otherwise.
+                let found = match url_for(Some(schema)) {
+                    Ok(_) => {
+                        let mut client = connect(Some(schema))?;
+                        let live = introspect::state(&mut client)?;
+                        let stats = udb_pg::advise::stats(&mut client, &live)?;
+                        Some((live, stats))
+                    }
+                    Err(_) => None,
+                };
+                let advice = udb_pg::advise::advise(
+                    schema,
+                    found.as_ref().map(|f| &f.0),
+                    found.as_ref().map(|f| &f.1),
+                );
+                match flags.contains(&"--json") {
+                    true => println!("{}", serde_json::to_string_pretty(&advice)?),
+                    false => print!("{}", udb_pg::advise::text(&advice)),
                 }
-                Err(_) => None,
-            };
-            let advice = udb_pg::advise::advise(
-                &schema,
-                found.as_ref().map(|f| &f.0),
-                found.as_ref().map(|f| &f.1),
-            );
-            match flags.contains(&"--json") {
-                true => println!("{}", serde_json::to_string_pretty(&advice)?),
-                false => print!("{}", udb_pg::advise::text(&advice)),
             }
         }
         ["tenants"] => {
@@ -425,43 +583,51 @@ fn run(args: &[String]) -> Result<()> {
                 println!("{tenant}");
             }
         }
+        // Each datasource is its own database: one transaction and one history each, in the
+        // order the schema declares them. A later one failing leaves the earlier ones applied.
         ["push", file] => {
-            let (source, schema) = load(file)?;
-            let mut client = connect(Some(&schema))?;
-            let targets = targets(&mut client)?;
+            let (source, parts) = load_parts(file, only, one_url)?;
             let (prune, accept) = (
                 flags.contains(&"--prune"),
                 flags.contains(&"--accept-data-loss"),
             );
-            commit(&mut client, &schema, &source, &targets, |wanted, live| {
-                let plan = diff::plan(wanted, live, prune)?;
-                if !plan.destructive.is_empty() && !accept {
-                    return Err(format!(
-                        "this push can lose data; pass --accept-data-loss to run it:\n  {}",
-                        plan.destructive.join("\n  ")
-                    )
-                    .into());
-                }
-                Ok(plan)
-            })?;
+            for schema in &parts {
+                heading(&parts, schema);
+                let mut client = connect(Some(schema))?;
+                let targets = targets(&mut client)?;
+                commit(&mut client, schema, &source, &targets, |wanted, live| {
+                    let plan = diff::plan(wanted, live, prune)?;
+                    if !plan.destructive.is_empty() && !accept {
+                        return Err(format!(
+                            "this push can lose data; pass --accept-data-loss to run it:\n  {}",
+                            plan.destructive.join("\n  ")
+                        )
+                        .into());
+                    }
+                    Ok(plan)
+                })?;
+            }
         }
         ["partitions", file] => {
-            let (source, schema) = load(file)?;
-            let mut client = connect(Some(&schema))?;
-            let targets = targets(&mut client)?;
+            let (source, parts) = load_parts(file, only, one_url)?;
             let drop = flags.contains(&"--accept-data-loss");
-            commit(&mut client, &schema, &source, &targets, |wanted, live| {
-                let plan = diff::upkeep(wanted, live, drop)?;
-                for note in &plan.notes {
-                    eprintln!("note: {note}");
-                }
-                if !drop {
-                    for line in &plan.destructive {
-                        eprintln!("kept until --accept-data-loss: {line}");
+            for schema in &parts {
+                heading(&parts, schema);
+                let mut client = connect(Some(schema))?;
+                let targets = targets(&mut client)?;
+                commit(&mut client, schema, &source, &targets, |wanted, live| {
+                    let plan = diff::upkeep(wanted, live, drop)?;
+                    for note in &plan.notes {
+                        eprintln!("note: {note}");
                     }
-                }
-                Ok(plan)
-            })?;
+                    if !drop {
+                        for line in &plan.destructive {
+                            eprintln!("kept until --accept-data-loss: {line}");
+                        }
+                    }
+                    Ok(plan)
+                })?;
+            }
         }
         _ => return Err(USAGE.into()),
     }

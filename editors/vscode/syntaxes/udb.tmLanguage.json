@@ -50,7 +50,7 @@
     },
     "model": {
       "name": "meta.model.udb",
-      "begin": "\\b(model|type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\{)",
+      "begin": "\\b(model|type)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s+in\\s+[A-Za-z_][A-Za-z0-9_]*)?\\s*(\\{)",
       "beginCaptures": {
         "1": {
           "name": "keyword.declaration.model.udb"

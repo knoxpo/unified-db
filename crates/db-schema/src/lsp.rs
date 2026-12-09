@@ -388,9 +388,12 @@ fn layout(source: &str) -> String {
         // `model Name {`, `auth {` without a name, or `auth from Model {` whose lines are
         // `name = field`.
         let identity = code[p].text == "auth" && code.get(p + 1).is_some_and(|t| t.text == "from");
+        // `model Name in source {` has two more tokens than `model Name {`.
+        let placed = code[p].text == "model" && code.get(p + 2).is_some_and(|t| t.text == "in");
         let header = match (code[p].text, identity) {
             ("auth", true) => 4,
             ("auth", false) => 2,
+            _ if placed => 5,
             _ => 3,
         };
         lines.push((p, (p + header).min(code.len()), 0, None));
@@ -585,7 +588,15 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 23] = [
+const ATTRIBUTES: [Attribute; 24] = [
+    attribute(
+        "ttl",
+        true,
+        "ttl($1)",
+        &[],
+        "A row is removed this many seconds after it was last written; a model in a `redis` \
+         datasource only. A client can change one row's time with `expire`.",
+    ),
     attribute(
         "allow",
         true,
@@ -848,10 +859,18 @@ fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
                 .get(i + 1)
                 .is_some_and(|t| t.text == "{" || t.text == "from")
     };
+    // `model Name in source {`: two more tokens before the brace.
+    let placed = |i: usize| {
+        code[i].text == "model"
+            && code.get(i + 2).is_some_and(|t| t.text == "in")
+            && code.get(i + 3).is_some_and(|t| t.kind == Kind::Ident)
+    };
     let starts = |i: usize| {
         (matches!(code[i].text, "model" | "enum" | "type")
             && code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident)
-            && code.get(i + 2).is_some_and(|t| t.text == "{"))
+            && code
+                .get(i + 2 + 2 * usize::from(placed(i)))
+                .is_some_and(|t| t.text == "{"))
             || auth(i)
     };
     let mut blocks: Vec<Block> = Vec::new();
@@ -870,7 +889,8 @@ fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
                 fields: Vec::new(),
             });
             // `auth from Model {` has two more tokens before its brace.
-            let from = 2 * usize::from(code.get(i + 1).is_some_and(|t| t.text == "from"));
+            let from =
+                2 * usize::from(code.get(i + 1).is_some_and(|t| t.text == "from") || placed(i));
             (open, nest, i) = (true, 0, i + 2 + named + from);
             continue;
         }
@@ -1068,6 +1088,11 @@ fn complete_in(
             ["role", _, "inherits", ..] if matches!(last, "inherits" | ",") => {
                 return entries(document.roles.iter().map(|r| r.text), VALUE);
             }
+            // `model Name in source`
+            ["model", _, "in"] => {
+                let sources = document.generators.iter().filter(|g| g.datasource);
+                return entries(sources.map(|g| g.name.text), VALUE);
+            }
             ["policy", _, "on"] => {
                 let models = blocks.iter().filter(|b| b.model).map(|b| b.name.text);
                 return entries(models, CLASS);
@@ -1137,7 +1162,9 @@ fn complete_in(
             _ => Vec::new(),
         };
     }
-    let name = before[open - 1];
+    // `model Name in source {`: the name is two tokens further back.
+    let placed = open >= 4 && before[open - 2].text == "in" && before[open - 4].text == "model";
+    let name = before[open - 1 - 2 * usize::from(placed)];
     if name.text == "auth" && (open == 1 || before[open - 2].line < name.line) {
         let on_line = before[open + 1..].iter().filter(|t| t.line == line).count();
         if on_line != 1 {

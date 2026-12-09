@@ -465,12 +465,7 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
         .map(|r| quoted(&r.name))
         .collect::<Result<_>>()?;
     // Who enforces the rules: the database (a role switch), the client (checks), or both.
-    let at = quoted(
-        schema
-            .datasource
-            .as_ref()
-            .map_or("database", |d| d.rules.name()),
-    )?;
+    let at = quoted(schema.datasource().map_or("database", |d| d.rules.name()))?;
     // With `auth from Model`: find the row by its key, as the program's own login, and take
     // the role from it unless the caller passes one.
     let resolve = match identity {
@@ -831,8 +826,10 @@ mod tests {
     fn owned_body(path: &str) -> String {
         let mut all = db_schema::owned::typescript_runtime();
         all.extend(
-            db_schema::owned::typescript_adapters("node-postgres, bun, postgres-js").unwrap(),
+            db_schema::owned::typescript_adapters("node-postgres, bun, postgres-js, node-redis")
+                .unwrap(),
         );
+        all.push(db_schema::owned::typescript_kv());
         all.into_iter().find(|f| f.path == path).unwrap().body
     }
 
@@ -945,11 +942,58 @@ mod tests {
             ]
         );
         let regenerate = "regenerate: udb generate examples/store/schema.udb";
+        // Three datasources: the TypeScript client is one file each and one that opens them
+        // together; the Go client holds the one its `datasources` names.
+        let sources: Vec<(&str, &str)> = schema
+            .datasources
+            .iter()
+            .map(|d| (d.name.as_str(), d.provider.as_str()))
+            .collect();
         assert_eq!(
-            db_schema::generate::typescript(&schema).unwrap(),
-            include_str!("../../../examples/store/typescript/unified_db.ts"),
-            "{regenerate}"
+            sources,
+            [
+                ("store", "postgresql"),
+                ("identity", "postgresql"),
+                ("tasks", "redis")
+            ]
         );
+        assert_eq!(
+            schema.generators[1].options.get("datasources").unwrap(),
+            "store"
+        );
+        let parts: Vec<Schema> = sources
+            .iter()
+            .map(|(name, _)| schema.narrow(name))
+            .collect();
+        let dir = path.parent().unwrap();
+        for (name, body) in db_schema::generate::typescript_files(&parts, "./runtime").unwrap() {
+            assert_eq!(
+                body,
+                std::fs::read_to_string(dir.join("typescript").join(&name)).unwrap_or_default(),
+                "{name}: {regenerate}"
+            );
+        }
+        // Each database gets its own models and, of the shared enums and roles, those they use.
+        let tables = |part: &Schema| {
+            part.models
+                .iter()
+                .map(|m| m.table.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tables(&parts[1]), ["accounts", "logins"]);
+        assert_eq!(tables(&parts[2]), ["task", "session", "product", "rate"]);
+        assert!(parts[1].roles.is_empty() && parts[1].routines.is_empty());
+        assert_eq!(parts[1].enums.len(), 1);
+        let enums = |part: &Schema| {
+            part.enums
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(enums(&parts[0]), ["OrderStatus", "Tier", "CustomerRole"]);
+        assert_eq!(enums(&parts[2]), ["TaskKind", "TaskStatus"]);
+        assert_eq!(crate::parts(&schema, None).unwrap(), parts[..2]);
+        let store = &parts[0];
         // The diagrams, in both formats.
         use db_schema::diagram::{self, Format, Kind};
         for format in [Format::Mermaid, Format::Drawio] {
@@ -963,7 +1007,7 @@ mod tests {
                 );
             }
         }
-        let go = generate(&schema, "store").unwrap();
+        let go = generate(store, "store").unwrap();
         let dense = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(
             dense(&go[0].1),
@@ -990,8 +1034,12 @@ mod tests {
                 owned_body("adapters/node-postgres.ts"),
             ),
             ("typescript/adapters/bun.ts", owned_body("adapters/bun.ts")),
+            ("typescript/runtime/kv.ts", owned_body("runtime/kv.ts")),
+            (
+                "typescript/adapters/node-redis.ts",
+                owned_body("adapters/node-redis.ts"),
+            ),
         ];
-        let dir = path.parent().unwrap();
         for (file, body) in owned {
             assert_eq!(
                 std::fs::read_to_string(dir.join(file)).unwrap(),

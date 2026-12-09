@@ -24,6 +24,14 @@ SQL and the schema text in `public._udb_migrations`. Each statement is sent alon
 from a schema file cannot add a second command. Servers older than 17 are refused. TLS is
 used when the server offers it, verified against the system's root certificates.
 
+A schema with several datasources (see [schema-language.md](schema-language.md), Several
+datasources): `validate`, `diff`, `push`, `partitions` and `advise` cover each `postgresql`
+datasource in turn, with the models placed in it and nothing else, each over its own
+connection, in its own transaction, with its own `public._udb_migrations`. `--datasource
+NAME` picks one, and `--url` needs it; each datasource names its own `url env("NAME")`. A
+`redis` datasource ([redis.md](redis.md)) has no tables: `validate` checks its models and the
+other commands skip it.
+
 `udb generate FILE` runs each `generator` block in the file (see Generators below). The
 TypeScript and Rust output is what `unified-db generate` writes for the native engine; the
 Go client is PostgreSQL only.

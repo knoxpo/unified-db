@@ -1114,6 +1114,16 @@
     "type": "model_declaration",
     "named": true,
     "fields": {
+      "datasource": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
       "name": {
         "multiple": false,
         "required": true,

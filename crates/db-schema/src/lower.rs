@@ -205,6 +205,11 @@ pub fn data_type(schema: &Schema, ty: &Type) -> Result<DataType> {
 /// The collections a validated schema describes, in model order. Ids and versions are unset.
 pub fn lower(schema: &Schema) -> Result<Vec<Table>> {
     schema.validate()?;
+    if schema.datasources.len() > 1 || schema.datasources.iter().any(|d| d.provider == "redis") {
+        return Err(SchemaError::new(
+            "the native engine takes a schema with at most one datasource, and not a redis one; push this schema with `udb`",
+        ));
+    }
     if !schema.routines.is_empty() {
         return Err(SchemaError::new(
             "functions, procedures and triggers need PostgreSQL; the native engine does not run them yet",
@@ -601,6 +606,8 @@ pub fn introspect(catalog: &AdminCatalog) -> Result<(Schema, Vec<String>)> {
             }
         }
         models.push(Model {
+            datasource: None,
+            ttl: None,
             table: t.name.rsplit('.').next().unwrap_or(&t.name).to_string(),
             namespace: t.namespace.clone(),
             storage: t.storage,

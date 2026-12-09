@@ -812,3 +812,31 @@ datasource db {
       value: (identifier)
       value: (string
         (string_content)))))
+
+================================================================================
+A model placed in a datasource
+================================================================================
+
+model Session in cache {
+  token Text @id
+
+  @@ttl(60)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (model_declaration
+    name: (identifier)
+    datasource: (identifier)
+    (field
+      name: (identifier)
+      type: (type
+        name: (identifier))
+      (attribute
+        name: (identifier)))
+    (model_attribute
+      name: (identifier)
+      (arguments
+        (argument
+          value: (number))))))

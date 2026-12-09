@@ -1,51 +1,89 @@
 # Store example
 
-[schema.udb](schema.udb) and the files it imports define everything: tables, typed JSON,
-search, vectors, a graph of four edges, a cache table, database logic (a function, two procedures,
-five triggers), access rules for three roles, identifiers made by the built-in crypto plugin, and which clients to
-generate. A TypeScript program and a Go program then run the
-same steps against the same database and print the same lines.
+[schema.udb](schema.udb) and the files it imports define everything, across three databases:
+
+| Datasource | Database | Holds |
+| --- | --- | --- |
+| `identity` | PostgreSQL 17 | accounts and how they sign in |
+| `store` | PostgreSQL 19 with pgvector | the store: tables, typed JSON, search, vectors, a graph of four edges, database logic (a function, two procedures, five triggers), access rules for three roles, identifiers made by the built-in crypto plugin |
+| `tasks` | Redis 8 | background tasks and caches of every kind, as keys, some with an expiry |
+
+Each model says where it lives with `model Name in source`. A TypeScript program and a Go
+program run the same steps against the `store` database and print the same lines; a second
+TypeScript program, `typescript/sources.ts`, uses all three together.
 
 | File | What it is |
 | --- | --- |
 | `schema.udb` | The `generator` blocks and the imports that make up the schema |
+| `sources.udb` | The three `datasource` blocks |
+| `identity.udb` | `Account` and `Login`, in `identity` |
+| `tasks.udb` | `Task`, `SessionCache`, `ProductCache` and `RateLimit`, in `tasks`: one Redis hash per row, `@@ttl` on the caches |
 | `types.udb` | Enums and JSON shapes |
 | `access.udb` | Roles, and the enum of role names a customer's `role` column holds |
 | `models.udb` | `auth from Customer` (who a request runs as), the tables, their graph edges and the access rules on each: they refer to one another, so they share a file |
-| `storage.udb` | A partitioned history table and an in-memory cache |
+| `storage.udb` | A partitioned history table |
 | `logic.udb` | The function, procedures and triggers |
-| `typescript/main.ts`, `go/main.go` | The two programs |
-| `typescript/unified_db.ts`, `go/store/unified_db.go` | Generated clients, rewritten by each `udb generate` |
+| `typescript/main.ts`, `go/main.go` | The two programs over `store` |
+| `typescript/sources.ts` | One program over all three datasources |
+| `typescript/unified_db_identity.ts`, `unified_db_store.ts`, `unified_db_tasks.ts` | A generated client per datasource; the `tasks` one is a key-value client |
+| `typescript/unified_db.ts` | Generated: `createClient({ identity, store, tasks })` opens the three together |
+| `go/store/unified_db.go` | The generated Go client, of `store` alone (`datasources "store"` on its generator) |
 | `typescript/runtime/`, `typescript/adapters/`, `go/store/unified_db_runtime.go` | The runtime and the database adapters, written once by `udb generate` and then this project's own code: no client package is installed |
 | `diagrams/` | The schema drawn by `udb generate`: `er.mmd`, `class.mmd`, `usecase.mmd` and a `sequence-MODEL.mmd` per model with access rules (Mermaid), and the same as pages of `schema.drawio` |
-| `expected.txt` | What both programs print |
-| `run.sh` | Push, generate, run both, compare with `expected.txt` |
+| `expected.txt` | What both store programs print |
+| `expected-sources.txt` | What `sources.ts` prints |
+| `run.sh` | Push, generate, run all three, compare with the expected files |
 
 Needs Docker, Node 22.18+, Go 1.24+ and Rust (to build `udb`). Bun, when installed, runs the TypeScript program a second time on its built-in driver.
 
 ## Run it
 
-Start PostgreSQL with pgvector (the schema has a `Vector` field):
+Start the three servers: PostgreSQL 17, PostgreSQL 19 with pgvector (the store has a
+`Vector` field) and Redis 8.
 
 ```bash
-docker run -d --name udb-store -e POSTGRES_PASSWORD=example -p 127.0.0.1:55460:5432 pgvector/pgvector:pg17
+docker run -d --name udb-identity -e POSTGRES_PASSWORD=example -p 127.0.0.1:55461:5432 postgres:17-alpine
+```
+
+```bash
+docker run -d --name udb-store -e POSTGRES_PASSWORD=example -p 127.0.0.1:55460:5432 pgvector/pgvector:pg19
+```
+
+```bash
+docker run -d --name udb-tasks -p 127.0.0.1:55462:6379 redis:8
 ```
 
 Then, from the repository root:
 
 ```bash
-DATABASE_URL=postgres://postgres:example@127.0.0.1:55460/postgres examples/store/run.sh
+IDENTITY_DATABASE_URL=postgres://postgres:example@127.0.0.1:55461/postgres STORE_DATABASE_URL=postgres://postgres:example@127.0.0.1:55460/postgres TASKS_REDIS_URL=redis://127.0.0.1:55462 examples/store/run.sh
 ```
 
+Each datasource names its own variable with `url env("NAME")`, and its `version` refuses a
+PostgreSQL server of another major version. `udb push schema.udb` pushes `store` and
+`identity` in turn, each in its own transaction (`--datasource store` picks one); nothing is
+pushed to Redis.
+
 `run.sh` builds `udb` if needed, runs `udb push schema.udb`, runs `udb generate schema.udb`
-(which writes both clients and the diagrams from the `generator` blocks), installs `pg` for the node-postgres
-adapter once, and runs the TypeScript program on Node, again on Bun with `UDB_ADAPTER=bun`
-when Bun is installed, and the Go program. It exits non-zero if any output differs from
-`expected.txt`. Running it again is fine: both programs start by clearing their rows.
+(which writes the clients and the diagrams from the `generator` blocks), installs `pg` and `redis` for the
+adapters once, and runs the store program in TypeScript on Node, again on Bun with `UDB_ADAPTER=bun`
+when Bun is installed, and in Go, then `sources.ts`. It exits non-zero if any output differs from
+its expected file. Running it again is fine: the programs start by clearing their rows.
 
 ## What it shows
 
-- **Imports**: the schema is six files. An imported declaration brings what it needs, so
+- **Several datasources**: three `datasource` blocks in `sources.udb`, and `in identity`, `in
+  store` or `in tasks` on every model. Each database gets its own models and, of the shared
+  enums and roles, only those its models use. A relation, a rule or a routine never reaches
+  into another datasource: `Account.customerId` is a plain column holding a store customer's
+  id, and `sources.ts` follows it itself. A model may use only what its datasource supports:
+  an `@@index` on a `tasks` model, or `@@ttl` on a `store` one, is refused when the schema
+  is read.
+- **Redis as keys**: `Task` stays until deleted; `SessionCache`, `ProductCache` and
+  `RateLimit` expire 1800, 300 and 60 seconds after their last write. The client has `get`,
+  `set`, `delete`, `ttl` and `expire`, by key only, and refuses a value that is not one of an
+  enum's before sending it.
+- **Imports**: the schema is nine files. An imported declaration brings what it needs, so
   `schema.udb` imports only `Customer` (which brings every model it reaches, their types
   and the roles and `auth` their rules use), the storage tables, the routines and the roles
   the clients run as. `models.udb` uses the built-in plugin: `import { objectId } from

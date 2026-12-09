@@ -99,6 +99,8 @@ pub(crate) fn model(m: &Model) -> Needs {
             .chain(&rule.check)
             .for_each(|e| needs.expr(e));
     }
+    // `model Name in source` brings the datasource it names.
+    needs.names.extend(m.datasource.clone());
     needs.names.remove(&m.name);
     needs
 }

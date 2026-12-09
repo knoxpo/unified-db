@@ -106,7 +106,7 @@ fn settings(attr: &mut String, set: &db_core::SearchSettings) {
 
 pub fn print(schema: &Schema) -> String {
     let mut out = String::new();
-    if let Some(d) = &schema.datasource {
+    for d in &schema.datasources {
         let _ = writeln!(
             out,
             "datasource {} {{\n  provider {}",
@@ -194,7 +194,14 @@ pub fn print(schema: &Schema) -> String {
         out.push_str("}\n\n");
     }
     for m in &schema.models {
-        let _ = writeln!(out, "model {} {{", m.name);
+        match &m.datasource {
+            Some(source) => {
+                let _ = writeln!(out, "model {} in {source} {{", m.name);
+            }
+            None => {
+                let _ = writeln!(out, "model {} {{", m.name);
+            }
+        }
         let single_key = (m.primary_key.len() == 1).then(|| m.primary_key[0].as_str());
         for f in &m.fields {
             let mut line = format!("  {} ", f.name);
@@ -384,6 +391,9 @@ pub fn print(schema: &Schema) -> String {
         }
         if m.storage == StoragePolicy::MemoryOnly {
             attrs.push("@@storage(MemoryOnly)".into());
+        }
+        if let Some(seconds) = m.ttl {
+            attrs.push(format!("@@ttl({seconds})"));
         }
         if let Some(was) = &m.was {
             attrs.push(format!("@@was({})", quote(was)));

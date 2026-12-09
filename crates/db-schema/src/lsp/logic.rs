@@ -148,7 +148,7 @@ const WORDS: [(&str, &str); 52] = [
     ("model", "A collection: a table on PostgreSQL."),
     (
         "datasource",
-        "The database a schema is for: `provider` (`postgresql`), `version` (the major versions it may be applied to), `url env(\"NAME\")` and `rules` (where access rules are enforced: `database`, `client` or `both`).",
+        "A database the schema is for: `provider` (`postgresql` or `redis`), `version` (the major versions it may be applied to), `url env(\"NAME\")` and `rules` (where access rules are enforced: `database`, `client` or `both`). A schema may declare several; `model Name in source` says which one holds a model.",
     ),
     ("enum", "A fixed set of named values."),
     (
@@ -311,7 +311,11 @@ const WORDS: [(&str, &str); 52] = [
         "`epochSeconds()`: whole seconds since 1970-01-01 UTC, at the start of the transaction.",
     ),
 ];
-const SETTINGS: [(&str, &str); 5] = [
+const SETTINGS: [(&str, &str); 6] = [
+    (
+        "datasources",
+        "Generator setting for a client: the datasources whose models it holds, comma-separated. All of them when absent. A TypeScript client of several is one file each and a `unified_db.ts` that opens them together; a Go or Rust client reads one postgresql datasource.",
+    ),
     (
         "kind",
         "Generator setting: `client` (provider typescript, go or rust) or `diagram` (provider mermaid or drawio). Inferred from the provider when absent.",
@@ -647,11 +651,11 @@ pub(super) fn top_level() -> Vec<Entry> {
 const DATASOURCE: [(&str, &str); 4] = [
     (
         "provider",
-        "Datasource setting: the database, `postgresql`.",
+        "Datasource setting: the database, `postgresql` or `redis`. A redis model is one hash per row, found by its primary key: no relations, indexes, rules or routines.",
     ),
     (
         "version",
-        "Datasource setting: the PostgreSQL major versions the schema may be applied to, such as `\"17, 19\"`. `udb push`, `diff` and `partitions` refuse any other server.",
+        "Datasource setting: the major versions the schema may be applied to, such as `\"17, 19\"` for PostgreSQL (17 or later) or `\"7, 8\"` for Redis. `udb push`, `diff` and `partitions` refuse any other PostgreSQL server.",
     ),
     (
         "url",

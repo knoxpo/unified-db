@@ -17,6 +17,24 @@ classDiagram
         staff
         admin
     }
+    class LoginMethod {
+        <<enumeration>>
+        password
+        passkey
+    }
+    class TaskKind {
+        <<enumeration>>
+        email
+        restock
+        report
+    }
+    class TaskStatus {
+        <<enumeration>>
+        queued
+        running
+        done
+        failed
+    }
     class Address {
         <<type>>
         +Text street
@@ -111,10 +129,39 @@ classDiagram
         +Int delta
         +Timestamp at
     }
+    class Account {
+        +Uuid id
+        +Text email
+        +Int customerId
+        +Timestamp createdAt
+    }
+    class Login {
+        +Uuid id
+        +Uuid accountId
+        +LoginMethod method
+        +Text secretHash
+    }
+    class Task {
+        +Text id
+        +TaskKind kind
+        +TaskStatus status
+        +Json payload
+        +Int attempts
+        +Timestamp? runAt
+    }
     class SessionCache {
-        <<memory>>
         +Text token
         +Int customerId
+    }
+    class ProductCache {
+        +Int productId
+        +Text name
+        +Int price
+        +Text[] tags
+    }
+    class RateLimit {
+        +Text client
+        +Int hits
     }
     Category "0..1" <-- "*" Category : parent
     Category "1" <-- "*" Product : category
@@ -131,3 +178,4 @@ classDiagram
     Product "1" <-- "*" Pairs : addOn
     Supplier "1" <-- "*" Supplies : supplier
     Product "1" <-- "*" Supplies : product
+    Account "1" <-- "*" Login : account

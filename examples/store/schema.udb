@@ -1,41 +1,44 @@
-// A small store. This file names the clients to generate and imports the rest; each
-// imported declaration brings what it needs from its file. See README.md to run it.
+// A small store on three databases. This file names the clients to generate and imports the
+// rest; each imported declaration brings what it needs from its file, a model its datasource
+// included. See README.md to run it.
 //
-//   types.udb    enums and JSON shapes
-//   access.udb   roles and the auth values a request carries
-//   models.udb   the store's tables, their graph edges and who may see them
-//   storage.udb  a partitioned history table and an in-memory cache
-//   logic.udb    a function, procedures and triggers
+//   sources.udb   the three datasources: identity (PostgreSQL 17), store (PostgreSQL 19)
+//                 and tasks (Redis 8)
+//   types.udb     enums and JSON shapes
+//   access.udb    roles and the auth values a request carries
+//   models.udb    the store's tables, their graph edges and who may see them
+//   storage.udb   a partitioned history table
+//   logic.udb     a function, procedures and triggers
+//   identity.udb  accounts and how they sign in
+//   tasks.udb     background tasks and caches, as keys
 
 import { Customer } from "./models.udb"
 import { customer, staff, admin } from "./access.udb"
-import { StockEvent, SessionCache } from "./storage.udb"
+import { StockEvent } from "./storage.udb"
 import { orderTotal, restock, payOrder } from "./logic.udb"
 import { touchProduct, auditStock, keepOrderTotal, checkRating, promoteGold } from "./logic.udb"
+import { Account } from "./identity.udb"
+import { Task, SessionCache, ProductCache, RateLimit } from "./tasks.udb"
 
-// The database this schema is for: push, diff and partitions refuse a server of another
-// major version, and read the URL from DATABASE_URL unless given --url.
-datasource db {
-  provider "postgresql"
-  version  "17, 18, 19"
-  url      env("DATABASE_URL")
-}
-
-// adapters: which database drivers to write adapters for (default: node-postgres, bun,
-// postgres-js). They and runtime/ are written once and then belong to this project.
+// A client of every datasource: unified_db_identity.ts, unified_db_store.ts and
+// unified_db_tasks.ts, and unified_db.ts, which opens the three together.
+// adapters: which drivers to write adapters for. They and runtime/ are written once and
+// then belong to this project.
 generator typescript {
   kind     "client"
   output   "./typescript"
-  adapters "node-postgres, bun"
+  adapters "node-postgres, bun, node-redis"
 }
 
+// datasources: what this client holds. The Go client reads one PostgreSQL database.
 generator go {
-  kind    "client"
-  output  "./go/store"
-  package "store"
+  kind        "client"
+  output      "./go/store"
+  package     "store"
+  datasources "store"
 }
 
-// Diagrams of this schema. diagrams: which to draw (default: er, class, usecase, sequence).
+// Diagrams of the whole schema. diagrams: which to draw (default: er, class, usecase, sequence).
 generator mermaid {
   output "./diagrams"
 }

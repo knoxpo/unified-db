@@ -1,9 +1,11 @@
-// Tables stored in a particular way. Neither refers to another model.
+// A table stored in a particular way. It refers to no other model.
+
+import { store } from "./sources.udb"
 
 // Written by the auditStock trigger. No foreign key: the history outlives a product.
 // Stored one month per partition, three months made ahead; `udb partitions` drops months
 // older than two years. A query on `at` reads only the months it names.
-model StockEvent {
+model StockEvent in store {
   id        Uuid      @default(uuid())
   productId Int       @map("product_id")
   delta     Int
@@ -12,13 +14,4 @@ model StockEvent {
   @@id([id, at])
   @@map("stock_events")
   @@partition(range: at, every: month, ahead: 3, keep: 24)
-}
-
-// A cache: an UNLOGGED table on PostgreSQL, emptied after a crash.
-model SessionCache {
-  token      Text @id
-  customerId Int  @map("customer_id")
-
-  @@map("session_cache")
-  @@storage(MemoryOnly)
 }

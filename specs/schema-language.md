@@ -283,6 +283,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@storage(MemoryOnly)` | memory-only collection (default durable) |
 | `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
 | `@@tenant` | one copy of the collection per tenant; PostgreSQL only (see Tenants) |
+| `@@ttl(seconds)` | a row is removed that long after it was last written; a model in a `redis` datasource only (see [redis.md](redis.md)) |
 | `@@shard(key: f)`, `@@shard(reference)` | a distributed or reference table on a Citus cluster; PostgreSQL with Citus only (see Shards) |
 | `@@allow(ops, roles, where: …, check: …)` | lets roles at rows; repeatable; PostgreSQL only (see Access) |
 | `@@was("old_collection")` | the collection's earlier name in the same namespace |
@@ -533,6 +534,17 @@ not part of the schema model that generated clients embed.
 `"diagram"` (provider `mermaid` or `drawio`). A provider of the other kind is refused.
 Without `kind`, the provider says.
 
+`datasources "main, cache"` names the datasources whose models a client holds; all of them
+when absent.
+
+- A TypeScript client of one datasource is `unified_db.ts`. Of several, it is
+  `unified_db_<datasource>.ts` each and a `unified_db.ts` whose
+  `createClient({ main: adapter, cache: adapter })` opens them together and returns
+  `{ main, cache, close() }`. A redis datasource's client is a key-value one
+  ([redis.md](redis.md)); `runtime/kv.ts` and the `node-redis` adapter are written with it.
+- A Go or Rust client reads one `postgresql` datasource; with several in the schema, name it.
+- A diagram draws the whole schema and takes no `datasources`.
+
 ```
 generator web {
   kind     "client"
@@ -591,13 +603,16 @@ datasource db {
 }
 ```
 
-At most one per file; an imported file's is ignored, like its generators.
+A schema without one is as before: the command run picks the database.
 
-- `provider` is required and is `"postgresql"`, the only database supported.
-- `version` lists the PostgreSQL major versions the schema may be applied to, each 17 or
-  later. `udb push`, `diff` and `partitions` refuse any other server before reading it:
+- `provider` is required: `"postgresql"` or `"redis"` (see Several datasources, and
+  [redis.md](redis.md)).
+- `version` lists the major versions the schema may be applied to: PostgreSQL 17 or later,
+  Redis 7 or later. `udb push`, `diff` and `partitions` refuse any other PostgreSQL server
+  before reading it:
   `the server is PostgreSQL 18; the schema's datasource `db` is for version 17, 19 only`.
-  Without it, any supported server (17 or later) is accepted.
+  Without it, any supported server (17 or later) is accepted. A Redis server's version is
+  not checked: nothing is pushed to it.
 - `url env("NAME")` names the environment variable holding the connection URL. The URL itself
   is never written in the file, so its password stays out of version control. `--url` overrides
   it; without either, `DATABASE_URL` is read.
@@ -621,7 +636,65 @@ At most one per file; an imported file's is ignored, like its generators.
 The schema model clients embed carries the datasource's provider, versions and `rules` and,
 with client checks, the rules compiled to SQL per model and role; never the URL variable.
 
+### Several datasources
+
+```
+datasource main {
+  provider "postgresql"
+  url      env("MAIN_DB")
+}
+
+datasource cache {
+  provider "redis"
+  url      env("CACHE_URL")
+}
+
+model Customer in main {
+  id Int @id
+}
+
+model Session in cache {
+  token      Text @id
+  customerId Int
+
+  @@ttl(3600)
+}
+```
+
+A schema may declare any number of datasources, each its own database. `model Name in
+source` says which one holds a model.
+
+- With one datasource, a model written without `in` is in it. With several, every model
+  names one: `model `Order`: the schema has several datasources; write `model Order in NAME``.
+- Enums, types, roles and `auth` are in no datasource: all of them share these. A `type`
+  written with `in` is refused. Each database, and each client, is given only the ones its
+  own models use: roles and `auth` only when a model there has a rule, and a function over
+  no model only where a default or routine calls it (everywhere, when nothing does).
+- Nothing crosses from one datasource to another, because no statement or transaction spans
+  two databases. Refused: a relation, edge or traversal to a model in another datasource; a
+  rule condition that reads one; a function, procedure or trigger that uses models of two.
+  A plain column holding another model's key is allowed; nothing checks it.
+- A model may use only what its datasource supports. One table says what each provider
+  takes, so the parser, the language server and every command refuse the same thing in the
+  same words: `model `Session`: @@index is not supported on datasource `cache` (redis)`.
+  `@@ttl` is refused on PostgreSQL; a redis model takes what [redis.md](redis.md) lists.
+- Two tables of one name are allowed when they are in different datasources.
+- Imports: importing a model written `in source` brings that datasource along, and a
+  datasource can be named in an import. Two different datasources of one name are refused.
+  A model written without `in` does not bring its file's datasource: it is placed in the
+  importing schema's only one.
+- With several datasources each needs `url env("NAME")`; `DATABASE_URL` names none of them.
+- The schema model a client embeds carries one datasource: a client is generated per
+  datasource (see Generators).
+- The native engine takes a schema with at most one datasource, and not a redis one.
+
 ## Commands
+
+A schema with several datasources: `udb validate`, `diff`, `push`, `partitions` and `advise`
+cover each `postgresql` datasource in turn, each with its own connection, transaction and
+migration history, printing `-- datasource NAME` before each. `--datasource NAME` picks one;
+`--url` needs it. A push that fails at a later datasource leaves the earlier ones applied.
+`udb validate` also checks the redis models; nothing is ever pushed to Redis.
 
 ```sh
 unified-db schema validate schema.udb       # offline check

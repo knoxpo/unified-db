@@ -1,33 +1,40 @@
 #!/bin/sh
-# Pushes the schema, generates both clients from its generator blocks, runs the TypeScript
-# program (on Node with node-postgres, and on Bun with its built-in driver when bun is
-# installed) and the Go program, and checks that each prints expected.txt.
+# Pushes the schema to its two PostgreSQL datasources, generates the clients from its
+# generator blocks, and runs:
+#   - the store program in TypeScript (on Node with node-postgres, and on Bun with its
+#     built-in driver when bun is installed) and in Go, each checked against expected.txt;
+#   - typescript/sources.ts, which uses all three datasources, against expected-sources.txt.
 set -eu
 cd "$(dirname "$0")"
-: "${DATABASE_URL:?set DATABASE_URL to a PostgreSQL 17+ database with the pgvector extension}"
+: "${IDENTITY_DATABASE_URL:?set IDENTITY_DATABASE_URL to a PostgreSQL 17 database}"
+: "${STORE_DATABASE_URL:?set STORE_DATABASE_URL to a PostgreSQL 19 database with the pgvector extension}"
+: "${TASKS_REDIS_URL:?set TASKS_REDIS_URL to a Redis 8 server}"
 UDB=${UDB:-../../target/debug/udb}
 [ -x "$UDB" ] || (cd ../.. && cargo build -q -p udb-pg)
 
-"$UDB" push schema.udb --url "$DATABASE_URL"
+# Each postgresql datasource reads its own URL variable; nothing is pushed to Redis.
+"$UDB" push schema.udb
 "$UDB" generate schema.udb
-[ -d typescript/node_modules ] || (cd typescript && npm install --silent)
+[ -d typescript/node_modules/redis ] || (cd typescript && npm install --silent)
 
-runs="typescript go"
-if command -v bun > /dev/null; then runs="typescript bun go"; else echo "== bun not installed: skipping the Bun run"; fi
+runs="typescript go sources"
+if command -v bun > /dev/null; then runs="typescript bun go sources"; else echo "== bun not installed: skipping the Bun run"; fi
 status=0
 for run in $runs; do
   echo "== $run"
+  expected=expected.txt
   case $run in
     typescript) node typescript/main.ts > "$run.out" ;;
     bun) UDB_ADAPTER=bun bun typescript/main.ts > "$run.out" ;;
     go) (cd go && go run .) > "$run.out" ;;
+    sources) expected=expected-sources.txt; node typescript/sources.ts > "$run.out" ;;
   esac
   cat "$run.out"
-  if diff -u expected.txt "$run.out" > /dev/null; then
-    echo "== $run matches expected.txt"
+  if diff -u "$expected" "$run.out" > /dev/null; then
+    echo "== $run matches $expected"
   else
-    echo "== $run differs from expected.txt:"
-    diff -u expected.txt "$run.out" || true
+    echo "== $run differs from $expected:"
+    diff -u "$expected" "$run.out" || true
     status=1
   fi
   rm -f "$run.out"

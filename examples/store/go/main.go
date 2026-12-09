@@ -1,5 +1,5 @@
 // The store example in Go. typescript/main.ts does the same steps and prints the same lines.
-// Run from this directory: DATABASE_URL=postgres://... go run .   (README.md has the steps before it)
+// Run from this directory: STORE_DATABASE_URL=postgres://... go run .   (README.md has the steps before it)
 // The generated package store imports only the standard library; this program picks the
 // driver: pgx through database/sql.
 package main
@@ -52,7 +52,7 @@ func each[T any](items []T, text func(T) any) []any {
 
 func main() {
 	ctx := context.Background()
-	conn, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	conn, err := sql.Open("pgx", os.Getenv("STORE_DATABASE_URL"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -67,7 +67,6 @@ func main() {
 	// Start clean so the example can run again. Deleting customers cascades to their orders,
 	// items, reviews and follows.
 	for _, clear := range []func() (int64, error){
-		func() (int64, error) { return db.SessionCache.Delete(ctx, store.All()) },
 		func() (int64, error) { return db.StockEvent.Delete(ctx, store.All()) },
 		func() (int64, error) { return db.Customer.Delete(ctx, store.All()) },
 		func() (int64, error) { return db.Product.Delete(ctx, store.All()) },
@@ -144,14 +143,9 @@ func main() {
 		_, err := db.Supplies.Create(ctx, edge)
 		check(err)
 	}
-	_, err = db.SessionCache.Create(ctx, store.SessionCacheCreate{Token: "t-ann", CustomerId: 1})
-	check(err)
 	customers, err := db.Customer.FindMany(ctx, store.Query{OrderBy: []store.OrderBy{store.CustomerCols.Id.Asc()}})
 	check(err)
 	show("customers", each(customers, func(c store.Customer) any { return fmt.Sprintf("%s %s", c.Name, c.Tier) })...)
-	sessions, err := db.SessionCache.Count(ctx, store.Cond{})
-	check(err)
-	show("sessions", sessions)
 
 	// An order: the keepOrderTotal trigger keeps its total, and orderTotal computes the same.
 	_, err = db.Order.Create(ctx, store.OrderCreate{Id: 100, CustomerId: 1})

@@ -1,0 +1,12 @@
+account: zed@example.com, customer Zed
+logins: 1
+second password refused: true
+session: 900
+session expires: true
+task: email, queued, zed@example.com
+task after work: done, kept
+unknown task kind refused: true
+product cache: Steel bolt M6, 25, m6+steel
+rate: 2
+rate kept for good: true
+rate deleted: true, null

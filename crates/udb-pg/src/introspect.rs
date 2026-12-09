@@ -294,7 +294,7 @@ pub fn apply(
 
 /// Refuses a server whose major version the schema's datasource does not list.
 pub fn check_version(schema: &db_schema::Schema, caps: &Caps) -> Result<()> {
-    let Some(source) = &schema.datasource else {
+    let Some(source) = schema.datasource() else {
         return Ok(());
     };
     let major = (caps.version / 10_000) as u32;

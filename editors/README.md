@@ -38,7 +38,9 @@ line. The packages here only colour text and start that command.
   periods and fields after `@@shard(key:`. `@default(` offers what fits the field: an enum's values
   (imported enums too), `now()` on a timestamp, `uuid()` on a Uuid, a literal, and functions
   without parameters that return the field's type. In a generator block: `kind`, `provider`,
-  `output`, `package`, `adapters`; in a datasource block: `provider`, `version`, `url`, `rules`. In `@@allow(` and `@deny(`: operations, then roles, then `where:`/`check:` and the
+  `output`, `package`, `adapters`, `datasources`; in a datasource block: `provider`, `version`, `url`, `rules`;
+  after `model Name in`, the file's datasources. A model that asks for what its datasource
+  does not support is flagged at the model. In `@@allow(` and `@deny(`: operations, then roles, then `where:`/`check:` and the
   model's fields and `auth`, with the `auth` values after `auth.`; the same on a policy
   block's `roles`, `allow`, `where` and `check` lines; roles after `inherits`; models after
   `policy name on`; in `auth from Model {`, `role` at the start of a line and the model's columns

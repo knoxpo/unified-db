@@ -543,8 +543,7 @@ pub fn client_rules(
     schema: &Schema,
 ) -> Result<BTreeMap<String, BTreeMap<String, db_schema::ClientRules>>> {
     let client_only = schema
-        .datasource
-        .as_ref()
+        .datasource()
         .is_some_and(|d| d.rules == db_schema::RulesAt::Client);
     let mut out = BTreeMap::new();
     for model in &schema.models {

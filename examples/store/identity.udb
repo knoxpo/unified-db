@@ -1,0 +1,32 @@
+// The authentication database: who can sign in, and how.
+
+import { identity } from "./sources.udb"
+
+enum LoginMethod {
+  password
+  passkey
+}
+
+// `customerId` is the id of the store's Customer. It is a plain column: the customer lives
+// in another database, so no key can reach it and nothing checks it.
+model Account in identity {
+  id         Uuid      @id @default(uuid())
+  email      Text      @unique
+  customerId Int       @map("customer_id")
+  createdAt  Timestamp @default(now()) @map("created_at")
+  logins     Login[]
+
+  @@map("accounts")
+}
+
+// One way an account signs in; an account has at most one of each method.
+model Login in identity {
+  id         Uuid        @id @default(uuid())
+  accountId  Uuid        @map("account_id")
+  method     LoginMethod
+  secretHash Text        @map("secret_hash")
+  account    Account     @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@map("logins")
+  @@unique([accountId, method])
+}

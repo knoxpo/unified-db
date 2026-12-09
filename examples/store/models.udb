@@ -1,6 +1,7 @@
 // The store's tables, the graph edges between them, and the access rules on each. They
 // refer to one another, so they live in one file.
 
+import { store } from "./sources.udb"
 import { OrderStatus, Tier, Address, Specs } from "./types.udb"
 import { customer, staff, admin, CustomerRole } from "./access.udb"
 import { objectId } from "udb:crypto"
@@ -14,7 +15,7 @@ auth from Customer {
   role   = role
 }
 
-model Customer {
+model Customer in store {
   id        Int          @id
   email     Text         @unique
   name      Text
@@ -36,7 +37,7 @@ model Customer {
 }
 
 // A category tree: each category may have a parent.
-model Category {
+model Category in store {
   id       Int        @id
   name     Text
   parentId Int?       @map("parent_id")
@@ -49,7 +50,7 @@ model Category {
 }
 
 // Prices are whole cents.
-model Product {
+model Product in store {
   id          Int         @id
   categoryId  Int         @map("category_id")
   sku         Text        @unique
@@ -80,7 +81,7 @@ model Product {
   @@allow(all, staff)
 }
 
-model Order {
+model Order in store {
   id         Int         @id
   customerId Int         @map("customer_id")
   status     OrderStatus @default(pending)
@@ -98,7 +99,7 @@ model Order {
   @@allow(all, staff)
 }
 
-model OrderItem {
+model OrderItem in store {
   orderId   Int     @map("order_id")
   productId Int     @map("product_id")
   qty       Int
@@ -111,7 +112,7 @@ model OrderItem {
   @@index([productId], name: "order_items_product")
 }
 
-model Review {
+model Review in store {
   id         Int      @id
   productId  Int      @map("product_id")
   customerId Int      @map("customer_id")
@@ -139,7 +140,7 @@ policy readReviews on Review {
   allow read
 }
 
-model Supplier {
+model Supplier in store {
   id       Int       @id
   name     Text
   supplies Product[] @edge(Supplies.product)
@@ -153,7 +154,7 @@ model Supplier {
 // of its own.
 
 // One customer follows another.
-model Follows {
+model Follows in store {
   followerId Int       @map("follower")
   followeeId Int       @map("followee")
   since      Timestamp @default(now())
@@ -165,7 +166,7 @@ model Follows {
 }
 
 // A customer wants a product.
-model Wishes {
+model Wishes in store {
   customerId Int       @map("customer_id")
   productId  Int       @map("product_id")
   addedAt    Timestamp @default(now()) @map("added_at")
@@ -177,7 +178,7 @@ model Wishes {
 }
 
 // A product often bought with another: the base product leads to its add-on.
-model Pairs {
+model Pairs in store {
   baseId  Int     @map("base_id")
   addOnId Int     @map("add_on_id")
   base    Product @edge(from, fields: [baseId], references: [id], onDelete: Cascade)
@@ -188,7 +189,7 @@ model Pairs {
 }
 
 // A supplier delivers a product within some days.
-model Supplies {
+model Supplies in store {
   supplierId Int      @map("supplier_id")
   productId  Int      @map("product_id")
   leadDays   Int      @map("lead_days")

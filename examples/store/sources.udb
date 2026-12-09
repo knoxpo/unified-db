@@ -1,0 +1,23 @@
+// The three databases the store runs on. Each model says which one holds it with
+// `model Name in source`; enums, types and roles are shared by all of them.
+
+// Who can sign in: PostgreSQL 17.
+datasource identity {
+  provider "postgresql"
+  version  "17"
+  url      env("IDENTITY_DATABASE_URL")
+}
+
+// The store itself: PostgreSQL 19 with the pgvector extension.
+datasource store {
+  provider "postgresql"
+  version  "19"
+  url      env("STORE_DATABASE_URL")
+}
+
+// Background tasks and caches: Redis 8. A model here is one hash per row, found by its key.
+datasource tasks {
+  provider "redis"
+  version  "8"
+  url      env("TASKS_REDIS_URL")
+}

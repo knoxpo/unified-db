@@ -80,10 +80,16 @@ pub struct Schema {
     /// generated clients embed.
     #[serde(default, skip_serializing)]
     pub generators: Vec<Generator>,
-    /// `datasource db { provider "postgresql" … }`: the database a schema is for. Clients read
-    /// only where access rules are checked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub datasource: Option<Datasource>,
+    /// `datasource name { provider "postgresql" … }` blocks: the databases a schema is for.
+    /// Embedded as `datasource` when there is exactly one, which is what a generated client
+    /// gets (see `narrow`); clients read only where access rules are checked.
+    #[serde(
+        default,
+        rename = "datasource",
+        with = "one_datasource",
+        skip_serializing_if = "not_one"
+    )]
+    pub datasources: Vec<Datasource>,
     /// With `rules "client"` or `"both"`: each model's rules for each role, compiled for the
     /// generated clients to apply before a statement reaches the database. Filled by the
     /// generator, never parsed.
@@ -175,7 +181,7 @@ pub struct Deny {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Datasource {
     pub name: String,
-    /// `postgresql`, the only one today.
+    /// `postgresql` or `redis`.
     pub provider: String,
     /// Major server versions the schema may be applied to; empty is any supported one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -186,6 +192,20 @@ pub struct Datasource {
     /// Where access rules are enforced.
     #[serde(default)]
     pub rules: RulesAt,
+}
+fn not_one(sources: &[Datasource]) -> bool {
+    sources.len() != 1
+}
+/// A schema's one datasource as the object `datasource`; a list of several is not embedded.
+mod one_datasource {
+    use super::Datasource;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(sources: &[Datasource], s: S) -> Result<S::Ok, S::Error> {
+        sources.first().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Datasource>, D::Error> {
+        Ok(Option::<Datasource>::deserialize(d)?.into_iter().collect())
+    }
 }
 /// What one role may do to one model, as SQL conditions over the model's table (columns
 /// qualified by its table name) that a client adds to its statements. `None` is not
@@ -279,6 +299,13 @@ pub struct TypeField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Model {
     pub name: String,
+    /// `model Name in source`: the datasource it is stored in, as written. Unwritten, it is the
+    /// schema's only datasource (see `Schema::datasource_of`). Tooling only.
+    #[serde(default, skip_serializing)]
+    pub datasource: Option<String>,
+    /// `@@ttl(seconds)`: a row is removed that long after it was last written. Redis only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
     /// Collection name inside `namespace`.
     pub table: String,
     pub namespace: String,
@@ -590,6 +617,130 @@ impl Schema {
             .find(|(_, r)| r.owns_key() && r.model == model.name && r.name == back.name)
     }
 
+    /// The schema's datasource when it has exactly one.
+    pub fn datasource(&self) -> Option<&Datasource> {
+        match self.datasources.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+    /// The datasource a model is stored in: the one it names, else the schema's only one.
+    pub fn datasource_of(&self, model: &Model) -> Option<&Datasource> {
+        match &model.datasource {
+            Some(name) => self.datasources.iter().find(|d| d.name == *name),
+            None => self.datasource(),
+        }
+    }
+    /// The part of the schema one datasource holds: its models, the routines over them, and
+    /// of the enums, types, roles and auth values all datasources share, those its models
+    /// use. What a backend pushes and a client embeds when the schema has several
+    /// datasources; a schema with one is its own part, unchanged.
+    pub fn narrow(&self, name: &str) -> Schema {
+        let mut part = self.clone();
+        part.models
+            .retain(|m| self.datasource_of(m).is_some_and(|d| d.name == name));
+        part.datasources.retain(|d| d.name == name);
+        let held = |model: &String| part.models.iter().any(|m| m.name == *model);
+        let routines = part
+            .datasource()
+            .is_some_and(|d| crate::caps::of(d).routines);
+        part.routines = self
+            .routines
+            .iter()
+            .filter(|r| routines && crate::logic::models(r).iter().all(held))
+            .cloned()
+            .collect();
+        if part.identity.as_ref().is_some_and(|id| !held(&id.model)) {
+            part.identity = None;
+        }
+        part.client_rules = self
+            .client_rules
+            .iter()
+            .filter(|(model, _)| held(model))
+            .map(|(model, rules)| (model.clone(), rules.clone()))
+            .collect();
+        if self.datasources.len() > 1 {
+            // A routine over no model, such as a function a default calls, goes where it is
+            // called; one nothing calls is every database's.
+            let (here, anywhere) = (part.called(), self.called());
+            part.routines.retain(|r| {
+                !crate::logic::models(r).is_empty()
+                    || here.contains(&r.name)
+                    || !anywhere.contains(&r.name)
+            });
+            part.prune();
+        }
+        part
+    }
+
+    /// The routines the models' defaults call, and those the routines over models call, and
+    /// so on down.
+    fn called(&self) -> BTreeSet<String> {
+        let mut queue: Vec<String> = self
+            .models
+            .iter()
+            .flat_map(|m| crate::deps::model(m).routines)
+            .collect();
+        for routine in &self.routines {
+            if !crate::logic::models(routine).is_empty() {
+                queue.extend(crate::logic::calls(routine));
+            }
+        }
+        let mut called = BTreeSet::new();
+        while let Some(name) = queue.pop() {
+            if let Some(routine) = self.routines.iter().find(|r| r.name == name)
+                && called.insert(name)
+            {
+                queue.extend(crate::logic::calls(routine));
+            }
+        }
+        called
+    }
+
+    /// Drops the shared declarations no model here uses, so a database is not given another
+    /// one's enums and roles.
+    fn prune(&mut self) {
+        let mut used: BTreeSet<String> = self
+            .models
+            .iter()
+            .flat_map(|m| crate::deps::model(m).names)
+            .collect();
+        // Roles and auth values serve rules; without a rule here there is nobody to be.
+        let ruled = self.roles.iter().any(|r| used.contains(&r.name));
+        if !ruled {
+            (self.roles, self.auth, self.identity) = (Vec::new(), Vec::new(), None);
+        }
+        // A routine names an enum or type in a parameter, its result or a `let`.
+        for routine in &self.routines {
+            used.extend(crate::logic::types(routine));
+        }
+        for value in &self.auth {
+            let mut ty = &value.ty;
+            while let Type::Array(inner) = ty {
+                ty = inner;
+            }
+            if let Type::Enum(name) | Type::Composite(name) = ty {
+                used.insert(name.clone());
+            }
+        }
+        // A type brings the types and enums of its fields.
+        loop {
+            let more: Vec<String> = self
+                .types
+                .iter()
+                .filter(|t| used.contains(&t.name))
+                .flat_map(|t| crate::deps::type_def(t).names)
+                .filter(|name| !used.contains(name))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            used.extend(more);
+        }
+        self.enums.retain(|e| used.contains(&e.name));
+        self.types.retain(|t| used.contains(&t.name));
+    }
+
     /// Every rule the language enforces beyond syntax. Lowering and generation assume it passed.
     pub fn validate(&self) -> Result<()> {
         let mut names = BTreeSet::new();
@@ -656,10 +807,12 @@ impl Schema {
         let mut tables = BTreeSet::new();
         for m in &self.models {
             self.validate_model(m)?;
-            if !tables.insert(m.canonical()) {
+            let source = self.datasource_of(m).map(|d| d.name.as_str());
+            if !tables.insert((source, m.canonical())) {
                 return err(format!("collection `{}` is mapped twice", m.canonical()));
             }
         }
+        crate::caps::check(self)?;
         self.validate_access()
     }
 

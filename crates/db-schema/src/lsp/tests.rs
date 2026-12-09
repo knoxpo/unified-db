@@ -80,13 +80,20 @@ auth {
 }
 "#;
 
+/// What only a redis datasource takes; `EVERYTHING` is for PostgreSQL.
+const KEYS: &str =
+    "datasource cache {\n  provider \"redis\"\n}\nmodel Session {\n  id Int @id\n  @@ttl(60)\n}\n";
+
 #[test]
 fn the_attribute_table_names_only_what_the_parser_accepts() {
     parse(EVERYTHING).unwrap();
+    parse(KEYS).unwrap();
     for attribute in &ATTRIBUTES {
         let marker = if attribute.model { "@@" } else { " @" };
         assert!(
-            EVERYTHING.contains(&format!("{marker}{}", attribute.name)),
+            [EVERYTHING, KEYS]
+                .iter()
+                .any(|text| text.contains(&format!("{marker}{}", attribute.name))),
             "{} is not exercised",
             attribute.name
         );
@@ -676,7 +683,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
             3,
             "relative to this schema file",
         ),
-        ("generator go", 11, "package \"store\""),
+        ("generator go", 11, "datasources \"store\""),
         ("raise \"no such order\"", 2, "rolls back"),
         ("@@vectorIndex", 3, "Nearest-neighbour index"),
     ];
@@ -722,7 +729,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
     );
     has(
         &store_labels(&marked("  output   \"./typescript\"", 2)),
-        &["provider", "output", "package", "adapters"],
+        &["provider", "output", "package", "adapters", "datasources"],
     );
 
     let nothing = definition(
@@ -1291,6 +1298,31 @@ fn roles_auth_and_rules_complete_hover_jump_and_format() {
         "role customer\nrole staff\nrole admin inherits staff, customer\n\nauth {\n  userId Int\n  region Text?\n}\n\nmodel Order {\n  id         Int @id\n  customerId Int\n  @@allow(read, customer, where: customerId == auth.userId)\n}\n\npolicy p on Order {\n  roles staff\n  allow read, update\n  where id > 1\n}\n"
     );
     assert_eq!(format(&formatted).unwrap(), formatted);
+}
+
+/// After `model Name in`, the file's datasources are offered; a model asking for what its
+/// datasource cannot do is flagged at the model.
+#[test]
+fn a_model_is_placed_in_a_datasource_and_checked_against_it() {
+    let source = "datasource main {\n  provider \"postgresql\"\n}\ndatasource cache {\n  provider \"redis\"\n}\nmodel A in main {\n  id Int @id\n}\nmodel S in cache {\n  id Int @id\n  @@index([id])\n}\n";
+    assert_eq!(
+        labels(&source.replace("model S in cache", "model S in |")),
+        ["main", "cache"]
+    );
+    has(
+        &labels(&source.replace("  @@index([id])", "  @@|")),
+        &["ttl"],
+    );
+    let found = diagnostics(source, None);
+    assert_eq!(
+        found[0]["message"],
+        "model `S`: @@index is not supported on datasource `cache` (redis)"
+    );
+    assert_eq!(found[0]["range"]["start"]["line"], 9);
+    assert_eq!(
+        diagnostics(&source.replace("  @@index([id])", "  @@ttl(30)"), None),
+        json!([])
+    );
 }
 
 #[test]

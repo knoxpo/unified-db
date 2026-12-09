@@ -173,8 +173,21 @@ pub fn typescript_runtime() -> Vec<File> {
     .collect()
 }
 
+/// The key-value runtime, which a TypeScript client of a redis datasource needs too.
+pub fn typescript_kv() -> File {
+    File {
+        path: "runtime/kv.ts".into(),
+        body: include_str!("../../../clients/typescript/runtime/kv.ts").into(),
+    }
+}
+
 /// TypeScript adapters by name. `native` is the client for the unified-db engine (Node only).
-pub const TYPESCRIPT_ADAPTERS: [(&str, &str, &str); 4] = [
+pub const TYPESCRIPT_ADAPTERS: [(&str, &str, &str); 5] = [
+    (
+        "node-redis",
+        "adapters/node-redis.ts",
+        include_str!("../../../clients/typescript/adapters/node-redis.ts"),
+    ),
     (
         "node-postgres",
         "adapters/node-postgres.ts",

@@ -621,35 +621,6 @@ func insertStockEvent(in StockEventCreate) ([]string, []any) {
 	return columns, values
 }
 
-type SessionCache struct {
-	Token      string `json:"token"`
-	CustomerId int64  `json:"customerId"`
-}
-
-// SessionCacheCreate is the input of SessionCache.Create. A nil field takes the column's default, or NULL.
-type SessionCacheCreate struct {
-	Token      string
-	CustomerId int64
-}
-
-// SessionCacheCols are SessionCache's columns, for conditions, ordering and updates.
-var SessionCacheCols = struct {
-	Token      TextCol
-	CustomerId Col[int64]
-}{
-	Token:      TextCol{Col[string]{"\"token\""}},
-	CustomerId: Col[int64]{"\"customer_id\""},
-}
-
-func destsSessionCache(m *SessionCache) []any {
-	return []any{&m.Token, &m.CustomerId}
-}
-
-func insertSessionCache(in SessionCacheCreate) ([]string, []any) {
-	columns, values := []string{"\"token\"", "\"customer_id\""}, []any{in.Token, in.CustomerId}
-	return columns, values
-}
-
 // The roles of the schema, for Auth.Role.
 const (
 	RoleCustomer = "customer"
@@ -667,20 +638,19 @@ type Auth struct {
 type DB struct {
 	q Querier
 	// role, inside As with client-checked rules, is the role whose rules apply.
-	role         string
-	Customer     Table[Customer, CustomerCreate]
-	Category     Table[Category, CategoryCreate]
-	Product      Table[Product, ProductCreate]
-	Order        Table[Order, OrderCreate]
-	OrderItem    Table[OrderItem, OrderItemCreate]
-	Review       Table[Review, ReviewCreate]
-	Supplier     Table[Supplier, SupplierCreate]
-	Follows      Table[Follows, FollowsCreate]
-	Wishes       Table[Wishes, WishesCreate]
-	Pairs        Table[Pairs, PairsCreate]
-	Supplies     Table[Supplies, SuppliesCreate]
-	StockEvent   Table[StockEvent, StockEventCreate]
-	SessionCache Table[SessionCache, SessionCacheCreate]
+	role       string
+	Customer   Table[Customer, CustomerCreate]
+	Category   Table[Category, CategoryCreate]
+	Product    Table[Product, ProductCreate]
+	Order      Table[Order, OrderCreate]
+	OrderItem  Table[OrderItem, OrderItemCreate]
+	Review     Table[Review, ReviewCreate]
+	Supplier   Table[Supplier, SupplierCreate]
+	Follows    Table[Follows, FollowsCreate]
+	Wishes     Table[Wishes, WishesCreate]
+	Pairs      Table[Pairs, PairsCreate]
+	Supplies   Table[Supplies, SuppliesCreate]
+	StockEvent Table[StockEvent, StockEventCreate]
 }
 
 // checkedAs is the client applying role's access rules to every statement.
@@ -698,7 +668,6 @@ func (d *DB) checkedAs(role string) *DB {
 	d.Pairs.role = role
 	d.Supplies.role = role
 	d.StockEvent.role = role
-	d.SessionCache.role = role
 	return d
 }
 
@@ -708,20 +677,19 @@ var clientRules = map[string]tableRules{}
 // New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.
 func New(q Querier) *DB {
 	return &DB{
-		q:            q,
-		Customer:     Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}, model: "Customer"},
-		Category:     Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}, model: "Category"},
-		Product:      Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Product"},
-		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}, model: "Order"},
-		OrderItem:    Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}, model: "OrderItem"},
-		Review:       Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}, model: "Review"},
-		Supplier:     Table[Supplier, SupplierCreate]{q: q, name: "\"public\".\"suppliers\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsSupplier, insert: insertSupplier, search: map[string]searchIndex{}, model: "Supplier"},
-		Follows:      Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\"", "\"since\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}, model: "Follows"},
-		Wishes:       Table[Wishes, WishesCreate]{q: q, name: "\"public\".\"wishes\"", columns: []string{"\"customer_id\"", "\"product_id\"", "\"added_at\""}, key: []string{"\"customer_id\"", "\"product_id\""}, dests: destsWishes, insert: insertWishes, search: map[string]searchIndex{}, model: "Wishes"},
-		Pairs:        Table[Pairs, PairsCreate]{q: q, name: "\"public\".\"pairs\"", columns: []string{"\"base_id\"", "\"add_on_id\""}, key: []string{"\"base_id\"", "\"add_on_id\""}, dests: destsPairs, insert: insertPairs, search: map[string]searchIndex{}, model: "Pairs"},
-		Supplies:     Table[Supplies, SuppliesCreate]{q: q, name: "\"public\".\"supplies\"", columns: []string{"\"supplier_id\"", "\"product_id\"", "\"lead_days\""}, key: []string{"\"supplier_id\"", "\"product_id\""}, dests: destsSupplies, insert: insertSupplies, search: map[string]searchIndex{}, model: "Supplies"},
-		StockEvent:   Table[StockEvent, StockEventCreate]{q: q, name: "\"public\".\"stock_events\"", columns: []string{"\"id\"", "\"product_id\"", "\"delta\"", "\"at\""}, key: []string{"\"id\"", "\"at\""}, dests: destsStockEvent, insert: insertStockEvent, search: map[string]searchIndex{}, model: "StockEvent"},
-		SessionCache: Table[SessionCache, SessionCacheCreate]{q: q, name: "\"public\".\"session_cache\"", columns: []string{"\"token\"", "\"customer_id\""}, key: []string{"\"token\""}, dests: destsSessionCache, insert: insertSessionCache, search: map[string]searchIndex{}, model: "SessionCache"},
+		q:          q,
+		Customer:   Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}, model: "Customer"},
+		Category:   Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}, model: "Category"},
+		Product:    Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Product"},
+		Order:      Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}, model: "Order"},
+		OrderItem:  Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}, model: "OrderItem"},
+		Review:     Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}, model: "Review"},
+		Supplier:   Table[Supplier, SupplierCreate]{q: q, name: "\"public\".\"suppliers\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsSupplier, insert: insertSupplier, search: map[string]searchIndex{}, model: "Supplier"},
+		Follows:    Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\"", "\"since\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}, model: "Follows"},
+		Wishes:     Table[Wishes, WishesCreate]{q: q, name: "\"public\".\"wishes\"", columns: []string{"\"customer_id\"", "\"product_id\"", "\"added_at\""}, key: []string{"\"customer_id\"", "\"product_id\""}, dests: destsWishes, insert: insertWishes, search: map[string]searchIndex{}, model: "Wishes"},
+		Pairs:      Table[Pairs, PairsCreate]{q: q, name: "\"public\".\"pairs\"", columns: []string{"\"base_id\"", "\"add_on_id\""}, key: []string{"\"base_id\"", "\"add_on_id\""}, dests: destsPairs, insert: insertPairs, search: map[string]searchIndex{}, model: "Pairs"},
+		Supplies:   Table[Supplies, SuppliesCreate]{q: q, name: "\"public\".\"supplies\"", columns: []string{"\"supplier_id\"", "\"product_id\"", "\"lead_days\""}, key: []string{"\"supplier_id\"", "\"product_id\""}, dests: destsSupplies, insert: insertSupplies, search: map[string]searchIndex{}, model: "Supplies"},
+		StockEvent: Table[StockEvent, StockEventCreate]{q: q, name: "\"public\".\"stock_events\"", columns: []string{"\"id\"", "\"product_id\"", "\"delta\"", "\"at\""}, key: []string{"\"id\"", "\"at\""}, dests: destsStockEvent, insert: insertStockEvent, search: map[string]searchIndex{}, model: "StockEvent"},
 	}
 }
 

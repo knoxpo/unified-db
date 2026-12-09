@@ -184,7 +184,9 @@ fn block_body<'a>(document: &Document<'a>, index: &mut Index<'a>, name: usize) -
     let code = &document.code;
     let owner = code[name].text;
     let end = closing(code, name);
-    let mut i = name + 2;
+    // `model Name in source {`: the body starts two tokens later.
+    let placed = code.get(name + 1).is_some_and(|t| t.text == "in");
+    let mut i = name + 2 + 2 * usize::from(placed);
     // The field whose line we are on, for `@relation(references: …)` and `@default(…)`.
     let mut field: Option<&str> = None;
     let mut line_start = true;

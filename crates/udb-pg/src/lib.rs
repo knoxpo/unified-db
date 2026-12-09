@@ -787,6 +787,32 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
 }
 
 /// The PostgreSQL objects a schema file describes.
+/// The parts of a schema that are pushed to PostgreSQL, one per `postgresql` datasource, each
+/// with the models placed in it (`Schema::narrow`). `only` names one datasource. A schema with
+/// no datasource is one part, itself; a redis datasource has no tables and is no part.
+pub fn parts(schema: &Schema, only: Option<&str>) -> Result<Vec<Schema>> {
+    schema.validate().map_err(|e| e.to_string())?;
+    if let Some(name) = only {
+        return match schema.datasources.iter().find(|d| d.name == name) {
+            Some(d) if d.provider == "postgresql" => Ok(vec![schema.narrow(name)]),
+            Some(d) => Err(format!(
+                "datasource `{name}` is {}: its models are keys, so there is nothing to push or compare",
+                d.provider
+            )),
+            None => Err(format!("the schema declares no datasource `{name}`")),
+        };
+    }
+    if schema.datasources.is_empty() {
+        return Ok(vec![schema.clone()]);
+    }
+    Ok(schema
+        .datasources
+        .iter()
+        .filter(|d| d.provider == "postgresql")
+        .map(|d| schema.narrow(&d.name))
+        .collect())
+}
+
 pub fn desired(schema: &Schema) -> Result<State> {
     desired_for(schema, None)
 }
@@ -810,6 +836,19 @@ pub fn tenant_schema(tenant: &str) -> Result<String> {
 /// `@@tenant` tables in that tenant's schema. Without a tenant, only the shared tables.
 pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     schema.validate().map_err(|e| e.to_string())?;
+    if let Some(d) = schema
+        .datasources
+        .iter()
+        .find(|d| d.provider != "postgresql")
+    {
+        return Err(format!(
+            "datasource `{}` is {}, not PostgreSQL: take the PostgreSQL part of the schema with `parts`",
+            d.name, d.provider
+        ));
+    }
+    if schema.datasources.len() > 1 {
+        return Err("the schema has several datasources: take one with `parts`".into());
+    }
     let tenant = tenant.map(tenant_schema).transpose()?;
     // Tenant models placed in the tenant's schema, or left out, so keys between them follow.
     let mut placed = schema.clone();
@@ -905,11 +944,7 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     }
     // With `rules "client"` the database enforces nothing: no roles, privileges or policies,
     // and push removes the ones it made before.
-    let rules = placed
-        .datasource
-        .as_ref()
-        .map(|d| d.rules)
-        .unwrap_or_default();
+    let rules = placed.datasource().map(|d| d.rules).unwrap_or_default();
     if rules.database() {
         state.access = access::desired(&placed)?;
     }
@@ -922,6 +957,38 @@ mod tests {
 
     fn state(source: &str) -> Result<State> {
         desired(&db_schema::parse(source).map_err(|e| e.to_string())?)
+    }
+
+    /// PostgreSQL is pushed only the models of a postgresql datasource: a redis one has no
+    /// tables, and a schema of several is never pushed whole to one database.
+    #[test]
+    fn only_the_models_of_a_postgresql_datasource_become_tables() {
+        let source = include_str!("../../../clients/typescript/test/kv/cache.udb");
+        let schema = db_schema::parse(source).unwrap();
+        let parts = parts(&schema, None).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].datasource().unwrap().name, "main");
+        let state = desired(&parts[0]).unwrap();
+        let tables: Vec<&str> = state
+            .tables
+            .keys()
+            .map(|(_, table)| table.as_str())
+            .collect();
+        assert_eq!(tables, ["Customer"]);
+        assert_eq!(super::parts(&schema, Some("main")).unwrap(), parts);
+
+        let whole = desired(&schema).unwrap_err();
+        assert!(whole.contains("datasource `cache` is redis"), "{whole}");
+        let redis = desired(&schema.narrow("cache")).unwrap_err();
+        assert!(redis.contains("datasource `cache` is redis"), "{redis}");
+        let named = super::parts(&schema, Some("cache")).unwrap_err();
+        assert!(named.contains("nothing to push"), "{named}");
+        let missing = super::parts(&schema, Some("archive")).unwrap_err();
+        assert!(missing.contains("no datasource `archive`"), "{missing}");
+
+        // A schema without a datasource is one part, itself, as before.
+        let plain = db_schema::parse("model A {\n  id Int @id\n}\n").unwrap();
+        assert_eq!(super::parts(&plain, None).unwrap(), [plain]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Declarative schema language for Unified DB: parse, print, lower to catalog tables,
 //! introspect a live catalog, plan migrations and generate typed clients.
+mod caps;
 mod deps;
 pub mod diagram;
 pub mod diff;

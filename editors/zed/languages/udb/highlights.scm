@@ -44,6 +44,7 @@
 (generator_declaration name: (identifier) @type)
 (generator_setting key: (identifier) @property)
 (datasource_declaration name: (identifier) @type)
+(model_declaration datasource: (identifier) @type)
 (datasource_setting key: (identifier) @property)
 
 ; Routines

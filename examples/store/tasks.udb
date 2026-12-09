@@ -1,0 +1,58 @@
+// The tasks database: background jobs and caches of every kind, in Redis. Each row is one
+// hash at `prefix:key`; `@@ttl` removes it that many seconds after it was last written.
+
+import { tasks } from "./sources.udb"
+
+enum TaskKind {
+  email
+  restock
+  report
+}
+
+enum TaskStatus {
+  queued
+  running
+  done
+  failed
+}
+
+// A background job, kept until a worker deletes it.
+model Task in tasks {
+  id       Text       @id
+  kind     TaskKind
+  status   TaskStatus
+  payload  Json
+  attempts Int
+  runAt    Timestamp?
+
+  @@map("task")
+}
+
+// A signed-in session, gone half an hour after it was last written.
+model SessionCache in tasks {
+  token      Text @id
+  customerId Int
+
+  @@map("session")
+  @@ttl(1800)
+}
+
+// A product as last shown, rebuilt from the store after five minutes.
+model ProductCache in tasks {
+  productId Int    @id
+  name      Text
+  price     Int
+  tags      Text[]
+
+  @@map("product")
+  @@ttl(300)
+}
+
+// Requests counted per client, per minute.
+model RateLimit in tasks {
+  client Text @id
+  hits   Int
+
+  @@map("rate")
+  @@ttl(60)
+}

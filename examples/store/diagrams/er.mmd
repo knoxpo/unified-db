@@ -77,9 +77,39 @@ erDiagram
         Int delta
         Timestamp at PK
     }
+    Account {
+        Uuid id PK
+        Text email UK
+        Int customerId
+        Timestamp createdAt
+    }
+    Login {
+        Uuid id PK
+        Uuid accountId FK
+        LoginMethod method
+        Text secretHash
+    }
+    Task {
+        Text id PK
+        TaskKind kind
+        TaskStatus status
+        Json payload
+        Int attempts
+        Timestamp runAt "Timestamp?"
+    }
     SessionCache {
         Text token PK
         Int customerId
+    }
+    ProductCache {
+        Int productId PK
+        Text name
+        Int price
+        Text tags "Text[]"
+    }
+    RateLimit {
+        Text client PK
+        Int hits
     }
     Category |o--o{ Category : "parent"
     Category ||--o{ Product : "category"
@@ -96,3 +126,4 @@ erDiagram
     Product ||--o{ Pairs : "addOn"
     Supplier ||--o{ Supplies : "supplier"
     Product ||--o{ Supplies : "product"
+    Account ||--o{ Login : "account"

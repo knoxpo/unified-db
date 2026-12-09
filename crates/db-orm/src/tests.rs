@@ -907,6 +907,47 @@ fn the_checked_in_client_is_current_generator_output() {
     );
 }
 
+/// A schema of two datasources generates one TypeScript client each, a key-value one for
+/// redis, and a file that opens both; the checked-in copies are what the tests compile.
+#[test]
+fn the_checked_in_clients_of_two_datasources_are_current_generator_output() {
+    let source = include_str!("../../../clients/typescript/test/kv/cache.udb");
+    let schema = db_schema::parse(source).unwrap();
+    let parts: Vec<db_schema::Schema> = schema
+        .datasources
+        .iter()
+        .map(|d| schema.narrow(&d.name))
+        .collect();
+    let files = db_schema::generate::typescript_files(&parts, "../../runtime").unwrap();
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["unified_db_main.ts", "unified_db_cache.ts", "unified_db.ts"]
+    );
+    for (name, generated) in &files {
+        let path = format!(
+            "{}/../../clients/typescript/test/kv/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if std::env::var_os("UPDATE_GENERATED").is_some() {
+            std::fs::write(&path, generated).unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(&path).unwrap() == *generated,
+            "run with UPDATE_GENERATED=1"
+        );
+    }
+    // Each client holds its own datasource's models and nothing of the other's.
+    let (main, cache) = (&files[0].1, &files[1].1);
+    assert!(main.contains("rt.Delegate<CustomerTypes>") && !main.contains("Session"));
+    assert!(
+        cache.contains("kv.Store<Session, SessionCreate, string>") && !cache.contains("Customer")
+    );
+    assert!(!cache.contains("orm.ts") && !cache.contains("postgres.ts"));
+    // The whole schema is refused: a client embeds one datasource.
+    assert!(db_schema::generate::typescript(&schema).is_err());
+}
+
 /// The generated client end to end: typed inputs, filters, includes and transactions.
 #[test]
 fn the_generated_client_reads_and_writes_typed_records() {
