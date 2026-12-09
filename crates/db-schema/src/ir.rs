@@ -84,6 +84,12 @@ pub struct Schema {
     /// only where access rules are checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datasource: Option<Datasource>,
+    /// With `rules "client"` or `"both"`: each model's rules for each role, compiled for the
+    /// generated clients to apply before a statement reaches the database. Filled by the
+    /// generator, never parsed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub client_rules:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, ClientRules>>,
     /// Functions, procedures and triggers. A backend compiles them; clients do not read them.
     #[serde(default, skip_serializing)]
     pub routines: Vec<crate::logic::Routine>,
@@ -180,6 +186,24 @@ pub struct Datasource {
     /// Where access rules are enforced.
     #[serde(default)]
     pub rules: RulesAt,
+}
+/// What one role may do to one model, as SQL conditions over the model's table (columns
+/// qualified by its table name) that a client adds to its statements. `None` is not
+/// allowed at all; `"TRUE"` is every row.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClientRules {
+    pub read: Option<String>,
+    /// A new row must pass it.
+    pub create: Option<String>,
+    /// The rows an update may change, and what each must pass after.
+    pub update: Option<String>,
+    pub update_check: Option<String>,
+    pub delete: Option<String>,
+    /// Columns this role may not read or set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_update: Vec<String>,
 }
 /// Where access rules are enforced: by the database's row security, by the generated
 /// clients before they send a statement, or both.

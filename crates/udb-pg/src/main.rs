@@ -250,8 +250,13 @@ fn run(args: &[String]) -> Result<()> {
     match words.as_slice() {
         ["generate", file] => {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            let schema =
+            let mut schema =
                 db_schema::parse_at(&source, Path::new(file)).map_err(|e| format!("{file}:{e}"))?;
+            // With rules checked by the clients, each gets the rules compiled to SQL.
+            if schema.datasource.as_ref().is_some_and(|d| d.rules.client()) {
+                schema.client_rules =
+                    udb_pg::access::client_rules(&schema).map_err(|e| format!("{file}: {e}"))?;
+            }
             // --out picks one Go client by hand; otherwise every generator block runs.
             type Job = (String, PathBuf, String, Option<String>, Option<String>);
             let jobs: Vec<Job> = match out {

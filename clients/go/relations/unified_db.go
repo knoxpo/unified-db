@@ -128,19 +128,33 @@ func insertSeat(in SeatCreate) ([]string, []any) {
 
 // DB is the client: one Table per model.
 type DB struct {
-	q      Querier
+	q Querier
+	// role, inside As with client-checked rules, is the role whose rules apply.
+	role   string
 	Person Table[Person, PersonCreate]
 	Room   Table[Room, RoomCreate]
 	Seat   Table[Seat, SeatCreate]
 }
 
+// checkedAs is the client applying role's access rules to every statement.
+func (d *DB) checkedAs(role string) *DB {
+	d.role = role
+	d.Person.role = role
+	d.Room.role = role
+	d.Seat.role = role
+	return d
+}
+
+// clientRules are the schema's access rules for the client to apply inside As.
+var clientRules = map[string]tableRules{}
+
 // New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.
 func New(q Querier) *DB {
 	return &DB{
 		q:      q,
-		Person: Table[Person, PersonCreate]{q: q, name: "\"public\".\"people\"", columns: []string{"\"id\"", "\"name\"", "\"manager_id\""}, key: []string{"\"id\""}, dests: destsPerson, insert: insertPerson, search: map[string]searchIndex{}},
-		Room:   Table[Room, RoomCreate]{q: q, name: "\"public\".\"rooms\"", columns: []string{"\"building\"", "\"number\"", "\"name\""}, key: []string{"\"building\"", "\"number\""}, dests: destsRoom, insert: insertRoom, search: map[string]searchIndex{}},
-		Seat:   Table[Seat, SeatCreate]{q: q, name: "\"public\".\"seats\"", columns: []string{"\"id\"", "\"building\"", "\"number\"", "\"person_id\""}, key: []string{"\"id\""}, dests: destsSeat, insert: insertSeat, search: map[string]searchIndex{}},
+		Person: Table[Person, PersonCreate]{q: q, name: "\"public\".\"people\"", columns: []string{"\"id\"", "\"name\"", "\"manager_id\""}, key: []string{"\"id\""}, dests: destsPerson, insert: insertPerson, search: map[string]searchIndex{}, model: "Person"},
+		Room:   Table[Room, RoomCreate]{q: q, name: "\"public\".\"rooms\"", columns: []string{"\"building\"", "\"number\"", "\"name\""}, key: []string{"\"building\"", "\"number\""}, dests: destsRoom, insert: insertRoom, search: map[string]searchIndex{}, model: "Room"},
+		Seat:   Table[Seat, SeatCreate]{q: q, name: "\"public\".\"seats\"", columns: []string{"\"id\"", "\"building\"", "\"number\"", "\"person_id\""}, key: []string{"\"id\""}, dests: destsSeat, insert: insertSeat, search: map[string]searchIndex{}, model: "Seat"},
 	}
 }
 
@@ -168,7 +182,7 @@ func (d *DB) LoadPersonManager(ctx context.Context, records []Person) error {
 // WherePersonManager matches Person records with a related Person that satisfies cond; the zero
 // Cond asks only that one exists. Not(WherePersonManager(cond)) matches those with none.
 func WherePersonManager(cond Cond) Cond {
-	return related([]string{"\"manager_id\""}, "\"public\".\"people\"", []string{"\"id\""}, cond)
+	return related([]string{"\"manager_id\""}, "Person", "\"public\".\"people\"", []string{"\"id\""}, cond)
 }
 
 // LoadPersonReports fills Reports with the Person records of every record, in one query.
@@ -189,7 +203,7 @@ func (d *DB) LoadPersonReports(ctx context.Context, records []Person) error {
 // WherePersonReports matches Person records with a related Person that satisfies cond; the zero
 // Cond asks only that one exists. Not(WherePersonReports(cond)) matches those with none.
 func WherePersonReports(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"people\"", []string{"\"manager_id\""}, cond)
+	return related([]string{"\"id\""}, "Person", "\"public\".\"people\"", []string{"\"manager_id\""}, cond)
 }
 
 // LoadPersonSeats fills Seats with the Seat records of every record, in one query.
@@ -210,7 +224,7 @@ func (d *DB) LoadPersonSeats(ctx context.Context, records []Person) error {
 // WherePersonSeats matches Person records with a related Seat that satisfies cond; the zero
 // Cond asks only that one exists. Not(WherePersonSeats(cond)) matches those with none.
 func WherePersonSeats(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"seats\"", []string{"\"person_id\""}, cond)
+	return related([]string{"\"id\""}, "Seat", "\"public\".\"seats\"", []string{"\"person_id\""}, cond)
 }
 
 // LoadRoomSeats fills Seats with the Seat records of every record, in one query.
@@ -228,7 +242,7 @@ func (d *DB) LoadRoomSeats(ctx context.Context, records []Room) error {
 // WhereRoomSeats matches Room records with a related Seat that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereRoomSeats(cond)) matches those with none.
 func WhereRoomSeats(cond Cond) Cond {
-	return related([]string{"\"building\"", "\"number\""}, "\"public\".\"seats\"", []string{"\"building\"", "\"number\""}, cond)
+	return related([]string{"\"building\"", "\"number\""}, "Seat", "\"public\".\"seats\"", []string{"\"building\"", "\"number\""}, cond)
 }
 
 // LoadSeatRoom fills Room with the Room of every record, in one query.
@@ -246,7 +260,7 @@ func (d *DB) LoadSeatRoom(ctx context.Context, records []Seat) error {
 // WhereSeatRoom matches Seat records with a related Room that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereSeatRoom(cond)) matches those with none.
 func WhereSeatRoom(cond Cond) Cond {
-	return related([]string{"\"building\"", "\"number\""}, "\"public\".\"rooms\"", []string{"\"building\"", "\"number\""}, cond)
+	return related([]string{"\"building\"", "\"number\""}, "Room", "\"public\".\"rooms\"", []string{"\"building\"", "\"number\""}, cond)
 }
 
 // LoadSeatPerson fills Person with the Person of every record, in one query.
@@ -267,5 +281,5 @@ func (d *DB) LoadSeatPerson(ctx context.Context, records []Seat) error {
 // WhereSeatPerson matches Seat records with a related Person that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereSeatPerson(cond)) matches those with none.
 func WhereSeatPerson(cond Cond) Cond {
-	return related([]string{"\"person_id\""}, "\"public\".\"people\"", []string{"\"id\""}, cond)
+	return related([]string{"\"person_id\""}, "Person", "\"public\".\"people\"", []string{"\"id\""}, cond)
 }

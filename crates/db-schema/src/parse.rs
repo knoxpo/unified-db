@@ -1655,16 +1655,8 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                         "rules" => {
                             source.rules = match value.as_str() {
                                 "database" => RulesAt::Database,
-                                // ponytail: refused until the generated clients check rules
-                                // themselves; accepting it now would leave rows unprotected.
-                                "client" | "both" => {
-                                    return at(
-                                        key_pos,
-                                        format!(
-                                            "rules `{value}`: client-side checks are not built yet; use \"database\""
-                                        ),
-                                    );
-                                }
+                                "client" => RulesAt::Client,
+                                "both" => RulesAt::Both,
                                 other => {
                                     return at(
                                         key_pos,

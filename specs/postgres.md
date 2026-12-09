@@ -200,13 +200,21 @@ Access):
   transaction. They refuse an undeclared role or value, a missing row, or a row whose role is
   not declared, and refuse to run inside another transaction. Clients read back the rows they write, so a role that creates or updates needs
   `read` on those rows. The Rust client has no `as` yet.
+- With the datasource's `rules "client"`, push makes no roles, privileges or policies and
+  removes the ones it made; `udb generate` compiles each model's rules per role (a role's own
+  and inherited rules, OR-ed; the hidden columns) with the same compiler, and the TypeScript
+  and Go clients apply them inside `as`. A read names `(SELECT readable columns FROM table WHERE
+  rule) AS alias` in place of the table, relation filters included; an update or delete adds
+  the rule and `(key) IN (readable rows matching the filter)`; an insert or update returns
+  whether each row passes the rule, and a failing row aborts the transaction. With `"both"`,
+  `as` switches role and checks too. Client checks bind nothing beyond that client.
 - Push needs a login that may create roles. Not built: restrictive policies, forced row
   security, logins per end user, the native engine (which refuses roles and rules).
 
 Evidence: `crates/udb-pg/tests/access.rs` on PostgreSQL 17 and 19 (rules enforced per role,
 `@deny`, inheritance, one changed policy replaced alone, rules removed, a foreign role refused,
 removed roles and models, foreign row security kept, tenant tables);
-`clients/typescript/test/access.test.ts` (node-postgres, postgres.js), including the role and values read from an identity row;
+`clients/typescript/test/access.test.ts` (node-postgres, postgres.js), including the role and values read from an identity row and client-checked rules with no database role; `clients/go/rules_test.go` (client-checked rules on pgx); `examples/store/run.sh` passed on Node, Bun and Go with the datasource set to `rules "client"` (0 policies in the database) and to `"both"`, 2026-12-09;
 `TestGeneratedClientOnPostgres` in `clients/go` (pgx, lib/pq); `examples/store/run.sh` (Node,
 Bun, Go print the same access lines).
 

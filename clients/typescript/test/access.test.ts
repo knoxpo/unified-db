@@ -135,3 +135,90 @@ test("as reads the role and values from the identity row", { skip: !url && "set 
     await setup.close();
   }
 });
+
+// `rules "client"`: no database role or policy exists; inside `as` the client itself applies
+// the role's compiled rules to every statement, and refuses what it cannot check.
+test("as applies client-checked rules without database roles", { skip: !url && "set UDB_PG_URL" }, async () => {
+  const id = `${process.pid}_${Date.now() % 100000}`;
+  const notes = `notes_${id}`;
+  const setup = await adapter(url!);
+  const sql = (text: string) => setup.query(text, []);
+  await sql(`CREATE TABLE "${notes}" (id bigint PRIMARY KEY, owner bigint NOT NULL, secret text, body text NOT NULL)`);
+  try {
+    await sql(`INSERT INTO "${notes}" VALUES (1, 1, 's1', 'a'), (2, 2, 's2', 'b'), (3, 1, 's3', 'c')`);
+    const scalar = (name: string, ty: string, nullable: boolean) => ({
+      name,
+      kind: { Scalar: { column: name, ty, nullable, default: null, was: null } },
+    });
+    const model = {
+      name: "Note",
+      table: notes,
+      namespace: "public",
+      storage: "Durable",
+      was: null,
+      fields: [scalar("id", "Int", false), scalar("owner", "Int", false), scalar("secret", "Text", true), scalar("body", "Text", false)],
+      primary_key: ["id"],
+      unique: [],
+      indexes: [],
+      json_indexes: [],
+      search: [],
+      edge: null,
+    };
+    const mine = `("${notes}"."owner" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint))`;
+    const schema = {
+      enums: [],
+      models: [model],
+      roles: [{ name: "member" }, { name: "viewer" }],
+      auth: [{ name: "userId", ty: "Int", nullable: false }],
+      datasource: { provider: "postgresql", rules: "client" },
+      client_rules: {
+        Note: {
+          member: { read: mine, create: mine, update: mine, update_check: mine, delete: null },
+          viewer: { read: "TRUE", create: null, update: null, update_check: null, delete: null, deny_read: ["secret"] },
+        },
+      },
+    };
+    const db = await connect(await adapter(url!), schema as any);
+    try {
+      const ids = (rows: { id: unknown }[]) => rows.map((r) => Number(r.id));
+      const member = { role: "member", userId: 1 };
+      // Reads see only the role's rows, counting included.
+      assert.deepEqual(ids(await db.as(member, (tx) => tx.findMany("Note", { orderBy: { id: "asc" } }))), [1, 3]);
+      assert.equal(await db.as(member, (tx) => tx.count("Note")), 2);
+      assert.equal(await db.as(member, (tx) => tx.findUnique("Note", { where: { id: 2 } })), null);
+      // A new or changed row must pass the rule; an operation no rule grants is refused.
+      await db.as(member, (tx) => tx.create("Note", { data: { id: 4, owner: 1, body: "d" } }));
+      await assert.rejects(db.as(member, (tx) => tx.create("Note", { data: { id: 5, owner: 2, body: "e" } })), /violates the rules of role member for Note/);
+      await assert.rejects(db.as(member, (tx) => tx.update("Note", { where: { id: 1 }, data: { owner: 2 } })), /violates the rules of role member for Note/);
+      assert.equal(await db.as(member, (tx) => tx.updateMany("Note", { where: {}, data: { body: "z" } })), 3);
+      await assert.rejects(db.as(member, (tx) => tx.deleteMany("Note", { where: { id: 1 } })), /may not delete `Note`/);
+      // A refused write never stands, even when the work catches the error and carries on:
+      // the database itself aborted the statement.
+      await db
+        .as(member, async (tx) => {
+          await tx.create("Note", { data: { id: 7, owner: 2, body: "sneaky" } }).catch(() => {});
+          await tx.update("Note", { where: { id: 1 }, data: { owner: 2 } }).catch(() => {});
+        })
+        .catch(() => {});
+      // Another owner's row was not touched, and the refused writes left nothing behind.
+      const all = await db.findMany("Note", { orderBy: { id: "asc" } });
+      assert.deepEqual(all.map((r: any) => [Number(r.id), Number(r.owner), r.body]), [[1, 1, "z"], [2, 2, "b"], [3, 1, "z"], [4, 1, "z"]]);
+      // A hidden column cannot be read, filtered on or returned; the rest of the row can.
+      const viewer = { role: "viewer", userId: 9 };
+      await assert.rejects(db.as(viewer, (tx) => tx.findMany("Note")), /secret/);
+      assert.deepEqual(ids(await db.as(viewer, (tx) => tx.findMany("Note", { select: { id: true }, orderBy: { id: "asc" } }))), [1, 2, 3, 4]);
+      await assert.rejects(db.as(viewer, (tx) => tx.count("Note", { where: { secret: "s2" } })), /secret/);
+      await assert.rejects(db.as(viewer, (tx) => tx.create("Note", { data: { id: 6, owner: 9, body: "f" } })), /may not create `Note`/);
+      // What the client cannot see into is refused inside `as`.
+      await assert.rejects(db.as(member, (tx) => tx.queryRaw(`SELECT * FROM "${notes}"`)), /not checked by the client/);
+      // No role switch happened: the database has no such role.
+      const who = await db.as(member, async (tx) => (tx as any).run("SELECT current_user::text = session_user::text", []));
+      assert.equal(who.rows[0][0].Bool ?? who.rows[0][0], true);
+    } finally {
+      (db.client as { close?(): void }).close?.();
+    }
+  } finally {
+    await sql(`DROP TABLE IF EXISTS "${notes}"`);
+    await setup.close();
+  }
+});

@@ -1110,12 +1110,16 @@ fn a_file_that_parses_gets_warnings_and_hints() {
     assert_eq!(found.len(), 3, "{found:?}");
     assert!(found[0].0 == 2 && found[0].1.contains("`nanoid` is imported but not used"));
     // A root file imports from other files to include them: nothing there is "unused".
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/store/schema.udb");
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/store/schema.udb");
     let root = root.canonicalize().unwrap();
     let uri = format!("file://{}", root.display());
     let text = std::fs::read_to_string(&root).unwrap();
     let flagged = diagnostics(&text, Some(&uri));
-    assert!(!flagged.to_string().contains("imported but not used"), "{flagged}");
+    assert!(
+        !flagged.to_string().contains("imported but not used"),
+        "{flagged}"
+    );
     assert!(found[1].0 == 3 && found[1].1.contains("add @@index([uId])"));
     assert!(found[2].0 == 4 && found[2].1.contains("no model walks `F`"));
     // Each goes away once it is dealt with: the composite key covers `a`.

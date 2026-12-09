@@ -520,3 +520,172 @@ pub fn plan(
     after.extend(made);
     Ok((before, after))
 }
+
+/// Whether a condition reads another model. A client applies a rule's condition as written,
+/// so a query inside it would see rows its own rules hide: with `rules "client"` that is
+/// refused rather than enforced more loosely than the database would.
+fn queries(e: &Expr) -> bool {
+    match e {
+        Expr::Query { .. } => true,
+        Expr::Not(inner) | Expr::Neg(inner) => queries(inner),
+        Expr::Binary { left, right, .. } => queries(left) || queries(right),
+        Expr::Call { args, .. } => args.iter().any(queries),
+        _ => false,
+    }
+}
+
+/// Each model's rules for each role, compiled for generated clients, as PostgreSQL would
+/// apply its policies and column privileges: a role has its own rules and those of the roles
+/// it inherits, rules combine with OR, and a rule without a condition allows every row. An
+/// update's new row must pass the rule's `check`, or its `where` without one. A column is
+/// hidden from a role when every role granting it that operation is denied the column.
+pub fn client_rules(
+    schema: &Schema,
+) -> Result<BTreeMap<String, BTreeMap<String, db_schema::ClientRules>>> {
+    let client_only = schema
+        .datasource
+        .as_ref()
+        .is_some_and(|d| d.rules == db_schema::RulesAt::Client);
+    let mut out = BTreeMap::new();
+    for model in &schema.models {
+        let sql = |e: &Option<Expr>| -> Result<Option<String>> {
+            match e {
+                Some(e) if client_only && queries(e) => Err(format!(
+                    "model `{}`: a rule's condition reads another model, which a client cannot check as the database would; use rules \"both\" or \"database\"",
+                    model.name
+                )),
+                Some(e) => Ok(Some(logic::condition(schema, model, &model.table, e)?)),
+                None => Ok(None),
+            }
+        };
+        let mut compiled = Vec::new();
+        for rule in &model.rules {
+            compiled.push((rule, sql(&rule.using)?, sql(&rule.check)?));
+        }
+        let mut roles = BTreeMap::new();
+        for role in &schema.roles {
+            let mut set = ancestors(schema, &role.name);
+            set.insert(role.name.clone());
+            let set = &set;
+            let applies = |op: Op| {
+                compiled.iter().filter(move |(r, _, _)| {
+                    r.ops.contains(&op) && r.roles.iter().any(|n| set.contains(n))
+                })
+            };
+            // OR of each rule's condition; a rule without one allows every row.
+            let any = |parts: Vec<Option<String>>| -> Option<String> {
+                if parts.is_empty() {
+                    return None;
+                }
+                match parts.iter().any(Option::is_none) {
+                    true => Some("TRUE".into()),
+                    false => Some(
+                        parts
+                            .into_iter()
+                            .map(|p| format!("({})", p.unwrap_or_default()))
+                            .collect::<Vec<_>>()
+                            .join(" OR "),
+                    ),
+                }
+            };
+            let using = |op| any(applies(op).map(|(_, u, _)| u.clone()).collect());
+            let rules = db_schema::ClientRules {
+                read: using(Op::Read),
+                create: any(applies(Op::Create).map(|(_, _, c)| c.clone()).collect()),
+                update: using(Op::Update),
+                update_check: any(applies(Op::Update)
+                    .map(|(_, u, c)| c.clone().or_else(|| u.clone()))
+                    .collect()),
+                delete: using(Op::Delete),
+                deny_read: hidden(schema, model, &role.name, Op::Read),
+                deny_update: hidden(schema, model, &role.name, Op::Update),
+            };
+            roles.insert(role.name.clone(), rules);
+        }
+        out.insert(model.name.clone(), roles);
+    }
+    Ok(out)
+}
+
+/// The columns of `model` `role` may not read (or update): those denied to every role in
+/// `role`'s line that a rule grants the operation.
+fn hidden(schema: &Schema, model: &Model, role: &str, op: Op) -> Vec<String> {
+    let mut line = ancestors(schema, role);
+    line.insert(role.to_string());
+    let granting: Vec<&String> = line
+        .iter()
+        .filter(|r| {
+            model
+                .rules
+                .iter()
+                .any(|rule| rule.ops.contains(&op) && rule.roles.contains(r))
+        })
+        .collect();
+    if granting.is_empty() {
+        return Vec::new();
+    }
+    model
+        .scalars()
+        .filter(|(_, s)| {
+            granting.iter().all(|r| {
+                s.deny
+                    .iter()
+                    .any(|d| d.ops.contains(&op) && d.roles.contains(r))
+            })
+        })
+        .map(|(_, s)| s.column.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHEMA: &str = "datasource db {\n  provider \"postgresql\"\n  rules    \"client\"\n}\nrole customer\nrole staff\nrole admin inherits staff\nauth {\n  userId Int\n}\nmodel Order {\n  id         Int  @id\n  customerId Int\n  note       Text @deny(read, staff)\n  @@allow(read, customer, where: customerId == auth.userId)\n  @@allow(read, customer, where: id < 0)\n  @@allow(create, customer, check: customerId == auth.userId)\n  @@allow(update, customer, where: customerId == auth.userId)\n  @@allow(all, staff)\n}\n";
+
+    /// Rules combine as PostgreSQL's permissive policies and column privileges do: OR across a
+    /// role's rules, a rule without a condition is every row, inherited roles bring theirs,
+    /// an update's new row passes `check` or else `where`, and a column is hidden when every
+    /// role granting the operation is denied it.
+    #[test]
+    fn client_rules_combine_as_the_database_would() {
+        let schema = db_schema::parse(SCHEMA).unwrap();
+        let rules = client_rules(&schema).unwrap();
+        let order = &rules["Order"];
+        let me = "(SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)";
+        let own = format!("(\"Order\".\"customerId\" = {me})");
+        let customer = &order["customer"];
+        assert_eq!(
+            customer.read.as_deref(),
+            Some(format!("({own}) OR ((\"Order\".\"id\" < 0))").as_str())
+        );
+        assert_eq!(
+            customer.create.as_deref(),
+            Some(format!("({own})").as_str())
+        );
+        assert_eq!(
+            customer.update.as_deref(),
+            Some(format!("({own})").as_str())
+        );
+        // Without a `check`, the updated row must still pass `where`.
+        assert_eq!(customer.update_check, customer.update);
+        assert_eq!(customer.delete, None);
+        assert!(customer.deny_read.is_empty());
+        // `all` with no condition is every row; admin has staff's rules and its hidden column.
+        for role in ["staff", "admin"] {
+            let r = &order[role];
+            assert_eq!(
+                (r.read.as_deref(), r.delete.as_deref()),
+                (Some("TRUE"), Some("TRUE")),
+                "{role}"
+            );
+            assert_eq!(r.deny_read, ["note"], "{role}");
+        }
+        // A condition that queries another model is refused when only the client checks.
+        let querying = SCHEMA.replace("where: id < 0", "where: exists(Order where Order.id == 1)");
+        let error = client_rules(&db_schema::parse(&querying).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("reads another model"), "{error}");
+        let both = querying.replace("rules    \"client\"", "rules    \"both\"");
+        assert!(client_rules(&db_schema::parse(&both).unwrap()).is_ok());
+    }
+}

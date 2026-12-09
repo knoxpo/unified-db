@@ -2402,6 +2402,15 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
         ("postgresql", &[17, 19][..], Some("STORE_DB"))
     );
     assert_eq!(d.rules, RulesAt::Database);
+    for (written, rules) in [("client", RulesAt::Client), ("both", RulesAt::Both)] {
+        let text = source.replace(
+            "}\n\nmodel",
+            &format!("  rules    \"{written}\"\n}}\n\nmodel"),
+        );
+        let parsed = parse(&text).unwrap();
+        assert_eq!(parsed.datasource.as_ref().unwrap().rules, rules);
+        assert_eq!(parse(&print(&parsed)).unwrap(), parsed);
+    }
     let printed = print(&schema);
     assert!(printed.starts_with("datasource db {\n  provider \"postgresql\"\n  version  \"17, 19\"\n  url      env(\"STORE_DB\")\n}"), "{printed}");
     assert_eq!(parse(&printed).unwrap(), schema);
@@ -2430,10 +2439,6 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
         (
             with("  rules \"everywhere\""),
             "rules `everywhere`: use \"database\", \"client\" or \"both\"",
-        ),
-        (
-            with("  rules \"client\""),
-            "rules `client`: client-side checks are not built yet",
         ),
         (
             with("  host \"x\""),

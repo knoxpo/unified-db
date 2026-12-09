@@ -665,7 +665,9 @@ type Auth struct {
 
 // DB is the client: one Table per model.
 type DB struct {
-	q            Querier
+	q Querier
+	// role, inside As with client-checked rules, is the role whose rules apply.
+	role         string
 	Customer     Table[Customer, CustomerCreate]
 	Category     Table[Category, CategoryCreate]
 	Product      Table[Product, ProductCreate]
@@ -681,23 +683,45 @@ type DB struct {
 	SessionCache Table[SessionCache, SessionCacheCreate]
 }
 
+// checkedAs is the client applying role's access rules to every statement.
+func (d *DB) checkedAs(role string) *DB {
+	d.role = role
+	d.Customer.role = role
+	d.Category.role = role
+	d.Product.role = role
+	d.Order.role = role
+	d.OrderItem.role = role
+	d.Review.role = role
+	d.Supplier.role = role
+	d.Follows.role = role
+	d.Wishes.role = role
+	d.Pairs.role = role
+	d.Supplies.role = role
+	d.StockEvent.role = role
+	d.SessionCache.role = role
+	return d
+}
+
+// clientRules are the schema's access rules for the client to apply inside As.
+var clientRules = map[string]tableRules{}
+
 // New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.
 func New(q Querier) *DB {
 	return &DB{
 		q:            q,
-		Customer:     Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}},
-		Category:     Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}},
-		Product:      Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}},
-		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}},
-		OrderItem:    Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}},
-		Review:       Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}},
-		Supplier:     Table[Supplier, SupplierCreate]{q: q, name: "\"public\".\"suppliers\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsSupplier, insert: insertSupplier, search: map[string]searchIndex{}},
-		Follows:      Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\"", "\"since\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}},
-		Wishes:       Table[Wishes, WishesCreate]{q: q, name: "\"public\".\"wishes\"", columns: []string{"\"customer_id\"", "\"product_id\"", "\"added_at\""}, key: []string{"\"customer_id\"", "\"product_id\""}, dests: destsWishes, insert: insertWishes, search: map[string]searchIndex{}},
-		Pairs:        Table[Pairs, PairsCreate]{q: q, name: "\"public\".\"pairs\"", columns: []string{"\"base_id\"", "\"add_on_id\""}, key: []string{"\"base_id\"", "\"add_on_id\""}, dests: destsPairs, insert: insertPairs, search: map[string]searchIndex{}},
-		Supplies:     Table[Supplies, SuppliesCreate]{q: q, name: "\"public\".\"supplies\"", columns: []string{"\"supplier_id\"", "\"product_id\"", "\"lead_days\""}, key: []string{"\"supplier_id\"", "\"product_id\""}, dests: destsSupplies, insert: insertSupplies, search: map[string]searchIndex{}},
-		StockEvent:   Table[StockEvent, StockEventCreate]{q: q, name: "\"public\".\"stock_events\"", columns: []string{"\"id\"", "\"product_id\"", "\"delta\"", "\"at\""}, key: []string{"\"id\"", "\"at\""}, dests: destsStockEvent, insert: insertStockEvent, search: map[string]searchIndex{}},
-		SessionCache: Table[SessionCache, SessionCacheCreate]{q: q, name: "\"public\".\"session_cache\"", columns: []string{"\"token\"", "\"customer_id\""}, key: []string{"\"token\""}, dests: destsSessionCache, insert: insertSessionCache, search: map[string]searchIndex{}},
+		Customer:     Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}, model: "Customer"},
+		Category:     Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}, model: "Category"},
+		Product:      Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Product"},
+		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}, model: "Order"},
+		OrderItem:    Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}, model: "OrderItem"},
+		Review:       Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}, model: "Review"},
+		Supplier:     Table[Supplier, SupplierCreate]{q: q, name: "\"public\".\"suppliers\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsSupplier, insert: insertSupplier, search: map[string]searchIndex{}, model: "Supplier"},
+		Follows:      Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\"", "\"since\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}, model: "Follows"},
+		Wishes:       Table[Wishes, WishesCreate]{q: q, name: "\"public\".\"wishes\"", columns: []string{"\"customer_id\"", "\"product_id\"", "\"added_at\""}, key: []string{"\"customer_id\"", "\"product_id\""}, dests: destsWishes, insert: insertWishes, search: map[string]searchIndex{}, model: "Wishes"},
+		Pairs:        Table[Pairs, PairsCreate]{q: q, name: "\"public\".\"pairs\"", columns: []string{"\"base_id\"", "\"add_on_id\""}, key: []string{"\"base_id\"", "\"add_on_id\""}, dests: destsPairs, insert: insertPairs, search: map[string]searchIndex{}, model: "Pairs"},
+		Supplies:     Table[Supplies, SuppliesCreate]{q: q, name: "\"public\".\"supplies\"", columns: []string{"\"supplier_id\"", "\"product_id\"", "\"lead_days\""}, key: []string{"\"supplier_id\"", "\"product_id\""}, dests: destsSupplies, insert: insertSupplies, search: map[string]searchIndex{}, model: "Supplies"},
+		StockEvent:   Table[StockEvent, StockEventCreate]{q: q, name: "\"public\".\"stock_events\"", columns: []string{"\"id\"", "\"product_id\"", "\"delta\"", "\"at\""}, key: []string{"\"id\"", "\"at\""}, dests: destsStockEvent, insert: insertStockEvent, search: map[string]searchIndex{}, model: "StockEvent"},
+		SessionCache: Table[SessionCache, SessionCacheCreate]{q: q, name: "\"public\".\"session_cache\"", columns: []string{"\"token\"", "\"customer_id\""}, key: []string{"\"token\""}, dests: destsSessionCache, insert: insertSessionCache, search: map[string]searchIndex{}, model: "SessionCache"},
 	}
 }
 
@@ -722,7 +746,7 @@ func (d *DB) LoadCustomerOrders(ctx context.Context, records []Customer) error {
 // WhereCustomerOrders matches Customer records with a related Order that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereCustomerOrders(cond)) matches those with none.
 func WhereCustomerOrders(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"orders\"", []string{"\"customer_id\""}, cond)
+	return related([]string{"\"id\""}, "Order", "\"public\".\"orders\"", []string{"\"customer_id\""}, cond)
 }
 
 // LoadCustomerReviews fills Reviews with the Review records of every record, in one query.
@@ -740,12 +764,15 @@ func (d *DB) LoadCustomerReviews(ctx context.Context, records []Customer) error 
 // WhereCustomerReviews matches Customer records with a related Review that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereCustomerReviews(cond)) matches those with none.
 func WhereCustomerReviews(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"reviews\"", []string{"\"customer_id\""}, cond)
+	return related([]string{"\"id\""}, "Review", "\"public\".\"reviews\"", []string{"\"customer_id\""}, cond)
 }
 
 // ReachCustomerFollowing returns the Customer records within `hops` steps (at most 8) of the
 // Customer with this primary key, walking Follows edges towards `followee`, nearest first.
 func (d *DB) ReachCustomerFollowing(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
@@ -755,6 +782,9 @@ func (d *DB) ReachCustomerFollowing(ctx context.Context, key0 int64, hops int) (
 // ReachCustomerFollowers returns the Customer records within `hops` steps (at most 8) of the
 // Customer with this primary key, walking Follows edges towards `follower`, nearest first.
 func (d *DB) ReachCustomerFollowers(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
@@ -764,6 +794,9 @@ func (d *DB) ReachCustomerFollowers(ctx context.Context, key0 int64, hops int) (
 // ReachCustomerWishlist returns the Product records within `hops` steps (at most 1) of the
 // Customer with this primary key, walking Wishes edges towards `product`, nearest first.
 func (d *DB) ReachCustomerWishlist(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 1 {
 		return nil, errors.New("hops must be 0 to 1")
 	}
@@ -788,7 +821,7 @@ func (d *DB) LoadCategoryParent(ctx context.Context, records []Category) error {
 // WhereCategoryParent matches Category records with a related Category that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereCategoryParent(cond)) matches those with none.
 func WhereCategoryParent(cond Cond) Cond {
-	return related([]string{"\"parent_id\""}, "\"public\".\"categories\"", []string{"\"id\""}, cond)
+	return related([]string{"\"parent_id\""}, "Category", "\"public\".\"categories\"", []string{"\"id\""}, cond)
 }
 
 // LoadCategoryChildren fills Children with the Category records of every record, in one query.
@@ -809,7 +842,7 @@ func (d *DB) LoadCategoryChildren(ctx context.Context, records []Category) error
 // WhereCategoryChildren matches Category records with a related Category that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereCategoryChildren(cond)) matches those with none.
 func WhereCategoryChildren(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"categories\"", []string{"\"parent_id\""}, cond)
+	return related([]string{"\"id\""}, "Category", "\"public\".\"categories\"", []string{"\"parent_id\""}, cond)
 }
 
 // LoadCategoryProducts fills Products with the Product records of every record, in one query.
@@ -827,7 +860,7 @@ func (d *DB) LoadCategoryProducts(ctx context.Context, records []Category) error
 // WhereCategoryProducts matches Category records with a related Product that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereCategoryProducts(cond)) matches those with none.
 func WhereCategoryProducts(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"products\"", []string{"\"category_id\""}, cond)
+	return related([]string{"\"id\""}, "Product", "\"public\".\"products\"", []string{"\"category_id\""}, cond)
 }
 
 // LoadProductCategory fills Category with the Category of every record, in one query.
@@ -845,7 +878,7 @@ func (d *DB) LoadProductCategory(ctx context.Context, records []Product) error {
 // WhereProductCategory matches Product records with a related Category that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereProductCategory(cond)) matches those with none.
 func WhereProductCategory(cond Cond) Cond {
-	return related([]string{"\"category_id\""}, "\"public\".\"categories\"", []string{"\"id\""}, cond)
+	return related([]string{"\"category_id\""}, "Category", "\"public\".\"categories\"", []string{"\"id\""}, cond)
 }
 
 // LoadProductItems fills Items with the OrderItem records of every record, in one query.
@@ -863,7 +896,7 @@ func (d *DB) LoadProductItems(ctx context.Context, records []Product) error {
 // WhereProductItems matches Product records with a related OrderItem that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereProductItems(cond)) matches those with none.
 func WhereProductItems(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"order_items\"", []string{"\"product_id\""}, cond)
+	return related([]string{"\"id\""}, "OrderItem", "\"public\".\"order_items\"", []string{"\"product_id\""}, cond)
 }
 
 // LoadProductReviews fills Reviews with the Review records of every record, in one query.
@@ -881,12 +914,15 @@ func (d *DB) LoadProductReviews(ctx context.Context, records []Product) error {
 // WhereProductReviews matches Product records with a related Review that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereProductReviews(cond)) matches those with none.
 func WhereProductReviews(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"reviews\"", []string{"\"product_id\""}, cond)
+	return related([]string{"\"id\""}, "Review", "\"public\".\"reviews\"", []string{"\"product_id\""}, cond)
 }
 
 // ReachProductWishedBy returns the Customer records within `hops` steps (at most 1) of the
 // Product with this primary key, walking Wishes edges towards `customer`, nearest first.
 func (d *DB) ReachProductWishedBy(ctx context.Context, key0 int64, hops int) ([]Customer, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 1 {
 		return nil, errors.New("hops must be 0 to 1")
 	}
@@ -896,6 +932,9 @@ func (d *DB) ReachProductWishedBy(ctx context.Context, key0 int64, hops int) ([]
 // ReachProductAddOns returns the Product records within `hops` steps (at most 8) of the
 // Product with this primary key, walking Pairs edges towards `addOn`, nearest first.
 func (d *DB) ReachProductAddOns(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
@@ -905,6 +944,9 @@ func (d *DB) ReachProductAddOns(ctx context.Context, key0 int64, hops int) ([]Pr
 // ReachProductAddOnFor returns the Product records within `hops` steps (at most 8) of the
 // Product with this primary key, walking Pairs edges towards `base`, nearest first.
 func (d *DB) ReachProductAddOnFor(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
@@ -914,6 +956,9 @@ func (d *DB) ReachProductAddOnFor(ctx context.Context, key0 int64, hops int) ([]
 // ReachProductSuppliers returns the Supplier records within `hops` steps (at most 1) of the
 // Product with this primary key, walking Supplies edges towards `supplier`, nearest first.
 func (d *DB) ReachProductSuppliers(ctx context.Context, key0 int64, hops int) ([]Supplier, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 1 {
 		return nil, errors.New("hops must be 0 to 1")
 	}
@@ -935,7 +980,7 @@ func (d *DB) LoadOrderCustomer(ctx context.Context, records []Order) error {
 // WhereOrderCustomer matches Order records with a related Customer that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereOrderCustomer(cond)) matches those with none.
 func WhereOrderCustomer(cond Cond) Cond {
-	return related([]string{"\"customer_id\""}, "\"public\".\"customers\"", []string{"\"id\""}, cond)
+	return related([]string{"\"customer_id\""}, "Customer", "\"public\".\"customers\"", []string{"\"id\""}, cond)
 }
 
 // LoadOrderItems fills Items with the OrderItem records of every record, in one query.
@@ -953,7 +998,7 @@ func (d *DB) LoadOrderItems(ctx context.Context, records []Order) error {
 // WhereOrderItems matches Order records with a related OrderItem that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereOrderItems(cond)) matches those with none.
 func WhereOrderItems(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"order_items\"", []string{"\"order_id\""}, cond)
+	return related([]string{"\"id\""}, "OrderItem", "\"public\".\"order_items\"", []string{"\"order_id\""}, cond)
 }
 
 // LoadOrderItemOrder fills Order with the Order of every record, in one query.
@@ -971,7 +1016,7 @@ func (d *DB) LoadOrderItemOrder(ctx context.Context, records []OrderItem) error 
 // WhereOrderItemOrder matches OrderItem records with a related Order that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereOrderItemOrder(cond)) matches those with none.
 func WhereOrderItemOrder(cond Cond) Cond {
-	return related([]string{"\"order_id\""}, "\"public\".\"orders\"", []string{"\"id\""}, cond)
+	return related([]string{"\"order_id\""}, "Order", "\"public\".\"orders\"", []string{"\"id\""}, cond)
 }
 
 // LoadOrderItemProduct fills Product with the Product of every record, in one query.
@@ -989,7 +1034,7 @@ func (d *DB) LoadOrderItemProduct(ctx context.Context, records []OrderItem) erro
 // WhereOrderItemProduct matches OrderItem records with a related Product that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereOrderItemProduct(cond)) matches those with none.
 func WhereOrderItemProduct(cond Cond) Cond {
-	return related([]string{"\"product_id\""}, "\"public\".\"products\"", []string{"\"id\""}, cond)
+	return related([]string{"\"product_id\""}, "Product", "\"public\".\"products\"", []string{"\"id\""}, cond)
 }
 
 // LoadReviewProduct fills Product with the Product of every record, in one query.
@@ -1007,7 +1052,7 @@ func (d *DB) LoadReviewProduct(ctx context.Context, records []Review) error {
 // WhereReviewProduct matches Review records with a related Product that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereReviewProduct(cond)) matches those with none.
 func WhereReviewProduct(cond Cond) Cond {
-	return related([]string{"\"product_id\""}, "\"public\".\"products\"", []string{"\"id\""}, cond)
+	return related([]string{"\"product_id\""}, "Product", "\"public\".\"products\"", []string{"\"id\""}, cond)
 }
 
 // LoadReviewCustomer fills Customer with the Customer of every record, in one query.
@@ -1025,12 +1070,15 @@ func (d *DB) LoadReviewCustomer(ctx context.Context, records []Review) error {
 // WhereReviewCustomer matches Review records with a related Customer that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereReviewCustomer(cond)) matches those with none.
 func WhereReviewCustomer(cond Cond) Cond {
-	return related([]string{"\"customer_id\""}, "\"public\".\"customers\"", []string{"\"id\""}, cond)
+	return related([]string{"\"customer_id\""}, "Customer", "\"public\".\"customers\"", []string{"\"id\""}, cond)
 }
 
 // ReachSupplierSupplies returns the Product records within `hops` steps (at most 1) of the
 // Supplier with this primary key, walking Supplies edges towards `product`, nearest first.
 func (d *DB) ReachSupplierSupplies(ctx context.Context, key0 int64, hops int) ([]Product, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 1 {
 		return nil, errors.New("hops must be 0 to 1")
 	}
@@ -1039,21 +1087,33 @@ func (d *DB) ReachSupplierSupplies(ctx context.Context, key0 int64, hops int) ([
 
 // ObjectId runs the function objectId. The result is nil when it returns null.
 func (d *DB) ObjectId(ctx context.Context) (*string, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	return queryOne[string](ctx, d.q, "SELECT \"public\".\"objectId\"()")
 }
 
 // OrderTotal runs the function orderTotal. The result is nil when it returns null.
 func (d *DB) OrderTotal(ctx context.Context, orderId int64) (*int64, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	return queryOne[int64](ctx, d.q, "SELECT \"public\".\"orderTotal\"($1)", orderId)
 }
 
 // Restock runs the procedure restock.
 func (d *DB) Restock(ctx context.Context, productId int64, amount int64) error {
+	if d.role != "" {
+		return errUnchecked
+	}
 	return exec(ctx, d.q, "CALL \"public\".\"restock\"($1, $2)", productId, amount)
 }
 
 // PayOrder runs the procedure payOrder.
 func (d *DB) PayOrder(ctx context.Context, orderId int64) error {
+	if d.role != "" {
+		return errUnchecked
+	}
 	return exec(ctx, d.q, "CALL \"public\".\"payOrder\"($1)", orderId)
 }
 
@@ -1061,7 +1121,7 @@ func (d *DB) PayOrder(ctx context.Context, orderId int64) error {
 // transaction only: the database's rules for the role decide what fn's client sees and
 // changes. Call it on a client over a *sql.DB or *sql.Conn.
 func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
-	return asRole(ctx, d.q, []string{"customer", "staff", "admin"}, func(tx *DB) (string, [][2]string, error) {
+	return asRole(ctx, d.q, "database", []string{"customer", "staff", "admin"}, func(tx *DB) (string, [][2]string, error) {
 		row, err := tx.Customer.FindFirst(ctx, Query{Where: CustomerCols.Id.Eq(auth.UserId)})
 		if err != nil {
 			return "", nil, err

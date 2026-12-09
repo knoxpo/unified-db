@@ -601,12 +601,25 @@ At most one per file; an imported file's is ignored, like its generators.
 - `url env("NAME")` names the environment variable holding the connection URL. The URL itself
   is never written in the file, so its password stays out of version control. `--url` overrides
   it; without either, `DATABASE_URL` is read.
-- `rules` will say where access rules are enforced: `"database"` (row security; the default),
-  `"client"` or `"both"`. Only `"database"` is accepted until the generated clients check
-  rules themselves.
+- `rules` says where access rules are enforced:
+  - `"database"` (the default): row security and privileges that `udb push` makes; `as`
+    switches to the role.
+  - `"client"`: push makes no roles, privileges or policies (and removes those it made), and
+    the generated TypeScript and Go clients apply the rules themselves inside `as`. Any other
+    connection to the database (psql, raw SQL, another program) is not restricted at all.
+  - `"both"`: the database enforces them and the clients check them first.
 
-The schema model clients embed carries the datasource's provider, versions and `rules`, never
-the URL variable.
+  Client checks follow the database's meaning: reads see only the rows the role's rules allow,
+  and a column `@deny` hides is absent, so a query naming it fails. Updates and deletes reach
+  only rows the role may read and change. A created or updated row must pass the rule before
+  the transaction commits, and setting a denied column is refused. Raw SQL, graph walks,
+  full-text `search` in TypeScript, JSON patches and routine calls are refused inside `as`,
+  since the client cannot see into them. With `"client"`, a rule whose condition queries
+  another model (`exists`, `count`, …) is refused at `udb generate`: the client cannot filter
+  that inner query as the database would.
+
+The schema model clients embed carries the datasource's provider, versions and `rules` and,
+with client checks, the rules compiled to SQL per model and role; never the URL variable.
 
 ## Commands
 

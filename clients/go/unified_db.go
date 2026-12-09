@@ -201,21 +201,36 @@ type Auth struct {
 
 // DB is the client: one Table per model.
 type DB struct {
-	q         Querier
+	q Querier
+	// role, inside As with client-checked rules, is the role whose rules apply.
+	role      string
 	User      Table[User, UserCreate]
 	Post      Table[Post, PostCreate]
 	Follows   Table[Follows, FollowsCreate]
 	FeedCache Table[FeedCache, FeedCacheCreate]
 }
 
+// checkedAs is the client applying role's access rules to every statement.
+func (d *DB) checkedAs(role string) *DB {
+	d.role = role
+	d.User.role = role
+	d.Post.role = role
+	d.Follows.role = role
+	d.FeedCache.role = role
+	return d
+}
+
+// clientRules are the schema's access rules for the client to apply inside As.
+var clientRules = map[string]tableRules{}
+
 // New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.
 func New(q Querier) *DB {
 	return &DB{
 		q:         q,
-		User:      Table[User, UserCreate]{q: q, name: "\"public\".\"users\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsUser, insert: insertUser, search: map[string]searchIndex{}},
-		Post:      Table[Post, PostCreate]{q: q, name: "\"public\".\"posts\"", columns: []string{"\"id\"", "\"author_id\"", "\"title\"", "\"body\"", "\"views\"", "\"meta\"", "\"embedding\""}, key: []string{"\"id\""}, dests: destsPost, insert: insertPost, search: map[string]searchIndex{"post_text": {document: "setweight(to_tsvector('english', coalesce(\"body\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"title\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}},
-		Follows:   Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}},
-		FeedCache: Table[FeedCache, FeedCacheCreate]{q: q, name: "\"public\".\"feed_cache\"", columns: []string{"\"user_id\"", "\"post_ids\""}, key: []string{"\"user_id\""}, dests: destsFeedCache, insert: insertFeedCache, search: map[string]searchIndex{}},
+		User:      Table[User, UserCreate]{q: q, name: "\"public\".\"users\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsUser, insert: insertUser, search: map[string]searchIndex{}, model: "User"},
+		Post:      Table[Post, PostCreate]{q: q, name: "\"public\".\"posts\"", columns: []string{"\"id\"", "\"author_id\"", "\"title\"", "\"body\"", "\"views\"", "\"meta\"", "\"embedding\""}, key: []string{"\"id\""}, dests: destsPost, insert: insertPost, search: map[string]searchIndex{"post_text": {document: "setweight(to_tsvector('english', coalesce(\"body\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"title\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Post"},
+		Follows:   Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}, model: "Follows"},
+		FeedCache: Table[FeedCache, FeedCacheCreate]{q: q, name: "\"public\".\"feed_cache\"", columns: []string{"\"user_id\"", "\"post_ids\""}, key: []string{"\"user_id\""}, dests: destsFeedCache, insert: insertFeedCache, search: map[string]searchIndex{}, model: "FeedCache"},
 	}
 }
 
@@ -240,12 +255,15 @@ func (d *DB) LoadUserPosts(ctx context.Context, records []User) error {
 // WhereUserPosts matches User records with a related Post that satisfies cond; the zero
 // Cond asks only that one exists. Not(WhereUserPosts(cond)) matches those with none.
 func WhereUserPosts(cond Cond) Cond {
-	return related([]string{"\"id\""}, "\"public\".\"posts\"", []string{"\"author_id\""}, cond)
+	return related([]string{"\"id\""}, "Post", "\"public\".\"posts\"", []string{"\"author_id\""}, cond)
 }
 
 // ReachUserFollowing returns the User records within `hops` steps (at most 8) of the
 // User with this primary key, walking Follows edges towards `followee`, nearest first.
 func (d *DB) ReachUserFollowing(ctx context.Context, key0 string, hops int) ([]User, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
@@ -255,6 +273,9 @@ func (d *DB) ReachUserFollowing(ctx context.Context, key0 string, hops int) ([]U
 // ReachUserFollowers returns the User records within `hops` steps (at most 8) of the
 // User with this primary key, walking Follows edges towards `follower`, nearest first.
 func (d *DB) ReachUserFollowers(ctx context.Context, key0 string, hops int) ([]User, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
@@ -276,14 +297,14 @@ func (d *DB) LoadPostAuthor(ctx context.Context, records []Post) error {
 // WherePostAuthor matches Post records with a related User that satisfies cond; the zero
 // Cond asks only that one exists. Not(WherePostAuthor(cond)) matches those with none.
 func WherePostAuthor(cond Cond) Cond {
-	return related([]string{"\"author_id\""}, "\"public\".\"users\"", []string{"\"id\""}, cond)
+	return related([]string{"\"author_id\""}, "User", "\"public\".\"users\"", []string{"\"id\""}, cond)
 }
 
 // As runs fn in one transaction as the role auth names, with auth's values set for that
 // transaction only: the database's rules for the role decide what fn's client sees and
 // changes. Call it on a client over a *sql.DB or *sql.Conn.
 func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
-	return asRole(ctx, d.q, []string{"reader"}, func(tx *DB) (string, [][2]string, error) {
+	return asRole(ctx, d.q, "database", []string{"reader"}, func(tx *DB) (string, [][2]string, error) {
 		var settings [][2]string
 		settings = append(settings, [2]string{"udb.userid", authText(auth.UserId)})
 		return auth.Role, settings, nil

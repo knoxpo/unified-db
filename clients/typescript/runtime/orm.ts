@@ -49,6 +49,20 @@ export interface Schema {
   auth?: { name: string; ty: Type; nullable: boolean }[];
   /** `auth from Model`: the role and values are read from the row whose key a client passes. */
   identity?: { model: string; key: string; role?: string; values: [string, string][] };
+  /** `rules` says who enforces access rules: the database (the default), the client, or both. */
+  datasource?: { rules?: "database" | "client" | "both" };
+  /** With client-checked rules: per model, per role, the SQL conditions `as` applies. */
+  client_rules?: Record<string, Record<string, ClientRules>>;
+}
+/** What a role may do to a model: SQL over the model's table, `null` for not at all. */
+interface ClientRules {
+  read: string | null;
+  create: string | null;
+  update: string | null;
+  update_check: string | null;
+  delete: string | null;
+  deny_read?: string[];
+  deny_update?: string[];
 }
 
 interface Info {
@@ -206,6 +220,8 @@ export class Orm {
   /** The shard key value set by `shard`; queries on key-sharded models are limited to it. */
   private shardValue: unknown = undefined;
   private warned = new Set<string>();
+  /** Inside `as` with client-checked rules: the role whose rules every statement applies. */
+  private checking: string | null = null;
   private tx: unknown;
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -318,7 +334,39 @@ export class Orm {
     orm.strictShards = this.strictShards;
     orm.shardValue = shard;
     orm.warned = this.warned;
+    orm.checking = this.checking;
     return orm;
+  }
+  /**
+   * The table a read names: the table itself, or inside client-checked `as`, the rows and
+   * columns the role may read, as PostgreSQL's policies and column privileges would leave
+   * them. A column the role may not read is absent, so a query naming it fails.
+   */
+  private from(info: Info, op: "read"): string {
+    const rules = this.allowed(info, op);
+    if (rules === null) return table(info);
+    const hidden = new Set(rules.deny_read ?? []);
+    const columns = [...info.scalars.values()].filter((s) => !hidden.has(s.column)).map((s) => quote(s.column));
+    // The caller names it (`AS t0`); inside, columns are qualified by the table's own name.
+    return `(SELECT ${columns.join(", ")} FROM ${table(info)} WHERE ${rules.read})`;
+  }
+  /**
+   * Inside client-checked `as`, the role's rules for `info`, refused when they do not allow
+   * `op`; `null` when the client checks nothing.
+   */
+  private allowed(info: Info, op: "read" | "create" | "update" | "delete"): ClientRules | null {
+    if (this.checking === null) return null;
+    const rules = this.schema.client_rules?.[info.def.name]?.[this.checking];
+    if (!rules || rules[op] === null || rules[op] === undefined) {
+      throw new UnifiedDbError("Validation", `permission denied: role \`${this.checking}\` may not ${op} \`${info.def.name}\``);
+    }
+    return rules;
+  }
+  /** Refuses what a client cannot check, inside client-checked `as`. */
+  private unchecked(what: string): void {
+    if (this.checking !== null) {
+      throw new UnifiedDbError("Validation", `permission denied: ${what} is not checked by the client; run it outside \`as\``);
+    }
   }
   /**
    * The same client limited to one shard key value: every read and write of a `@@shard(key:)`
@@ -417,12 +465,15 @@ export class Orm {
         // Setting names are folded to lower case, as the schema's rules read them.
         params.push({ Text: `udb.${name.toLowerCase()}` }, { Text: text });
       }
-      await tx.run(`SET LOCAL ROLE "${role!.replaceAll('"', '""')}"`, []);
+      // `rules "client"` makes no database roles: the client alone applies the role's rules.
+      const at = this.schema.datasource?.rules ?? "database";
+      if (at !== "client") await tx.run(`SET LOCAL ROLE "${role!.replaceAll('"', '""')}"`, []);
       // Every value in one statement: one round trip, however many there are.
       if (params.length > 0) {
         const calls = Array.from({ length: params.length / 2 }, (_, i) => `set_config($${2 * i + 1}, $${2 * i + 2}, true)`);
         await tx.run(`SELECT ${calls.join(", ")}`, params);
       }
+      if (at !== "database") tx.checking = role!;
       return work(tx);
     });
   }
@@ -441,6 +492,7 @@ export class Orm {
   }
   /** Runs a query the model API cannot express. Parameters are wire values, `$1`, `$2`, …. */
   queryRaw(sql: string, params: Value[] = []): Promise<{ columns: string[]; rows: unknown[][] }> {
+    this.unchecked("queryRaw");
     return this.exclusive(async () => {
       const { columns, rows } = await this.run(sql, params);
       return { columns, rows: rows.map((row) => row.map(decode)) };
@@ -448,6 +500,7 @@ export class Orm {
   }
   /** Runs a data-changing statement in a transaction and returns the affected row count. */
   executeRaw(sql: string, params: Value[] = []): Promise<number> {
+    this.unchecked("executeRaw");
     return this.write(async () => (await this.run(sql, params)).affected);
   }
 
@@ -628,7 +681,7 @@ export class Orm {
       const condition = this.sql(link.target, inner, filter.filter, depth + 1, params);
       conditions.push(filter.quantifier === "every" ? `NOT (${condition})` : condition);
       const exists = filter.quantifier === "some" || filter.quantifier === "is";
-      return `${exists ? "" : "NOT "}EXISTS (SELECT ${column(link.target, inner, link.target.def.primary_key[0])} FROM ${table(link.target)} AS ${inner} WHERE ${conditions.join(" AND ")})`;
+      return `${exists ? "" : "NOT "}EXISTS (SELECT ${column(link.target, inner, link.target.def.primary_key[0])} FROM ${this.from(link.target, "read")} AS ${inner} WHERE ${conditions.join(" AND ")})`;
     }
     let name = column(info, alias, filter.field);
     if ("path" in filter) {
@@ -669,7 +722,7 @@ export class Orm {
    */
   private statement(info: Info, query: Query, outputs: string[], params: Value[], bind: boolean): string {
     const key = info.def.primary_key;
-    let text = `SELECT ${outputs.join(", ")} FROM ${table(info)} AS t0`;
+    let text = `SELECT ${outputs.join(", ")} FROM ${this.from(info, "read")} AS t0`;
     let order = [...query.order];
     const conditions: string[] = [];
     if (query.filter) conditions.push(this.sql(info, "t0", query.filter, 0, params));
@@ -746,7 +799,7 @@ export class Orm {
       const conditions = link.local.map((local, i) => `${column(target, alias, link.remote[i])} = ${column(parent, at, local)}`);
       if (sub.filter) conditions.push(this.sql(target, alias, sub.filter, 0, params));
       const row = `json_build_array(${parts.join(", ")})`;
-      const from = `FROM ${table(target)} AS ${alias} WHERE ${conditions.join(" AND ")}`;
+      const from = `FROM ${this.from(target, "read")} AS ${alias} WHERE ${conditions.join(" AND ")}`;
       const order = this.ordering(target, alias, sub.order);
       const bind = (n: number) => `$${params.push({ Int: BigInt(n) })}`;
       // A to-one relation is its first row; take does not apply to it.
@@ -922,7 +975,7 @@ export class Orm {
             `${field === null ? "COUNT(*)" : `${call.toUpperCase()}(${column(info, "t0", field)})`} AS ${quote(`a${i}`)}`,
         ),
       ];
-      let text = `SELECT ${outputs.join(", ")} FROM ${table(info)} AS t0`;
+      let text = `SELECT ${outputs.join(", ")} FROM ${this.from(info, "read")} AS t0`;
       const where = this.scopeWhere(info, a.where);
       if (where !== undefined) text += ` WHERE ${this.sql(info, "t0", this.filter(info, where), 0, params)}`;
       if (keys.length > 0) text += ` GROUP BY ${keys.join(", ")} ORDER BY ${keys.join(", ")}`;
@@ -950,14 +1003,54 @@ export class Orm {
     const names = Object.keys(values);
     if (names.length === 0) return 0;
     const params: Value[] = [];
+    const rules = this.allowed(info, "update");
+    const denied = names.find((f) => rules?.deny_update?.includes(scalar(info, f).column));
+    if (rules && denied) {
+      throw new UnifiedDbError("Validation", `permission denied: role \`${this.checking}\` may not set \`${info.def.name}.${denied}\``);
+    }
     const assignments = names.map((f) => `${column(info, "", f)} = $${params.push(values[f])}`);
-    const condition = this.sql(info, "", filter, 0, params);
-    return (await this.run(`UPDATE ${table(info)} SET ${assignments.join(", ")} WHERE ${condition}`, params)).affected;
+    if (!rules) {
+      const condition = this.sql(info, "", filter, 0, params);
+      return (await this.run(`UPDATE ${table(info)} SET ${assignments.join(", ")} WHERE ${condition}`, params)).affected;
+    }
+    // Rows the role may read and update; each must still pass the rule after the change, and,
+    // being returned, its read rule. A failing row aborts the statement in the database.
+    const { rows } = await this.run(
+      `UPDATE ${table(info)} SET ${assignments.join(", ")} WHERE (${rules.update}) AND ${this.checkedRows(info, filter, params)} ` +
+        `RETURNING ${this.enforce(info, `(${rules.update_check}) AND (${rules.read})`)}`,
+      params,
+    );
+    return rows.length;
+  }
+  /**
+   * TRUE for a row that passes `check`; for one that does not, an error PostgreSQL raises
+   * while running the statement, so the write never stands, even if the caller catches the
+   * error and carries on. The volatile term keeps the planner from evaluating it early.
+   */
+  private enforce(info: Info, check: string): string {
+    const message = `new row violates the rules of role ${this.checking} for ${info.def.name}`.replaceAll("'", "''");
+    return `CASE WHEN COALESCE(${check}, FALSE) THEN TRUE ELSE ('${message}' || left(pg_catalog.random()::text, 0))::boolean END`;
   }
   private async deleteWhere(info: Info, filter: Cond): Promise<number> {
     const params: Value[] = [];
-    const condition = this.sql(info, "", filter, 0, params);
-    return (await this.run(`DELETE FROM ${table(info)} WHERE ${condition}`, params)).affected;
+    const rules = this.allowed(info, "delete");
+    if (!rules) {
+      const condition = this.sql(info, "", filter, 0, params);
+      return (await this.run(`DELETE FROM ${table(info)} WHERE ${condition}`, params)).affected;
+    }
+    const where = `(${rules.delete}) AND ${this.checkedRows(info, filter, params)}`;
+    return (await this.run(`DELETE FROM ${table(info)} WHERE ${where}`, params)).affected;
+  }
+  /**
+   * `(key) IN (…)`: the rows `filter` selects among those the role may read. The filter is
+   * evaluated over the readable columns only, as PostgreSQL requires read access to every
+   * column an update or delete names in its condition.
+   */
+  private checkedRows(info: Info, filter: Cond, params: Value[]): string {
+    const key = info.def.primary_key.map((f) => column(info, "", f));
+    const inner = info.def.primary_key.map((f) => column(info, "t0", f));
+    const condition = this.sql(info, "t0", filter, 0, params);
+    return `(${key.join(", ")}) IN (SELECT ${inner.join(", ")} FROM ${this.from(info, "read")} AS t0 WHERE ${condition})`;
   }
   /** The filter as ones without relations: itself, or the primary keys it selects. */
   private async plainFilters(info: Info, where: unknown): Promise<Cond[]> {
@@ -1036,8 +1129,16 @@ export class Orm {
     const params: Value[] = [];
     const names = Object.keys(values);
     const places = names.map((f) => `$${params.push(values[f])}`);
+    // Inside client-checked `as`: the new row must pass the role's create rule, and, since it
+    // is read back, its read rule over every column, as PostgreSQL requires of RETURNING.
+    const rules = this.allowed(info, "create");
+    if (rules && (rules.read === null || (rules.deny_read ?? []).length > 0)) {
+      throw new UnifiedDbError("Validation", `permission denied: role \`${this.checking}\` may not read back a new \`${info.def.name}\``);
+    }
+    // A failing row aborts the statement in the database (see `enforce`).
+    const checks = rules ? `, ${this.enforce(info, `(${rules.create}) AND (${rules.read})`)} AS "__udb_allowed"` : "";
     const { columns, rows } = await this.run(
-      `INSERT INTO ${table(info)} (${names.map((f) => column(info, "", f)).join(", ")}) VALUES (${places.join(", ")}) RETURNING *`,
+      `INSERT INTO ${table(info)} (${names.map((f) => column(info, "", f)).join(", ")}) VALUES (${places.join(", ")}) RETURNING *${checks}`,
       params,
     );
     // The stored row is authoritative: triggers may have changed what was sent.
@@ -1158,6 +1259,7 @@ export class Orm {
    * within `hops` steps: records of the edge's `to` model, or of its `from` model when `inbound`.
    */
   traverse(edgeModel: string, start: unknown[], args: { hops: number; inbound?: boolean }): Promise<any[]> {
+    this.unchecked("traverse");
     return this.exclusive(async () => {
       const info = this.info(edgeModel);
       const edge = info.def.edge;
@@ -1196,6 +1298,7 @@ export class Orm {
   }
   /** Full-text matches of `text` in a `@@search` index, best first, with their scores. */
   search(model: string, index: string, text: string, limit: number): Promise<{ record: any; score: number }[]> {
+    this.unchecked("search");
     return this.exclusive(async () => {
       const info = this.info(model);
       if (!info.def.search.some((s) => s.name === index)) throw invalid(`\`${model}\` has no search index \`${index}\``);
@@ -1224,7 +1327,7 @@ export class Orm {
       if (!operator || limit === undefined) throw invalid("nearest needs a limit and metric cosine, l2 or ip");
       const params: Value[] = [encode(ty, vector, `${model}.${field}`)];
       const at = column(info, "t0", field);
-      let text = `SELECT (${at} ${operator} $1::vector) AS "__distance", t0.* FROM ${table(info)} AS t0 WHERE ${at} IS NOT NULL`;
+      let text = `SELECT (${at} ${operator} $1::vector) AS "__distance", t0.* FROM ${this.from(info, "read")} AS t0 WHERE ${at} IS NOT NULL`;
       if (args.where !== undefined) text += ` AND (${this.sql(info, "t0", this.filter(info, args.where), 0, params)})`;
       const { columns, rows } = await this.run(`${text} ORDER BY 1 LIMIT ${limit}`, params);
       return rows.map((row) => {
@@ -1238,6 +1341,7 @@ export class Orm {
    * undefined, leaving sibling paths (including ones this session may not read) untouched.
    */
   patchJson(model: string, where: unknown, field: string, path: string, replacement?: unknown): Promise<void> {
+    this.unchecked("patchJson");
     return this.write(async () => {
       const info = this.info(model);
       const row = await this.unique(info, this.key(info, where), this.plain());

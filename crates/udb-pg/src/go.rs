@@ -196,6 +196,7 @@ fn relations(schema: &Schema, m: &Model, record: &mut String, methods: &mut Stri
         };
         let (go, other) = (exported(field), exported(&target.name));
         let (remote_columns, table) = (columns(target, &remote)?, quoted(&table_ref(target))?);
+        let target_name = quoted(&target.name)?;
         let (ty, set, what) = match many {
             true => (
                 format!("[]{other}"),
@@ -220,7 +221,7 @@ fn relations(schema: &Schema, m: &Model, record: &mut String, methods: &mut Stri
         );
         let _ = writeln!(
             methods,
-            "// Where{name}{go} matches {name} records with a related {other} that satisfies cond; the zero\n// Cond asks only that one exists. Not(Where{name}{go}(cond)) matches those with none.\nfunc Where{name}{go}(cond Cond) Cond {{\nreturn related([]string{{{}}}, {table}, []string{{{remote_columns}}}, cond)\n}}\n",
+            "// Where{name}{go} matches {name} records with a related {other} that satisfies cond; the zero\n// Cond asks only that one exists. Not(Where{name}{go}(cond)) matches those with none.\nfunc Where{name}{go}(cond Cond) Cond {{\nreturn related([]string{{{}}}, {target_name}, {table}, []string{{{remote_columns}}}, cond)\n}}\n",
             columns(m, &local)?,
         );
     }
@@ -300,7 +301,7 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
                 let sql = quoted(&format!("SELECT {name}({})", marks.join(", ")))?;
                 writeln!(
                     methods,
-                    "// {method} runs the function {}. The result is nil when it returns null.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nreturn queryOne[{ty}](ctx, d.q, {sql}{args})\n}}\n",
+                    "// {method} runs the function {}. The result is nil when it returns null.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nif d.role != \"\" {{\nreturn nil, errUnchecked\n}}\nreturn queryOne[{ty}](ctx, d.q, {sql}{args})\n}}\n",
                     routine.name
                 )
             }
@@ -308,7 +309,7 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
                 let sql = quoted(&format!("CALL {name}({})", marks.join(", ")))?;
                 writeln!(
                     methods,
-                    "// {method} runs the procedure {}.\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\nreturn exec(ctx, d.q, {sql}{args})\n}}\n",
+                    "// {method} runs the procedure {}.\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\nif d.role != \"\" {{\nreturn errUnchecked\n}}\nreturn exec(ctx, d.q, {sql}{args})\n}}\n",
                     routine.name
                 )
             }
@@ -319,6 +320,55 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
 
 /// With roles: a constant per role, an `Auth` holding a role and the schema's auth values,
 /// and `As`, which runs a transaction as that role with those values set.
+/// `clientRules`: with `rules "client"` or `"both"`, each model's table and its rules per role,
+/// which As makes every statement apply; empty otherwise.
+fn client_rules(schema: &Schema) -> Result<String> {
+    let mut out = String::from(
+        "// clientRules are the schema's access rules for the client to apply inside As.\nvar clientRules = map[string]tableRules{",
+    );
+    if schema.client_rules.is_empty() {
+        return Ok(out + "}\n");
+    }
+    out.push('\n');
+    let text = |s: &Option<String>| quoted(s.as_deref().unwrap_or(""));
+    let list = |items: &[String]| -> Result<String> {
+        let quoted: Vec<String> = items
+            .iter()
+            .map(|c| quoted(&ident(c)))
+            .collect::<Result<_>>()?;
+        Ok(quoted.join(", "))
+    };
+    for (model, roles) in &schema.client_rules {
+        let m = schema.model(model).ok_or("client rules for no model")?;
+        let columns: Vec<String> = m.scalars().map(|(_, s)| s.column.clone()).collect();
+        let _ = writeln!(
+            out,
+            "\t{}: {{name: {}, base: {}, columns: []string{{{}}}, roles: map[string]ruleSet{{",
+            quoted(model)?,
+            quoted(&table_ref(m))?,
+            quoted(&ident(&m.table))?,
+            list(&columns)?
+        );
+        for (role, r) in roles {
+            let _ = writeln!(
+                out,
+                "\t\t{}: {{read: {}, create: {}, update: {}, updateCheck: {}, delete: {}, denyRead: []string{{{}}}, denyUpdate: []string{{{}}}}},",
+                quoted(role)?,
+                text(&r.read)?,
+                text(&r.create)?,
+                text(&r.update)?,
+                text(&r.update_check)?,
+                text(&r.delete)?,
+                list(&r.deny_read)?,
+                list(&r.deny_update)?
+            );
+        }
+        out.push_str("\t}},\n");
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
 fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
     if schema.roles.is_empty() {
         return Ok(());
@@ -414,6 +464,13 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
         .iter()
         .map(|r| quoted(&r.name))
         .collect::<Result<_>>()?;
+    // Who enforces the rules: the database (a role switch), the client (checks), or both.
+    let at = quoted(
+        schema
+            .datasource
+            .as_ref()
+            .map_or("database", |d| d.rules.name()),
+    )?;
     // With `auth from Model`: find the row by its key, as the program's own login, and take
     // the role from it unless the caller passes one.
     let resolve = match identity {
@@ -451,7 +508,7 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
     };
     let _ = writeln!(
         methods,
-        "// As runs fn in one transaction as the role auth names, with auth's values set for that\n// transaction only: the database's rules for the role decide what fn's client sees and\n// changes. Call it on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\treturn asRole(ctx, d.q, []string{{{}}}, func(tx *DB) (string, [][2]string, error) {{\n{resolve}\t}}, fn)\n}}\n",
+        "// As runs fn in one transaction as the role auth names, with auth's values set for that\n// transaction only: the database's rules for the role decide what fn's client sees and\n// changes. Call it on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\treturn asRole(ctx, d.q, {at}, []string{{{}}}, func(tx *DB) (string, [][2]string, error) {{\n{resolve}\t}}, fn)\n}}\n",
         roles.join(", ")
     );
     Ok(())
@@ -627,11 +684,12 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         let _ = writeln!(fields, "\t{name} Table[{name}, {name}Create]");
         let _ = writeln!(
             tables,
-            "\t\t{name}: Table[{name}, {name}Create]{{q: q, name: {}, columns: []string{{{}}}, key: []string{{{}}}, dests: dests{name}, insert: insert{name}, search: map[string]searchIndex{{{}}}}},",
+            "\t\t{name}: Table[{name}, {name}Create]{{q: q, name: {}, columns: []string{{{}}}, key: []string{{{}}}, dests: dests{name}, insert: insert{name}, search: map[string]searchIndex{{{}}}, model: {}}},",
             quoted(&table_ref(m))?,
             columns.join(", "),
             key.join(", "),
-            search.trim_end_matches(", ")
+            search.trim_end_matches(", "),
+            quoted(&m.name)?
         );
         // One method per traversal field: `following Customer[] @edge(Follows.followee)` on
         // Customer is ReachCustomerFollowing.
@@ -672,7 +730,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             };
             let _ = writeln!(
                 methods,
-                "// {method} returns the {reached_name} records within `hops` steps (at most {most}) of the\n// {name} with this primary key, walking {} edges towards `{}`, nearest first.\nfunc (d *DB) {method}(ctx context.Context, {params}hops int) ([]{reached_name}, error) {{\n\tif hops < 0 || hops > {most} {{\n\t\treturn nil, errors.New(\"hops must be 0 to {most}\")\n\t}}\n\treturn queryAll(ctx, d.q, dests{reached_name}, nil, {}, {args}hops)\n}}\n",
+                "// {method} returns the {reached_name} records within `hops` steps (at most {most}) of the\n// {name} with this primary key, walking {} edges towards `{}`, nearest first.\nfunc (d *DB) {method}(ctx context.Context, {params}hops int) ([]{reached_name}, error) {{\n\tif d.role != \"\" {{\n\t\treturn nil, errUnchecked\n\t}}\n\tif hops < 0 || hops > {most} {{\n\t\treturn nil, errors.New(\"hops must be 0 to {most}\")\n\t}}\n\treturn queryAll(ctx, d.q, dests{reached_name}, nil, {}, {args}hops)\n}}\n",
                 t.edge,
                 t.end,
                 quoted(&traverse_sql(edge_model, near, far, reached)?)?
@@ -683,8 +741,18 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
     access(schema, &mut w, &mut methods)?;
     let _ = writeln!(
         w,
-        "// DB is the client: one Table per model.\ntype DB struct {{\n\tq Querier\n{fields}}}\n"
+        "// DB is the client: one Table per model.\ntype DB struct {{\n\tq Querier\n\t// role, inside As with client-checked rules, is the role whose rules apply.\n\trole string\n{fields}}}\n"
     );
+    // checkedAs gives every table the role whose rules it applies.
+    let mut roles_set = String::new();
+    for m in &schema.models {
+        let _ = writeln!(roles_set, "\td.{}.role = role", exported(&m.name));
+    }
+    let _ = writeln!(
+        w,
+        "// checkedAs is the client applying role's access rules to every statement.\nfunc (d *DB) checkedAs(role string) *DB {{\n\td.role = role\n{roles_set}\treturn d\n}}\n"
+    );
+    let _ = writeln!(w, "{}", client_rules(schema)?);
     let _ = writeln!(
         w,
         "// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.\nfunc New(q Querier) *DB {{\n\treturn &DB{{\n\t\tq: q,\n{tables}\t}}\n}}\n"
@@ -974,9 +1042,34 @@ mod tests {
             "role := string(row.Kind)",
             "settings = append(settings, [2]string{\"udb.userid\", authText(row.Id)})",
             "if row.OrgId != nil {\n\t\t\tsettings = append(settings, [2]string{\"udb.orgid\", authText(*row.OrgId)})",
+            "return asRole(ctx, d.q, \"database\", []string{\"member\", \"owner\"},",
+            "var clientRules = map[string]tableRules{}",
         ] {
             assert!(models.contains(expected), "{expected}\n{models}");
         }
+        // With rules "client", As skips the role switch and every table carries the rules the
+        // client applies; graph walks and routine calls refuse to run unchecked.
+        let client = format!(
+            "datasource db {{\n  provider \"postgresql\"\n  rules    \"client\"\n}}\n{identity}"
+        );
+        let mut schema = db_schema::parse(&client).unwrap();
+        schema.client_rules = crate::access::client_rules(&schema).unwrap();
+        let models = &generate(&schema, "blog").unwrap()[0].1;
+        for expected in [
+            "return asRole(ctx, d.q, \"client\", []string{\"member\", \"owner\"},",
+            "\t\"User\": {name: \"\\\"public\\\".\\\"User\\\"\", base: \"\\\"User\\\"\", columns: []string{\"\\\"id\\\"\", \"\\\"orgId\\\"\", \"\\\"kind\\\"\"}, roles: map[string]ruleSet{",
+            "\t\t\"owner\": {read: \"\", create: \"\", update: \"\", updateCheck: \"\", delete: \"\", denyRead: []string{}, denyUpdate: []string{}},",
+            "model: \"User\"}",
+            "func (d *DB) checkedAs(role string) *DB {\n\td.role = role\n\td.User.role = role\n",
+        ] {
+            assert!(models.contains(expected), "{expected}\n{models}");
+        }
+        assert!(
+            models.contains(
+                "\t\t\"member\": {read: \"((\\\"User\\\".\\\"orgId\\\" = (SELECT NULLIF("
+            ),
+            "{models}"
+        );
 
         // Each relation is a field, a loader and a condition. A nullable key relates to nothing.
         let relations = include_str!("../../../clients/go/relations/relations.udb");

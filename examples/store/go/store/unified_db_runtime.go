@@ -1,4 +1,4 @@
-// udb:owned d02e34f1f5b18505 — written by `udb generate`; this file is yours to edit.
+// udb:owned 32bdbdfd1895d742 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -87,7 +88,7 @@ func InTenant(ctx context.Context, q Querier, tenant string, fn func(*DB) error)
 // changes. resolve says which role and settings; it runs first, in the same transaction and as
 // the program's own login, so it may read the row a user's role comes from. It needs a *sql.DB
 // or *sql.Conn: inside an open transaction the role would outlast fn.
-func asRole(ctx context.Context, q Querier, roles []string, resolve func(*DB) (string, [][2]string, error), fn func(*DB) error) error {
+func asRole(ctx context.Context, q Querier, at string, roles []string, resolve func(*DB) (string, [][2]string, error), fn func(*DB) error) error {
 	if _, ok := q.(beginner); !ok {
 		return errors.New("As runs its own transaction: call it on a client over a *sql.DB or *sql.Conn, not inside Tx")
 	}
@@ -103,8 +104,12 @@ func asRole(ctx context.Context, q Querier, roles []string, resolve func(*DB) (s
 		if !known {
 			return fmt.Errorf("%q is not a role of the schema", role)
 		}
-		if err := exec(ctx, tx, `SET LOCAL ROLE "`+strings.ReplaceAll(role, `"`, `""`)+`"`); err != nil {
-			return err
+		// at is the schema's `rules`: "client" makes no database roles, so the client alone
+		// applies the role's rules; "both" switches role and checks too.
+		if at != "client" {
+			if err := exec(ctx, tx, `SET LOCAL ROLE "`+strings.ReplaceAll(role, `"`, `""`)+`"`); err != nil {
+				return err
+			}
 		}
 		// Every setting in one statement: one round trip, however many there are.
 		if len(settings) > 0 {
@@ -117,7 +122,11 @@ func asRole(ctx context.Context, q Querier, roles []string, resolve func(*DB) (s
 				return err
 			}
 		}
-		return fn(New(tx))
+		db := New(tx)
+		if at != "database" {
+			db = db.checkedAs(role)
+		}
+		return fn(db)
 	})
 }
 
@@ -542,6 +551,9 @@ const mark = "\x00"
 type Cond struct {
 	sql  string
 	args []any
+	// raw is set when the condition holds SQL written by hand (Raw), which a client checking
+	// access rules cannot see into.
+	raw bool
 }
 
 // All matches every row.
@@ -552,7 +564,7 @@ func All() Cond { return Cond{sql: "TRUE"} }
 func Raw(sql string, args ...any) Cond {
 	sql = strings.ReplaceAll(sql, "??", "\x01")
 	sql = strings.ReplaceAll(sql, "?", mark)
-	return Cond{sql: strings.ReplaceAll(sql, "\x01", "?"), args: args}
+	return Cond{sql: strings.ReplaceAll(sql, "\x01", "?"), args: args, raw: true}
 }
 
 func join(op string, a, b Cond) Cond {
@@ -562,7 +574,7 @@ func join(op string, a, b Cond) Cond {
 	if b.sql == "" {
 		return a
 	}
-	return Cond{sql: "(" + a.sql + " " + op + " " + b.sql + ")", args: append(append([]any{}, a.args...), b.args...)}
+	return Cond{sql: "(" + a.sql + " " + op + " " + b.sql + ")", args: append(append([]any{}, a.args...), b.args...), raw: a.raw || b.raw}
 }
 
 func (c Cond) And(other Cond) Cond { return join("AND", c, other) }
@@ -573,7 +585,7 @@ func Not(c Cond) Cond {
 	if c.sql == "" {
 		return c
 	}
-	return Cond{sql: "NOT (" + c.sql + ")", args: c.args}
+	return Cond{sql: "NOT (" + c.sql + ")", args: c.args, raw: c.raw}
 }
 
 // number replaces each mark with $n, starting after the `before` arguments already used.
@@ -740,6 +752,10 @@ type Table[M any, C any] struct {
 	insert  func(C) ([]string, []any)
 	search  map[string]searchIndex
 	scope   *scope
+	// model names the table in clientRules; role, set inside As with client-checked rules,
+	// is the role whose rules every statement applies.
+	model string
+	role  string
 }
 
 // scope is the shard key column and value a client limited by Shard reads and writes.
@@ -819,9 +835,35 @@ func (t Table[M, C]) Create(ctx context.Context, input C) (M, error) {
 		marks := strings.TrimSuffix(strings.Repeat(mark+", ", len(columns)), ", ")
 		sql = "INSERT INTO " + t.name + " (" + strings.Join(columns, ", ") + ") VALUES (" + number(marks, 0) + ")"
 	}
-	rows, err := queryAll(ctx, t.q, t.dests, nil, sql+" RETURNING "+t.list(), values...)
+	if t.role == "" {
+		rows, err := queryAll(ctx, t.q, t.dests, nil, sql+" RETURNING "+t.list(), values...)
+		if err == nil && len(rows) != 1 {
+			err = errNoRows
+		}
+		if err != nil {
+			var zero M
+			return zero, err
+		}
+		return rows[0], nil
+	}
+	// A checking role: the new row must pass its create rule and, being read back, its read
+	// rule over every column, as PostgreSQL requires of RETURNING.
+	var zero M
+	_, set, err := rules(t.role, t.model, "create")
+	if err != nil {
+		return zero, err
+	}
+	if set.read == "" || len(set.denyRead) > 0 {
+		return zero, fmt.Errorf("permission denied: role %q may not read back a new %s", t.role, t.model)
+	}
+	flags := []float64{}
+	check := " RETURNING " + enforce(t.role, t.model, "("+set.create+") AND ("+set.read+")") + ", "
+	rows, err := queryAll(ctx, t.q, t.dests, &flags, sql+check+t.list(), values...)
 	if err == nil && len(rows) != 1 {
 		err = errNoRows
+	}
+	if err == nil {
+		err = passed(flags, t.model, t.role)
 	}
 	if err != nil {
 		var zero M
@@ -836,7 +878,16 @@ func (t Table[M, C]) FindMany(ctx context.Context, query Query) ([]M, error) {
 		return nil, errors.New("limit and offset cannot be negative")
 	}
 	query.Where = t.scoped(query.Where)
-	sql := "SELECT " + t.list() + " FROM " + t.name
+	where, err := t.checked(query.Where)
+	if err != nil {
+		return nil, err
+	}
+	query.Where = where
+	from, err := t.from()
+	if err != nil {
+		return nil, err
+	}
+	sql := "SELECT " + t.list() + " FROM " + from
 	if query.Where.sql != "" {
 		sql += " WHERE " + number(query.Where.sql, 0)
 	}
@@ -869,7 +920,15 @@ func (t Table[M, C]) FindFirst(ctx context.Context, query Query) (*M, error) {
 // Count returns how many rows match.
 func (t Table[M, C]) Count(ctx context.Context, where Cond) (int64, error) {
 	where = t.scoped(where)
-	sql := "SELECT count(*) FROM " + t.name
+	where, err := t.checked(where)
+	if err != nil {
+		return 0, err
+	}
+	from, err := t.from()
+	if err != nil {
+		return 0, err
+	}
+	sql := "SELECT count(*) FROM " + from
 	if where.sql != "" {
 		sql += " WHERE " + number(where.sql, 0)
 	}
@@ -901,8 +960,54 @@ func (t Table[M, C]) Update(ctx context.Context, where Cond, set ...Assign) ([]M
 			args = append(args, assign.arg)
 		}
 	}
-	sql := number("UPDATE "+t.name+" SET "+strings.Join(terms, ", ")+" WHERE "+where.sql, 0)
-	return queryAll(ctx, t.q, t.dests, nil, sql+" RETURNING "+t.list(), append(args, where.args...)...)
+	if t.role == "" {
+		sql := number("UPDATE "+t.name+" SET "+strings.Join(terms, ", ")+" WHERE "+where.sql, 0)
+		return queryAll(ctx, t.q, t.dests, nil, sql+" RETURNING "+t.list(), append(args, where.args...)...)
+	}
+	// A checking role changes only rows it may read and update, never a column it is denied,
+	// and each row must pass its rules afterwards. The rows come back, so it must be able to
+	// read every column of them.
+	_, rule, err := rules(t.role, t.model, "update")
+	if err != nil {
+		return nil, err
+	}
+	for _, assign := range set {
+		column, _, _ := strings.Cut(assign.sql, " = ")
+		if slices.Contains(rule.denyUpdate, column) {
+			return nil, fmt.Errorf("permission denied: role %q may not set %s of %s", t.role, column, t.model)
+		}
+	}
+	if len(rule.denyRead) > 0 {
+		return nil, fmt.Errorf("permission denied: role %q may not read back every column of %s", t.role, t.model)
+	}
+	rows, err := t.rows(where)
+	if err != nil {
+		return nil, err
+	}
+	sql := number("UPDATE "+t.name+" SET "+strings.Join(terms, ", ")+" WHERE ("+rule.update+") AND "+rows.sql, 0)
+	check := " RETURNING " + enforce(t.role, t.model, "("+rule.updateCheck+") AND ("+rule.read+")") + ", "
+	flags := []float64{}
+	found, err := queryAll(ctx, t.q, t.dests, &flags, sql+check+t.list(), append(args, rows.args...)...)
+	if err == nil {
+		err = passed(flags, t.model, t.role)
+	}
+	return found, err
+}
+
+// rows is `(key) IN (…)`: the rows where selects among those the table's role may read. The
+// condition is evaluated over the readable columns only, as PostgreSQL requires read access
+// to every column a write's condition names.
+func (t Table[M, C]) rows(where Cond) (Cond, error) {
+	where, err := t.checked(where)
+	if err != nil {
+		return where, err
+	}
+	from, err := t.from()
+	if err != nil {
+		return where, err
+	}
+	key := strings.Join(t.key, ", ")
+	return Cond{sql: "(" + key + ") IN (SELECT " + key + " FROM " + from + " WHERE " + where.sql + ")", args: where.args}, nil
 }
 
 // Delete removes the matching rows and returns how many there were.
@@ -911,6 +1016,18 @@ func (t Table[M, C]) Delete(ctx context.Context, where Cond) (int64, error) {
 		return 0, errNoCondition
 	}
 	where = t.scoped(where)
+	if t.role != "" {
+		// A checking role deletes only rows it may read and delete.
+		_, rule, err := rules(t.role, t.model, "delete")
+		if err != nil {
+			return 0, err
+		}
+		rows, err := t.rows(where)
+		if err != nil {
+			return 0, err
+		}
+		where = Cond{sql: "(" + rule.delete + ") AND " + rows.sql, args: rows.args}
+	}
 	result, err := execResult(ctx, t.q, "DELETE FROM "+t.name+" WHERE "+number(where.sql, 0), where.args...)
 	if err != nil {
 		return 0, err
@@ -925,8 +1042,12 @@ func (t Table[M, C]) Search(ctx context.Context, index, text string, limit int) 
 	if !ok || limit < 1 {
 		return nil, fmt.Errorf("search needs one of the model's index names and a limit above zero, got %q and %d", index, limit)
 	}
+	from, err := t.from()
+	if err != nil {
+		return nil, err
+	}
 	sql := "SELECT ts_rank('" + found.weights + "', (" + found.document + "), _udb_q)::float8, " + t.list() +
-		" FROM " + t.name + ", websearch_to_tsquery(" + found.config + ", $1) _udb_q WHERE (" + found.document +
+		" FROM " + from + ", websearch_to_tsquery(" + found.config + ", $1) _udb_q WHERE (" + found.document +
 		") @@ _udb_q ORDER BY 1 DESC, " + strings.Join(t.key, ", ") + " LIMIT " + strconv.Itoa(limit)
 	scores := []float64{}
 	rows, err := queryAll(ctx, t.q, t.dests, &scores, sql, text)
@@ -946,7 +1067,15 @@ func (t Table[M, C]) Nearest(ctx context.Context, column VectorCol, vector Vecto
 	if limit < 1 || vector == nil {
 		return nil, errors.New("nearest needs a vector and a limit above zero")
 	}
-	sql := "SELECT (" + column.name + " " + string(metric) + " $1::vector)::float8, " + t.list() + " FROM " + t.name +
+	where, err := t.checked(where)
+	if err != nil {
+		return nil, err
+	}
+	from, err := t.from()
+	if err != nil {
+		return nil, err
+	}
+	sql := "SELECT (" + column.name + " " + string(metric) + " $1::vector)::float8, " + t.list() + " FROM " + from +
 		" WHERE " + column.name + " IS NOT NULL"
 	if where.sql != "" {
 		sql += " AND " + number(where.sql, 1)
@@ -963,13 +1092,108 @@ func (t Table[M, C]) Nearest(ctx context.Context, column VectorCol, vector Vecto
 // related matches rows whose `local` columns equal the `remote` columns of a row in `table`
 // that satisfies cond; the zero Cond asks only that such a row exists. Rows with a NULL
 // remote column are left out, so Not(...) of it means "no related row matches".
-func related(local []string, table string, remote []string, cond Cond) Cond {
-	sql := "(" + strings.Join(local, ", ") + ") IN (SELECT " + strings.Join(remote, ", ") + " FROM " + table +
+func related(local []string, model, table string, remote []string, cond Cond) Cond {
+	// The other table is a marker until a statement is built: the table itself, or inside As
+	// with client-checked rules, the rows of it the role may read.
+	sql := "(" + strings.Join(local, ", ") + ") IN (SELECT " + strings.Join(remote, ", ") + " FROM " + marker(model, table) +
 		" WHERE " + strings.Join(remote, " IS NOT NULL AND ") + " IS NOT NULL"
 	if cond.sql != "" {
 		sql += " AND " + cond.sql
 	}
-	return Cond{sql: sql + ")", args: cond.args}
+	return Cond{sql: sql + ")", args: cond.args, raw: cond.raw}
+}
+
+// ---- access rules checked by the client ----
+
+// ruleSet is what one role may do to one model: SQL conditions over the model's table, ""
+// for not at all.
+type ruleSet struct {
+	read, create, update, updateCheck, delete string
+	denyRead, denyUpdate                    []string
+}
+
+// tableRules are one model's table and its rules per role.
+type tableRules struct {
+	name, base string
+	columns    []string
+	roles      map[string]ruleSet
+}
+
+var errUnchecked = errors.New("permission denied: this is not checked by the client; run it outside As")
+
+func marker(model, table string) string { return "\x02" + model + "\x03" + table + "\x02" }
+
+// rules returns the role's rules for model, refused when they do not allow op.
+func rules(role, model, op string) (tableRules, ruleSet, error) {
+	table := clientRules[model]
+	set, ok := table.roles[role]
+	allowed := map[string]string{"read": set.read, "create": set.create, "update": set.update, "delete": set.delete}[op]
+	if !ok || allowed == "" {
+		return table, set, fmt.Errorf("permission denied: role %q may not %s %s", role, op, model)
+	}
+	return table, set, nil
+}
+
+// readable is model's table, or for a checking role, the rows and columns it may read: a
+// column it may not read is left out, so a statement naming it fails.
+func readable(role, model, name string) (string, error) {
+	if role == "" {
+		return name, nil
+	}
+	table, set, err := rules(role, model, "read")
+	if err != nil {
+		return "", err
+	}
+	columns := []string{}
+	for _, column := range table.columns {
+		if !slices.Contains(set.denyRead, column) {
+			columns = append(columns, column)
+		}
+	}
+	return "(SELECT " + strings.Join(columns, ", ") + " FROM " + table.name + " WHERE " + set.read + ") AS " + table.base, nil
+}
+
+// resolve replaces each table marker in sql with the table the role may read.
+func resolve(role, sql string) (string, error) {
+	var out strings.Builder
+	for {
+		start := strings.IndexByte(sql, '\x02')
+		if start < 0 {
+			return out.String() + sql, nil
+		}
+		end := strings.IndexByte(sql[start+1:], '\x02') + start + 1
+		model, name, _ := strings.Cut(sql[start+1:end], "\x03")
+		table, err := readable(role, model, name)
+		if err != nil {
+			return "", err
+		}
+		out.WriteString(sql[:start] + table)
+		sql = sql[end+1:]
+	}
+}
+
+// checked is the condition with its table markers resolved for the table's role; a Raw
+// condition is refused for a checking role.
+func (t Table[M, C]) checked(where Cond) (Cond, error) {
+	if t.role != "" && where.raw {
+		return where, errUnchecked
+	}
+	sql, err := resolve(t.role, where.sql)
+	where.sql = sql
+	return where, err
+}
+
+// from is the table a read names.
+func (t Table[M, C]) from() (string, error) { return readable(t.role, t.model, t.name) }
+
+// passed reads the leading 1 or 0 a checked write returns per row.
+func passed(flags []float64, model, role string) error {
+	for _, flag := range flags {
+		if flag != 1 {
+			return fmt.Errorf("new row violates the rules of role %q for %s", role, model)
+		}
+	}
+	return nil
 }
 
 func first[T any](found []T) *T {
@@ -1029,4 +1253,12 @@ func load[R, T, C any](ctx context.Context, target Table[T, C], records []R, col
 		set(&records[i], match)
 	}
 	return nil
+}
+
+// enforce is 1 for a row that passes check; for one that does not, an error PostgreSQL raises
+// while running the statement, so the write never stands, even if the caller ignores the
+// error and commits. The volatile term keeps the planner from evaluating it early.
+func enforce(role, model, check string) string {
+	message := strings.ReplaceAll(fmt.Sprintf("new row violates the rules of role %s for %s", role, model), "'", "''")
+	return "(CASE WHEN COALESCE(" + check + ", FALSE) THEN 1 ELSE ('" + message + "' || left(pg_catalog.random()::text, 0))::int END)::float8"
 }
