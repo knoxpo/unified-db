@@ -139,6 +139,15 @@ run by hand on PostgreSQL 19 with a tenant model that is also range partitioned.
 - Sharding an existing table, changing its key, or turning it back into a plain table moves
   rows between nodes, and a push refuses it; do it with Citus's own functions, then push.
 - Access rules work on sharded tables; triggers do not (the checker refuses them).
+- Clients: `db.shard(value)` in TypeScript and `db.Shard(value)` in Go return the client
+  limited to one key value. Every read, update and delete of a `@@shard(key:)` model gets
+  `key = value`, so Citus sends it to one node. A create fills the key in TypeScript; in Go,
+  where the key is a required field, it must match. Another value is refused before any
+  statement. Reference and unsharded models are unchanged.
+- Without `shard`, a TypeScript query on a key-sharded model whose `where` does not hold
+  the key to one value or a list (`equals`, `in`, inside `AND`, or in every `OR` branch)
+  warns once per model. `createClient(adapter, { strictShards: true })` refuses it instead.
+  The Go client does not check unscoped queries, because its conditions are SQL text.
 
 Evidence: `sharded_tables_push_to_citus_and_route_by_key` (reference and distributed tables
 in the Citus catalog, a key between shards enforced, a query on the key planned as one task,
@@ -146,6 +155,10 @@ a column and partition pieces added in one later push, a key change refused) and
 `a_server_without_citus_refuses_a_sharded_push_and_keeps_nothing` in
 `crates/udb-pg/tests/pg.rs`, on Citus 13 (PostgreSQL 17, one node holding every shard) and
 PostgreSQL 17. Not run: a cluster with worker nodes, rebalancing.
+
+The client scoping is checked by `clients/typescript/test/shard.test.ts` (without a server)
+and `shard_limits_key_sharded_tables_to_one_key` in `crates/udb-pg/src/go.rs`, and was run by
+hand against Citus 13 with generated Go and TypeScript clients.
 
 ## Access
 
@@ -226,7 +239,9 @@ PostgreSQL 17 and 19.
 
 - `udb pull` (database to schema file) and migration files with a shadow database.
 - Turning an existing table into a partitioned or sharded one (a copy and swap), shard keys
-  in `udb advise`, and clients that scope queries to a shard key.
+  in `udb advise`, and a check for unscoped queries in the Go client.
+- Shard scoping of `search`, `nearest` and traversals in the TypeScript client, and of
+  `Nearest` in the Go client.
 - Property graphs. PostgreSQL 19.0 answers `CREATE PROPERTY GRAPH` and `GRAPH_TABLE` with a
   syntax error (checked again 2026-12-08), so traversal stays a recursive query on every
   version. Edge models and traversal fields map onto vertex and edge tables if a later

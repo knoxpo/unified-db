@@ -1,4 +1,4 @@
-// udb:owned 0b10677efb657245 — written by `udb generate`; this file is yours to edit.
+// udb:owned 36d98994bf44583e — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runs the ORM's operations on PostgreSQL 17 or later, whose tables `udb push` created from
 // the same schema file. Driver-free: every statement goes through an Adapter (see
@@ -465,8 +465,15 @@ ORDER BY 1 DESC, ${this.columns(model, model.primary_key).join(", ")} LIMIT $2`;
 /**
  * An ORM over PostgreSQL through `adapter`. The generated client wraps it:
  * `createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models read and write that
- * tenant's tables.
+ * tenant's tables. With `strictShards`, a query on a `@@shard(key:)` model that does not pin the key
+ * is refused instead of warned about.
  */
-export async function connect(adapter: Adapter, schema: Schema | string, options: { tenant?: string } = {}): Promise<Orm> {
-  return new Orm(await PostgresExecutor.connect(adapter, schema, options), schema);
+export async function connect(
+  adapter: Adapter,
+  schema: Schema | string,
+  options: { tenant?: string; strictShards?: boolean } = {},
+): Promise<Orm> {
+  const orm = new Orm(await PostgresExecutor.connect(adapter, schema, options), schema);
+  orm.strictShards = options.strictShards ?? false;
+  return orm;
 }

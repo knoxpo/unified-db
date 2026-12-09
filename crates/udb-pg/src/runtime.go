@@ -737,6 +737,28 @@ type Table[M any, C any] struct {
 	dests   func(*M) []any
 	insert  func(C) ([]string, []any)
 	search  map[string]searchIndex
+	scope   *scope
+}
+
+// scope is the shard key column and value a client limited by Shard reads and writes.
+type scope struct {
+	column string
+	value  any
+}
+
+// shard limits the table to one value of its shard key column: reads, updates and deletes
+// get column = value, and Create fills the key or refuses another value.
+func (t Table[M, C]) shard(column string, value any) Table[M, C] {
+	t.scope = &scope{column, value}
+	return t
+}
+
+// scoped adds the shard key to a condition of a table limited by Shard.
+func (t Table[M, C]) scoped(where Cond) Cond {
+	if t.scope == nil {
+		return where
+	}
+	return where.And(Cond{sql: t.scope.column + " = " + mark, args: []any{t.scope.value}})
 }
 
 func (t Table[M, C]) list() string { return strings.Join(t.columns, ", ") }
@@ -774,6 +796,22 @@ func queryAll[M any](ctx context.Context, q Querier, dests func(*M) []any, lead 
 // Create inserts one row and returns it as stored, with the database's defaults filled in.
 func (t Table[M, C]) Create(ctx context.Context, input C) (M, error) {
 	columns, values := t.insert(input)
+	if t.scope != nil {
+		found := false
+		for i, column := range columns {
+			if column == t.scope.column {
+				// ponytail: compared as text, which is exact for the key types @@shard allows.
+				if fmt.Sprint(values[i]) != fmt.Sprint(t.scope.value) {
+					var zero M
+					return zero, fmt.Errorf("shard key %s is %v, but this client is limited to %v", column, values[i], t.scope.value)
+				}
+				found = true
+			}
+		}
+		if !found {
+			columns, values = append(columns, t.scope.column), append(values, t.scope.value)
+		}
+	}
 	sql := "INSERT INTO " + t.name + " DEFAULT VALUES"
 	if len(columns) > 0 {
 		marks := strings.TrimSuffix(strings.Repeat(mark+", ", len(columns)), ", ")
@@ -795,6 +833,7 @@ func (t Table[M, C]) FindMany(ctx context.Context, query Query) ([]M, error) {
 	if query.Limit < 0 || query.Offset < 0 {
 		return nil, errors.New("limit and offset cannot be negative")
 	}
+	query.Where = t.scoped(query.Where)
 	sql := "SELECT " + t.list() + " FROM " + t.name
 	if query.Where.sql != "" {
 		sql += " WHERE " + number(query.Where.sql, 0)
@@ -827,6 +866,7 @@ func (t Table[M, C]) FindFirst(ctx context.Context, query Query) (*M, error) {
 
 // Count returns how many rows match.
 func (t Table[M, C]) Count(ctx context.Context, where Cond) (int64, error) {
+	where = t.scoped(where)
 	sql := "SELECT count(*) FROM " + t.name
 	if where.sql != "" {
 		sql += " WHERE " + number(where.sql, 0)
@@ -848,6 +888,7 @@ func (t Table[M, C]) Update(ctx context.Context, where Cond, set ...Assign) ([]M
 	if where.sql == "" {
 		return nil, errNoCondition
 	}
+	where = t.scoped(where)
 	if len(set) == 0 {
 		return nil, errors.New("nothing to set")
 	}
@@ -867,6 +908,7 @@ func (t Table[M, C]) Delete(ctx context.Context, where Cond) (int64, error) {
 	if where.sql == "" {
 		return 0, errNoCondition
 	}
+	where = t.scoped(where)
 	result, err := execResult(ctx, t.q, "DELETE FROM "+t.name+" WHERE "+number(where.sql, 0), where.args...)
 	if err != nil {
 		return 0, err

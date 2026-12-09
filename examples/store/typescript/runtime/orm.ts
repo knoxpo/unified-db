@@ -1,4 +1,4 @@
-// udb:owned 9bde32a33a44c610 — written by `udb generate`; this file is yours to edit.
+// udb:owned d3deb79c541f611e — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime: a port of the Rust `db-orm` crate. Every statement goes to the
 // server as parameterized SQL or a native operation, so authorization, policies, constraints
@@ -36,6 +36,8 @@ interface ModelDef {
   edge: { from_name?: string; to_name?: string; from_model: string; to_model: string } | null;
   /** `@@tenant`: one table per tenant, named without a schema. */
   tenant?: boolean;
+  /** `@@shard`: spread over Citus nodes by a key field, or copied to every node. */
+  shard?: { Key: string } | "Reference";
   traversals?: { name: string; model: string; edge: string; end: string }[];
 }
 export interface Schema {
@@ -130,6 +132,17 @@ function options(args: unknown, allowed: string[], what: string): Rec {
   }
   return args;
 }
+/** Whether a `where` holds `field` to one value or a list of values in every row it matches. */
+function pins(where: unknown, field: string): boolean {
+  if (!isPlain(where)) return false;
+  const value = where[field];
+  if (value !== undefined && value !== null) {
+    if (!isPlain(value)) return true;
+    if ((value.equals !== undefined && value.equals !== null) || Array.isArray(value.in)) return true;
+  }
+  if (Array.isArray(where.AND) && where.AND.some((part) => pins(part, field))) return true;
+  return Array.isArray(where.OR) && where.OR.length > 0 && where.OR.every((part) => pins(part, field));
+}
 /** A row count or offset that is safe to write into SQL text. */
 function count(value: unknown, what: string): number | undefined {
   if (value === undefined) return undefined;
@@ -187,6 +200,14 @@ export class Orm {
   private readonly models = new Map<string, Info>();
   /** Fixed for the lifetime of an instance handed to a `transaction` callback. */
   private readonly scoped: boolean;
+  /**
+   * Refuse, rather than warn about, a query on a `@@shard(key:)` model that does not pin the
+   * key: Citus sends such a query to every node.
+   */
+  strictShards = false;
+  /** The shard key value set by `shard`; queries on key-sharded models are limited to it. */
+  private shardValue: unknown = undefined;
+  private warned = new Set<string>();
   private tx: unknown;
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -291,7 +312,59 @@ export class Orm {
    */
   transaction<T>(work: (tx: Orm) => Promise<T>): Promise<T> {
     if (this.scoped) return work(this);
-    return this.exclusive(() => this.atomic(true, () => work(new Orm(this.client, this.schema, this.tx))));
+    return this.exclusive(() => this.atomic(true, () => work(this.view(this.tx, this.shardValue))));
+  }
+  /** A new instance over the same connection that keeps this one's shard settings. */
+  private view(transaction: unknown, shard: unknown): Orm {
+    const orm = new Orm(this.client, this.schema, transaction);
+    orm.strictShards = this.strictShards;
+    orm.shardValue = shard;
+    orm.warned = this.warned;
+    return orm;
+  }
+  /**
+   * The same client limited to one shard key value: every read and write of a `@@shard(key:)`
+   * model gets `key = value`, so Citus sends it to the one node that holds it. A create fills
+   * the key; a key that names another value is refused. Reference and unsharded models are
+   * unchanged. Inside a transaction, use the scoped client in place of `tx`.
+   */
+  shard(value: unknown): Orm {
+    if (value === undefined || value === null) throw invalid("shard takes a key value");
+    return this.view(this.tx, value);
+  }
+  private shardKey(info: Info): string | undefined {
+    const shard = info.def.shard;
+    return typeof shard === "object" ? shard.Key : undefined;
+  }
+  /** A top-level `where` limited to the scoped key, or checked for pinning it. */
+  private scopeWhere(info: Info, where: unknown): unknown {
+    const key = this.shardKey(info);
+    if (key === undefined) return where;
+    if (this.shardValue !== undefined) {
+      const pin = { [key]: this.shardValue };
+      return where === undefined ? pin : { AND: [where, pin] };
+    }
+    if (!pins(where, key)) {
+      const message = `\`${info.def.name}\` is sharded by \`${key}\`: a query without \`${key}\` runs on every node; filter on it or use shard(value)`;
+      if (this.strictShards) throw invalid(message);
+      if (!this.warned.has(info.def.name)) {
+        this.warned.add(info.def.name);
+        console.warn(`unified-db: ${message}`);
+      }
+    }
+    return where;
+  }
+  /** A unique key or create data with the scoped key filled in, or refused when it differs. */
+  private scopeRecord(info: Info, record: unknown): unknown {
+    const key = this.shardKey(info);
+    if (key === undefined || this.shardValue === undefined || !isPlain(record)) return record;
+    const ty = scalar(info, key).ty;
+    const what = `${info.def.name}.${key}`;
+    if (record[key] === undefined) return { ...record, [key]: this.shardValue };
+    if (stringify(encode(ty, record[key], what)) !== stringify(encode(ty, this.shardValue, what))) {
+      throw invalid(`${what}: this client is limited to shard key ${String(this.shardValue)}`);
+    }
+    return record;
   }
   /**
    * Runs `work` in one transaction as a role of the schema, with its `auth` values set for that
@@ -698,7 +771,9 @@ export class Orm {
   findMany(model: string, args?: unknown): Promise<any[]> {
     return this.exclusive(async () => {
       const info = this.info(model);
-      return (await this.many(info, this.query(info, args, FIND))).map((r) => this.out(info, r));
+      const a = options(args, FIND, model);
+      const query = this.query(info, { ...a, where: this.scopeWhere(info, a.where) }, FIND);
+      return (await this.many(info, query)).map((r) => this.out(info, r));
     });
   }
   async findFirst(model: string, args?: unknown): Promise<any | null> {
@@ -709,7 +784,7 @@ export class Orm {
     return this.exclusive(async () => {
       const info = this.info(model);
       const a = options(args, ["where", ...SHAPE], model);
-      const found = await this.unique(info, this.key(info, a.where), this.shape(info, a));
+      const found = await this.unique(info, this.key(info, this.scopeRecord(info, a.where)), this.shape(info, a));
       return found && this.out(info, found);
     });
   }
@@ -740,7 +815,8 @@ export class Orm {
         ),
       ];
       let text = `SELECT ${outputs.join(", ")} FROM ${table(info)} AS t0`;
-      if (a.where !== undefined) text += ` WHERE ${this.sql(info, "t0", this.filter(info, a.where), 0, params)}`;
+      const where = this.scopeWhere(info, a.where);
+      if (where !== undefined) text += ` WHERE ${this.sql(info, "t0", this.filter(info, where), 0, params)}`;
       if (keys.length > 0) text += ` GROUP BY ${keys.join(", ")} ORDER BY ${keys.join(", ")}`;
       const { rows } = await this.run(text, params);
       return rows.map((row) => {
@@ -890,7 +966,7 @@ export class Orm {
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["data", ...SHAPE], model);
-      const row = await this.createRow(info, this.data(info, a.data));
+      const row = await this.createRow(info, this.data(info, this.scopeRecord(info, a.data)));
       return this.out(info, await this.reload(info, primaryKey(info, row), this.shape(info, a)));
     });
   }
@@ -899,7 +975,7 @@ export class Orm {
     // ponytail: one INSERT per record; batch into multi-row VALUES when bulk load matters.
     return this.write(async () => {
       const info = this.info(model);
-      const writes = list(options(args, ["data"], model).data).map((item) => this.data(info, item));
+      const writes = list(options(args, ["data"], model).data).map((item) => this.data(info, this.scopeRecord(info, item)));
       for (const write of writes) await this.createRow(info, write);
       return writes.length;
     });
@@ -908,7 +984,7 @@ export class Orm {
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["where", "data", ...SHAPE], model);
-      const key = await this.updateRow(info, this.key(info, a.where), this.data(info, a.data));
+      const key = await this.updateRow(info, this.key(info, this.scopeRecord(info, a.where)), this.data(info, a.data));
       return this.out(info, await this.reload(info, key, this.shape(info, a)));
     });
   }
@@ -917,8 +993,8 @@ export class Orm {
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["where", "create", "update", ...SHAPE], model);
-      const where = this.key(info, a.where);
-      const [create, update] = [this.data(info, a.create), this.data(info, a.update)];
+      const where = this.key(info, this.scopeRecord(info, a.where));
+      const [create, update] = [this.data(info, this.scopeRecord(info, a.create)), this.data(info, a.update)];
       const key = (await this.unique(info, where, this.plain()))
         ? await this.updateRow(info, where, update)
         : primaryKey(info, await this.createRow(info, create));
@@ -930,7 +1006,7 @@ export class Orm {
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["where", ...SHAPE], model);
-      const where = this.key(info, a.where);
+      const where = this.key(info, this.scopeRecord(info, a.where));
       const record = await this.reload(info, where, this.shape(info, a));
       // A select may have dropped key fields from the record; the lookup key still works.
       const identity = primaryKey(info, record);
@@ -946,7 +1022,7 @@ export class Orm {
       const write = this.data(info, a.data);
       if (write.nested.length > 0) throw invalid("updateMany changes scalar fields only");
       let affected = 0;
-      for (const filter of await this.plainFilters(info, a.where)) {
+      for (const filter of await this.plainFilters(info, this.scopeWhere(info, a.where))) {
         affected += await this.updateWhere(info, filter, write.values);
       }
       return affected;
@@ -956,7 +1032,7 @@ export class Orm {
     return this.write(async () => {
       const info = this.info(model);
       let affected = 0;
-      for (const filter of await this.plainFilters(info, options(args, ["where"], model).where)) {
+      for (const filter of await this.plainFilters(info, this.scopeWhere(info, options(args, ["where"], model).where))) {
         affected += await this.deleteWhere(info, filter);
       }
       return affected;

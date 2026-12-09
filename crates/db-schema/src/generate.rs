@@ -1160,15 +1160,34 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             format!("\n\n/** Who a request runs as: {who}. */\nexport type Auth = {{ {} }};", fields.join("; ")),
         )
     };
+    // `shard`, and the `strictShards` option, when a model is spread over Citus nodes by a key.
+    let keys: BTreeSet<String> = schema
+        .models
+        .iter()
+        .filter_map(|m| match &m.shard {
+            Some(Shard::Key(key)) => m.scalar(key).map(|s| ts_type(&s.ty, true)),
+            _ => None,
+        })
+        .collect();
+    let (shard_method, shard_option) = match keys.is_empty() {
+        true => (String::new(), ""),
+        false => (
+            format!(
+                "  /** The same client limited to one shard key value: reads and writes of `@@shard(key:)` models get `key = value`, so Citus sends them to the one node that holds it. */\n  shard(value: {}): UnifiedDb {{\n    return new UnifiedDb(this.orm.shard(value));\n  }}\n",
+                keys.into_iter().collect::<Vec<_>>().join(" | ")
+            ),
+            "; /** Refuse, not warn about, a query on a sharded model that does not pin its key. */ strictShards?: boolean",
+        ),
+    };
     let _ = writeln!(
         w,
         "  }}\n\
          \x20 /** Runs `work` in one transaction: committed if it resolves, rolled back if it throws. Use `tx`, not the outer client, inside. */\n\
          \x20 transaction<T>(work: (tx: UnifiedDb) => Promise<T>): Promise<T> {{\n    return this.orm.transaction((orm) => work(new UnifiedDb(orm)));\n  }}\n\
-         {as_method}\
+         {as_method}{shard_method}\
          \x20 close(): void {{\n    (this.orm.client as {{ close?(): void }}).close?.();\n  }}\n}}\n\n\
          /**\n * A client over PostgreSQL through an adapter from ./adapters, such as\n * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.\n */\n\
-         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string }} = {{}}): Promise<UnifiedDb> {{\n  return new UnifiedDb(await connect(await adapter, SCHEMA, options));\n}}{auth_type}"
+         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string{shard_option} }} = {{}}): Promise<UnifiedDb> {{\n  return new UnifiedDb(await connect(await adapter, SCHEMA, options));\n}}{auth_type}"
     );
     Ok(out)
 }

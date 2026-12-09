@@ -1,7 +1,7 @@
 //! Generates a typed Go client for PostgreSQL: one file of models and one of runtime, in the
 //! caller's package, over database/sql: it imports only the standard library.
 use crate::{Result, ident, qualified, search_parts};
-use db_schema::{Arity, Model, Schema, Type};
+use db_schema::{Arity, Model, Schema, Shard, Type};
 use std::fmt::Write as _;
 
 pub const MARKER: &str = "// @generated";
@@ -690,6 +690,29 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         "// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.\nfunc New(q Querier) *DB {{\n\treturn &DB{{\n\t\tq: q,\n{tables}\t}}\n}}\n"
     );
     w += "// Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.\n// Use tx, not the outer client, inside.\nfunc (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {\n\treturn inTx(ctx, d.q, func(tx Querier) error { return work(New(tx)) })\n}\n";
+    // Shard, when a model is spread over Citus nodes by a key: every such table gets key = value.
+    let mut sharded = String::new();
+    for m in &schema.models {
+        if let Some(Shard::Key(key)) = &m.shard {
+            let column = m
+                .scalar(key)
+                .ok_or_else(|| format!("unknown field {key}"))?
+                .column
+                .clone();
+            let name = exported(&m.name);
+            let _ = writeln!(
+                sharded,
+                "\ts.{name} = s.{name}.shard({}, value)",
+                quoted(&ident(&column))?
+            );
+        }
+    }
+    if !sharded.is_empty() {
+        let _ = write!(
+            w,
+            "\n// Shard returns the client limited to one shard key value: reads, updates and deletes of\n// @@shard(key:) models get key = value, so Citus sends them to the one node that holds it,\n// and Create fills the key or refuses another value. Inside Tx, call Shard on tx.\nfunc (d *DB) Shard(value any) *DB {{\n\ts := *d\n{sharded}\treturn &s\n}}\n"
+        );
+    }
     if !methods.is_empty() {
         w += "\n";
         w += methods.trim_end();
@@ -786,6 +809,27 @@ mod tests {
         assert!(runtime.contains("set_config('search_path', $1, true)"));
         assert!(runtime.contains("to_regnamespace($1) IS NOT NULL"));
         assert!(!runtime.contains("set_config('search_path', $1, false)"));
+    }
+
+    /// Shard limits every key-sharded table to the key, by its column, and leaves reference
+    /// tables alone; a schema without shards has no Shard. Every statement path adds the key.
+    #[test]
+    fn shard_limits_key_sharded_tables_to_one_key() {
+        let source = "model Country { id Int @id @@shard(reference) }\n\
+            model Order { customerId Int @map(\"customer_id\") id Int @@id([customerId, id]) @@shard(key: customerId) }";
+        let go = &generate(&db_schema::parse(source).unwrap(), "app").unwrap()[0].1;
+        let at = go.find("func (d *DB) Shard(value any) *DB {").expect(go);
+        let method = &go[at..at + go[at..].find("\n}\n").unwrap()];
+        assert!(
+            method.contains(r#"s.Order = s.Order.shard("\"customer_id\"", value)"#),
+            "{method}"
+        );
+        assert!(!method.contains("Country"), "{method}");
+        let plain = &generate(&db_schema::parse(BLOG).unwrap(), "blog").unwrap()[0].1;
+        assert!(!plain.contains("Shard("));
+        let runtime = include_str!("runtime.go");
+        assert_eq!(runtime.matches("= t.scoped(").count(), 4);
+        assert!(runtime.contains("this client is limited to"));
     }
 
     /// Between two models a traversal is one step, and a reached record whose key equals the
