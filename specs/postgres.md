@@ -431,6 +431,73 @@ and sent as parameters.
 
 `examples/store` runs the same program in both languages against one schema.
 
+## Reads with include
+
+What each client sends for a nested include such as customer → orders → items, with `P`
+parents at the top:
+
+| Client and backend | Statements | Round trips | Columns | Slices inside an include |
+| --- | --- | --- | --- | --- |
+| TypeScript on PostgreSQL | 1 | 1 | selected only, every level | `where`, `orderBy`, `take`, `skip` in the statement |
+| TypeScript on the native engine | 1 per level per 1,000 parent keys | that + `BEGIN` + `ROLLBACK` | selected, plus keys and join fields | `where`, `orderBy` in SQL; `take`, `skip` in memory |
+| Rust `db-orm` (native engine only) | as TypeScript on the native engine | as above | as above | as above |
+| Go `Load<Model><Relation>` | 1 per relation per 500 parent keys | 1 per call | every column | none: all related rows, by primary key |
+
+None of them grows with `P` (no N+1): the batched plans read one level with
+`IN (key, …)`. Before this change TypeScript on PostgreSQL took the batched plan too: 5
+statements and 6 round trips for customer → orders → items plus a to-one card (`BEGIN`,
+one `SELECT` per level, `ROLLBACK`), read every related row of every parent and cut `take`
+per parent in memory.
+
+Prisma has the same two plans: one query per relation level with `IN (…)` (its default), and
+`relationJoins`, which writes one statement with a `LATERAL` join and JSON aggregation per
+relation. On PostgreSQL the runtime now writes the second kind of statement:
+
+- Each relation is a correlated subquery in the select list, which PostgreSQL plans like
+  a lateral join and runs per parent row after the parent's `ORDER BY` and `LIMIT`. A list
+  aggregates with `json_agg(… ORDER BY …)`, empty as `[]`; with `take` or `skip` the slice is
+  taken in an inner `ORDER BY … LIMIT … OFFSET`, which an index on the foreign key and the
+  order serves. A to-one relation is `json_build_array(…)` of its first row, or NULL.
+- Each row of a relation is a positional `json_build_array` of the selected columns, each cast
+  to text, and of its own relations. The runtime reads each text by the field's schema type
+  with the same parsers as a plain column, so 64-bit integers, decimals, microseconds, bytes,
+  arrays and JSON decode to exactly what a plain read gives. Join and order columns are used
+  inside the statement and are not sent back.
+- Every value, `take` and `skip` included, is a bound parameter; every table, column and alias
+  comes from the schema model.
+- One statement is one snapshot, so the read no longer opens a transaction. Row security
+  applies to each subquery, so under `db.as` an include shows the rows the role may see.
+- The batched plan stays for a backend without `textReader` (the native engine) and for a
+  level the statement cannot carry: more than 100 fields and relations in one row (the
+  argument limit of `json_build_array`), or a `File` or unsupported field.
+
+`clients/typescript/test/include.test.ts` checks the statement, the statement count, that the
+two plans return identical records, selected columns, `where`/`orderBy`/`take`/`skip` inside
+an include, empty and null relations, and row security under `as`.
+`node clients/typescript/test/include.bench.ts` prints statements and median times of both
+plans.
+
+Run on 2026-12-09, Node 24.17, the database in Docker on the same machine (no network
+latency, so this understates what each saved round trip is worth), 200 customers × 10 orders × 5
+items, median of 30 runs, milliseconds. The batched plan reads 6 statements for every customer
+because its 1,990 order keys need two `IN` lists for the items.
+
+| Read | PostgreSQL 17.12, batched | joined | PostgreSQL 19.0, batched | joined |
+| --- | ---: | ---: | ---: | ---: |
+| 50 customers → orders → items | 5 st., 8.51 | 1 st., 6.77 | 5 st., 8.51 | 1 st., 6.47 |
+| every customer → orders → items | 6 st., 30.48 | 1 st., 27.89 | 6 st., 30.02 | 1 st., 25.60 |
+| 50 customers → latest 3 orders → items | 5 st., 7.11 | 1 st., 2.61 | 5 st., 6.83 | 1 st., 2.46 |
+| the same, one selected column per level | 5 st., 5.45 | 1 st., 1.20 | 5 st., 5.08 | 1 st., 1.13 |
+| one customer by key → orders → items | 5 st., 1.22 | 1 st., 0.43 | 5 st., 1.22 | 1 st., 0.42 |
+
+A first version that read the aggregated JSON with the big-integer-aware parser and looked up
+each value's type per row was slower than the batched plan on the two full trees (19.4 against
+16.2 and 43.0 against 39.3 ms); the relation columns now arrive as text read by plain
+`JSON.parse`, every leaf being a string, with each field's reader chosen once per read.
+
+Not changed: the Go loaders (Go has no include tree to send as one statement; they stay
+batched and read every column) and Rust `db-orm`, which reaches only the native engine.
+
 ## Evidence
 
 Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:

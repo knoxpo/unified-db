@@ -1,4 +1,4 @@
-// udb:owned 36d98994bf44583e — written by `udb generate`; this file is yours to edit.
+// udb:owned e2c01375c20b85c9 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runs the ORM's operations on PostgreSQL 17 or later, whose tables `udb push` created from
 // the same schema file. Driver-free: every statement goes through an Adapter (see
@@ -8,7 +8,7 @@
 import { Orm } from "./orm.ts";
 import type { Schema } from "./orm.ts";
 import { UnifiedDbError, parse, stringify } from "./values.ts";
-import type { Executor, Value } from "./values.ts";
+import type { Executor, Type, Value } from "./values.ts";
 
 /** A statement's result: column names and type OIDs, each value in PostgreSQL's text form. */
 export interface Result {
@@ -254,6 +254,30 @@ function nested(kind: string, items: unknown): Value {
   return Array.isArray(items) ? { Array: items.map((item) => nested(kind, item)) } : value(kind, items as string);
 }
 
+/**
+ * The wire kind a column of schema type `type` reads as: the one its type OID gives a plain
+ * read. A declared type, or a list of one, is a JSON column; other lists are arrays.
+ */
+function kindOf(type: Type): string {
+  let base = type;
+  while (typeof base === "object" && "Array" in base) base = base.Array;
+  if (typeof base === "object" && "Composite" in base) return "Json";
+  const kind =
+    typeof base === "string"
+      ? base
+      : "Decimal" in base
+        ? "Decimal"
+        : "Vector" in base
+          ? "Vector"
+          : "TimestampP" in base
+            ? "Timestamp"
+            : "TimeP" in base
+              ? "Time"
+              : "Text";
+  if (kind === "File" || (typeof base === "object" && "Unsupported" in base)) throw invalid("this type is not read from text");
+  return base === type ? kind : `${kind}[]`;
+}
+
 /** A JSON path of plain members and array positions, as a `jsonb_set` path. */
 function jsonPath(path: string): string[] {
   const steps = [...path.matchAll(/\.([A-Za-z_]\w*)|\[(\d+)\]/g)];
@@ -311,6 +335,14 @@ export class PostgresExecutor implements Executor {
   }
   close(): void {
     void this.adapter.close().catch(() => {});
+  }
+  /** Reads columns of schema type `type` from their text form, as `query` reads one by type OID. */
+  textReader(type: Type): (text: string | null) => Value {
+    const kind = kindOf(type);
+    // A boolean cast to text is `true`; the type's own output, and an array's elements, `t`.
+    if (kind === "Bool") return (text) => (text === null ? "Null" : { Bool: text === "true" || text === "t" });
+    if (kind.endsWith("[]")) return (text) => (text === null ? "Null" : nested(kind.slice(0, -2), parseArray(text)));
+    return (text) => (text === null ? "Null" : value(kind, text));
   }
 
   private async run(text: string, values: (string | null)[]): Promise<Result> {

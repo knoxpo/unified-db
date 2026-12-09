@@ -655,15 +655,21 @@ export class Orm {
     return `${name} ${SIGNS[filter.op]} ${bind(filter.value)}`;
   }
 
-  private async fetch(info: Info, query: Query, extra: string[] = []): Promise<Rec[]> {
-    const links = query.include.map(([relation]) => this.link(info, relation));
-    const key = info.def.primary_key;
-    const fields = [...(query.select ?? info.scalars.keys())];
-    for (const field of [...key, ...extra, ...links.flatMap((l) => l.local)]) {
-      if (!fields.includes(field)) fields.push(field);
+  /** The ORDER BY terms of a query's order, the primary key breaking ties. */
+  private ordering(info: Info, alias: string, order: [string, boolean][]): string {
+    const all = [...order];
+    for (const field of info.def.primary_key) {
+      if (!all.some(([f]) => f === field)) all.push([field, false]);
     }
-    const params: Value[] = [];
-    let text = `SELECT ${fields.map((f) => column(info, "t0", f)).join(", ")} FROM ${table(info)} AS t0`;
+    return all.map(([f, d]) => `${column(info, alias, f)} ${d ? "DESC" : "ASC"}`).join(", ");
+  }
+  /**
+   * `SELECT outputs FROM table AS t0` with the query's condition, cursor, order and slice. With
+   * `bind`, the row count and offset are parameters too.
+   */
+  private statement(info: Info, query: Query, outputs: string[], params: Value[], bind: boolean): string {
+    const key = info.def.primary_key;
+    let text = `SELECT ${outputs.join(", ")} FROM ${table(info)} AS t0`;
     let order = [...query.order];
     const conditions: string[] = [];
     if (query.filter) conditions.push(this.sql(info, "t0", query.filter, 0, params));
@@ -688,12 +694,112 @@ export class Orm {
       conditions.push(this.sql(info, "t0", { or: alternatives }, 0, params));
     }
     if (conditions.length > 0) text += ` WHERE ${conditions.join(" AND ")}`;
-    for (const field of key) {
-      if (!order.some(([f]) => f === field)) order.push([field, false]);
+    text += ` ORDER BY ${this.ordering(info, "t0", order)}`;
+    const slice = (n: number) => (bind ? `$${params.push({ Int: BigInt(n) })}` : String(n));
+    if (query.take !== undefined) text += ` LIMIT ${slice(query.take)}`;
+    if (query.skip !== undefined) text += ` OFFSET ${slice(query.skip)}`;
+    return text;
+  }
+
+  /** Whether `joined` can read an include tree: every level's row fits one json_build_array
+   *  (100 arguments) and holds only types read back from their text form. */
+  private joinable(info: Info, query: Query): boolean {
+    return query.include.every(([relation, sub]) => {
+      const target = this.link(info, relation).target;
+      const fields = sub.select ?? [...target.scalars.keys()];
+      const readable = (field: string) => {
+        let ty = scalar(target, field).ty;
+        while (typeof ty === "object" && "Array" in ty) ty = ty.Array;
+        return ty !== "File" && !(typeof ty === "object" && "Unsupported" in ty);
+      };
+      return fields.length + sub.include.length <= 100 && fields.every(readable) && this.joinable(target, sub);
+    });
+  }
+  /**
+   * A read and its whole include tree as one statement (PostgreSQL). Each relation is a
+   * correlated subquery that filters, orders and slices its rows inside the statement and
+   * aggregates them to JSON; to-one relations are one JSON row or NULL. Nested columns travel in
+   * their text form and `reader` turns them back into wire values by schema type, so they decode
+   * exactly as the columns of a plain read do. Only selected columns leave the database.
+   */
+  private async joined(info: Info, query: Query, reader: (type: Type) => (text: string | null) => Value): Promise<Rec[]> {
+    interface Level {
+      info: Info;
+      fields: string[];
+      read: ((text: string | null) => Value)[];
+      include: [string, boolean, Level][];
     }
-    text += ` ORDER BY ${order.map(([f, d]) => `${column(info, "t0", f)} ${d ? "DESC" : "ASC"}`).join(", ")}`;
-    if (query.take !== undefined) text += ` LIMIT ${query.take}`;
-    if (query.skip !== undefined) text += ` OFFSET ${query.skip}`;
+    const params: Value[] = [];
+    let aliases = 0;
+    const nest = (parent: Info, at: string, relation: string, sub: Query): [string, boolean, Level] => {
+      const link = this.link(parent, relation);
+      const target = link.target;
+      const alias = `j${++aliases}`;
+      const fields = sub.select ?? [...target.scalars.keys()];
+      const level: Level = { info: target, fields, read: fields.map((f) => reader(scalar(target, f).ty)), include: [] };
+      const parts = level.fields.map((f) => `${column(target, alias, f)}::text`);
+      for (const [name, inner] of sub.include) {
+        const [text, many, child] = nest(target, alias, name, inner);
+        parts.push(`(${text})`);
+        level.include.push([name, many, child]);
+      }
+      const conditions = link.local.map((local, i) => `${column(target, alias, link.remote[i])} = ${column(parent, at, local)}`);
+      if (sub.filter) conditions.push(this.sql(target, alias, sub.filter, 0, params));
+      const row = `json_build_array(${parts.join(", ")})`;
+      const from = `FROM ${table(target)} AS ${alias} WHERE ${conditions.join(" AND ")}`;
+      const order = this.ordering(target, alias, sub.order);
+      const bind = (n: number) => `$${params.push({ Int: BigInt(n) })}`;
+      // A to-one relation is its first row; take does not apply to it.
+      const limit = !link.many ? " LIMIT 1" : sub.take === undefined ? "" : ` LIMIT ${bind(sub.take)}`;
+      const offset = sub.skip ? ` OFFSET ${bind(sub.skip)}` : "";
+      let text: string;
+      if (!link.many) {
+        text = `SELECT ${row} ${from} ORDER BY ${order}${limit}${offset}`;
+      } else if (!limit && !offset) {
+        text = `SELECT COALESCE(json_agg(${row} ORDER BY ${order}), '[]') ${from}`;
+      } else {
+        // The slice is taken in order, then aggregated in the same order.
+        text =
+          `SELECT COALESCE(json_agg(${alias}s.e ORDER BY ${alias}s.n), '[]') FROM (SELECT ${row} AS e, ` +
+          `row_number() OVER (ORDER BY ${order}) AS n ${from} ORDER BY ${order}${limit}${offset}) AS ${alias}s`;
+      }
+      return [text, link.many, level];
+    };
+    const fields = query.select ?? [...info.scalars.keys()];
+    const outputs = fields.map((f) => column(info, "t0", f));
+    const include = query.include.map(([relation, sub], i) => {
+      const [text, many, level] = nest(info, "t0", relation, sub);
+      // As text: every leaf is a string or null, so plain JSON.parse reads it.
+      outputs.push(`(${text})::text AS ${quote(`r${i}`)}`);
+      return [relation, many, level] as const;
+    });
+    const decode = (level: Level, row: any[]): Rec => {
+      const record: Rec = {};
+      level.fields.forEach((f, i) => (record[f] = level.read[i](row[i])));
+      level.include.forEach(([name, many, child], j) => (record[name] = relation(child, many, row[level.fields.length + j])));
+      return record;
+    };
+    const relation = (level: Level, many: boolean, node: any): Rec[] | Rec | null =>
+      many ? (node as any[][]).map((r) => decode(level, r)) : node === null ? null : decode(level, node);
+    const { rows } = await this.run(this.statement(info, query, outputs, params, true), params);
+    return rows.map((row) => {
+      const record: Rec = Object.fromEntries(fields.map((f, i) => [f, row[i]]));
+      include.forEach(([name, many, level], j) => {
+        const cell = row[fields.length + j];
+        record[name] = relation(level, many, cell === "Null" ? null : JSON.parse((cell as { Text: string }).Text));
+      });
+      return record;
+    });
+  }
+
+  private async fetch(info: Info, query: Query, extra: string[] = []): Promise<Rec[]> {
+    const links = query.include.map(([relation]) => this.link(info, relation));
+    const fields = [...(query.select ?? info.scalars.keys())];
+    for (const field of [...info.def.primary_key, ...extra, ...links.flatMap((l) => l.local)]) {
+      if (!fields.includes(field)) fields.push(field);
+    }
+    const params: Value[] = [];
+    const text = this.statement(info, query, fields.map((f) => column(info, "t0", f)), params, false);
     const { rows } = await this.run(text, params);
     const records: Rec[] = rows.map((row) => Object.fromEntries(fields.map((f, i) => [f, row[i]])));
 
@@ -745,8 +851,12 @@ export class Orm {
   // ---- reads ----
 
   private many(info: Info, query: Query): Promise<Rec[]> {
-    // A read with include spans several statements, so it gets one snapshot.
-    return query.include.length === 0 ? this.fetch(info, query) : this.atomic(false, () => this.fetch(info, query));
+    if (query.include.length === 0) return this.fetch(info, query);
+    // One statement where the backend reads nested rows back by type (PostgreSQL); elsewhere
+    // one statement per relation level, batched by parent keys, in one snapshot.
+    const reader = this.client.textReader?.bind(this.client);
+    if (reader && this.joinable(info, query)) return this.joined(info, query, reader);
+    return this.atomic(false, () => this.fetch(info, query));
   }
   private async unique(info: Info, key: Key, shape: Query): Promise<Rec | null> {
     const fields = key.map(([field]) => field).sort();

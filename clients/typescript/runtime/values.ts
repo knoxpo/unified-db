@@ -212,6 +212,12 @@ export function decode(value: Value): unknown {
 /** Anything that can run one wire operation and return its output. */
 export interface Executor {
   execute(transaction: unknown, operation: unknown, requestId?: string): Promise<any>;
+  /**
+   * Reads columns of schema type `type` from their text form (PostgreSQL). A backend that has
+   * it runs a read and its whole include tree as one statement; one without it, one statement
+   * per relation level.
+   */
+  textReader?(type: Type): (text: string | null) => Value;
 }
 
 export function requestId(): string {
