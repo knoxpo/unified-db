@@ -43,8 +43,8 @@ Everything else is refused when the schema is read, by name, such as
   security, and a client-only check would be the only one;
 - `@default`: nothing fills a column in; a client writes every column;
 - `@was` and `@@was`: there is no migration to carry a rename;
-- a primary key of several fields; `Vector`, `File` and `Unsupported(...)` columns; columns
-  of a declared `type`, whose shape a database checks and Redis does not;
+- a primary key of several fields; `Vector` and `File` columns; columns of a declared
+  `type`, whose shape a database checks and Redis does not;
 - functions, procedures and triggers over a redis model.
 
 ## Storage
@@ -52,7 +52,7 @@ Everything else is refused when the schema is read, by name, such as
 - One hash per row at `<prefix>:<key>`: `session:abc`, `Counter:42`. A text, integer or
   UUID key is written as itself.
 - Each column is one field of the hash, named as the schema names the field. Its value is
-  the wire value in JSON text, the form the other backends are sent: `{"Int":7}`,
+  the client runtime's tagged value in JSON text: `{"Int":7}`,
   `{"Text":"gold"}`, `"Null"`. An `Int` beyond 2^53 and a `Timestamp` in microseconds read
   back exactly.
 - A write is `MULTI`, `DEL`, `HSET` of every column, `EXPIRE` when the model has `@@ttl`,
@@ -61,6 +61,10 @@ Everything else is refused when the schema is read, by name, such as
 - Whether keys survive a restart is the server's persistence setting, not the schema's.
 - Nothing is pushed: `udb validate` checks the models, and `udb diff`, `push` and
   `partitions` skip a redis datasource. Removing a model leaves its keys in the server.
+- `udb stats` and `udb studio` connect to a redis datasource through its `url env("NAME")`:
+  `stats` reads the server's `INFO`, and the Studio browses the hashes under each model's
+  prefix and runs one command at a time (see Statistics and Studio in
+  [postgres.md](postgres.md)). No other `udb` command connects to Redis.
 - `version` is recorded and not checked against the server.
 
 ## TypeScript client
@@ -91,8 +95,7 @@ await db.session.delete("abc"); // false when there was none
 
 ## Not built
 
-- A Go or Rust client for a redis datasource.
+- A Go client for a redis datasource.
 - Secondary indexes, scans, counters, lists, sets, streams and publish/subscribe.
 - Defaults, relations and references checked across datasources.
 - Checking the server's version, or its persistence setting.
-- The native engine does not take a schema with a redis datasource.

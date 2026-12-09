@@ -3,21 +3,22 @@
 Experimental. The language, the schema model JSON and the generated client API may
 change without a compatibility promise.
 
-One schema file describes collections, relations, graph edges and indexes. The
-`unified-db` binary checks it, makes a database match it, and generates a typed
-client from it. The crates are `db-schema` (language, model, planner, generators),
-`db-orm` (client runtime) and the commands in `db-admin`.
+One schema file describes collections, relations, graph edges and indexes. The `udb`
+binary checks it, makes a database match it, and generates typed clients from it. The
+crates are `db-schema` (language, model, TypeScript and diagram generators) and `udb-pg`
+(the `udb` commands, the PostgreSQL planner and the Go generator). A schema targets
+PostgreSQL 17 or later ([postgres.md](postgres.md)) and Redis 7 or later
+([redis.md](redis.md)).
 
 ```
-schema.udb ──parse──▶ schema model ──plan against live catalog──▶ one transaction of wire operations
+schema.udb ──parse──▶ schema model ──plan against the live database──▶ one transaction of SQL
                            │
-                           └──generate──▶ typed client ──▶ db-orm runtime ──▶ native protocol
+                           └──generate──▶ typed client ──▶ runtime and adapter ──▶ the database's driver
 ```
 
-Nothing here adds a second data path. A push is ordinary wire operations
-(`NamespaceCreate`, `CreateTable`, `ApplyMigration`, index operations) and a client
-sends parameterized SQL and native operations, so authorization, row policies,
-constraints, provenance and index maintenance are the core's.
+Nothing here adds a second data path. A push is ordinary SQL and a client sends
+parameterized SQL, so privileges, row security, constraints and index maintenance are
+the database's.
 
 ## Language
 
@@ -58,7 +59,7 @@ model Post {
   author   User @relation(fields: [authorId], references: [id], onDelete: Cascade)
 
   @@namespace("blog")
-  @@search(name: "post_text", fields: [title: 2.0], facets: [authorId], sort: [id: Desc], typo: true)
+  @@search(name: "post_text", fields: [title: 2.0], facets: [authorId])
 }
 
 model Session {
@@ -114,9 +115,9 @@ see one model; a query that filters on the field reads only the pieces it needs.
 - `hash: id, count: 16`: rows spread evenly over 2 to 256 pieces.
 
 The field is required, and the primary key and every unique constraint include it, because
-PostgreSQL keeps keys unique within a piece. A `MemoryOnly` model cannot be partitioned. The
-native engine refuses the attribute. Changing how a pushed table is split, or changing or
-removing a list or hash piece, would move rows, and a push refuses it.
+PostgreSQL keeps keys unique within a piece. A `MemoryOnly` model cannot be partitioned.
+Changing how a pushed table is split, or changing or removing a list or hash piece, would
+move rows, and a push refuses it.
 
 
 ### Tenants
@@ -136,7 +137,6 @@ and underscores, starting with a letter.
   "acme", func(db *store.DB) error { … })` in Go, which sets the tenant for one transaction.
   Both refuse a tenant without a schema, and a push refuses while `public` holds a table
   with a tenant table's name, so a connection never falls through to shared rows.
-- The native engine refuses the attribute.
 
 ### Shards
 
@@ -164,7 +164,6 @@ model Order {
   that is not sharded and one that is cannot be joined by a key in either direction.
 - Refused: `@@shard` with `@@tenant` or `@@storage(MemoryOnly)`, and triggers on a sharded
   model (Citus does not run them). A sharded model may also be partitioned.
-- The native engine refuses the attribute.
 
 ### Access
 
@@ -235,34 +234,32 @@ policy bigOrders on Order {
   `db.as({ userId: 1 }, …)`, `db.As(ctx, store.Auth{UserId: 1}, …)`. Without it, a connection keeps its login's
   access, as migrations and back-office jobs need. Clients read back the rows they write, so a
   role that creates or updates needs `read` on those rows too.
-- PostgreSQL only (see `specs/postgres.md`, Access); the native engine refuses schemas with
-  roles or rules, its grants being managed through its admin interface.
+- PostgreSQL only (see `specs/postgres.md`, Access).
 
 Comments start with `//`. A `///` comment documents what it sits on: `///` lines right
 above a model, type, enum, field, enum value or routine, or a `///` comment at the end of
 its line. Editors show it on hover; it does not change the schema. Names are ASCII letters,
 digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 
-| Type | Catalog type |
+| Type | Meaning |
 | --- | --- |
-| `Bool`, `Int`, `Float`, `Text`, `Bytes`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval` | the same core type |
+| `Bool`, `Int`, `Float`, `Text`, `Bytes`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval` | scalars; `Int` is 64-bit, `Timestamp` has microseconds (PostgreSQL types in `specs/postgres.md`, Mapping) |
 | `Decimal(p, s)` | decimal, `1 <= p <= 38`, `s <= p` |
-| `Varchar(n)` | the `varchar_n` domain SQL's `VARCHAR(n)` produces |
-| `Vector(n)` | `n` numbers for nearest-neighbor queries; PostgreSQL only (see `specs/postgres.md`), the native engine refuses it |
-| `Timestamp(p)`, `Time(p)` | the `timestamp_p` / `time_p` domain SQL's `TIMESTAMP(p)` / `TIME(p)` produces, `0 <= p <= 5`: the database rounds every assigned value to p fractional-second digits |
-| `Json` | JSON without a bound schema |
-| `File` | object-storage file field without a named connection |
+| `Varchar(n)` | text of at most `n` characters, as SQL's `VARCHAR(n)` |
+| `Vector(n)` | `n` numbers for nearest-neighbor queries; PostgreSQL only (see `specs/postgres.md`) |
+| `Timestamp(p)`, `Time(p)` | as SQL's `TIMESTAMP(p)` / `TIME(p)`, `0 <= p <= 5`: the database rounds every assigned value to p fractional-second digits |
+| `Json` | JSON without a declared shape |
+| `File` | a file in object storage; parsed, and refused by both PostgreSQL and Redis |
 | an `enum` name | an enum type with those values |
-| a `type` name | `Json` bound to the JSON schema of that type |
+| a `type` name | `Json` bound to the shape of that type |
 | `T[]` | array of `T` |
 | `T?` | nullable |
-| `Unsupported("…")` | any other catalog type, carried verbatim as its JSON form |
 
 | Field attribute | Meaning |
 | --- | --- |
 | `@id` | single-field primary key |
 | `@unique` | unique constraint on the field |
-| `@default(uuid() \| now() \| literal)` | value a generated client supplies on create |
+| `@default(uuid() \| now() \| literal)` | value of the column when a create leaves it out (see Limits) |
 | `@map("column")` | column name when it differs from the field name |
 | `@was("old_column")` | the column's earlier name; plans a rename instead of add and drop |
 | `@relation(["name",] fields: […], references: […], onDelete: Restrict \| Cascade \| SetNull)` | foreign key on this model |
@@ -279,8 +276,8 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | nearest-neighbor index over a `Vector` field; PostgreSQL only |
 | `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […], …)` | full-text index over `Text` fields; query-time arguments below |
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |
-| `@@check("age >= 0")` | a condition every row satisfies, as SQL over the column names; repeatable |
-| `@@storage(MemoryOnly)` | memory-only collection (default durable) |
+| `@@check("age >= 0")` | a condition every row satisfies: one SQL expression over the model's own column names; repeatable |
+| `@@storage(MemoryOnly)` | an `UNLOGGED` table on PostgreSQL (default durable; see `specs/postgres.md`) |
 | `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
 | `@@tenant` | one copy of the collection per tenant; PostgreSQL only (see Tenants) |
 | `@@ttl(seconds)` | a row is removed that long after it was last written; a model in a `redis` datasource only (see [redis.md](redis.md)) |
@@ -296,28 +293,29 @@ Two relations between the same pair of models need distinct names.
 ### JSON types
 
 A `type` block declares the shape of a JSON value. A model field of that type, or of
-a list of it (`Address[]`), is one `Json` column bound to the JSON schema the type
-denotes, and the core checks every write and every stored row against it.
+a list of it (`Address[]`), is one `Json` column bound to the shape the type
+denotes, and the database checks every write and every stored row against it (on
+PostgreSQL, a `CHECK` on the column).
 
 - A type holds fields only: `Bool`, `Int`, `Float`, `Text`, `Json`, enums, other types,
   and lists of those. A member may carry bounds the database checks: `@min(n)` and
   `@max(n)` on `Int` and `Float` (inclusive), `@minItems(n)` and `@maxItems(n)` on a
   list. No other attributes. Anything else (`Uuid`, `Timestamp`, `Decimal`, …)
-  is refused, because the core's JSON schema subset cannot check it.
+  is refused, because JSON has no such value for the database to check.
 - A member marked `?` may be absent or `null`. Every other member is required.
 - Members the type does not declare are rejected (`additionalProperties: false`).
 - Types may nest up to 8 deep and may not refer to themselves.
-- Changing a type is a column type change: the push succeeds only if every stored
+- Changing a type replaces the column's check: the push succeeds only if every stored
   value already fits the new shape. Adding an optional member always fits; adding a
   required one does not while rows exist.
-- Plain `Json` stays unchecked and leaves a schema bound by other means alone.
+- Plain `Json` stays unchecked.
 - `@@jsonIndex` works on a field of a declared type.
 
 ### Search settings
 
-Further `@@search` arguments set how structured search requests use the index. They
-are query-time only: changing them updates the index in place (`UpdateSearchSettings`)
-and never rebuilds postings.
+Further `@@search` arguments set how search requests use the index. The language parses
+all of them. PostgreSQL takes `facets` and refuses the others, as it refuses `k1`, `b` and
+`stopWords` (see `specs/postgres.md`).
 
 | Argument | Meaning |
 | --- | --- |
@@ -333,14 +331,14 @@ and never rebuilds postings.
 | `attributeOrder: [title, body]` | index fields from most to least important |
 
 Facet size and order, typo word lengths, typo-exempt words and per-field typo
-switches have no syntax; a push keeps whatever the database holds for them.
+switches have no syntax.
 
 ### Rules enforced, not approximated
 
 - Every model needs a primary key of non-null fields.
 - `references` must be the target's primary key or a unique set, with matching types.
 - Related models must share a storage policy. Updates of a referenced key are always
-  restricted by the core, so there is no `onUpdate`.
+  restricted, so there is no `onUpdate`.
 - Unknown attributes, arguments and types are errors with a line and column.
 - SQL folds unquoted identifiers to lower case. A model named `Post` is the collection
   `"Post"` in SQL; map it with `@@map("posts")` for unquoted use. Generated clients
@@ -348,43 +346,32 @@ switches have no syntax; a push keeps whatever the database holds for them.
 
 ### Limits
 
-- **Defaults are client-side.** The catalog stores no column defaults. `@default`
-  is applied by generated clients on create; rows inserted through raw SQL or another
-  writer do not get it. On push, a literal or `now()` default only backfills existing
-  rows when a required field is added.
-- **No value conversion.** A changed field type is sent with the stored values
-  unchanged and the core revalidates every row, so the change succeeds only if every
-  stored value already fits (widening an enum, `Text` to a long enough `Varchar`).
-  The one exception is a change of `Timestamp` or `Time` precision, where the core
-  rounds the stored values and fails the push if two rows round onto one key.
-- **Checks are written, not read.** `@@check` names columns the way SQL does, so a
-  mixed-case column is quoted inside the string. A file that declares at least one
-  check owns the collection's checks and replaces them; the stored rows must satisfy
-  the new ones. A file that declares none leaves existing checks alone, and a pull
-  notes them instead of printing them.
-- **Kept but not shown.** Hidden fields and search-index synonyms and related fields
-  have no syntax. A push preserves them; a pull notes them.
-- **Pulled types are renamed.** `schema pull` turns a bound JSON schema back into
-  `type` blocks named after the collection and field (`CustomerAddress`), with members
-  in name order; the original type names are not stored. A schema the language cannot
-  say exactly stays `Unsupported("…")` and pushes back unchanged.
+- **Defaults.** On PostgreSQL `@default` is a column `DEFAULT`, so a row gets it whoever
+  inserts it. The TypeScript client also fills `uuid()`, `now()` and literal defaults
+  itself on create; a function default is left to the database. A redis model takes no
+  `@default`.
+- **A type change is a cast.** A changed field type is sent as `ALTER COLUMN … TYPE … USING
+  column::type` and needs `--accept-data-loss`, widening changes included. PostgreSQL
+  converts the stored values, and the push fails if one cannot be cast.
+- **Checks are validated as written.** `@@check` is one SQL expression that names only the
+  model's own columns, the way SQL names them, so a mixed-case column is quoted inside
+  the string. The parser refuses a second expression, an unknown column, a qualified name
+  and a subquery; PostgreSQL checks functions and types at push. On a table the file
+  declares, a push drops a check the file does not declare, and the stored rows must
+  satisfy a new one.
 - **Types are checked by the database, not the client.** Generated clients give a
   declared type a struct or interface, but only the database refuses a value of the
-  wrong shape. Both clients filter on Bool, Int, Float, Text and enum members, also
-  through nested types: `Geo::lat(Contact::home(profile::contact())).gte(48.5)` in
-  Rust, `where: { contact: { member: { home: { lat: { gte: 48.5 } } } } }` in
-  TypeScript. List and free `Json` members have no member filter.
-- **Storage.** A collection is durable unless it says `@@storage(MemoryOnly)`. The
-  policy of an existing collection cannot change.
+  wrong shape. The TypeScript client filters on Bool, Int, Float, Text and enum members,
+  also through nested types: `where: { contact: { member: { home: { lat: { gte: 48.5 } } } } }`.
+  List and free `Json` members have no member filter.
+- **Storage.** A collection is durable unless it says `@@storage(MemoryOnly)`. A push
+  changes the policy of an existing table with `ALTER TABLE … SET LOGGED` or `UNLOGGED`.
 - **History is a record, not a script.** A push compares the file with the live
-  catalog and records itself in the `_schema_migrations` collection, in the same
-  transaction: time, the changes, whether data was discarded, and the schema text.
-  `schema rollback` pushes the schema recorded before the latest entry, pruning what
-  was added since. It restores structure only; dropped values are gone. There are no
-  hand-written up or down migrations, and pushes made before this, or by another tool,
-  are not in the record.
-- **Blocking.** Schema changes rewrite and revalidate affected rows inside the
-  transaction. There are no online builds.
+  database and records itself in `public._udb_migrations`, in the same transaction: time,
+  the SQL it ran and the schema text. There are no hand-written up or down migrations
+  and no rollback, and changes made by another tool are not in the record.
+- **Blocking.** A push is one transaction: indexes are built without `CONCURRENTLY`, and
+  schema changes hold their locks until it commits. There are no online builds.
 - Roles, rules and column denials are in the language (see Access), as are routines and
   triggers (see Routines), for PostgreSQL only. Restrictive policies, forced row security
   and logins per end user are not.
@@ -395,7 +382,7 @@ Functions, procedures and triggers are written in the schema file in a small typ
 with braces. It is not SQL: names are the file's model and field names, values are checked
 against the schema, and every mistake is a parse error with a line and column, so the editor
 shows it through the language server. `udb push` compiles routines to PL/pgSQL
-([postgres.md](postgres.md)); the native engine refuses a schema that has any.
+([postgres.md](postgres.md)).
 
 ```
 function orderTotal(orderId: Int): Int {
@@ -466,10 +453,10 @@ type Labels {
 }
 ```
 
-Both engines check it. Clients: TypeScript `[key: string]: …` (the union of the line's
-type and the fields' types, as TypeScript requires), Go a `Key map[string]string` field
-whose JSON methods merge it with the fields and read each field from its exact key, Rust a
-`key: BTreeMap<String, String>` field.
+PostgreSQL checks it, as part of the column's `CHECK`. Clients: TypeScript
+`[key: string]: …` (the union of the line's type and the fields' types, as TypeScript
+requires), Go a `Key map[string]string` field whose JSON methods merge it with the fields
+and read each field from its exact key.
 
 ## Imports and plugins
 
@@ -524,13 +511,13 @@ generator go {
 }
 ```
 
-`provider` defaults to the block's name: `typescript`, `go` or `rust` for a client, `mermaid`
+`provider` defaults to the block's name: `typescript` or `go` for a client, `mermaid`
 or `drawio` for diagrams (below). `output` is a
 directory relative to the schema file. Other keys are options; `package` names the Go
 package (default `db`). `udb generate FILE` runs every block. Generators and routines are
 not part of the schema model that generated clients embed.
 
-`kind` says what a generator makes: `"client"` (provider `typescript`, `go` or `rust`) or
+`kind` says what a generator makes: `"client"` (provider `typescript` or `go`) or
 `"diagram"` (provider `mermaid` or `drawio`). A provider of the other kind is refused.
 Without `kind`, the provider says.
 
@@ -542,7 +529,7 @@ when absent.
   `createClient({ main: adapter, cache: adapter })` opens them together and returns
   `{ main, cache, close() }`. A redis datasource's client is a key-value one
   ([redis.md](redis.md)); `runtime/kv.ts` and the `node-redis` adapter are written with it.
-- A Go or Rust client reads one `postgresql` datasource; with several in the schema, name it.
+- A Go client reads one `postgresql` datasource; with several in the schema, name it.
 - A diagram draws the whole schema and takes no `datasources`.
 
 ```
@@ -570,8 +557,7 @@ generator drawio {
 
 `mermaid` writes one `.mmd` file per diagram; `drawio` writes `schema.drawio` with a page
 per diagram. Both say the same thing. `udb diagram FILE --format mermaid|drawio --out DIR
-[--diagrams LIST]` and `unified-db generate FILE --out DIR --lang mermaid|drawio
-[--diagrams LIST]` write them without a block. Only a file whose first line carries
+[--diagrams LIST]` writes them without a block. Only a file whose first line carries
 `@generated` is replaced.
 
 | Diagram | File (Mermaid) | Shows |
@@ -603,7 +589,7 @@ datasource db {
 }
 ```
 
-A schema without one is as before: the command run picks the database.
+A schema without one leaves the choice to the command run: `--url`, else `DATABASE_URL`.
 
 - `provider` is required: `"postgresql"` or `"redis"` (see Several datasources, and
   [redis.md](redis.md)).
@@ -686,7 +672,6 @@ source` says which one holds a model.
 - With several datasources each needs `url env("NAME")`; `DATABASE_URL` names none of them.
 - The schema model a client embeds carries one datasource: a client is generated per
   datasource (see Generators).
-- The native engine takes a schema with at most one datasource, and not a redis one.
 
 ## Commands
 
@@ -694,131 +679,53 @@ A schema with several datasources: `udb validate`, `diff`, `push`, `partitions` 
 cover each `postgresql` datasource in turn, each with its own connection, transaction and
 migration history, printing `-- datasource NAME` before each. `--datasource NAME` picks one;
 `--url` needs it. A push that fails at a later datasource leaves the earlier ones applied.
-`udb validate` also checks the redis models; nothing is ever pushed to Redis.
+`udb validate` also checks the redis models; nothing is ever pushed to Redis. `udb stats`
+and `udb studio` read every datasource, redis ones included.
 
 ```sh
-unified-db schema validate schema.udb       # offline check
-unified-db schema format schema.udb         # standard spacing; comments kept
-unified-db schema lsp                       # language server for editors
-unified-db schema pull [new-file.udb]       # live catalog to schema text
-unified-db schema diff schema.udb           # what push would do
-unified-db schema push schema.udb [--accept-data-loss] [--prune]
-unified-db schema history                   # recorded pushes, oldest first
-unified-db schema rollback [--accept-data-loss]  # push the schema before the latest push
-unified-db generate schema.udb --out src [--lang rust|typescript] [--emit-ir]
-unified-db generate schema.udb --out docs --lang mermaid|drawio [--diagrams er,class,usecase,sequence]
+udb validate schema.udb                     # offline check
+udb format schema.udb                       # standard spacing; comments kept
+udb lsp                                     # language server for editors
+udb diff schema.udb                         # the SQL push would run
+udb push schema.udb [--accept-data-loss] [--prune]
+udb generate schema.udb                     # every generator block in the file
+udb diagram schema.udb --format mermaid|drawio --out docs [--diagrams er,class,usecase,sequence]
 ```
 
-`db-admin` has the same commands with an explicit client configuration:
-`db-admin schema push CLIENT.json schema.udb`. Pull, diff and push need an
-administrator session.
+The connection URL is `--url`, else the variable the datasource names with `url
+env("NAME")`, else `DATABASE_URL`. The other commands (`info`, `partitions`, `tenants`,
+`advise`, `stats`, `studio`, `completions`, `help`) are in [postgres.md](postgres.md).
 
-- **push** runs the whole plan in one transaction: new namespaces, index drops, new
-  collections, one migration, new indexes, search settings. Any failure rolls all of it back. The plan
-  carries the catalog epochs it was made against; a concurrent catalog change fails it
-  with a conflict, and the push is rerun. The commit's request ID is printed first. A
-  lost commit response is reconciled with `db-admin outcome`; it is never replayed
-  automatically.
-- **diff** runs the same transaction and rolls it back, so it reports the real result,
-  including errors the engine would raise.
+- **push** plans against the live database and runs the whole plan in one transaction,
+  with its entry in the migration history. Any failure rolls all of it back.
+- **diff** reads the database and prints the SQL a push would run, with the data loss and
+  notes it would report. It changes nothing.
 - Dropping a field or collection is refused without `--accept-data-loss`.
 - Collections the file does not declare are left alone unless `--prune`.
-- **pull** derives relation field and enum names, and cannot recover client-side
-  defaults. It refuses to overwrite an existing file.
 
 ## Schema model (IR)
 
-`generate --emit-ir` writes `schema.json`, the serialized `db_schema::Schema`: enums,
-JSON types and models, each model with its fields (scalar or relation), keys, indexes, search
-indexes and edge definition. It is the contract between the language and every
-generator. A client in any language can embed it and needs no other description of
-the data; the Rust and TypeScript clients do exactly that.
-
-## Generated Rust client
-
-`generate` writes `unified_db.rs`. Add it to a crate that depends on `db-orm` with
-`mod unified_db;`.
-
-```rust
-use db_orm::typed::find;
-use unified_db::{UnifiedDb, Role, post, user};
-
-let mut db = UnifiedDb::connect(&client_config)?;
-let ann = db.user().create(
-    user::Create::new("ann@example.com".into())
-        .role(Role::Admin)
-        .create_posts(vec![post::Create::new(1, "Hello".into())]),
-)?;
-let authors = db.user().find_many(
-    find()
-        .filter(user::posts().some(post::title().contains("Hello")))
-        .order_by(user::email().asc())
-        .include(user::posts().include_with(find().order_by(post::id().desc()).take(10)))
-        .take(20),
-)?;
-db.transaction(|db| {
-    db.post().update(post::Unique::Id(1), post::Update::new().title("Hi".into()))?;
-    db.user().delete(user::Unique::Email("old@example.com".into()))?;
-    Ok(())
-})?;
-```
-
-Per declared `type`: a plain struct, with `Option` for a `?` member. A model field of
-that type is `JsonOf<Address>`, or `JsonOf<Vec<Address>>` for a list, which derefs to
-the struct and is built with `.into()`. A JSON integer outside `i64` fails to decode.
-
-Per model: a struct, typed field and relation handles, a `Unique` key enum, `Create`
-and `Update` builders, and a delegate with `find_many`, `find_first`, `find_unique`,
-`create`, `create_many`, `update`, `update_many`, `upsert`, `delete`, `delete_many`,
-`count`, `aggregate`, `group_by`, plus `traverse` (edge models), `search` (models with
-a search index) and `patch_json`. Conditions cover comparisons, `in_list`, null
-tests, text matching, `and`/`or`/`not`, and relation conditions `some`, `every`,
-`none`, `is`, `is_not`. Nested writes are `create_*`, `connect_*`, `disconnect_*` and
-`delete_*` on the builders.
-
-`db_orm::Orm` offers the same operations by model and field name for code that has
-no generated types, with `select` and raw SQL (`query_raw`, `execute_raw`).
-
-Behaviour to rely on:
-
-- Values are always sent as parameters. Names come only from the schema model.
-- Every write, including a single create, runs in an explicit transaction: the
-  protocol returns only a receipt for a lone write, not its rows.
-- Nested writes, `upsert`, `create_many` and reads with `include` each use one
-  transaction. A read with `include` sees one snapshot.
-- Conflicts are returned, not retried; false conflicts are expected, so retry in a new
-  transaction. An unknown commit outcome is `OrmError::CommitUnknown` with the request
-  ID and is never retried.
-- A model struct always holds every scalar field; a relation field is `None` unless
-  included. Field selection is available on the untyped API only.
-
-Known costs, marked in the code:
-
-- `include` reads the related rows of all parents with one query per relation level
-  and applies a per-parent `take`/`skip` in memory.
-- `create_many` sends one `INSERT` per record.
-- `update_many`/`delete_many` with a relation condition first read the matching
-  primary keys.
-- A cursor pages by primary key only. `group_by` has no `HAVING`.
-- `upsert` is a lookup followed by a create or an update in one transaction, because
-  SQL's conflict target is the primary key only.
+The schema model is the serialized `db_schema::Schema`: enums, JSON types and models,
+each model with its fields (scalar or relation), keys, indexes, search indexes and edge
+definition. It is the contract between the language and every generator. The TypeScript
+client embeds it as `SCHEMA` and needs no other description of the data.
 
 ## Generated TypeScript client
 
-`generate schema.udb --out src --lang typescript` writes `unified_db.ts`, regenerated each
-time, and the runtime it runs on, `runtime/` (with the native-engine client in
-`runtime/native.ts`), written once and then the project's own: nothing is installed, and the
-files may be read and changed (see "Clients the project owns" in
+A `typescript` generator block makes `udb generate` write `unified_db.ts`, regenerated
+each time, and what it runs on, `runtime/` and `adapters/`, written once and then the
+project's own: nothing is installed, and the files may be read and changed (see "Clients
+the project owns" in
 [postgres.md](postgres.md)). Their source is [clients/typescript](../clients/typescript),
 where they are tested. The runtime is TypeScript source that Node 22.18 or later and Bun run
 directly; it needs `JSON.rawJSON` and `JSON.parse` source access for exact integers and
 refuses to load without them.
 
 ```ts
-import { SCHEMA, UnifiedDb } from "./unified_db.ts";
-import { connect } from "./runtime/native.ts";
+import { createClient } from "./unified_db.ts";
+import { nodePostgres } from "./adapters/node-postgres.ts";
 
-const db = new UnifiedDb(await connect("client.json", SCHEMA));
+const db = await createClient(nodePostgres(process.env.DATABASE_URL!));
 const ann = await db.user.create({
   data: { email: "ann@example.com", name: "Ann", posts: { create: [{ id: 1, title: "Hello" }] } },
   include: { posts: true },
@@ -836,10 +743,34 @@ await db.transaction(async (tx) => {
 db.close();
 ```
 
-It is a port of `db-orm` with the same operations, SQL and transaction rules; the
-"behaviour to rely on" and "known costs" above apply unchanged. The API takes option
-objects instead of builders. `db_orm::Orm` corresponds to the `Orm` class, which takes
-the schema model JSON and model names.
+Per declared `type`: an interface. Per model: an interface, and a delegate with
+`findMany`, `findFirst`, `findUnique`, `create`, `createMany`, `update`, `updateMany`,
+`upsert`, `delete`, `deleteMany`, `count`, `aggregate`, `groupBy`, plus `traverse` (edge
+models), `reach` (traversal fields), `search` (models with a search index), `nearest`
+(vector fields) and `patchJson`. Conditions cover comparisons, `in` and `notIn`, null
+tests, text matching, `AND`/`OR`/`NOT`, and relation conditions `some`, `every`, `none`,
+`is`, `isNot`. Nested writes are `create`, `connect`, `disconnect` and `delete` inside
+`data`. The `Orm` class offers the same operations by model and field name for code that
+has no generated types, taking the schema model JSON, with `select` and raw SQL
+(`queryRaw`, `executeRaw`).
+
+Behaviour to rely on:
+
+- Values are always sent as parameters. Names come only from the schema model.
+- Every write runs in a transaction. Nested writes, `upsert` and `createMany` each use
+  one. A read with `include` is one statement and so one snapshot (see "Reads with
+  include" in [postgres.md](postgres.md)).
+- A transaction is `REPEATABLE READ`. Conflicts are thrown, not retried; retry in a new
+  transaction. An unknown commit outcome is the error code `CommitUnknown` and is never
+  retried.
+
+Known costs, marked in the code:
+
+- `createMany` sends one `INSERT` per record.
+- `updateMany`/`deleteMany` with a relation condition first read the matching
+  primary keys.
+- A cursor pages by primary key only. `groupBy` has no `HAVING`.
+- `upsert` is a lookup followed by a create or an update in one transaction.
 
 | Schema type | Read as | Written as |
 | --- | --- | --- |
@@ -854,9 +785,8 @@ the schema model JSON and model names.
 | `Interval` | `{ months: number, micros: bigint }` | the same |
 | `Json` | JSON value; integers beyond 2^53 as `bigint` | JSON value |
 | a `type` name | an interface with the type's members; `?` members optional or `null`; `Int` members `number`, or `bigint` beyond 2^53 | the same |
-| `File`, `Unsupported` | the wire value | the wire value |
 
-Differences from the Rust client and limits:
+Limits:
 
 - **One connection, one operation at a time.** Calls started together queue. Inside
   `transaction`, use the `tx` it passes; a call on the outer client from inside the
@@ -871,24 +801,22 @@ Differences from the Rust client and limits:
 - Composite unique keys are flat objects: `{ userId, postId }`.
 - Fields named `AND`, `OR`, `NOT` or like an inherited object property (`constructor`,
   `toString`, `__proto__`, …) are refused by the generator and the runtime.
-- Errors are `UnifiedDbError` with `code`: a database error name (`Conflict`,
-  `Constraint`, `Denied`, …) or `Transport`, `Protocol`, `CommitUnknown`, `NotFound`,
-  `Invalid`. `CommitUnknown` and `Transport` carry `requestId`; `Client.outcome(id)`
-  looks the receipt up.
-- No connection pool, no reconnect, no browser support (it uses `node:tls`). Not run
-  under Bun or Deno.
+- Errors are `UnifiedDbError` with `code`: a database error (`Conflict`, `Constraint`,
+  `Validation`) or `Transport`, `CommitUnknown`, `NotFound`, `Invalid`. `CommitUnknown`
+  carries the `requestId` the commit was sent with.
+- No connection pool and no reconnect: an adapter keeps one connection. Run under Node
+  and Bun only.
 
 ## Editors
 
-`unified-db schema lsp` serves the Language Server Protocol on standard input and output:
-diagnostics from the same parser as `schema validate`, formatting from the same code as
-`schema format`, completion, hover, go to definition and an outline. VS Code and Zed
+`udb lsp` serves the Language Server Protocol on standard input and output:
+diagnostics from the same parser as `udb validate`, formatting from the same code as
+`udb format`, completion, hover, go to definition and an outline. VS Code and Zed
 packages, a tree-sitter grammar, their limits and what must be set before publishing are
 in [editors/README.md](../editors/README.md). The parser stops at the first error, so
 an editor shows one problem per file at a time.
 
-## Other languages
+## Generated Go client
 
-A Go client exists for PostgreSQL only (`udb generate`, see [postgres.md](postgres.md)). A
-Go client for the native engine would need the wire protocol
-([wire-protocol.md](wire-protocol.md)) and a port of the runtime.
+A `go` generator block writes a Go client for one `postgresql` datasource: see "Go client"
+in [postgres.md](postgres.md).

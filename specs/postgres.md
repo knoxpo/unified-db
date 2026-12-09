@@ -1,20 +1,27 @@
 # Schema files on PostgreSQL
 
 Status: experimental. `udb` (crate `crates/udb-pg`) pushes a `.udb` schema file onto
-PostgreSQL 17 or later, and the TypeScript client runs the generated client against it. The
-native engine is unchanged and remains the other target of the same schema language.
+PostgreSQL 17 or later, and the generated TypeScript and Go clients run against it. The
+schema language is in [schema-language.md](schema-language.md); Redis datasources are in
+[redis.md](redis.md).
 
 ## Commands
 
 ```
-udb validate FILE          check a schema file for PostgreSQL, offline
+udb validate FILE          check a schema file for its datasources, offline
 udb format FILE            standard spacing
 udb lsp                    language server
 udb info --url URL         server version; whether the vector extension is available
 udb diff FILE --url URL    print the SQL push would run
 udb push FILE --url URL [--accept-data-loss] [--prune]
-udb generate FILE          every client the file's generator blocks name
+udb partitions FILE [--accept-data-loss]    the range partitions the date now needs
+udb tenants                the tenants: schemas t_<tenant>
+udb advise FILE [--json]   propose partitions and tenant schemas
+udb stats FILE [--json]    what each datasource's server reports about itself
+udb studio FILE [--port PORT] [--no-open]    the web Studio on every datasource
+udb generate FILE          every client and diagram the file's generator blocks name
 udb generate FILE --out DIR [--package NAME]    one Go client, by hand
+udb diagram FILE --format mermaid|drawio --out DIR [--diagrams LIST]
 udb help [COMMAND]         the full help of a command; also COMMAND --help
 udb completions bash|zsh|fish    a shell completion script
 ```
@@ -34,12 +41,59 @@ datasources): `validate`, `diff`, `push`, `partitions` and `advise` cover each `
 datasource in turn, with the models placed in it and nothing else, each over its own
 connection, in its own transaction, with its own `public._udb_migrations`. `--datasource
 NAME` picks one, and `--url` needs it; each datasource names its own `url env("NAME")`. A
-`redis` datasource ([redis.md](redis.md)) has no tables: `validate` checks its models and the
-other commands skip it.
+`redis` datasource ([redis.md](redis.md)) has no tables: `validate` checks its models, `stats`
+and `studio` read it, and the other commands skip it.
 
-`udb generate FILE` runs each `generator` block in the file (see Generators below). The
-TypeScript and Rust output is what `unified-db generate` writes for the native engine; the
-Go client is PostgreSQL only.
+`udb generate FILE` runs each `generator` block in the file (see Generators below):
+`typescript` and `go` clients, `mermaid` and `drawio` diagrams. The Go client is PostgreSQL
+only.
+
+## Statistics
+
+`udb stats FILE [--datasource NAME] [--json]` prints what each datasource's server reports
+about itself. It only reads.
+
+- PostgreSQL: server version, uptime, database size, connections by state against
+  `max_connections`, the longest running statement, commits and rollbacks, buffer cache hit
+  ratio, rows returned, fetched, inserted, updated and deleted, deadlocks, temp bytes.
+- Streaming replicas with their replay lag. The list is empty on a standby and for a role
+  that cannot read `pg_stat_replication`.
+- Per table: estimated rows, size, inserts, updates and deletes. A partitioned table counts
+  its pieces.
+- The ten statements with the most total time, when the `pg_stat_statements` extension is
+  installed in that database; otherwise it is reported as absent.
+- Redis: `INFO`: version, role, uptime, memory used, peak and limit, clients, commands per
+  second and in total, keyspace hits and misses, expired and evicted keys, CPU seconds, keys
+  per database.
+- Counters are totals since the server's statistics were last reset.
+- Text output escapes control characters in anything the server supplied.
+- Not reported: the host's CPU, memory and disk. A database connection cannot see them.
+
+Source: `crates/udb-pg/src/stats.rs`.
+
+## Studio
+
+`udb studio FILE [--port PORT] [--no-open]` starts the web Studio (in `studio/`, needs Bun)
+on every datasource of the schema. The port defaults to 5555; 0 picks a free one.
+
+- Browse tables (PostgreSQL) or the hashes under a model's key prefix (Redis).
+- Run SQL, or one Redis command.
+- Watch the statistics `udb stats` prints, refreshed every two seconds.
+- An entity diagram for PostgreSQL.
+- It serves 127.0.0.1 only, behind a token in the printed URL. Each datasource's URL is read
+  from its `url env("NAME")` variable by the `udb` process and is never sent to the browser.
+
+Limits:
+
+- No row-edit forms. Writes go through the console, are not wrapped in a transaction and
+  are not undone.
+- A console result shows at most 5,000 rows, and a value at most 4,096 characters.
+- Redis pages come from `SCAN`, which has no order, and a page looks through at most 20,000
+  keys.
+- Redis commands that change or block the shared connection (`SELECT`, `AUTH`, `HELLO`,
+  `SUBSCRIBE`, `MONITOR`, `CLIENT`, …) are refused.
+
+Source: `crates/udb-pg/src/studio.rs`.
 
 ## Mapping
 
@@ -68,11 +122,11 @@ Go client is PostgreSQL only.
 | `@@shard(key: f)`, `@@shard(reference)` | `create_distributed_table`, `create_reference_table` of the `citus` extension |
 | `@was`, `@@was` | `RENAME COLUMN`, `RENAME TO` |
 
-## Differences from the native engine
+## What PostgreSQL does not take, and limits
 
-- Rejected, not approximated: `File` columns, `Unsupported(...)` types, and `@@search` with `k1`, `b`, stop words, typo tolerance, prefix, ranking, distinct,
+- Rejected, not approximated: `File` columns, and `@@search` with `k1`, `b`, stop words, typo tolerance, prefix, ranking, distinct,
   snippets or sort settings. Facets are accepted; they need nothing from the index.
-- `@@storage(MemoryOnly)` is an `UNLOGGED` table, a weaker promise than the native engine's:
+- `@@storage(MemoryOnly)` is an `UNLOGGED` table, which is not memory only:
   rows skip the write-ahead log, are emptied after a crash and are not replicated, but they
   are written to data files on disk. Chosen by the owner on 2026-12-08. A logged table cannot
   hold a foreign key to an unlogged one; PostgreSQL refuses such a push.
@@ -212,7 +266,7 @@ Access):
   and before the role switch, and take the role and values from it: one indexed read per
   transaction. They refuse an undeclared role or value, a missing row, or a row whose role is
   not declared, and refuse to run inside another transaction. Clients read back the rows they write, so a role that creates or updates needs
-  `read` on those rows. The Rust client has no `as` yet.
+  `read` on those rows.
 - With the datasource's `rules "client"`, push makes no roles, privileges or policies and
   removes the ones it made; `udb generate` compiles each model's rules per role (a role's own
   and inherited rules, OR-ed; the hidden columns) with the same compiler, and the TypeScript
@@ -222,7 +276,7 @@ Access):
   whether each row passes the rule, and a failing row aborts the transaction. With `"both"`,
   `as` switches role and checks too. Client checks bind nothing beyond that client.
 - Push needs a login that may create roles. Not built: restrictive policies, forced row
-  security, logins per end user, the native engine (which refuses roles and rules).
+  security, logins per end user.
 
 Evidence: `crates/udb-pg/tests/access.rs` on PostgreSQL 17 and 19 (rules enforced per role,
 `@deny`, inheritance, one changed policy replaced alone, rules removed, a foreign role refused,
@@ -269,16 +323,13 @@ PostgreSQL 17 and 19.
   syntax error (checked again 2026-12-08), so traversal stays a recursive query on every
   version. Edge models and traversal fields map onto vertex and edge tables if a later
   release accepts them.
-- Traversal fields in the Rust client (`reach`); it still has `traverse` on the edge model.
-- Vector fields in the Rust client, in the editor grammars and `@@vectorIndex` completion, and in `unified-db` for the
-  native engine, which refuses them.
-- The Rust client on PostgreSQL. MySQL. CockroachDB is untested.
+- Vector fields in the editor grammars, and `@@vectorIndex` completion.
+- MySQL. CockroachDB is untested.
 - In the Go client: nested writes (use `Tx`), conditions inside JSON (use `Raw`), ordering
   or limiting the records a loader returns per parent, and aggregates other than `Count`.
 - Owned runtime files do not receive fixes by themselves: `udb generate --upgrade-runtime`
   brings unedited ones up to date, and an edited one only with `--yes`.
-- Typed routine calls in the Rust client; routines in the native engine; formatting inside
-  routine bodies.
+- Formatting inside routine bodies.
 - pgcrypto installed in a schema other than `public`: routines call
   `public.gen_random_bytes`, so they fail when it is elsewhere.
 
@@ -345,8 +396,7 @@ formats them when it is installed.
   `Decimal` (PostgreSQL's text, such as `"12.50"`, never a float), `Time` `TimeOfDay`
   (`"15:04:05.999999"`), `Interval` `Interval` (PostgreSQL's text), `Json`
   `json.RawMessage`, a declared `type` a struct stored as JSON, `T[]` a Go slice (sent and read
-  as array text), `Vector(n)` `Vector` (`[]float32`). `File` and `Unsupported(...)` fields are
-  refused.
+  as array text), `Vector(n)` `Vector` (`[]float32`). `File` fields are refused.
 
 `clients/go` holds the client generated from `clients/go/blog.udb` and its tests, and
 `clients/go/relations` a second fixture for relations. The runnable example is
@@ -396,7 +446,7 @@ routines, which covers routines declared in the same file.
 ## Generators and typed calls
 
 `udb generate FILE` runs each `generator` block: `go` writes `unified_db.go`; `typescript`
-writes `unified_db.ts`; `rust` writes `unified_db.rs`. These are regenerated on every run.
+writes `unified_db.ts`; `mermaid` and `drawio` write diagrams. These are regenerated on every run.
 Files without the `// @generated` marker are never replaced, and all are checked before any
 is written.
 
@@ -408,7 +458,7 @@ change or delete, like copied components:
 
 | Generator | Written once |
 | --- | --- |
-| `typescript` | `runtime/values.ts`, `runtime/orm.ts`, `runtime/postgres.ts`, and `adapters/<name>.ts` for each name in the block's `adapters` setting (default `node-postgres, bun, postgres-js`; also `native`, which writes `runtime/native.ts`, the client for the unified-db engine) |
+| `typescript` | `runtime/values.ts`, `runtime/orm.ts`, `runtime/postgres.ts`, and `adapters/<name>.ts` for each name in the block's `adapters` setting (default `node-postgres, bun, postgres-js`); for a redis datasource, `runtime/kv.ts` and `adapters/node-redis.ts` |
 | `go` | `unified_db_runtime.go` |
 
 Each owned file starts with a `// udb:owned <hash>` line recording its body as written. Later
@@ -459,22 +509,20 @@ and sent as parameters.
 What each client sends for a nested include such as customer → orders → items, with `P`
 parents at the top:
 
-| Client and backend | Statements | Round trips | Columns | Slices inside an include |
+| Client | Statements | Round trips | Columns | Slices inside an include |
 | --- | --- | --- | --- | --- |
-| TypeScript on PostgreSQL | 1 | 1 | selected only, every level | `where`, `orderBy`, `take`, `skip` in the statement |
-| TypeScript on the native engine | 1 per level per 1,000 parent keys | that + `BEGIN` + `ROLLBACK` | selected, plus keys and join fields | `where`, `orderBy` in SQL; `take`, `skip` in memory |
-| Rust `db-orm` (native engine only) | as TypeScript on the native engine | as above | as above | as above |
+| TypeScript, joined | 1 | 1 | selected only, every level | `where`, `orderBy`, `take`, `skip` in the statement |
+| TypeScript, batched (the fallback below) | 1 per level per 1,000 parent keys | that + `BEGIN` + `ROLLBACK` | selected, plus keys and join fields | `where`, `orderBy` in SQL; `take`, `skip` in memory |
 | Go `Load<Model><Relation>` | 1 per relation per 500 parent keys | 1 per call | every column | none: all related rows, by primary key |
 
 None of them grows with `P` (no N+1): the batched plans read one level with
-`IN (key, …)`. Before this change TypeScript on PostgreSQL took the batched plan too: 5
-statements and 6 round trips for customer → orders → items plus a to-one card (`BEGIN`,
-one `SELECT` per level, `ROLLBACK`), read every related row of every parent and cut `take`
-per parent in memory.
+`IN (key, …)`. The batched TypeScript plan takes 5 statements and 6 round trips for
+customer → orders → items plus a to-one card (`BEGIN`, one `SELECT` per level, `ROLLBACK`),
+reads every related row of every parent and cuts `take` per parent in memory.
 
 Prisma has the same two plans: one query per relation level with `IN (…)` (its default), and
 `relationJoins`, which writes one statement with a `LATERAL` join and JSON aggregation per
-relation. On PostgreSQL the runtime now writes the second kind of statement:
+relation. The TypeScript runtime writes the second kind of statement:
 
 - Each relation is a correlated subquery in the select list, which PostgreSQL plans like
   a lateral join and runs per parent row after the parent's `ORDER BY` and `LIMIT`. A list
@@ -488,11 +536,11 @@ relation. On PostgreSQL the runtime now writes the second kind of statement:
   inside the statement and are not sent back.
 - Every value, `take` and `skip` included, is a bound parameter; every table, column and alias
   comes from the schema model.
-- One statement is one snapshot, so the read no longer opens a transaction. Row security
+- One statement is one snapshot, so the read opens no transaction. Row security
   applies to each subquery, so under `db.as` an include shows the rows the role may see.
-- The batched plan stays for a backend without `textReader` (the native engine) and for a
+- The batched plan stays for an executor without `textReader` and for a
   level the statement cannot carry: more than 100 fields and relations in one row (the
-  argument limit of `json_build_array`), or a `File` or unsupported field.
+  argument limit of `json_build_array`), or a `File` field.
 
 `clients/typescript/test/include.test.ts` checks the statement, the statement count, that the
 two plans return identical records, selected columns, `where`/`orderBy`/`take`/`skip` inside
@@ -518,8 +566,8 @@ each value's type per row was slower than the batched plan on the two full trees
 16.2 and 43.0 against 39.3 ms); the relation columns now arrive as text read by plain
 `JSON.parse`, every leaf being a string, with each field's reader chosen once per read.
 
-Not changed: the Go loaders (Go has no include tree to send as one statement; they stay
-batched and read every column) and Rust `db-orm`, which reaches only the native engine.
+The Go loaders are batched and read every column: Go has no include tree to send as one
+statement.
 
 ## Evidence
 
@@ -530,13 +578,13 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   carrying a second command is refused; twelve wrongly shaped JSON documents are refused.
   Without `UDB_PG_URL` these tests print a notice and do nothing.
 - `UDB_PG_URL=... node --test test/client.test.ts` in `clients/typescript`, on a database
-  that `udb push crates/db-orm/src/shop.udb` created: the generated client's end-to-end test
-  passes. CI does not start PostgreSQL, so neither runs there.
+  that `udb push crates/db-schema/src/fixtures/shop.udb` created: the generated client's
+  end-to-end test passes. The CI workflow gives `UDB_PG_URL` and `UDB_REDIS_URL` to the Rust
+  tests only, and has not run on a hosted runner yet.
 - Run on 2026-12-09 against `postgres:17-alpine` and `pgvector/pgvector:pg17`: the client and
   vector tests pass through each adapter, `UDB_TS_ADAPTER=node-postgres` and `postgres-js`
-  under Node 24.17 and `UDB_TS_ADAPTER=bun bun test …` under Bun 1.4.0 (11 passed, 1 skipped
-  each: the native-engine case), and `examples/store/run.sh` prints `expected.txt` on Node,
-  Bun and Go.
+  under Node 24.17 and `UDB_TS_ADAPTER=bun bun test …` under Bun 1.4.0, and
+  `examples/store/run.sh` prints `expected.txt` on Node, Bun and Go.
 - Same day, after the Go client moved to `database/sql`: `go test ./...` in `clients/go` passes
   with `UDB_GO_DRIVER=pgx` (pgx v5.13 stdlib) and `UDB_GO_DRIVER=postgres` (lib/pq v1.12.3),
   including round trips of decimals, times of day, intervals, nested and NULL-holding arrays,
