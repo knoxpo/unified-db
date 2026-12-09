@@ -1,4 +1,4 @@
-// udb:owned 1329612b7f2901b2 — written by `udb generate`; this file is yours to edit.
+// udb:owned 672ac458bb760116 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -82,26 +82,38 @@ func InTenant(ctx context.Context, q Querier, tenant string, fn func(*DB) error)
 	})
 }
 
-// asRole runs fn in a transaction as role, one of roles, with each setting (name, value) set for
-// that transaction only, so the database's rules for that role decide what fn sees and changes.
-// It needs a *sql.DB or *sql.Conn: inside an open transaction the role would outlast fn.
-func asRole(ctx context.Context, q Querier, role string, roles []string, settings [][2]string, fn func(*DB) error) error {
-	known := false
-	for _, r := range roles {
-		known = known || r == role
-	}
-	if !known {
-		return fmt.Errorf("%q is not a role of the schema", role)
-	}
+// asRole runs fn in a transaction as a role, one of roles, with each setting (name, value) set
+// for that transaction only, so the database's rules for that role decide what fn sees and
+// changes. resolve says which role and settings; it runs first, in the same transaction and as
+// the program's own login, so it may read the row a user's role comes from. It needs a *sql.DB
+// or *sql.Conn: inside an open transaction the role would outlast fn.
+func asRole(ctx context.Context, q Querier, roles []string, resolve func(*DB) (string, [][2]string, error), fn func(*DB) error) error {
 	if _, ok := q.(beginner); !ok {
 		return errors.New("As runs its own transaction: call it on a client over a *sql.DB or *sql.Conn, not inside Tx")
 	}
 	return inTx(ctx, q, func(tx Querier) error {
+		role, settings, err := resolve(New(tx))
+		if err != nil {
+			return err
+		}
+		known := false
+		for _, r := range roles {
+			known = known || r == role
+		}
+		if !known {
+			return fmt.Errorf("%q is not a role of the schema", role)
+		}
 		if err := exec(ctx, tx, `SET LOCAL ROLE "`+strings.ReplaceAll(role, `"`, `""`)+`"`); err != nil {
 			return err
 		}
-		for _, s := range settings {
-			if err := exec(ctx, tx, "SELECT set_config($1, $2, true)", s[0], s[1]); err != nil {
+		// Every setting in one statement: one round trip, however many there are.
+		if len(settings) > 0 {
+			calls, args := make([]string, len(settings)), make([]any, 0, 2*len(settings))
+			for i, s := range settings {
+				calls[i] = fmt.Sprintf("set_config($%d, $%d, true)", 2*i+1, 2*i+2)
+				args = append(args, s[0], s[1])
+			}
+			if err := exec(ctx, tx, "SELECT "+strings.Join(calls, ", "), args...); err != nil {
 				return err
 			}
 		}

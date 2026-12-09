@@ -296,7 +296,7 @@ fn policies_compile_conditions_with_qualified_columns_and_auth_settings() {
     );
     let (_, own) = &order.policies["allow_create_cust_x"];
     assert!(own.contains(
-        "WITH CHECK (((\"Order\".\"customerId\" = NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint) AND (\"Order\".\"total\" > 0)))"
+        "WITH CHECK (((\"Order\".\"customerId\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)) AND (\"Order\".\"total\" > 0)))"
     ), "{own}");
     let customer = &state.access.tables[&("public".to_string(), "Customer".to_string())];
     let grants: Vec<String> = customer

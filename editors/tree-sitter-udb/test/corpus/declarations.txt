@@ -767,3 +767,24 @@ policy big on Order {
       (binary_expression
         (identifier)
         (number)))))
+
+================================================================================
+Auth read from a model
+================================================================================
+
+auth from User {
+  userId = id
+  role   = kind
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (auth_declaration
+    model: (identifier)
+    (auth_binding
+      name: (identifier)
+      field: (identifier))
+    (auth_binding
+      name: (identifier)
+      field: (identifier))))

@@ -279,11 +279,13 @@ func WherePostAuthor(cond Cond) Cond {
 	return related([]string{"\"author_id\""}, "\"public\".\"users\"", []string{"\"id\""}, cond)
 }
 
-// As runs fn in one transaction as auth.Role, with auth's values set for that transaction
-// only: the database's rules for the role decide what fn's client sees and changes. Call it
-// on a client over a *sql.DB or *sql.Conn.
+// As runs fn in one transaction as the role auth names, with auth's values set for that
+// transaction only: the database's rules for the role decide what fn's client sees and
+// changes. Call it on a client over a *sql.DB or *sql.Conn.
 func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
-	var settings [][2]string
-	settings = append(settings, [2]string{"udb.userid", authText(auth.UserId)})
-	return asRole(ctx, d.q, auth.Role, []string{"reader"}, settings, fn)
+	return asRole(ctx, d.q, []string{"reader"}, func(tx *DB) (string, [][2]string, error) {
+		var settings [][2]string
+		settings = append(settings, [2]string{"udb.userid", authText(auth.UserId)})
+		return auth.Role, settings, nil
+	}, fn)
 }

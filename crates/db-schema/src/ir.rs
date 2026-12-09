@@ -90,6 +90,25 @@ pub struct Schema {
     /// `auth { userId Int }`: values a client sets for one transaction, read as `auth.userId`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auth: Vec<AuthValue>,
+    /// `auth from Customer { userId = id  role = role }`: the auth values, and the role, are
+    /// read from one row of a model, found by the key a client passes. Without it a client
+    /// passes the role and every value itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+}
+/// Where a request's role and auth values come from: the row of `model` whose primary key
+/// equals the auth value `key`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Identity {
+    pub model: String,
+    /// The auth value a client passes; it is read from the primary key field.
+    pub key: String,
+    /// The field holding the role, an enum of role names or `Text`; without it a client
+    /// passes the role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Each auth value and the field it is read from, the key included.
+    pub values: Vec<(String, String)>,
 }
 /// A role. Rules granted to a parent apply to it too.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -570,6 +589,69 @@ impl Schema {
         self.validate_access()
     }
 
+    /// `auth from Model`: the model has a one-field primary key, read into exactly one value
+    /// (the key a client passes); every value is read from a scalar field; the role field
+    /// holds only role names.
+    fn validate_identity(&self, id: &Identity) -> Result<()> {
+        let at = |what: String| SchemaError::new(format!("auth from `{}`: {what}", id.model));
+        let Some(model) = self.model(&id.model) else {
+            return Err(at("no such model".into()));
+        };
+        let scalar = |field: &str| {
+            model
+                .scalars()
+                .find(|(name, _)| *name == field)
+                .map(|(_, s)| s)
+                .ok_or_else(|| at(format!("`{field}` is not a column of `{}`", model.name)))
+        };
+        for (_, field) in &id.values {
+            scalar(field)?;
+        }
+        let [pk] = model.primary_key.as_slice() else {
+            return Err(at(
+                "a user is found by a one-field primary key; this model's has several fields"
+                    .into(),
+            ));
+        };
+        let keys: Vec<&String> = id
+            .values
+            .iter()
+            .filter(|(_, f)| f == pk)
+            .map(|(n, _)| n)
+            .collect();
+        if keys != [&id.key] {
+            return Err(at(format!(
+                "read the primary key into one value, such as `userId = {pk}`"
+            )));
+        }
+        if let Some(field) = &id.role {
+            let s = scalar(field)?;
+            match &s.ty {
+                Type::Text | Type::Varchar(_) => {}
+                Type::Enum(e) => {
+                    let values = self
+                        .enum_def(e)
+                        .map(|e| e.values.clone())
+                        .unwrap_or_default();
+                    if let Some(v) = values
+                        .iter()
+                        .find(|v| !self.roles.iter().any(|r| &r.name == *v))
+                    {
+                        return Err(at(format!(
+                            "`{field}` may hold `{v}`, which is not a declared role"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(at(format!(
+                        "`{field}` holds the role: an enum of role names or Text"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Roles form no cycle and name no reserved role; auth values are plain scalars whose
     /// names differ ignoring case (PostgreSQL lowercases setting names); rules name roles.
     fn validate_access(&self) -> Result<()> {
@@ -615,6 +697,14 @@ impl Schema {
             ) {
                 return Err(at("is a plain scalar: Int, Text, Uuid, an enum, …"));
             }
+            if a.name == "role" {
+                return Err(at(
+                    "`role` names the role a request runs as; choose another name",
+                ));
+            }
+        }
+        if let Some(id) = &self.identity {
+            self.validate_identity(id)?;
         }
         for m in &self.models {
             let at = |what: String| SchemaError::new(format!("model `{}`: {what}", m.name));

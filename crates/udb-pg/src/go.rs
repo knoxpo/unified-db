@@ -354,31 +354,59 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
         }
         let _ = writeln!(w, "\t{constant} = {}", quoted(&role.name)?);
     }
-    w.push_str(")\n\n// Auth is who a transaction runs as: a role of the schema and its auth values. A nil\n// value is unset, and rules comparing it match nothing.\ntype Auth struct {\n\tRole string\n");
+    let identity = schema.identity.as_ref();
+    let doc = match identity {
+        Some(id) => format!(
+            "the key of the {} it runs as; its role and auth\n// values are read from that row",
+            exported(&id.model)
+        ),
+        None => "a role of the schema and its auth values. A nil\n// value is unset, and rules comparing it match nothing".to_string(),
+    };
+    let _ = write!(
+        w,
+        ")\n\n// Auth is who a transaction runs as: {doc}.\ntype Auth struct {{\n"
+    );
+    if identity.is_none_or(|id| id.role.is_none()) {
+        w.push_str("\tRole string\n");
+    }
+    // Each value appended to `settings` from `from.Field`: the Auth passed, or the row read.
     let mut settings = String::new();
     for a in &schema.auth {
-        let field = exported(&a.name);
+        let (from, field) = match identity {
+            Some(id) => {
+                let column = &id
+                    .values
+                    .iter()
+                    .find(|(n, _)| *n == a.name)
+                    .ok_or("auth value")?
+                    .1;
+                ("row", exported(column))
+            }
+            None => ("auth", exported(&a.name)),
+        };
         let setting = quoted(&crate::logic::setting(&a.name))?;
         let (ty, nilable) = column_type(&a.ty)?;
         let _ = match (a.nullable, nilable) {
             (false, _) => writeln!(
                 settings,
-                "\tsettings = append(settings, [2]string{{{setting}, authText(auth.{field})}})"
+                "\t\tsettings = append(settings, [2]string{{{setting}, authText({from}.{field})}})"
             ),
             (true, false) => writeln!(
                 settings,
-                "\tif auth.{field} != nil {{\n\t\tsettings = append(settings, [2]string{{{setting}, authText(*auth.{field})}})\n\t}}"
+                "\t\tif {from}.{field} != nil {{\n\t\t\tsettings = append(settings, [2]string{{{setting}, authText(*{from}.{field})}})\n\t\t}}"
             ),
             (true, true) => writeln!(
                 settings,
-                "\tif auth.{field} != nil {{\n\t\tsettings = append(settings, [2]string{{{setting}, authText(auth.{field})}})\n\t}}"
+                "\t\tif {from}.{field} != nil {{\n\t\t\tsettings = append(settings, [2]string{{{setting}, authText({from}.{field})}})\n\t\t}}"
             ),
         };
-        let ty = match a.nullable {
-            true => optional(&a.ty)?,
-            false => ty,
-        };
-        let _ = writeln!(w, "\t{field} {ty}");
+        if identity.is_none_or(|id| id.key == a.name) {
+            let ty = match a.nullable {
+                true => optional(&a.ty)?,
+                false => ty,
+            };
+            let _ = writeln!(w, "\t{} {ty}", exported(&a.name));
+        }
     }
     w.push_str("}\n\n");
     let roles: Vec<String> = schema
@@ -386,9 +414,44 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
         .iter()
         .map(|r| quoted(&r.name))
         .collect::<Result<_>>()?;
+    // With `auth from Model`: find the row by its key, as the program's own login, and take
+    // the role from it unless the caller passes one.
+    let resolve = match identity {
+        None => {
+            format!("\t\tvar settings [][2]string\n{settings}\t\treturn auth.Role, settings, nil\n")
+        }
+        Some(id) => {
+            let model = schema.model(&id.model).ok_or("auth from: no such model")?;
+            let pk = &id
+                .values
+                .iter()
+                .find(|(n, _)| *n == id.key)
+                .ok_or("auth key")?
+                .1;
+            let (table, key) = (exported(&model.name), exported(&id.key));
+            let found = quoted(&format!("As: no {} has that {}", model.name, id.key))?;
+            let role = match &id.role {
+                None => "\t\trole := auth.Role\n".to_string(),
+                Some(field) => {
+                    let nullable = model.scalars().any(|(n, s)| n == field && s.nullable);
+                    let field = exported(field);
+                    match nullable {
+                        false => format!("\t\trole := string(row.{field})\n"),
+                        true => format!(
+                            "\t\trole := \"\"\n\t\tif row.{field} != nil {{\n\t\t\trole = string(*row.{field})\n\t\t}}\n"
+                        ),
+                    }
+                }
+            };
+            format!(
+                "\t\trow, err := tx.{table}.FindFirst(ctx, Query{{Where: {table}Cols.{}.Eq(auth.{key})}})\n\t\tif err != nil {{\n\t\t\treturn \"\", nil, err\n\t\t}}\n\t\tif row == nil {{\n\t\t\treturn \"\", nil, errors.New({found})\n\t\t}}\n{role}\t\tvar settings [][2]string\n{settings}\t\treturn role, settings, nil\n",
+                exported(pk)
+            )
+        }
+    };
     let _ = writeln!(
         methods,
-        "// As runs fn in one transaction as auth.Role, with auth's values set for that transaction\n// only: the database's rules for the role decide what fn's client sees and changes. Call it\n// on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\tvar settings [][2]string\n{settings}\treturn asRole(ctx, d.q, auth.Role, []string{{{}}}, settings, fn)\n}}\n",
+        "// As runs fn in one transaction as the role auth names, with auth's values set for that\n// transaction only: the database's rules for the role decide what fn's client sees and\n// changes. Call it on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\treturn asRole(ctx, d.q, []string{{{}}}, func(tx *DB) (string, [][2]string, error) {{\n{resolve}\t}}, fn)\n}}\n",
         roles.join(", ")
     );
     Ok(())
@@ -838,6 +901,20 @@ mod tests {
                     "func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {"
                 )
         );
+        // With `auth from Model`, Auth holds only the key; As reads the role and the values
+        // from that row before the role takes effect, and refuses when there is none.
+        let identity = "role member\nrole owner\nenum Kind {\n  member\n  owner\n}\nauth from User {\n  userId = id\n  orgId  = orgId\n  role   = kind\n}\nmodel User {\n  id    Int  @id\n  orgId Int?\n  kind  Kind\n  @@allow(read, member, where: orgId == auth.orgId)\n}\n";
+        let models = &files(identity).unwrap()[0].1;
+        for expected in [
+            "type Auth struct {\n\tUserId int64\n}",
+            "row, err := tx.User.FindFirst(ctx, Query{Where: UserCols.Id.Eq(auth.UserId)})",
+            "return \"\", nil, errors.New(\"As: no User has that userId\")",
+            "role := string(row.Kind)",
+            "settings = append(settings, [2]string{\"udb.userid\", authText(row.Id)})",
+            "if row.OrgId != nil {\n\t\t\tsettings = append(settings, [2]string{\"udb.orgid\", authText(*row.OrgId)})",
+        ] {
+            assert!(models.contains(expected), "{expected}\n{models}");
+        }
 
         // Each relation is a field, a loader and a condition. A nullable key relates to nothing.
         let relations = include_str!("../../../clients/go/relations/relations.udb");

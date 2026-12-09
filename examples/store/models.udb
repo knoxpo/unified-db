@@ -2,21 +2,31 @@
 // refer to one another, so they live in one file.
 
 import { OrderStatus, Tier, Address, Specs } from "./types.udb"
-import { customer, staff, admin, auth } from "./access.udb"
+import { customer, staff, admin, CustomerRole } from "./access.udb"
 import { objectId } from "udb:crypto"
 
+// Who a request runs as. A client passes only the customer's id, `db.as({ userId: 1 }, …)`;
+// the role comes from that customer's row, read once when the transaction starts. Rules read
+// the id as `auth.userId`. (Without `from`, `auth { userId Int }` has the client pass the role
+// and every value itself.)
+auth from Customer {
+  userId = id
+  role   = role
+}
+
 model Customer {
-  id        Int        @id
-  email     Text       @unique
+  id        Int          @id
+  email     Text         @unique
   name      Text
-  tier      Tier       @default(standard)
+  role      CustomerRole @default(customer)
+  tier      Tier         @default(standard)
   address   Address
-  createdAt Timestamp  @default(now()) @map("created_at")
+  createdAt Timestamp    @default(now()) @map("created_at")
   orders    Order[]
   reviews   Review[]
-  following Customer[] @edge(Follows.followee)
-  followers Customer[] @edge(Follows.follower)
-  wishlist  Product[]  @edge(Wishes.product)
+  following Customer[]   @edge(Follows.followee)
+  followers Customer[]   @edge(Follows.follower)
+  wishlist  Product[]    @edge(Wishes.product)
 
   @@map("customers")
   @@allow(read, customer, where: id == auth.userId)

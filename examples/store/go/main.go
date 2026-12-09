@@ -244,8 +244,9 @@ func main() {
 	check(err)
 	show("tools", each(tools, func(p store.Product) any { return p.Name })...)
 
-	// Access: run as a role, a request sees and changes only what the schema's rules allow.
-	asAnn := store.Auth{Role: store.RoleCustomer, UserId: 1}
+	// Access: run as a customer, a request sees and changes only what the schema's rules allow
+	// for that customer's role. Only the id is passed: the role is read from the row.
+	asAnn := store.Auth{UserId: 1}
 	orderIDs := func(found []store.Order, err error) []any {
 		check(err)
 		return each(found, func(o store.Order) any { return o.Id })
@@ -275,7 +276,10 @@ func main() {
 		return err
 	})
 	show("cost hidden from ann", refused(err) != "accepted")
-	check(db.As(ctx, store.Auth{Role: store.RoleAdmin}, func(tx *store.DB) error {
+	admin := store.CustomerCreate{Id: 4, Email: "dee@example.com", Name: "Dee", Role: ptr(store.CustomerRoleadmin), Address: store.Address{Street: "1 Main St", City: "Oslo", Country: "XX"}}
+	_, err = db.Customer.Create(ctx, admin)
+	check(err)
+	check(db.As(ctx, store.Auth{UserId: 4}, func(tx *store.DB) error {
 		show("admin sees orders", orderIDs(tx.Order.FindMany(ctx, byID))...)
 		return nil
 	}))
@@ -287,6 +291,11 @@ func main() {
 	}
 	show("ann reviews claw hammer", review(2, 1))
 	show("ann reviews as bob refused", review(3, 2) != "accepted")
+	err = db.As(ctx, store.Auth{UserId: 99}, func(tx *store.DB) error {
+		_, err := tx.Order.FindMany(ctx, byID)
+		return err
+	})
+	show("unknown customer refused", refused(err) != "accepted")
 
 	// A transaction that fails changes nothing.
 	_ = db.Tx(ctx, func(tx *store.DB) error {

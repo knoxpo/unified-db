@@ -37,4 +37,5 @@ cost hidden from ann: true
 admin sees orders: 100, 101
 ann reviews claw hammer: accepted
 ann reviews as bob refused: true
+unknown customer refused: true
 price after rollback: 25

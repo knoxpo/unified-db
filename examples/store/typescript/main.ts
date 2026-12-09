@@ -120,17 +120,20 @@ try {
   show("ann orders", ...(ann?.orders ?? []).map((o) => `${o.id} with ${o.items?.length} items`));
   show("tools", ...(await db.product.findMany({ where: { category: { is: { name: "Tools" } } }, orderBy: { id: "asc" } })).map((p) => p.name));
 
-  // Access: run as a role, a request sees and changes only what the schema's rules allow.
-  const asAnn = { role: "customer", userId: 1 } as const;
+  // Access: run as a customer, a request sees and changes only what the schema's rules allow
+  // for that customer's role. Only the id is passed: the role is read from the row.
+  const asAnn = { userId: 1 };
   const ids = (orders: { id: number | bigint }[]) => orders.map((o) => o.id);
   show("ann sees orders", ...ids(await db.as(asAnn, (tx) => tx.order.findMany({ orderBy: { id: "asc" } }))));
   show("order for bob as ann refused", (await refused(db.as(asAnn, (tx) => tx.order.create({ data: { id: 101, customerId: 2 } })))) !== "accepted");
   await db.as(asAnn, (tx) => tx.order.create({ data: { id: 101, customerId: 1 } }));
   show("ann sees customers", ...(await db.as(asAnn, (tx) => tx.customer.findMany())).map((c) => c.name));
   show("cost hidden from ann", (await refused(db.as(asAnn, (tx) => tx.product.findMany()))) !== "accepted");
-  show("admin sees orders", ...ids(await db.as({ role: "admin", userId: 0 }, (tx) => tx.order.findMany({ orderBy: { id: "asc" } }))));
+  await db.customer.create({ data: { id: 4, email: "dee@example.com", name: "Dee", role: "admin", address: { street: "1 Main St", city: "Oslo", country: "XX" } } });
+  show("admin sees orders", ...ids(await db.as({ userId: 4 }, (tx) => tx.order.findMany({ orderBy: { id: "asc" } }))));
   show("ann reviews claw hammer", (await refused(db.as(asAnn, (tx) => tx.review.create({ data: { id: 2, productId: 3, customerId: 1, rating: 4, body: "solid" } })))));
   show("ann reviews as bob refused", (await refused(db.as(asAnn, (tx) => tx.review.create({ data: { id: 3, productId: 3, customerId: 2, rating: 4, body: "fake" } })))) !== "accepted");
+  show("unknown customer refused", (await refused(db.as({ userId: 99 }, (tx) => tx.order.findMany()))) !== "accepted");
 
   // A transaction that fails changes nothing.
   await db

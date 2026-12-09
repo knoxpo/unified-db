@@ -45,6 +45,8 @@ export interface Schema {
   roles?: { name: string; parents?: string[] }[];
   /** Per-transaction values rules read as `auth.name`. */
   auth?: { name: string; ty: Type; nullable: boolean }[];
+  /** `auth from Model`: the role and values are read from the row whose key a client passes. */
+  identity?: { model: string; key: string; role?: string; values: [string, string][] };
 }
 
 interface Info {
@@ -290,31 +292,63 @@ export class Orm {
     return this.exclusive(() => this.atomic(true, () => work(new Orm(this.client, this.schema, this.tx))));
   }
   /**
-   * Runs `work` in one transaction as `auth.role`, with the schema's `auth` values set for that
+   * Runs `work` in one transaction as a role of the schema, with its `auth` values set for that
    * transaction only (an unset value is null). The database's rules for that role then decide
    * which rows `work` sees and changes. PostgreSQL only.
+   *
+   * With `auth { … }` the caller passes the role and the values. With `auth from Model { … }`
+   * it passes only the key: the role and the values are read from that row, in the same
+   * transaction and before the role takes effect. No row, or a role the schema does not
+   * declare, is refused.
    */
-  as<T>(auth: { role: string; [value: string]: unknown }, work: (tx: Orm) => Promise<T>): Promise<T> {
+  as<T>(auth: { role?: string; [value: string]: unknown }, work: (tx: Orm) => Promise<T>): Promise<T> {
     if (this.scoped) throw invalid("call `as` on the client, not inside a transaction");
-    const roles = this.schema.roles ?? [];
-    if (!roles.some((r) => r.name === auth?.role)) throw invalid(`\`${auth?.role}\` is not a role of the schema`);
-    const declared = this.schema.auth ?? [];
-    const settings: [string, string][] = [];
-    for (const [name, value] of Object.entries(auth)) {
-      if (name === "role" || value === undefined || value === null) continue;
-      if (!declared.some((a) => a.name === name)) throw invalid(`\`${name}\` is not a value of the schema's auth block`);
-      let text: string;
-      if (typeof value === "string") text = value;
-      else if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") text = String(value);
-      else if (value instanceof Date) text = value.toISOString();
-      else throw invalid(`auth value \`${name}\` is a string, number, bigint, boolean or Date`);
-      // Setting names are folded to lower case, as the schema's rules read them.
-      settings.push([`udb.${name.toLowerCase()}`, text]);
+    const identity = this.schema.identity;
+    const passable = identity
+      ? [identity.key, ...(identity.role ? [] : ["role"])]
+      : ["role", ...(this.schema.auth ?? []).map((a) => a.name)];
+    for (const name of Object.keys(auth ?? {})) {
+      if (passable.includes(name)) continue;
+      throw invalid(
+        identity
+          ? `\`${name}\` is read from \`${identity.model}\`: pass ${passable.map((p) => `\`${p}\``).join(" and ")}`
+          : `\`${name}\` is not a value of the schema's auth block`,
+      );
     }
+    if (identity && (auth[identity.key] === undefined || auth[identity.key] === null)) {
+      throw invalid(`pass \`${identity.key}\`: the key of the \`${identity.model}\` a request runs as`);
+    }
+    const declared = (role: unknown) => (this.schema.roles ?? []).some((r) => r.name === role);
+    // A role the caller passes is checked before any statement; one read from a row, once read.
+    if (!identity?.role && !declared(auth.role)) throw invalid(`\`${auth.role}\` is not a role of the schema`);
     return this.transaction(async (tx) => {
-      await tx.run(`SET LOCAL ROLE "${auth.role.replaceAll('"', '""')}"`, []);
-      for (const [name, text] of settings) {
-        await tx.run("SELECT set_config($1, $2, true)", [{ Text: name }, { Text: text }]);
+      let role = auth.role;
+      let values: [string, unknown][] = Object.entries(auth).filter(([name]) => name !== "role");
+      if (identity) {
+        // Read as the program's own login, before the role switch, so the row is not filtered.
+        const field = identity.values.find(([name]) => name === identity.key)![1];
+        const row = await tx.findUnique(identity.model, { where: { [field]: auth[identity.key] } });
+        if (!row) throw invalid(`no \`${identity.model}\` has ${field} ${String(auth[identity.key])}`);
+        if (identity.role) role = row[identity.role] ?? undefined;
+        values = identity.values.map(([name, f]) => [name, row[f]]);
+      }
+      if (!declared(role)) throw invalid(`\`${role}\` is not a role of the schema`);
+      const params: Value[] = [];
+      for (const [name, value] of values) {
+        if (value === undefined || value === null) continue;
+        let text: string;
+        if (typeof value === "string") text = value;
+        else if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") text = String(value);
+        else if (value instanceof Date) text = value.toISOString();
+        else throw invalid(`auth value \`${name}\` is a string, number, bigint, boolean or Date`);
+        // Setting names are folded to lower case, as the schema's rules read them.
+        params.push({ Text: `udb.${name.toLowerCase()}` }, { Text: text });
+      }
+      await tx.run(`SET LOCAL ROLE "${role!.replaceAll('"', '""')}"`, []);
+      // Every value in one statement: one round trip, however many there are.
+      if (params.length > 0) {
+        const calls = Array.from({ length: params.length / 2 }, (_, i) => `set_config($${2 * i + 1}, $${2 * i + 2}, true)`);
+        await tx.run(`SELECT ${calls.join(", ")}`, params);
       }
       return work(tx);
     });

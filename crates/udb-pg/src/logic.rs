@@ -152,9 +152,10 @@ impl<'a> Compiler<'a> {
                         .iter()
                         .find(|a| &a.name == field)
                         .ok_or_else(|| format!("`auth` has no value `{field}`"))?;
-                    // Unset, or set to the empty string, it is null.
+                    // Unset, or set to the empty string, it is null. A scalar subquery is
+                    // evaluated once per statement, not once per row a policy filters.
                     format!(
-                        "NULLIF(pg_catalog.current_setting({}, TRUE), '')::{}",
+                        "(SELECT NULLIF(pg_catalog.current_setting({}, TRUE), '')::{})",
                         literal(&setting(field)),
                         routine_type(&value.ty)?
                     )

@@ -49,8 +49,13 @@ export default grammar({
     // `role admin inherits staff, support`
     role_declaration: ($) =>
       seq("role", field("name", $.identifier), optional(seq("inherits", commaSep1(field("parent", $.identifier))))),
-    // `auth { userId Int }`
-    auth_declaration: ($) => seq("auth", "{", repeat($.field), "}"),
+    // `auth { userId Int }`, or `auth from User { userId = id  role = role }`
+    auth_declaration: ($) =>
+      choice(
+        seq("auth", "{", repeat($.field), "}"),
+        seq("auth", "from", field("model", $.identifier), "{", repeat($.auth_binding), "}"),
+      ),
+    auth_binding: ($) => seq(field("name", $.identifier), "=", field("field", $.identifier)),
     // `policy ownOrders on Order { roles customer  allow read, update  where customerId == auth.userId }`
     policy_declaration: ($) =>
       seq(

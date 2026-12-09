@@ -23,6 +23,14 @@ const (
 	Tiergold     Tier = "gold"
 )
 
+type CustomerRole string
+
+const (
+	CustomerRolecustomer CustomerRole = "customer"
+	CustomerRolestaff    CustomerRole = "staff"
+	CustomerRoleadmin    CustomerRole = "admin"
+)
+
 type Address struct {
 	Street  string  `json:"street"`
 	City    string  `json:"city"`
@@ -77,12 +85,13 @@ func (v *Specs) UnmarshalJSON(data []byte) error {
 }
 
 type Customer struct {
-	Id        int64     `json:"id"`
-	Email     string    `json:"email"`
-	Name      string    `json:"name"`
-	Tier      Tier      `json:"tier"`
-	Address   Address   `json:"address"`
-	CreatedAt time.Time `json:"createdAt"`
+	Id        int64        `json:"id"`
+	Email     string       `json:"email"`
+	Name      string       `json:"name"`
+	Role      CustomerRole `json:"role"`
+	Tier      Tier         `json:"tier"`
+	Address   Address      `json:"address"`
+	CreatedAt time.Time    `json:"createdAt"`
 	// Filled by LoadCustomerOrders, never by a query.
 	Orders []Order `json:"orders,omitempty"`
 	// Filled by LoadCustomerReviews, never by a query.
@@ -94,6 +103,7 @@ type CustomerCreate struct {
 	Id        int64
 	Email     string
 	Name      string
+	Role      *CustomerRole
 	Tier      *Tier
 	Address   Address
 	CreatedAt *time.Time
@@ -104,6 +114,7 @@ var CustomerCols = struct {
 	Id        Col[int64]
 	Email     TextCol
 	Name      TextCol
+	Role      Col[CustomerRole]
 	Tier      Col[Tier]
 	Address   Col[Address]
 	CreatedAt Col[time.Time]
@@ -111,17 +122,21 @@ var CustomerCols = struct {
 	Id:        Col[int64]{"\"id\""},
 	Email:     TextCol{Col[string]{"\"email\""}},
 	Name:      TextCol{Col[string]{"\"name\""}},
+	Role:      Col[CustomerRole]{"\"role\""},
 	Tier:      Col[Tier]{"\"tier\""},
 	Address:   Col[Address]{"\"address\""},
 	CreatedAt: Col[time.Time]{"\"created_at\""},
 }
 
 func destsCustomer(m *Customer) []any {
-	return []any{&m.Id, &m.Email, &m.Name, &m.Tier, scanJSON(&m.Address), &m.CreatedAt}
+	return []any{&m.Id, &m.Email, &m.Name, &m.Role, &m.Tier, scanJSON(&m.Address), &m.CreatedAt}
 }
 
 func insertCustomer(in CustomerCreate) ([]string, []any) {
 	columns, values := []string{"\"id\"", "\"email\"", "\"name\"", "\"address\""}, []any{in.Id, in.Email, in.Name, in.Address}
+	if in.Role != nil {
+		columns, values = append(columns, "\"role\""), append(values, *in.Role)
+	}
 	if in.Tier != nil {
 		columns, values = append(columns, "\"tier\""), append(values, *in.Tier)
 	}
@@ -642,10 +657,9 @@ const (
 	RoleAdmin    = "admin"
 )
 
-// Auth is who a transaction runs as: a role of the schema and its auth values. A nil
-// value is unset, and rules comparing it match nothing.
+// Auth is who a transaction runs as: the key of the Customer it runs as; its role and auth
+// values are read from that row.
 type Auth struct {
-	Role   string
 	UserId int64
 }
 
@@ -671,7 +685,7 @@ type DB struct {
 func New(q Querier) *DB {
 	return &DB{
 		q:            q,
-		Customer:     Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}},
+		Customer:     Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}},
 		Category:     Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}},
 		Product:      Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}},
 		Order:        Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}},
@@ -735,7 +749,7 @@ func (d *DB) ReachCustomerFollowing(ctx context.Context, key0 int64, hops int) (
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
-	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"followee\", 1 FROM \"public\".\"follows\" e WHERE (e.\"follower\") = ($1) AND $2 >= 1 UNION SELECT e.\"followee\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"follower\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"followee\", 1 FROM \"public\".\"follows\" e WHERE (e.\"follower\") = ($1) AND $2 >= 1 UNION SELECT e.\"followee\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"follower\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"role\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // ReachCustomerFollowers returns the Customer records within `hops` steps (at most 8) of the
@@ -744,7 +758,7 @@ func (d *DB) ReachCustomerFollowers(ctx context.Context, key0 int64, hops int) (
 	if hops < 0 || hops > 8 {
 		return nil, errors.New("hops must be 0 to 8")
 	}
-	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"follower\", 1 FROM \"public\".\"follows\" e WHERE (e.\"followee\") = ($1) AND $2 >= 1 UNION SELECT e.\"follower\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"followee\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"follower\", 1 FROM \"public\".\"follows\" e WHERE (e.\"followee\") = ($1) AND $2 >= 1 UNION SELECT e.\"follower\", r.depth + 1 FROM \"public\".\"follows\" e JOIN reach r ON (e.\"followee\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"role\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) WHERE (r.k0) <> ($1) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // ReachCustomerWishlist returns the Product records within `hops` steps (at most 1) of the
@@ -876,7 +890,7 @@ func (d *DB) ReachProductWishedBy(ctx context.Context, key0 int64, hops int) ([]
 	if hops < 0 || hops > 1 {
 		return nil, errors.New("hops must be 0 to 1")
 	}
-	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"customer_id\", 1 FROM \"public\".\"wishes\" e WHERE (e.\"product_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"customer_id\", r.depth + 1 FROM \"public\".\"wishes\" e JOIN reach r ON (e.\"product_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
+	return queryAll(ctx, d.q, destsCustomer, nil, "WITH RECURSIVE reach(k0, depth) AS (SELECT e.\"customer_id\", 1 FROM \"public\".\"wishes\" e WHERE (e.\"product_id\") = ($1) AND $2 >= 1 UNION SELECT e.\"customer_id\", r.depth + 1 FROM \"public\".\"wishes\" e JOIN reach r ON (e.\"product_id\") = (r.k0) WHERE r.depth < $2) SELECT t.\"id\", t.\"email\", t.\"name\", t.\"role\", t.\"tier\", t.\"address\", t.\"created_at\" FROM \"public\".\"customers\" t JOIN (SELECT k0, min(depth) AS depth FROM reach GROUP BY k0) r ON (t.\"id\") = (r.k0) ORDER BY r.depth, t.\"id\"", key0, hops)
 }
 
 // ReachProductAddOns returns the Product records within `hops` steps (at most 8) of the
@@ -1043,11 +1057,21 @@ func (d *DB) PayOrder(ctx context.Context, orderId int64) error {
 	return exec(ctx, d.q, "CALL \"public\".\"payOrder\"($1)", orderId)
 }
 
-// As runs fn in one transaction as auth.Role, with auth's values set for that transaction
-// only: the database's rules for the role decide what fn's client sees and changes. Call it
-// on a client over a *sql.DB or *sql.Conn.
+// As runs fn in one transaction as the role auth names, with auth's values set for that
+// transaction only: the database's rules for the role decide what fn's client sees and
+// changes. Call it on a client over a *sql.DB or *sql.Conn.
 func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
-	var settings [][2]string
-	settings = append(settings, [2]string{"udb.userid", authText(auth.UserId)})
-	return asRole(ctx, d.q, auth.Role, []string{"customer", "staff", "admin"}, settings, fn)
+	return asRole(ctx, d.q, []string{"customer", "staff", "admin"}, func(tx *DB) (string, [][2]string, error) {
+		row, err := tx.Customer.FindFirst(ctx, Query{Where: CustomerCols.Id.Eq(auth.UserId)})
+		if err != nil {
+			return "", nil, err
+		}
+		if row == nil {
+			return "", nil, errors.New("As: no Customer has that userId")
+		}
+		role := string(row.Role)
+		var settings [][2]string
+		settings = append(settings, [2]string{"udb.userid", authText(row.Id)})
+		return role, settings, nil
+	}, fn)
 }

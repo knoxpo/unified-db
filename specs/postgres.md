@@ -170,16 +170,20 @@ Access):
   has a policy push did not make. A model taken out of the file but kept (no `--prune`) loses
   its managed policies and privileges and keeps row security on.
 - Conditions compile like routines: columns qualified by the table name, queries aliased, text
-  through literals. `auth.name` is `NULLIF(current_setting('udb.<name in lower case>', true),
-  '')::<type>`. A query inside a condition is itself subject to the role's rules.
+  through literals. `auth.name` is `(SELECT NULLIF(current_setting('udb.<name in lower case>',
+  true), '')::<type>)`: a scalar subquery, evaluated once per statement rather than once per
+  row a policy filters. A rule comparing a column with it is one comparison per row, with no
+  join, and may use an index on that column. A query inside a condition is itself subject to the role's rules.
 - Whenever the rest of a push changes anything, managed policies are dropped first and made
   again last, in the same transaction, so a policy never stands in the way of altering a column
   or replacing a function it uses. Otherwise only a changed policy is replaced.
 - Clients: TypeScript `db.as({ role, …auth }, work)` and Go `db.As(ctx, Auth{…}, fn)` begin a
-  transaction, `SET LOCAL ROLE`, `set_config('udb.<name>', value, true)` with bound
-  parameters, run the work and commit, so nothing outlives the transaction. They refuse an
-  undeclared role or value before any statement, and refuse to run inside another
-  transaction. Clients read back the rows they write, so a role that creates or updates needs
+  transaction, `SET LOCAL ROLE`, then one `SELECT set_config('udb.<name>', value, true), …`
+  with bound parameters for every value, run the work and commit, so nothing outlives the
+  transaction. With `auth from Model`, they first read that row by primary key, as the login
+  and before the role switch, and take the role and values from it: one indexed read per
+  transaction. They refuse an undeclared role or value, a missing row, or a row whose role is
+  not declared, and refuse to run inside another transaction. Clients read back the rows they write, so a role that creates or updates needs
   `read` on those rows. The Rust client has no `as` yet.
 - Push needs a login that may create roles. Not built: restrictive policies, forced row
   security, logins per end user, the native engine (which refuses roles and rules).
@@ -187,7 +191,7 @@ Access):
 Evidence: `crates/udb-pg/tests/access.rs` on PostgreSQL 17 and 19 (rules enforced per role,
 `@deny`, inheritance, one changed policy replaced alone, rules removed, a foreign role refused,
 removed roles and models, foreign row security kept, tenant tables);
-`clients/typescript/test/access.test.ts` (node-postgres, postgres.js);
+`clients/typescript/test/access.test.ts` (node-postgres, postgres.js), including the role and values read from an identity row;
 `TestGeneratedClientOnPostgres` in `clients/go` (pgx, lib/pq); `examples/store/run.sh` (Node,
 Bun, Go print the same access lines).
 

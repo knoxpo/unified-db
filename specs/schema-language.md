@@ -202,6 +202,14 @@ policy bigOrders on Order {
 - `auth { name Type }`: values a client sets for one transaction, read in conditions as
   `auth.name`. Plain scalar types and enums; names must differ ignoring case. An unset value
   is null, so a condition comparing it is not true and the row is left out.
+- `auth from User { userId = id  role = role  orgId = orgId }`: instead, the values and the role
+  are read from one row of a model. The client passes only the key, `db.as({ userId: 1 }, …)`;
+  the value read into the model's one-field primary key is that key. Each value takes its
+  column's type. `role = field` names a column of an enum whose values are all declared roles,
+  or `Text`; without it the client passes the role. The row is read once, as the program's own
+  login, when the transaction starts; no row, or a role the schema does not declare, is refused.
+  Importing `auth` brings the model and every role its role column may hold. A schema has one
+  of the two forms; `role` is not a value name in either.
 - `@@allow(ops, roles, where: …, check: …)` and the named form `policy name on Model { roles …
   allow … where … check … }` mean the same; the printer keeps the form written. `ops` is
   `read`, `create`, `update`, `delete`, `all`, or a list. `where` limits the existing rows a
@@ -218,8 +226,9 @@ policy bigOrders on Order {
 - **Default deny.** A role reaches only what rules grant it; a model without rules grants
   nothing. Rules add up: a row any rule allows is allowed.
 - Requests are restricted when a client runs them as a role: `db.as({ role: "customer",
-  userId: 1 }, async (tx) => …)` in TypeScript, `db.As(ctx, store.Auth{Role: store.RoleCustomer,
-  UserId: 1}, func(tx *store.DB) error { … })` in Go. Without it, a connection keeps its login's
+  userId: 1 }, async (tx) => …)` in TypeScript, `db.As(ctx, blog.Auth{Role: blog.RoleReader,
+  UserId: id}, func(tx *blog.DB) error { … })` in Go; with `auth from`, only the key:
+  `db.as({ userId: 1 }, …)`, `db.As(ctx, store.Auth{UserId: 1}, …)`. Without it, a connection keeps its login's
   access, as migrations and back-office jobs need. Clients read back the rows they write, so a
   role that creates or updates needs `read` on those rows too.
 - PostgreSQL only (see `specs/postgres.md`, Access); the native engine refuses schemas with

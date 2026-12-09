@@ -2261,6 +2261,117 @@ fn access_rules_are_checked_with_a_position() {
     }
 }
 
+const IDENTITY: &str = r#"
+role member
+role owner inherits member
+
+enum Kind {
+  member
+  owner
+}
+
+auth from User {
+  userId = id
+  orgId  = orgId
+  role   = kind
+}
+
+model User {
+  id    Int  @id
+  orgId Int?
+  kind  Kind
+  @@allow(read, member, where: id == auth.userId || orgId == auth.orgId)
+}
+"#;
+
+/// `auth from Model`: the values take their columns' types, the primary key's value is the
+/// key a client passes, and the form survives printing.
+#[test]
+fn auth_from_a_model_reads_values_and_the_role_from_its_row() {
+    let schema = parse(IDENTITY).unwrap();
+    let id = schema.identity.as_ref().unwrap();
+    assert_eq!(
+        (id.model.as_str(), id.key.as_str(), id.role.as_deref()),
+        ("User", "userId", Some("kind"))
+    );
+    let values: Vec<(&str, &Type, bool)> = schema
+        .auth
+        .iter()
+        .map(|a| (a.name.as_str(), &a.ty, a.nullable))
+        .collect();
+    assert_eq!(
+        values,
+        [("userId", &Type::Int, false), ("orgId", &Type::Int, true)]
+    );
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    assert!(
+        print(&schema)
+            .contains("auth from User {\n  userId = id\n  orgId  = orgId\n  role   = kind\n}")
+    );
+    // The client-supplied form has no identity.
+    assert!(parse(ACCESS).unwrap().identity.is_none());
+
+    let cases = [
+        (
+            IDENTITY.replace("userId = id", "userId = orgId"),
+            "read the primary key into one value, such as `userId = id`",
+        ),
+        (
+            IDENTITY.replace("orgId  = orgId", "orgId  = org"),
+            "`org` is not a column of `User`",
+        ),
+        (
+            IDENTITY.replace("auth from User", "auth from Person"),
+            "auth from `Person`: no such model",
+        ),
+        (
+            IDENTITY.replace("  owner\n}", "  owner\n  guest\n}"),
+            "`kind` may hold `guest`, which is not a declared role",
+        ),
+        (
+            IDENTITY.replace("  kind  Kind", "  kind  Int"),
+            "`kind` holds the role: an enum of role names or Text",
+        ),
+        (
+            IDENTITY.replace("  orgId  = orgId\n", "  orgId  = orgId\n  orgId  = id\n"),
+            "`orgId` is set twice",
+        ),
+        (
+            IDENTITY.replace("userId = id", "userId id"),
+            "expected `userId = field` of `User`",
+        ),
+        (
+            ACCESS.replace("  region Text?", "  role Text"),
+            "`role` names the role a request runs as",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse(&source).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
+    }
+    // A `Text` role column is accepted; the client refuses a value that is no role.
+    assert!(parse(&IDENTITY.replace("  kind  Kind", "  kind  Text")).is_ok());
+}
+
+/// Importing `auth from Model` brings the model and every role its role column may hold, even
+/// a role no rule names.
+#[test]
+fn imported_identity_brings_its_model_and_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("id.udb"), IDENTITY).unwrap();
+    std::fs::write(
+        dir.path().join("main.udb"),
+        "import { auth } from \"./id.udb\"\n",
+    )
+    .unwrap();
+    let schema = parse_file(&dir.path().join("main.udb")).unwrap();
+    assert!(schema.model("User").is_some());
+    let mut roles: Vec<&str> = schema.roles.iter().map(|r| r.name.as_str()).collect();
+    roles.sort_unstable();
+    assert_eq!(roles, ["member", "owner"]);
+    assert_eq!(schema.identity, parse(IDENTITY).unwrap().identity);
+}
+
 #[test]
 fn typescript_clients_get_as_and_an_auth_type_only_with_roles() {
     let with = crate::generate::typescript(&parse(ACCESS).unwrap()).unwrap();

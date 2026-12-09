@@ -1,11 +1,15 @@
-// Who may see what. A request made through the clients' `as` runs as one of these roles,
-// with the `auth` values set for its transaction; the program's own login is not restricted.
-// The rules themselves sit on the models they protect, in models.udb.
+// Who may see what. A request made through the clients' `as` runs as one of these roles; the
+// program's own login is not restricted. Which role a request has is read from the customer
+// it runs as (`auth from Customer` in models.udb), and the rules sit on the models they
+// protect.
 
 role customer
 role staff
 role admin inherits staff
 
-auth {
-  userId Int
+// The column that holds each customer's role: its values are the roles above.
+enum CustomerRole {
+  customer
+  staff
+  admin
 }

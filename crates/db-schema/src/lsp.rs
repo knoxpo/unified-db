@@ -385,8 +385,14 @@ fn layout(source: &str) -> String {
     let mut p = 0;
     while p < code.len() {
         let model = code[p].text != "enum";
-        // `model Name {`, or `auth {` without a name.
-        let header = if code[p].text == "auth" { 2 } else { 3 };
+        // `model Name {`, `auth {` without a name, or `auth from Model {` whose lines are
+        // `name = field`.
+        let identity = code[p].text == "auth" && code.get(p + 1).is_some_and(|t| t.text == "from");
+        let header = match (code[p].text, identity) {
+            ("auth", true) => 4,
+            ("auth", false) => 2,
+            _ => 3,
+        };
         lines.push((p, (p + header).min(code.len()), 0, None));
         p += header;
         while code.get(p).is_some_and(|t| t.text != "}") {
@@ -394,6 +400,9 @@ fn layout(source: &str) -> String {
             let mut columns = None;
             if !model {
                 p += 1;
+            } else if identity {
+                columns = Some((p + 1, (p + 3).min(code.len())));
+                p += 3;
             } else if code[p].kind == Kind::AtAt {
                 p = group(p + 2);
             } else {
@@ -833,7 +842,12 @@ struct Block<'a> {
 // than one diagnostic per file; add it when single-error linting proves too little.
 fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
     // `auth { userId Int }`: fields like a type's, the block named by its keyword.
-    let auth = |i: usize| code[i].text == "auth" && code.get(i + 1).is_some_and(|t| t.text == "{");
+    let auth = |i: usize| {
+        code[i].text == "auth"
+            && code
+                .get(i + 1)
+                .is_some_and(|t| t.text == "{" || t.text == "from")
+    };
     let starts = |i: usize| {
         (matches!(code[i].text, "model" | "enum" | "type")
             && code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident)
@@ -855,7 +869,9 @@ fn outline<'a>(code: &[Token<'a>]) -> Vec<Block<'a>> {
                 end: token.line,
                 fields: Vec::new(),
             });
-            (open, nest, i) = (true, 0, i + 2 + named);
+            // `auth from Model {` has two more tokens before its brace.
+            let from = 2 * usize::from(code.get(i + 1).is_some_and(|t| t.text == "from"));
+            (open, nest, i) = (true, 0, i + 2 + named + from);
             continue;
         }
         i += 1;
@@ -1097,6 +1113,29 @@ fn complete_in(
             .map(|b| entries(b.fields.iter().map(|(n, _)| n.text), FIELD))
             .unwrap_or_default();
         return policy_line(&document, &before[open + 1..], line, fields);
+    }
+    // `auth from Model {`: a line is `name = field`; after `=`, the model's columns.
+    if open >= 3 && before[open - 3].text == "auth" && before[open - 2].text == "from" {
+        let line_tokens: Vec<&str> = before[open + 1..]
+            .iter()
+            .filter(|t| t.line == line)
+            .map(|t| t.text)
+            .collect();
+        let model = before[open - 1].text;
+        return match line_tokens.as_slice() {
+            [] => vec![Entry {
+                label: "role".into(),
+                kind: KEYWORD,
+                insert: Some("role = ".into()),
+                doc: "The column whose value is the role a request runs as.",
+            }],
+            [_, "="] => blocks
+                .iter()
+                .find(|b| b.model && b.name.text == model)
+                .map(|b| entries(b.fields.iter().map(|(n, _)| n.text), FIELD))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
     }
     let name = before[open - 1];
     if name.text == "auth" && (open == 1 || before[open - 2].line < name.line) {

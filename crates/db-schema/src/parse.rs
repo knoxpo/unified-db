@@ -1425,6 +1425,8 @@ fn admit(
     }
 }
 
+/// `auth from Model { name = field … }`: the model, and each name with its field and place.
+type RawIdentity = (String, Vec<(String, String, Pos)>);
 /// `import { names } from "path"`: where it is, each name with its place, and the path.
 type Import = (Pos, Vec<(Pos, String)>, String);
 /// An imported file's tokens, the starts of the routines taken from it, and its import.
@@ -1449,6 +1451,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     let (mut enums, mut raw_models, mut raw_types) = (Vec::new(), Vec::new(), Vec::new());
     let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
     let (mut policy_starts, mut roles, mut raw_auth) = (Vec::new(), Vec::new(), None);
+    let mut raw_identity: Option<RawIdentity> = None;
     let mut positions = Vec::new();
     let mut statements: Vec<Import> = Vec::new();
     let mut declared = BTreeSet::new();
@@ -1576,8 +1579,36 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
             }
             // `auth { name Type? … }`: types are resolved once enums are known.
             "auth" => {
-                if raw_auth.is_some() {
+                if raw_auth.is_some() || raw_identity.is_some() {
                     return at(pos, "a schema has one `auth` block");
+                }
+                // `auth from Model { name = field … }`: values read from one row.
+                if parser.peek() == Some(&Tok::Ident("from".into())) {
+                    parser.i += 1;
+                    let (model_pos, model) = (parser.pos(), parser.ident()?);
+                    parser.expect('{')?;
+                    let mut values = Vec::new();
+                    while !parser.eat('}') {
+                        let (value_pos, name) = (parser.pos(), parser.ident()?);
+                        if parser.peek() != Some(&Tok::Op("=")) {
+                            return at(
+                                parser.pos(),
+                                format!("expected `{name} = field` of `{model}`"),
+                            );
+                        }
+                        parser.i += 1;
+                        let field = parser.ident()?;
+                        if values.iter().any(|(n, _, _)| *n == name) {
+                            return at(value_pos, format!("`{name}` is set twice"));
+                        }
+                        if name != "role" {
+                            positions.push((format!("auth value `{name}`"), value_pos));
+                        }
+                        values.push((name, field, value_pos));
+                    }
+                    positions.push((format!("auth from `{model}`"), model_pos));
+                    raw_identity = Some((model, values));
+                    continue;
                 }
                 parser.expect('{')?;
                 let mut values = Vec::new();
@@ -1618,7 +1649,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     // Routines taken already, by file and name: one reached again through another import
     // of the same file is the same routine, not a second declaration.
     let mut taken: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut imported_auth: Option<(Vec<AuthValue>, Pos)> = None;
+    let mut imported_auth: Option<(Vec<AuthValue>, Option<Identity>, Pos)> = None;
     let mut routine_origin: BTreeMap<String, String> = BTreeMap::new();
     for (pos, names, path) in statements {
         let (key, source) = (imports.load)(file, &path).or_else(|e| at(pos, e))?;
@@ -1664,15 +1695,33 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 continue;
             }
             let needs = if name == "auth" && !s.auth.is_empty() {
-                if let Some((other, _)) = &imported_auth
-                    && *other != s.auth
+                if let Some((other, other_id, _)) = &imported_auth
+                    && (*other != s.auth || *other_id != s.identity)
                 {
                     return at(
                         name_pos.unwrap_or(pos),
                         "a different `auth` is imported already",
                     );
                 }
-                imported_auth = Some((s.auth.clone(), name_pos.unwrap_or(pos)));
+                imported_auth = Some((s.auth.clone(), s.identity.clone(), name_pos.unwrap_or(pos)));
+                // The model a user is read from comes along, and the roles its role column holds.
+                if let Some(id) = &s.identity {
+                    queue.push((id.model.clone(), None));
+                    let column = s.model(&id.model).and_then(|m| {
+                        m.scalars()
+                            .find(|(n, _)| Some(*n) == id.role.as_deref())
+                            .map(|(_, c)| c)
+                    });
+                    if let Some(Type::Enum(e)) = column.map(|c| &c.ty)
+                        && let Some(e) = s.enum_def(e)
+                    {
+                        let roles = e
+                            .values
+                            .iter()
+                            .filter(|v| s.roles.iter().any(|r| &r.name == *v));
+                        queue.extend(roles.map(|v| (v.clone(), None)));
+                    }
+                }
                 continue;
             } else if s.routines.iter().any(|r| r.name == name) {
                 wanted.push(name);
@@ -1869,16 +1918,52 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
         let ty = scalar_type(&ty, &enum_names, &type_names, pos)?;
         imported.auth.push(AuthValue { name, ty, nullable });
     }
+    // `auth from Model`: each value has its field's type; the key is the primary key's value.
+    if let Some((model_name, entries)) = raw_identity {
+        let pos = entries.first().map_or((0, 0), |e| e.2);
+        let Some(model) = imported.models.iter().find(|m| m.name == model_name) else {
+            return at(pos, format!("auth from `{model_name}`: no such model"));
+        };
+        let mut identity = Identity {
+            model: model_name.clone(),
+            key: String::new(),
+            role: None,
+            values: Vec::new(),
+        };
+        for (name, field, value_pos) in entries {
+            let Some((_, s)) = model.scalars().find(|(n, _)| *n == field) else {
+                return at(
+                    value_pos,
+                    format!("`{field}` is not a column of `{model_name}`"),
+                );
+            };
+            if name == "role" {
+                identity.role = Some(field);
+                continue;
+            }
+            if model.primary_key == [field.clone()] {
+                identity.key = name.clone();
+            }
+            imported.auth.push(AuthValue {
+                name: name.clone(),
+                ty: s.ty.clone(),
+                nullable: s.nullable,
+            });
+            identity.values.push((name, field));
+        }
+        imported.identity = Some(identity);
+    }
     // An imported `auth`, named or brought by a model's rules, is this file's unless it
     // declares the same one.
-    if let Some((auth, pos)) = imported_auth {
-        if !imported.auth.is_empty() && imported.auth != auth {
+    if let Some((auth, identity, pos)) = imported_auth {
+        if !imported.auth.is_empty() && (imported.auth != auth || imported.identity != identity) {
             return at(
                 pos,
                 "the imported `auth` differs from the one declared here",
             );
         }
         imported.auth = auth;
+        imported.identity = identity;
     }
     let mut schema = Schema {
         generators,

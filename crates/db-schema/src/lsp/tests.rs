@@ -640,7 +640,11 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
     };
     // Fields, wherever they are named; the routine's own names; keywords; generator settings.
     let cases = [
-        ("  id        Int        @id", 3, "field of model `Customer`"),
+        (
+            "  id        Int          @id",
+            3,
+            "field of model `Customer`",
+        ),
         ("@@index([categoryId]", 10, "categoryId  Int"),
         ("sum(OrderItem.qty", 15, "field of model `OrderItem`"),
         ("new.stock - old.stock", 6, "field of model `Product`"),
@@ -1175,6 +1179,21 @@ fn roles_auth_and_rules_complete_hover_jump_and_format() {
         )),
         &["Order"],
     );
+    // In `auth from Model {`: `role` starts a line, and the model's columns follow `=`.
+    let user = "model User {\n  id   Int  @id\n  kind Text\n}\n\nauth from User {\n";
+    has(
+        &access_labels(&format!("{user}  userId = ‸\n}}\n")),
+        &["id", "kind"],
+    );
+    assert_eq!(access_labels(&format!("{user}  ‸\n}}\n")), ["role"]);
+    // The formatter aligns the `=` of its lines and is stable.
+    let written = format!("{user}  userId = id\n  role = kind\n}}\n");
+    let formatted = crate::format(&written).unwrap();
+    assert!(
+        formatted.contains("auth from User {\n  userId = id\n  role   = kind\n}"),
+        "{formatted}"
+    );
+    assert_eq!(crate::format(&formatted).unwrap(), formatted);
     // In `@@allow(`: operations, then roles, then `where`/`check`, then the condition.
     let allow = |rest: &str| {
         access_labels(&with(

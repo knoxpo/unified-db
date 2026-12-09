@@ -10,8 +10,8 @@ same steps against the same database and print the same lines.
 | --- | --- |
 | `schema.udb` | The `generator` blocks and the imports that make up the schema |
 | `types.udb` | Enums and JSON shapes |
-| `access.udb` | Roles and the `auth` values a request carries |
-| `models.udb` | The tables, their graph edges and the access rules on each: they refer to one another, so they share a file |
+| `access.udb` | Roles, and the enum of role names a customer's `role` column holds |
+| `models.udb` | `auth from Customer` (who a request runs as), the tables, their graph edges and the access rules on each: they refer to one another, so they share a file |
 | `storage.udb` | A partitioned history table and an in-memory cache |
 | `logic.udb` | The function, procedures and triggers |
 | `typescript/main.ts`, `go/main.go` | The two programs |
@@ -71,13 +71,17 @@ when Bun is installed, and the Go program. It exits non-zero if any output diffe
 - **Search** (`ts_rank`) and **nearest neighbours** (pgvector cosine).
 - **Relations** in both directions, and a transaction that rolls back.
 
-- **Access rules**: roles `customer`, `staff` and `admin` (which inherits staff), an `auth`
-  block with `userId`, `@@allow` rules on customers, products and orders, a `policy` block on
-  reviews, and `@deny(read, customer)` on `Product.cost`. Run through `db.as({ role:
-  "customer", userId: 1 }, …)` (Go: `db.As(ctx, store.Auth{…}, …)`), Ann sees only her own
-  order and customer row, may create an order and a review only for herself, and cannot read
-  costs; admin sees every order. The programs' own connection is not restricted. PostgreSQL
-  roles belong to the whole server, so two copies of this example on one server share them.
+- **Access rules**: roles `customer`, `staff` and `admin` (which inherits staff), and
+  `auth from Customer { userId = id  role = role }`: who a request runs as is a customer row,
+  and its `role` column says which role. Rules: `@@allow` on customers, products and orders, a
+  `policy` block on reviews, and `@deny(read, customer)` on `Product.cost`. The programs pass
+  only the id, `db.as({ userId: 1 }, …)` (Go: `db.As(ctx, store.Auth{UserId: 1}, …)`); the
+  client reads that customer's role in the same transaction, then switches to it. Ann sees only
+  her own order and customer row, may create an order and a review only for herself, and
+  cannot read costs; Dee, whose role is `admin`, sees every order; an id with no customer is
+  refused. To have the program pass the role itself, write `auth { userId Int }` instead. The
+  programs' own connection is not restricted. PostgreSQL roles belong to the whole server, so
+  two copies of this example on one server share them.
 
 ## Changing it
 

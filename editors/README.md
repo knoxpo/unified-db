@@ -41,7 +41,8 @@ line. The packages here only colour text and start that command.
   `output`, `package`. In `@@allow(` and `@deny(`: operations, then roles, then `where:`/`check:` and the
   model's fields and `auth`, with the `auth` values after `auth.`; the same on a policy
   block's `roles`, `allow`, `where` and `check` lines; roles after `inherits`; models after
-  `policy name on`. In a routine: statements,
+  `policy name on`; in `auth from Model {`, `role` at the start of a line and the model's columns
+  after `=`. In a routine: statements,
   built-ins, functions and procedures, variables, `new`/`old` in a trigger, models after
   `insert`/`update`/`delete`/`in`, and a model's fields after `new.`, `old.`, a row
   variable or `Model.`.

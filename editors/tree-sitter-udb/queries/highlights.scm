@@ -17,6 +17,8 @@
 (enum_value) @constant
 
 (field name: (identifier) @property)
+(auth_declaration model: (identifier) @type)
+(auth_binding name: (identifier) @property field: (identifier) @property)
 (other_keys name: (identifier) @variable.parameter)
 (type name: (identifier) @type)
 

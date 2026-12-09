@@ -1131,17 +1131,33 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             .iter()
             .map(|r| format!("{:?}", r.name))
             .collect();
-        let mut fields = vec![format!("role: {}", roles.join(" | "))];
-        for a in &schema.auth {
+        // With `auth from Model`, only the key (and the role, unless read too) is passed.
+        let identity = schema.identity.as_ref();
+        let mut fields = Vec::new();
+        if identity.is_none_or(|id| id.role.is_none()) {
+            fields.push(format!("role: {}", roles.join(" | ")));
+        }
+        let passed = schema
+            .auth
+            .iter()
+            .filter(|a| identity.is_none_or(|id| id.key == a.name));
+        for a in passed {
             let ty = ts_type(&a.ty, true);
             fields.push(match a.nullable {
                 true => format!("{}?: {ty} | null", a.name),
                 false => format!("{}: {ty}", a.name),
             });
         }
+        let who = match identity {
+            Some(id) => format!(
+                "the key of the `{}` it runs as; its role and `auth` values are read from that row",
+                id.model
+            ),
+            None => "a role of the schema and its `auth` values".to_string(),
+        };
         (
-            "  /** Runs `work` in one transaction as `auth.role`, with the `auth` values set for that transaction only: the database's rules for the role decide what `tx` sees and changes. */\n  as<T>(auth: Auth, work: (tx: UnifiedDb) => Promise<T>): Promise<T> {\n    return this.orm.as(auth, (orm) => work(new UnifiedDb(orm)));\n  }\n".to_string(),
-            format!("\n\n/** Who a request runs as: a role of the schema and its `auth` values. */\nexport type Auth = {{ {} }};", fields.join("; ")),
+            "  /** Runs `work` in one transaction as the role `auth` names, with the `auth` values set for that transaction only: the database's rules for the role decide what `tx` sees and changes. */\n  as<T>(auth: Auth, work: (tx: UnifiedDb) => Promise<T>): Promise<T> {\n    return this.orm.as(auth, (orm) => work(new UnifiedDb(orm)));\n  }\n".to_string(),
+            format!("\n\n/** Who a request runs as: {who}. */\nexport type Auth = {{ {} }};", fields.join("; ")),
         )
     };
     let _ = writeln!(

@@ -126,7 +126,17 @@ pub fn print(schema: &Schema) -> String {
     if !schema.roles.is_empty() {
         out.push('\n');
     }
-    if !schema.auth.is_empty() {
+    if let Some(id) = &schema.identity {
+        let _ = writeln!(out, "auth from {} {{", id.model);
+        let role = id.role.iter().map(|f| ("role", f.as_str()));
+        let values = id.values.iter().map(|(n, f)| (n.as_str(), f.as_str()));
+        let entries: Vec<(&str, &str)> = values.chain(role).collect();
+        let width = entries.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+        for (name, field) in entries {
+            let _ = writeln!(out, "  {name:width$} = {field}");
+        }
+        out.push_str("}\n\n");
+    } else if !schema.auth.is_empty() {
         out.push_str("auth {\n");
         for a in &schema.auth {
             let optional = if a.nullable { "?" } else { "" };

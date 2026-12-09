@@ -22,7 +22,7 @@
       "include": "#enum"
     },
     {
-      "match": "\\b(role|inherits|auth|policy|roles|allow|where|check|on)\\b",
+      "match": "\\b(role|inherits|auth|from|policy|roles|allow|where|check|on)\\b",
       "name": "keyword.declaration.access.udb"
     },
     {
