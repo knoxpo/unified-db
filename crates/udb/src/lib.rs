@@ -998,6 +998,28 @@ mod tests {
         assert!(whole.contains("datasource `cache` is redis"), "{whole}");
         let redis = desired(&schema.narrow("cache")).unwrap_err();
         assert!(redis.contains("datasource `cache` is redis"), "{redis}");
+
+        // An action over both is one jsonb function of the postgresql part, which queues the
+        // redis write instead of making it.
+        let action = "action hit(id: Int) {\n  let c = one(Customer where Customer.id == id)\n  set Counter { id: c.id, hits: 1 }\n}\n";
+        let schema = udb_schema::parse(&format!("{source}\n{action}")).unwrap();
+        let state = desired(&schema.narrow("main")).unwrap();
+        let function = &state.functions["hit"];
+        assert_eq!(function.kind, 'f');
+        assert!(
+            function.create.contains("RETURNS jsonb"),
+            "{}",
+            function.create
+        );
+        assert!(
+            function
+                .create
+                .contains("_udb_ops := _udb_ops || jsonb_build_object('model', 'Counter'")
+        );
+        assert!(
+            !function.create.contains("INSERT")
+                && !state.tables.keys().any(|(_, t)| t == "Counter")
+        );
         let named = super::parts(&schema, Some("cache")).unwrap_err();
         assert!(named.contains("nothing to push"), "{named}");
         let missing = super::parts(&schema, Some("archive")).unwrap_err();

@@ -8,7 +8,7 @@ use crate::{Name, Result, hash, ident, literal, pg_type, qualified};
 use std::{collections::BTreeMap, fmt::Write as _};
 use udb_schema::{
     Model, Schema, Type,
-    logic::{BinaryOp, Event, Expr, QueryKind, Routine, RoutineKind, Stmt},
+    logic::{BinaryOp, Event, Expr, QueryKind, Returns, Routine, RoutineKind, Stmt},
 };
 
 /// A routine as PostgreSQL objects.
@@ -78,7 +78,96 @@ impl<'a> Compiler<'a> {
     fn model(&self, name: &str) -> Result<&'a Model> {
         self.schema
             .model(name)
+            .or_else(|| self.schema.action_models.iter().find(|m| m.name == name))
             .ok_or_else(|| format!("unknown model {name}"))
+    }
+    /// Whether an action queues writes to `model` for redis rather than making them here.
+    fn queued(&self, model: &Model) -> bool {
+        let held = |m: &&Model| m.name == model.name;
+        self.schema.action_models.iter().any(|m| held(&m))
+            || (self.schema.datasource_of(model)).is_some_and(|d| d.provider == "redis")
+    }
+    /// Puts `values`, one per column in `columns`, into `_udb_raw` as text, each read once,
+    /// and refuses a null key before anything is queued.
+    fn raw(
+        &mut self,
+        out: &mut String,
+        pad: &str,
+        model: &Model,
+        columns: &[(&str, &udb_schema::Scalar)],
+        values: &[(String, Expr)],
+    ) -> Result<()> {
+        let mut parts = Vec::new();
+        for (field, scalar) in columns {
+            let ty = match &scalar.ty {
+                Type::Varchar(_) | Type::Enum(_) => "text".to_string(),
+                other => pg_type(other)?,
+            };
+            let value = match values.iter().find(|(name, _)| name == field) {
+                Some((_, value)) => self.expr(value)?,
+                None => "NULL".into(),
+            };
+            parts.push(format!("(({value})::{ty})::text"));
+        }
+        let _ = writeln!(out, "{pad}_udb_raw := ARRAY[{}]::text[];", parts.join(", "));
+        let refuse = |out: &mut String, test: String, message: String| {
+            let _ = writeln!(
+                out,
+                "{pad}IF {test} THEN RAISE EXCEPTION USING MESSAGE = {}; END IF;",
+                literal(&message)
+            );
+        };
+        for (at, (field, scalar)) in columns.iter().enumerate() {
+            let (at, what) = (at + 1, format!("{}.{field}", model.name));
+            if model.primary_key.iter().any(|k| k == field) {
+                refuse(
+                    out,
+                    format!("_udb_raw[{at}] IS NULL"),
+                    format!("{what}: a key is not null"),
+                );
+            } else if !scalar.nullable {
+                refuse(
+                    out,
+                    format!("_udb_raw[{at}] IS NULL"),
+                    format!("{what} is required"),
+                );
+            }
+            if let Type::Enum(name) = &scalar.ty {
+                let values = &(self.schema.enum_def(name))
+                    .ok_or_else(|| format!("unknown enum {name}"))?
+                    .values;
+                let known: Vec<String> = values.iter().map(|v| literal(v)).collect();
+                refuse(
+                    out,
+                    format!("_udb_raw[{at}] NOT IN ({})", known.join(", ")),
+                    format!("{what} is not one of {}", values.join(", ")),
+                );
+            }
+            if scalar.ty == Type::Float {
+                refuse(
+                    out,
+                    format!("_udb_raw[{at}] IN ('NaN', 'Infinity', '-Infinity')"),
+                    format!("{what}: a non-finite number cannot be stored"),
+                );
+            }
+        }
+        Ok(())
+    }
+    /// An action's result, with the redis writes it queued, as the one value it returns.
+    fn result(result: Option<String>) -> String {
+        match result {
+            Some(result) => {
+                format!("RETURN jsonb_build_object('result', {result}, 'ops', _udb_ops);")
+            }
+            None => "RETURN jsonb_build_object('ops', _udb_ops);".into(),
+        }
+    }
+    /// A row as a JSON array of its columns as text, in the model's field order.
+    fn row(model: &Model, from: &str) -> String {
+        let columns: Vec<String> = (model.scalars())
+            .map(|(_, s)| format!("{from}.{}::text", ident(&s.column)))
+            .collect();
+        format!("jsonb_build_array({})", columns.join(", "))
     }
     fn column(&self, model: &Model, field: &str) -> Result<String> {
         let scalar = model
@@ -412,11 +501,85 @@ impl<'a> Compiler<'a> {
                     let _ = writeln!(out, "{pad}END LOOP;");
                 }
                 Stmt::Return(Some(value)) => {
-                    let _ = writeln!(out, "{pad}RETURN {};", self.expr(value)?);
+                    let value = match kind {
+                        RoutineKind::Action {
+                            returns: Some(Returns::Value(ty)),
+                        } => Self::result(Some(format!(
+                            "(({})::{})::text",
+                            self.expr(value)?,
+                            routine_type(ty)?
+                        ))),
+                        // A row variable that found nothing is a row of nulls: no row.
+                        RoutineKind::Action {
+                            returns: Some(Returns::Row(model)),
+                        } => {
+                            let (model, Expr::Var(name)) = (self.model(model)?, value) else {
+                                return Err("an action returns a row variable".into());
+                            };
+                            let key = self.column(model, &model.primary_key[0])?;
+                            let row = var(name);
+                            Self::result(Some(format!(
+                                "CASE WHEN {row}.{key} IS NULL THEN NULL ELSE {} END",
+                                Self::row(model, &row)
+                            )))
+                        }
+                        _ => format!("RETURN {};", self.expr(value)?),
+                    };
+                    let _ = writeln!(out, "{pad}{value}");
+                }
+                Stmt::ReturnRows { model, filter } => {
+                    let model = self.model(model)?;
+                    let (from, order) = (qualified(&table(model)?), self.order(model)?);
+                    let filter = filter.clone().map(Box::new);
+                    let rows = self.scoped(model, |c, alias| {
+                        Ok(format!(
+                            "(SELECT COALESCE(jsonb_agg({} ORDER BY {}), '[]'::jsonb) FROM {from} AS {alias}{})",
+                            Self::row(model, alias),
+                            order(alias),
+                            c.filter(&filter)?
+                        ))
+                    })?;
+                    let _ = writeln!(out, "{pad}{}", Self::result(Some(rows)));
+                }
+                Stmt::Set { model, values } => {
+                    let model = self.model(model)?;
+                    let columns: Vec<_> = model.scalars().collect();
+                    self.raw(out, &pad, model, &columns, values)?;
+                    let key = columns.iter().position(|(f, _)| model.primary_key[0] == *f);
+                    let key = key.ok_or("a redis model has a key")? + 1;
+                    let tagged = columns
+                        .iter()
+                        .enumerate()
+                        .map(|(at, (_, scalar))| {
+                            tagged(&scalar.ty, &format!("_udb_raw[{}]", at + 1))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let _ = writeln!(
+                        out,
+                        "{pad}_udb_ops := _udb_ops || jsonb_build_object('model', {}, 'key', _udb_raw[{key}], 'set', jsonb_build_array({}));",
+                        literal(&model.name),
+                        tagged.join(", ")
+                    );
+                }
+                Stmt::Delete { model, filter } if self.queued(self.model(model)?) => {
+                    let model = self.model(model)?;
+                    let Expr::Binary { right, .. } = filter else {
+                        return Err("a redis row is deleted by its key".into());
+                    };
+                    let key = &model.primary_key[0];
+                    let scalar = (model.scalar(key)).ok_or("a redis model has a key")?;
+                    let value = [(key.clone(), (**right).clone())];
+                    self.raw(out, &pad, model, &[(key.as_str(), scalar)], &value)?;
+                    let _ = writeln!(
+                        out,
+                        "{pad}_udb_ops := _udb_ops || jsonb_build_object('model', {}, 'key', _udb_raw[1]);",
+                        literal(&model.name)
+                    );
                 }
                 Stmt::Return(None) => {
                     let end = match kind {
                         RoutineKind::Trigger { .. } => Self::trigger_end(kind),
+                        RoutineKind::Action { .. } => Self::result(None),
                         _ => "RETURN;".into(),
                     };
                     let _ = writeln!(out, "{pad}{end}");
@@ -507,6 +670,42 @@ impl<'a> Compiler<'a> {
                 .join(", ")
         })
     }
+}
+
+/// The text a client stores in redis for a column of type `ty`: its wire value as compact
+/// JSON, from the column's text form in `raw`. Byte for byte what the key-value clients write.
+fn tagged(ty: &Type, raw: &str) -> Result<String> {
+    let wrap = |tag: &str, value: String| format!("'{{\"{tag}\":' || {value} || '}}'");
+    let value = match ty {
+        Type::Bool => wrap("Bool", raw.into()),
+        Type::Int => wrap("Int", raw.into()),
+        Type::Float => wrap("Float", raw.into()),
+        Type::Text | Type::Varchar(_) | Type::Enum(_) => {
+            wrap("Text", format!("to_json({raw})::text"))
+        }
+        // Microseconds since the epoch, exact: whole seconds, then the fraction.
+        Type::Timestamp => wrap(
+            "Timestamp",
+            format!(
+                "(floor(extract(epoch FROM {raw}::timestamptz))::bigint * 1000000 + extract(microseconds FROM {raw}::timestamptz)::bigint % 1000000)::text"
+            ),
+        ),
+        Type::Uuid => wrap(
+            "Uuid",
+            format!(
+                "(SELECT '[' || string_agg(get_byte(uuid_send({raw}::uuid), _b)::text, ',' ORDER BY _b) || ']' FROM generate_series(0, 15) AS _b)"
+            ),
+        ),
+        other => {
+            return Err(format!(
+                "an action cannot write a {} column to redis yet",
+                udb_schema::type_name(other)
+            ));
+        }
+    };
+    Ok(format!(
+        "CASE WHEN {raw} IS NULL THEN '\"Null\"' ELSE {value} END"
+    ))
 }
 
 /// Variables a body declares, in order, with what they hold.
@@ -601,6 +800,14 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     let (kind, returns) = match &routine.kind {
         RoutineKind::Function { returns } => ('f', Some(routine_type(returns).map_err(context)?)),
         RoutineKind::Procedure => ('p', None),
+        // Every path ends by returning the result and the redis writes queued on the way.
+        RoutineKind::Action { returns } => {
+            if returns.is_none() {
+                let _ = writeln!(body, "  {}", Compiler::result(None));
+            }
+            declare.push_str("  _udb_ops jsonb := '[]';\n  _udb_raw text[];\n");
+            ('f', Some("jsonb".to_string()))
+        }
         RoutineKind::Trigger { .. } => {
             let _ = writeln!(body, "  {}", Compiler::trigger_end(&routine.kind));
             ('t', Some("trigger".to_string()))
@@ -626,8 +833,15 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     // A routine runs as whoever calls it or fires its trigger, with their search_path. Pinned
     // to pg_catalog, no schema on that path can put a closer-typed `upper(varchar)` or
     // operator in front of the built-in one; everything else the body names is qualified.
+    // An action hands values back as text, which must read the same whoever calls it.
+    let pinned = match &routine.kind {
+        RoutineKind::Action { .. } => {
+            " SET TimeZone = 'UTC' SET DateStyle = 'ISO' SET IntervalStyle = 'iso_8601' SET bytea_output = 'hex' SET extra_float_digits = 1"
+        }
+        _ => "",
+    };
     let create = format!(
-        "CREATE OR REPLACE {header} LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS {tag}{source}{tag}"
+        "CREATE OR REPLACE {header} LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp{pinned} AS {tag}{source}{tag}"
     );
     let trigger = match &routine.kind {
         RoutineKind::Trigger {

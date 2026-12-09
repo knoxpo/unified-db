@@ -98,6 +98,10 @@ pub struct Schema {
     /// Functions, procedures and triggers. A backend compiles them; clients do not read them.
     #[serde(default, skip_serializing)]
     pub routines: Vec<crate::logic::Routine>,
+    /// In one datasource's part (see `narrow`): the redis models its actions write, which
+    /// live in another datasource. Never parsed or embedded.
+    #[serde(skip)]
+    pub action_models: Vec<Model>,
     /// `role name inherits …`: who rules grant access to. Clients read the names to refuse
     /// an undeclared role before sending anything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -644,7 +648,21 @@ impl Schema {
         part.routines = self
             .routines
             .iter()
-            .filter(|r| routines && crate::logic::models(r).iter().all(held))
+            .filter(|r| match &r.kind {
+                // An action runs in its postgresql datasource and may name redis models.
+                crate::logic::RoutineKind::Action { .. } => {
+                    self.datasources.is_empty() || crate::logic::action_host(self, r) == Some(name)
+                }
+                _ => routines && crate::logic::models(r).iter().all(held),
+            })
+            .cloned()
+            .collect();
+        let written: BTreeSet<String> = (part.routines.iter())
+            .flat_map(crate::logic::models)
+            .filter(|model| !held(model))
+            .collect();
+        part.action_models = (written.iter())
+            .filter_map(|model| self.model(model))
             .cloned()
             .collect();
         if part.identity.as_ref().is_some_and(|id| !held(&id.model)) {

@@ -119,7 +119,7 @@ fn ts_calls(schema: &Schema) -> Result<String> {
     let mut out = String::new();
     for routine in &schema.routines {
         let returns = match &routine.kind {
-            RoutineKind::Trigger { .. } => continue,
+            RoutineKind::Trigger { .. } | RoutineKind::Action { .. } => continue,
             RoutineKind::Function { returns } => Some(returns),
             RoutineKind::Procedure => None,
         };

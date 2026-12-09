@@ -1273,3 +1273,186 @@ fn a_server_without_citus_refuses_a_sharded_push_and_keeps_nothing() {
     std::mem::drop(client);
     drop();
 }
+
+const ACTIONS: &str = r#"datasource main {
+  provider "postgresql"
+}
+datasource cache {
+  provider "redis"
+}
+enum Tier {
+  standard
+  gold
+}
+model Customer in main {
+  id Int @id
+  name Text
+  tier Tier
+  joined Timestamp?
+}
+model Order in main {
+  id Int @id
+  customerId Int
+  total Float
+}
+model Session in cache {
+  token Text @id
+  customerId Int
+  tier Tier
+  note Text?
+  seen Timestamp?
+  ref Uuid?
+  ok Bool
+  score Float
+
+  @@ttl(60)
+}
+action signIn(customerId: Int, token: Text, ref: Uuid): Customer {
+  let c = one(Customer where id == customerId)
+  if (c == null) {
+    raise "no such customer"
+  }
+  set Session { token: token, customerId: c.id, tier: c.tier, note: c.name, seen: c.joined, ref: ref, ok: true, score: 1.5 }
+  return c
+}
+action find(customerId: Int): Customer {
+  let c = one(Customer where id == customerId)
+  return c
+}
+action orders(customerId: Int): Order[] {
+  return all(Order where Order.customerId == customerId)
+}
+action spent(customerId: Int): Float {
+  return coalesce(sum(Order.total where Order.customerId == customerId), 0.0)
+}
+action signOut(token: Text) {
+  delete Session where token == token
+}
+action sweep(prefix: Text) {
+  for (c in Customer) {
+    if (c.tier == "gold") {
+      delete Session where token == concat(prefix, c.name)
+    } else {
+      set Session { token: concat(prefix, c.name), customerId: c.id, tier: "standard", ok: false, score: 0 }
+    }
+  }
+}
+action orphan(token: Text) {
+  let c = one(Customer where id == 0 - 1)
+  set Session { token: token, customerId: c.id, tier: "gold", ok: true, score: 0 }
+}
+action undo(token: Text) {
+  insert Order { id: 99, customerId: 1, total: 1 }
+  set Session { token: token, customerId: 1, tier: "gold", ok: true, score: 0 }
+  raise "changed my mind"
+}
+"#;
+
+/// An action is one function that returns its result and the redis writes it queued, each
+/// value already the text a key-value client stores. It reads the same under any session
+/// settings, queues nothing it could not write, and migrates like any function.
+#[test]
+fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
+    let Some((mut client, drop)) = database("actions") else {
+        return;
+    };
+    let schema = udb_schema::parse(ACTIONS).unwrap();
+    push(&mut client, &desired(&schema.narrow("main")).unwrap());
+    client
+        .batch_execute(
+            "INSERT INTO \"Customer\" VALUES (1, 'Ann \"A\" é', 'gold', '1969-12-31 23:59:59.5+00'), (2, 'Bo', 'standard', NULL);
+             INSERT INTO \"Order\" VALUES (7, 1, 2.5), (3, 1, 1e-7), (5, 2, 4);
+             SET TIME ZONE 'Asia/Kolkata'; SET datestyle = 'SQL, DMY'; SET extra_float_digits = -5",
+        )
+        .unwrap();
+    let mut call = |sql: &str| -> Result<serde_json::Value, String> {
+        let row = client
+            .query_one(&format!("SELECT {sql}::text"), &[])
+            .map_err(|e| {
+                e.as_db_error()
+                    .map_or(e.to_string(), |d| d.message().to_string())
+            })?;
+        Ok(serde_json::from_str(&row.get::<_, String>(0)).unwrap())
+    };
+    let json = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+
+    let signed = call("\"signIn\"(1, 'tok', '00010203-0405-0607-0809-0a0b0c0d0eff')").unwrap();
+    assert_eq!(
+        signed,
+        json(
+            r#"{"result": ["1", "Ann \"A\" é", "gold", "1969-12-31 23:59:59.5+00"],
+                "ops": [{"model": "Session", "key": "tok", "set": [
+                  "{\"Text\":\"tok\"}", "{\"Int\":1}", "{\"Text\":\"gold\"}",
+                  "{\"Text\":\"Ann \\\"A\\\" é\"}", "{\"Timestamp\":-500000}",
+                  "{\"Uuid\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}",
+                  "{\"Bool\":true}", "{\"Float\":1.5}"]}]}"#
+        )
+    );
+    // A column left out, or given null, is stored as the null every client writes.
+    let swept = call("sweep('s:')").unwrap();
+    assert_eq!(
+        swept,
+        json(
+            r#"{"ops": [{"model": "Session", "key": "s:Ann \"A\" é"},
+                        {"model": "Session", "key": "s:Bo", "set": [
+                          "{\"Text\":\"s:Bo\"}", "{\"Int\":2}", "{\"Text\":\"standard\"}",
+                          "\"Null\"", "\"Null\"", "\"Null\"", "{\"Bool\":false}", "{\"Float\":0}"]}]}"#
+        )
+    );
+    assert_eq!(
+        call("\"signOut\"('tok')").unwrap(),
+        json(r#"{"ops": [{"model": "Session", "key": "tok"}]}"#)
+    );
+
+    // Rows come by primary key, each column as text; no row is null, no rows an empty list.
+    assert_eq!(
+        call("find(2)").unwrap(),
+        json(r#"{"result": ["2", "Bo", "standard", null], "ops": []}"#)
+    );
+    assert_eq!(
+        call("find(9)").unwrap(),
+        json(r#"{"result": null, "ops": []}"#)
+    );
+    assert_eq!(
+        call("orders(1)").unwrap(),
+        json(r#"{"result": [["3", "1", "1e-07"], ["7", "1", "2.5"]], "ops": []}"#)
+    );
+    assert_eq!(
+        call("orders(9)").unwrap(),
+        json(r#"{"result": [], "ops": []}"#)
+    );
+    assert_eq!(
+        call("spent(1)").unwrap(),
+        json(r#"{"result": "2.5000001", "ops": []}"#)
+    );
+
+    // What could not be written to redis fails here, before anything commits.
+    assert_eq!(
+        call("\"signIn\"(9, 't', NULL)").unwrap_err(),
+        "no such customer"
+    );
+    assert_eq!(
+        call("orphan('t')").unwrap_err(),
+        "Session.customerId is required"
+    );
+    assert_eq!(
+        call("\"signOut\"(NULL)").unwrap_err(),
+        "Session.token: a key is not null"
+    );
+    assert_eq!(call("undo('t')").unwrap_err(), "changed my mind");
+    let kept: i64 = client
+        .query_one("SELECT count(*) FROM \"Order\" WHERE id = 99", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, 0);
+
+    // It is a function like any other: a removed one is dropped, with --prune.
+    let start = ACTIONS.find("action signOut").unwrap();
+    let end = start + ACTIONS[start..].find("\n}\n").unwrap() + 3;
+    let fewer = udb_schema::parse(&format!("{}{}", &ACTIONS[..start], &ACTIONS[end..])).unwrap();
+    let fewer = desired(&fewer.narrow("main")).unwrap();
+    let plan = diff::plan(&fewer, &introspect::state(&mut client).unwrap(), true).unwrap();
+    assert_eq!(plan.statements.len(), 1, "{:?}", plan.statements);
+    assert!(plan.statements[0].starts_with("DROP FUNCTION \"public\".\"signOut\"("));
+    drop();
+}

@@ -257,6 +257,7 @@ fn writes(body: &[Stmt], out: &mut Vec<String>) {
             Stmt::Insert { model, .. } => out.push(format!("insert {model}")),
             Stmt::Update { model, .. } => out.push(format!("update {model}")),
             Stmt::Delete { model, .. } => out.push(format!("delete {model}")),
+            Stmt::Set { model, .. } => out.push(format!("set {model}")),
             Stmt::If {
                 then, otherwise, ..
             } => {

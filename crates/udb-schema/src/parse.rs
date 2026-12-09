@@ -1512,7 +1512,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
             "type" => raw_types.push(parser.block()?),
             // A routine is read after the models it refers to; here only its extent is found:
             // from the keyword to the brace that closes its body.
-            "function" | "procedure" | "trigger" | "policy" => {
+            "function" | "procedure" | "trigger" | "action" | "policy" => {
                 match keyword.as_str() {
                     "policy" => policy_starts.push(parser.i - 1),
                     _ => routine_starts.push(parser.i - 1),
@@ -1789,7 +1789,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                 return at(
                     pos,
                     format!(
-                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger`, `generator`, `datasource`, `role`, `auth`, `policy` or `import`, found `{other}`"
+                        "expected `model`, `type`, `enum`, `function`, `procedure`, `trigger`, `action`, `generator`, `datasource`, `role`, `auth`, `policy` or `import`, found `{other}`"
                     ),
                 );
             }

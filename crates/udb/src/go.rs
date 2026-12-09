@@ -270,7 +270,7 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
             || ["Load", "Reach"].iter().any(|p| method.starts_with(p))
             || schema.models.iter().any(|m| exported(&m.name) == method);
         let returns = match &routine.kind {
-            RoutineKind::Trigger { .. } => continue,
+            RoutineKind::Trigger { .. } | RoutineKind::Action { .. } => continue,
             RoutineKind::Function { returns } => Some(returns),
             RoutineKind::Procedure => None,
         };

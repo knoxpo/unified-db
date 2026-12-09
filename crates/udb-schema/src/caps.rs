@@ -188,6 +188,10 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
         }
     }
     for routine in &schema.routines {
+        // An action is placed by the checker, at the word that names each model.
+        if matches!(routine.kind, crate::logic::RoutineKind::Action { .. }) {
+            continue;
+        }
         let sources: BTreeSet<&str> = crate::logic::models(routine)
             .iter()
             .filter_map(|name| schema.model(name))

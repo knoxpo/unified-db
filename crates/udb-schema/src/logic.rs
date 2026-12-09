@@ -32,6 +32,11 @@ pub enum RoutineKind {
         returns: Type,
     },
     Procedure,
+    /// Run by a client, never called by a routine. It runs in one postgresql database and
+    /// queues writes to redis models, which the client makes after that database commits.
+    Action {
+        returns: Option<Returns>,
+    },
     /// Runs once per row. A `before` trigger may change `new`; an `after` trigger may not.
     Trigger {
         before: bool,
@@ -39,6 +44,15 @@ pub enum RoutineKind {
         model: String,
         when: Option<Expr>,
     },
+}
+/// What an action hands back to the client that ran it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Returns {
+    Value(Type),
+    /// One row of a model, or nothing when the row variable returned found none.
+    Row(String),
+    /// `Model[]`: the rows `return all(Model where …)` matches, by primary key.
+    Rows(String),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
@@ -87,6 +101,17 @@ pub enum Stmt {
         body: Vec<Stmt>,
     },
     Return(Option<Expr>),
+    /// `return all(Model where …)` in an action that returns `Model[]`.
+    ReturnRows {
+        model: String,
+        filter: Option<Expr>,
+    },
+    /// `set Model { … }` in an action: the whole row of a redis model, written after the
+    /// action's database commits. A column left out is null.
+    Set {
+        model: String,
+        values: Vec<(String, Expr)>,
+    },
     Raise(String),
     Insert {
         model: String,
@@ -302,6 +327,13 @@ struct Checker<'a> {
     columns: usize,
     /// What a function returns; none in a procedure or trigger.
     result: Option<Ty>,
+    /// Inside an action: what it returns.
+    action: Option<Option<Returns>>,
+    /// The postgresql and the redis datasource an action's models have named so far.
+    host: Option<&'a str>,
+    redis: Option<&'a str>,
+    /// Every action's name: a routine cannot call one.
+    actions: &'a [String],
 }
 
 type Result<T> = std::result::Result<T, SchemaError>;
@@ -342,10 +374,88 @@ impl<'a> Checker<'a> {
     fn model(&mut self) -> Result<&'a Model> {
         let pos = self.p.pos();
         let name = self.p.ident()?;
-        self.schema
+        let model = self
+            .schema
             .model(&name)
             .ok_or(())
-            .or_else(|()| at(pos, format!("unknown model `{name}`")))
+            .or_else(|()| at(pos, format!("unknown model `{name}`")))?;
+        self.place(model, pos, false)?;
+        Ok(model)
+    }
+    /// In an action, a model read or written joins the action's one postgresql database, and
+    /// a redis model is reached only by `set` and `delete` (`write`).
+    fn place(&mut self, model: &'a Model, pos: Pos, write: bool) -> Result<()> {
+        let Some(source) = self.schema.datasource_of(model) else {
+            return Ok(());
+        };
+        if self.action.is_none() {
+            return Ok(());
+        }
+        let redis = source.provider == "redis";
+        if redis && !write {
+            return at(
+                pos,
+                format!(
+                    "`{}` is in redis datasource `{}`; an action can only `set` it or `delete` it by its key",
+                    model.name, source.name
+                ),
+            );
+        }
+        let (slot, rule) = match redis {
+            true => (&mut self.redis, "an action writes one redis datasource"),
+            false => (&mut self.host, "an action runs in one postgresql database"),
+        };
+        match *slot {
+            Some(held) if held != source.name => at(
+                pos,
+                format!(
+                    "`{}` is in datasource `{}` and this action already uses `{held}`; {rule}",
+                    model.name, source.name
+                ),
+            ),
+            _ => {
+                *slot = Some(&source.name);
+                Ok(())
+            }
+        }
+    }
+    /// The redis model named next, when the next word names one.
+    fn redis_model(&self) -> Option<&'a Model> {
+        let Some(Tok::Ident(name)) = self.p.peek() else {
+            return None;
+        };
+        let model = self.schema.model(name)?;
+        let source = self.schema.datasource_of(model)?;
+        (source.provider == "redis").then_some(model)
+    }
+    /// A redis model an action writes holds only what the database can hand over as the
+    /// text a client stores: one key, and columns of plain types.
+    fn writable(&self, model: &Model, pos: Pos) -> Result<()> {
+        for (name, scalar) in model.scalars() {
+            let plain = matches!(
+                scalar.ty,
+                Type::Bool
+                    | Type::Int
+                    | Type::Float
+                    | Type::Text
+                    | Type::Varchar(_)
+                    | Type::Enum(_)
+                    | Type::Timestamp
+                    | Type::Uuid
+            );
+            let key = model.primary_key.iter().any(|k| k == name);
+            if !plain || (key && matches!(scalar.ty, Type::Bool | Type::Float | Type::Timestamp)) {
+                return at(
+                    pos,
+                    format!(
+                        "`{}.{name}` is {}; an action cannot write it to redis yet",
+                        model.name,
+                        crate::print::type_name(&scalar.ty)
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
     fn field(&self, model: &Model, field: &str, pos: Pos) -> Result<Ty> {
         match model.scalar(field) {
@@ -815,6 +925,9 @@ impl<'a> Checker<'a> {
             }
             _ => {
                 let Some(signature) = self.signatures.get(&name) else {
+                    if self.actions.contains(&name) {
+                        return at(pos, format!("`{name}` is an action; a client calls it"));
+                    }
                     return at(pos, format!("unknown function `{name}`"));
                 };
                 let Some(returns) = &signature.returns else {
@@ -1127,8 +1240,58 @@ impl<'a> Checker<'a> {
             }
             "return" => {
                 let bare = matches!(self.p.peek(), Some(Tok::Sym('}')) | Some(Tok::Op(";")));
+                match self.action.clone().flatten() {
+                    Some(Returns::Row(model)) => {
+                        let (name_pos, name) = (self.p.pos(), self.p.ident()?);
+                        let var = self.vars.iter_mut().find(|v| v.name == name);
+                        return match var {
+                            Some(var) if var.ty == Ty::Row(model.clone()) => {
+                                var.used = true;
+                                Ok(Stmt::Return(Some(Expr::Var(name))))
+                            }
+                            _ => at(
+                                name_pos,
+                                format!(
+                                    "this action returns a {model} row: return a variable from `let row = one({model} where …)`"
+                                ),
+                            ),
+                        };
+                    }
+                    Some(Returns::Rows(wanted)) => {
+                        if !(self.eat_word("all") && self.p.eat('(')) {
+                            return at(
+                                self.p.pos(),
+                                format!(
+                                    "this action returns {wanted}[]: write `return all({wanted} where …)`"
+                                ),
+                            );
+                        }
+                        let (model_pos, model) = (self.p.pos(), self.model()?);
+                        if model.name != wanted {
+                            return at(model_pos, format!("this action returns {wanted}[]"));
+                        }
+                        let filter = match self.eat_word("where") {
+                            true => Some(self.filter(model)?),
+                            false => None,
+                        };
+                        self.p.expect(')')?;
+                        return Ok(Stmt::ReturnRows {
+                            model: wanted,
+                            filter,
+                        });
+                    }
+                    _ => {}
+                }
+                let owner = match self.action {
+                    Some(_) => "action",
+                    None => "function",
+                };
                 match (self.result.clone(), bare) {
-                    (Some(_), true) => at(pos, "`return` needs a value in a function"),
+                    (Some(_), true) => at(pos, format!("`return` needs a value in a {owner}")),
+                    (None, false) if self.action.is_some() => at(
+                        pos,
+                        "this action returns no value; declare one after its parameters",
+                    ),
                     (None, false) => at(pos, "only a function returns a value"),
                     (None, true) => Ok(Stmt::Return(None)),
                     (Some(expected), false) => {
@@ -1139,7 +1302,7 @@ impl<'a> Checker<'a> {
                             &found,
                             &value,
                             value_pos,
-                            "the function's result",
+                            &format!("the {owner}'s result"),
                         )?;
                         Ok(Stmt::Return(Some(value)))
                     }
@@ -1184,6 +1347,75 @@ impl<'a> Checker<'a> {
                     filter,
                 })
             }
+            "set" => {
+                if self.action.is_none() {
+                    return at(pos, "`set` exists only in an action");
+                }
+                let model_pos = self.p.pos();
+                let Some(model) = self.redis_model() else {
+                    let model = self.model()?;
+                    return at(
+                        model_pos,
+                        format!(
+                            "`set` writes a redis model; use `insert` or `update` for `{}`",
+                            model.name
+                        ),
+                    );
+                };
+                self.p.i += 1;
+                self.place(model, model_pos, true)?;
+                self.writable(model, model_pos)?;
+                let values = self.values(model, false)?;
+                for (field, scalar) in model.scalars() {
+                    let given = values.iter().any(|(name, _)| name == field);
+                    if !given && !scalar.nullable {
+                        return at(
+                            pos,
+                            format!(
+                                "`{}.{field}` is required: `set` writes every column",
+                                model.name
+                            ),
+                        );
+                    }
+                }
+                Ok(Stmt::Set {
+                    model: model.name.clone(),
+                    values,
+                })
+            }
+            "delete" if self.action.is_some() && self.redis_model().is_some() => {
+                let model_pos = self.p.pos();
+                let model = self.redis_model().expect("the guard saw a redis model");
+                self.p.i += 1;
+                self.place(model, model_pos, true)?;
+                self.writable(model, model_pos)?;
+                let key = model.primary_key[0].clone();
+                let shape = format!(
+                    "a redis row is deleted by its key: `delete {} where {key} == value`",
+                    model.name
+                );
+                let named = self.eat_word("where")
+                    && (self.eat_word(&key)
+                        || (self.eat_word(&model.name) && self.eat_op(".") && self.eat_word(&key)));
+                if !named || !self.eat_op("==") {
+                    return at(pos, shape);
+                }
+                let expected = self.field(model, &key, model_pos)?;
+                let value_pos = self.p.pos();
+                let (value, found) = self.expr()?;
+                self.fit(&expected, &found, &value, value_pos, &format!("`{key}`"))?;
+                Ok(Stmt::Delete {
+                    model: model.name.clone(),
+                    filter: Expr::Binary {
+                        op: BinaryOp::Eq,
+                        left: Box::new(Expr::Column {
+                            model: model.name.clone(),
+                            field: key,
+                        }),
+                        right: Box::new(value),
+                    },
+                })
+            }
             "delete" => {
                 let model = self.model()?;
                 self.expect_word("where")?;
@@ -1222,6 +1454,9 @@ impl<'a> Checker<'a> {
             _ if self.p.eat('(') => {
                 let args = self.args()?;
                 let Some(signature) = self.signatures.get(&word) else {
+                    if self.actions.contains(&word) {
+                        return at(pos, format!("`{word}` is an action; a client calls it"));
+                    }
                     return at(pos, format!("unknown procedure `{word}`"));
                 };
                 if signature.returns.is_some() {
@@ -1274,7 +1509,7 @@ pub(crate) fn operator(rest: &[char]) -> Option<&'static str> {
 /// Whether every path through `body` ends in a `return` or a `raise`.
 fn returns(body: &[Stmt]) -> bool {
     match body.last() {
-        Some(Stmt::Return(_) | Stmt::Raise(_)) => true,
+        Some(Stmt::Return(_) | Stmt::ReturnRows { .. } | Stmt::Raise(_)) => true,
         Some(Stmt::If {
             then, otherwise, ..
         }) => returns(then) && returns(otherwise),
@@ -1315,6 +1550,10 @@ pub(crate) fn routines(
             policy: None,
             columns: 0,
             result: None,
+            action: None,
+            host: None,
+            redis: None,
+            actions: &[],
         };
         let keyword = c.p.ident()?;
         let (pos, name) = (c.p.pos(), c.name()?);
@@ -1375,6 +1614,24 @@ pub(crate) fn routines(
             if keyword == "function" {
                 c.p.expect(':')?;
                 RoutineKind::Function { returns: c.ty()? }
+            } else if keyword == "action" {
+                let returns = match c.p.eat(':') {
+                    false => None,
+                    true => match c.p.peek().cloned() {
+                        Some(Tok::Ident(model)) if schema.model(&model).is_some() => {
+                            c.p.i += 1;
+                            match c.p.eat('[') {
+                                true => {
+                                    c.p.expect(']')?;
+                                    Some(Returns::Rows(model))
+                                }
+                                false => Some(Returns::Row(model)),
+                            }
+                        }
+                        _ => Some(Returns::Value(c.ty()?)),
+                    },
+                };
+                RoutineKind::Action { returns }
             } else {
                 RoutineKind::Procedure
             }
@@ -1392,18 +1649,31 @@ pub(crate) fn routines(
         let returns = match &routine.kind {
             RoutineKind::Function { returns } => Some(returns.clone()),
             RoutineKind::Procedure => None,
-            RoutineKind::Trigger { .. } => continue,
+            RoutineKind::Trigger { .. } | RoutineKind::Action { .. } => continue,
         };
         let params = routine.params.iter().map(|p| p.ty.clone()).collect();
         signatures.insert(routine.name.clone(), Signature { params, returns });
     }
+    let is_action = |kind: &RoutineKind| matches!(kind, RoutineKind::Action { .. });
+    let actions: Vec<String> = (known.iter().filter(|r| is_action(&r.kind)).map(|r| &r.name))
+        .chain(
+            headers
+                .iter()
+                .filter(|h| is_action(&h.kind))
+                .map(|h| &h.name),
+        )
+        .cloned()
+        .collect();
     for header in &headers {
         let returns = match &header.kind {
             RoutineKind::Function { returns } => Some(returns.clone()),
             RoutineKind::Procedure => None,
-            // A trigger is run by the database, never called.
-            RoutineKind::Trigger { .. } => {
-                if headers.iter().filter(|h| h.name == header.name).count() > 1 {
+            // A trigger is run by the database and an action by a client, never called.
+            RoutineKind::Trigger { .. } | RoutineKind::Action { .. } => {
+                let taken = is_action(&header.kind)
+                    && (signatures.contains_key(&header.name)
+                        || known.iter().any(|r| r.name == header.name));
+                if taken || headers.iter().filter(|h| h.name == header.name).count() > 1 {
                     return at(header.pos, format!("`{}` is declared twice", header.name));
                 }
                 continue;
@@ -1415,6 +1685,7 @@ pub(crate) fn routines(
         };
         if signatures.insert(header.name.clone(), signature).is_some()
             || headers.iter().filter(|h| h.name == header.name).count() > 1
+            || actions.contains(&header.name)
         {
             return at(header.pos, format!("`{}` is declared twice", header.name));
         }
@@ -1434,6 +1705,10 @@ pub(crate) fn routines(
             policy: None,
             columns: 0,
             result: None,
+            action: None,
+            host: None,
+            redis: None,
+            actions: &[],
         };
         for param in &header.params {
             c.declare(&param.name, Ty::of(&param.ty), header.pos, false)?;
@@ -1478,15 +1753,54 @@ pub(crate) fn routines(
         if let RoutineKind::Function { returns } = &header.kind {
             c.result = Some(Ty::of(returns));
         }
+        c.actions = &actions;
+        if let RoutineKind::Action { returns } = &header.kind {
+            c.action = Some(returns.clone());
+            match returns {
+                Some(Returns::Value(ty)) => c.result = Some(Ty::of(ty)),
+                Some(Returns::Row(name) | Returns::Rows(name)) => {
+                    let model = schema.model(name).expect("the header resolved the model");
+                    c.place(model, header.pos, false)?;
+                    let held = |ty: &Type| matches!(ty, Type::File | Type::Vector(_));
+                    if let Some((field, scalar)) = model.scalars().find(|(_, s)| held(&s.ty)) {
+                        return at(
+                            header.pos,
+                            format!(
+                                "`{name}.{field}` ({}) cannot be returned by an action",
+                                crate::print::type_name(&scalar.ty)
+                            ),
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
         let body = c.block()?;
-        if c.result.is_some() && !returns(&body) {
+        let valued = matches!(&header.kind, RoutineKind::Action { returns: Some(_) });
+        if (c.result.is_some() || valued) && !returns(&body) {
             return at(
                 header.pos,
                 format!(
-                    "function `{}` can end without returning a value",
+                    "{} `{}` can end without returning a value",
+                    if valued { "action" } else { "function" },
                     header.name
                 ),
             );
+        }
+        if c.action.is_some() && c.host.is_none() {
+            let mut hosts = (schema.datasources.iter()).filter(|d| d.provider != "redis");
+            let trouble = match (hosts.next(), hosts.next()) {
+                (None, _) if !schema.datasources.is_empty() => {
+                    Some("needs a postgresql datasource to run in")
+                }
+                (Some(_), Some(_)) => Some(
+                    "uses no postgresql model, so which postgresql datasource runs it is unknown",
+                ),
+                _ => None,
+            };
+            if let Some(trouble) = trouble {
+                return at(header.pos, format!("action `{}` {trouble}", header.name));
+            }
         }
         if let Some(unused) = c.vars.iter().find(|v| v.variable && !v.used) {
             return at(unused.pos, format!("`{}` is never used", unused.name));
@@ -1517,7 +1831,7 @@ pub(crate) fn condition(
         let returns = match &routine.kind {
             RoutineKind::Function { returns } => Some(returns.clone()),
             RoutineKind::Procedure => None,
-            RoutineKind::Trigger { .. } => continue,
+            RoutineKind::Trigger { .. } | RoutineKind::Action { .. } => continue,
         };
         let params = routine.params.iter().map(|p| p.ty.clone()).collect();
         signatures.insert(routine.name.clone(), Signature { params, returns });
@@ -1536,6 +1850,10 @@ pub(crate) fn condition(
         policy: Some(model),
         columns: 0,
         result: None,
+        action: None,
+        host: None,
+        redis: None,
+        actions: &[],
     };
     let pos = c.p.pos();
     let (cond, ty) = c.expr()?;
@@ -1733,6 +2051,12 @@ fn body_text(out: &mut String, body: &[Stmt], depth: usize) {
             Stmt::Return(Some(value)) => {
                 let _ = writeln!(out, "{pad}return {}", expr_text(value));
             }
+            Stmt::ReturnRows { model, filter } => {
+                let _ = writeln!(out, "{pad}return all({})", over(model, filter));
+            }
+            Stmt::Set { model, values } => {
+                let _ = writeln!(out, "{pad}set {model} {}", values_text(values));
+            }
             Stmt::Raise(message) => {
                 let _ = writeln!(out, "{pad}raise {}", quote(message));
             }
@@ -1779,6 +2103,15 @@ pub fn routine_text(routine: &Routine) -> String {
             )
         }
         RoutineKind::Procedure => format!("procedure {}({params}) {{\n", routine.name),
+        RoutineKind::Action { returns } => {
+            let returns = match returns {
+                None => String::new(),
+                Some(Returns::Value(ty)) => format!(": {}", crate::print::type_name(ty)),
+                Some(Returns::Row(model)) => format!(": {model}"),
+                Some(Returns::Rows(model)) => format!(": {model}[]"),
+            };
+            format!("action {}({params}){returns} {{\n", routine.name)
+        }
         RoutineKind::Trigger {
             before,
             events,
@@ -1807,6 +2140,26 @@ pub fn routine_text(routine: &Routine) -> String {
     };
     body_text(&mut out, &routine.body, 1);
     out + "}\n"
+}
+
+/// The postgresql datasource an action runs in: that of its postgresql models, else the
+/// schema's only one. None when the schema declares no datasource, or for another routine.
+pub fn action_host<'a>(schema: &'a Schema, routine: &Routine) -> Option<&'a str> {
+    if !matches!(routine.kind, RoutineKind::Action { .. }) {
+        return None;
+    }
+    let hosts = |d: &&Datasource| d.provider != "redis";
+    let named = models(routine)
+        .iter()
+        .filter_map(|name| schema.model(name))
+        .filter_map(|m| schema.datasource_of(m))
+        .find(hosts);
+    let mut all = schema.datasources.iter().filter(hosts);
+    let only = match (all.next(), all.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    };
+    named.or(only).map(|d| d.name.as_str())
 }
 
 /// The routines `routine` calls by name, built-ins aside.
@@ -1920,8 +2273,12 @@ fn refs(routine: &Routine) -> Refs {
                     body(inner, out);
                 }
                 Stmt::Return(value) => value.iter().for_each(|v| expr(v, out)),
+                Stmt::ReturnRows { model, filter } => {
+                    out.models.insert(model.clone());
+                    filter.iter().for_each(|f| expr(f, out));
+                }
                 Stmt::Raise(_) => {}
-                Stmt::Insert { model, values } => {
+                Stmt::Insert { model, values } | Stmt::Set { model, values } => {
                     out.models.insert(model.clone());
                     values.iter().for_each(|(_, v)| expr(v, out));
                 }
@@ -1947,8 +2304,17 @@ fn refs(routine: &Routine) -> Refs {
     }
     let mut out = Refs::default();
     routine.params.iter().for_each(|p| out.ty(&p.ty));
-    if let RoutineKind::Function { returns } = &routine.kind {
-        out.ty(returns);
+    match &routine.kind {
+        RoutineKind::Function { returns }
+        | RoutineKind::Action {
+            returns: Some(Returns::Value(returns)),
+        } => out.ty(returns),
+        RoutineKind::Action {
+            returns: Some(Returns::Row(model) | Returns::Rows(model)),
+        } => {
+            out.models.insert(model.clone());
+        }
+        _ => {}
     }
     if let RoutineKind::Trigger { model, when, .. } = &routine.kind {
         out.models.insert(model.clone());

@@ -2041,3 +2041,174 @@ fn an_imported_model_brings_the_datasource_it_names() {
         "{error}"
     );
 }
+
+const ACTIONS: &str = "action signIn(customerId: Int, token: Text): Customer {\n  let c = one(Customer where id == customerId)\n  if (c == null) {\n    raise \"no such customer\"\n  }\n  set Session { token: token, customerId: customerId, tier: c.tier }\n  return c\n}\naction orders(customerId: Int): Order[] {\n  return all(Order where Order.customerId == customerId)\n}\naction signOut(token: Text) {\n  delete Session where token == token\n}\n";
+
+/// An action runs in one postgresql datasource and may `set` and `delete` rows of a redis
+/// model. It prints and parses back the same, goes to its postgresql datasource's part with
+/// the redis models it writes beside it, and never to the redis part.
+#[test]
+fn an_action_spans_one_postgresql_and_one_redis_datasource() {
+    use crate::logic::{Returns, RoutineKind, Stmt, action_host};
+    let schema = parse(&format!("{TWO_SOURCES}{ACTIONS}")).unwrap();
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    let kinds: Vec<&RoutineKind> = schema.routines.iter().map(|r| &r.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            &RoutineKind::Action {
+                returns: Some(Returns::Row("Customer".into()))
+            },
+            &RoutineKind::Action {
+                returns: Some(Returns::Rows("Order".into()))
+            },
+            &RoutineKind::Action { returns: None },
+        ]
+    );
+    assert!(
+        matches!(&schema.routines[0].body[2], Stmt::Set { model, values } if model == "Session" && values.len() == 3)
+    );
+    assert!(
+        matches!(&schema.routines[2].body[0], Stmt::Delete { model, .. } if model == "Session")
+    );
+    for routine in &schema.routines {
+        assert_eq!(action_host(&schema, routine), Some("main"));
+    }
+
+    let (main, cache) = (schema.narrow("main"), schema.narrow("cache"));
+    assert_eq!(main.routines.len(), 3);
+    let written: Vec<&str> = main.action_models.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(written, ["Session"]);
+    assert!(cache.routines.is_empty() && cache.action_models.is_empty());
+    // The embedded model carries neither.
+    let json = serde_json::to_string(&main).unwrap();
+    assert!(
+        !json.contains("action_models") && !json.contains("signIn"),
+        "{json}"
+    );
+
+    // Without a datasource the schema's one database runs the action.
+    let plain = "model A {\n  id Int @id\n}\naction ids(): A[] {\n  return all(A)\n}\n";
+    let plain = parse(plain).unwrap();
+    assert_eq!(action_host(&plain, &plain.routines[0]), None);
+}
+
+/// What an action cannot do exactly is refused where it is written.
+#[test]
+fn an_action_is_refused_at_the_word_that_cannot_be_honored() {
+    let other = format!(
+        "{TWO_SOURCES}datasource other {{\n  provider \"postgresql\"\n}}\n\nmodel Audit in other {{\n  id Int @id\n}}\n\nmodel Blob in cache {{\n  k Text @id\n  v Json\n}}\n"
+    );
+    let redis_only =
+        "datasource cache {\n  provider \"redis\"\n}\n\nmodel S in cache {\n  k Text @id\n}\n";
+    let two = TWO_SOURCES;
+    // (what precedes the action, the action, the message, the line within the action)
+    let cases: [(&str, &str, &str, usize); 16] = [
+        (
+            two,
+            "action a(): Int {\n  return count(Session)\n}",
+            "`Session` is in redis datasource `cache`; an action can only `set` it or `delete` it by its key",
+            2,
+        ),
+        (
+            two,
+            "procedure p() {\n  set Session { token: \"x\", customerId: 1, tier: \"gold\" }\n}",
+            "`set` exists only in an action",
+            2,
+        ),
+        (
+            two,
+            "action a() {\n  set Order { id: 1, customerId: 1 }\n}",
+            "`set` writes a redis model; use `insert` or `update` for `Order`",
+            2,
+        ),
+        (
+            two,
+            "action a() {\n  set Session { token: \"x\", tier: \"gold\" }\n}",
+            "`Session.customerId` is required: `set` writes every column",
+            2,
+        ),
+        (
+            two,
+            "action a() {\n  set Session { token: \"x\", customerId: 1, tier: \"silver\" }\n}",
+            "`silver` is not a value of `Tier`",
+            2,
+        ),
+        (
+            two,
+            "action a() {\n  delete Session where customerId == 1\n}",
+            "a redis row is deleted by its key: `delete Session where token == value`",
+            2,
+        ),
+        (
+            two,
+            "action a() {\n  return;\n}\nprocedure p() {\n  a()\n}",
+            "`a` is an action; a client calls it",
+            5,
+        ),
+        (
+            two,
+            "action a() {\n  return;\n}\nfunction f(): Int {\n  return a()\n}",
+            "`a` is an action; a client calls it",
+            5,
+        ),
+        (
+            two,
+            "action a(): Order[] {\n  return all(Customer)\n}",
+            "this action returns Order[]",
+            2,
+        ),
+        (
+            two,
+            "action a(): Customer {\n  let o = one(Order where id == 1)\n  return o\n}",
+            "this action returns a Customer row",
+            3,
+        ),
+        (
+            two,
+            "action a(): Int {\n  if (true) {\n    return 1\n  }\n}",
+            "action `a` can end without returning a value",
+            1,
+        ),
+        (
+            two,
+            "action a() {\n  return;\n}\nprocedure a() {\n  return;\n}",
+            "`a` is declared twice",
+            4,
+        ),
+        (
+            &other,
+            "action a(): Int {\n  return count(Customer) +\n    count(Audit)\n}",
+            "`Audit` is in datasource `other` and this action already uses `main`; an action runs in one postgresql database",
+            3,
+        ),
+        (
+            &other,
+            "action a(): Int {\n  return 1\n}",
+            "action `a` uses no postgresql model, so which postgresql datasource runs it is unknown",
+            1,
+        ),
+        (
+            &other,
+            "action a() {\n  set Blob { k: \"x\" }\n}",
+            "`Blob.v` is Json; an action cannot write it to redis yet",
+            2,
+        ),
+        (
+            redis_only,
+            "action a() {\n  set S { k: \"x\" }\n}",
+            "action `a` needs a postgresql datasource to run in",
+            1,
+        ),
+    ];
+    for (before, action, message, line) in cases {
+        let error = parse(&format!("{before}{action}\n")).expect_err(action);
+        assert!(error.message.contains(message), "{action}\n-> {error}");
+        assert_eq!(
+            error.line,
+            before.lines().count() + line,
+            "{action}\n-> {error}"
+        );
+        assert!(error.column > 0, "{action}\n-> {error}");
+    }
+}
