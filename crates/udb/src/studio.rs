@@ -354,6 +354,152 @@ pub fn graph_query(
     ))
 }
 
+/// The generated TypeScript client's reading of the same graph: the start records with
+/// their relations included `hops` deep, and one `reach` a traversal over an edge model.
+/// `None` when no model of the schema is stored in the table.
+pub fn client_query(
+    schema: &Schema,
+    table: &str,
+    key: Option<&serde_json::Map<String, Value>>,
+    hops: u64,
+    outbound: bool,
+    inbound: bool,
+) -> Option<String> {
+    let model = schema
+        .models
+        .iter()
+        .find(|m| table == m.table || table == format!("{}.{}", m.namespace, m.table))?;
+    let accessor = |name: &str| {
+        let mut letters = name.chars();
+        letters
+            .next()
+            .map(|first| first.to_lowercase().chain(letters).collect::<String>())
+            .unwrap_or_default()
+    };
+    // Relations to include from `at`, nested until the hops run out.
+    fn include(
+        schema: &Schema,
+        at: &udb_schema::Model,
+        left: u64,
+        outbound: bool,
+        inbound: bool,
+        depth: usize,
+    ) -> String {
+        let pad = "  ".repeat(depth);
+        let entries: Vec<String> = at
+            .relations()
+            .filter(|(_, r)| if r.owns_key() { outbound } else { inbound })
+            .map(|(name, r)| {
+                let inner = schema
+                    .models
+                    .iter()
+                    .find(|m| m.name == r.model)
+                    .filter(|_| left > 1)
+                    .map(|target| include(schema, target, left - 1, outbound, inbound, depth + 2))
+                    .unwrap_or_default();
+                match inner.is_empty() {
+                    true => format!("{pad}  {name}: true,\n"),
+                    false => format!(
+                        "{pad}  {name}: {{\n{pad}    include: {{\n{inner}{pad}    }},\n{pad}  }},\n"
+                    ),
+                }
+            })
+            .collect();
+        entries.concat()
+    }
+    let value = |field: &str, text: &Value| -> String {
+        let numeric = model
+            .scalar(field)
+            .is_some_and(|s| matches!(udb_schema::type_name(&s.ty).as_str(), "Int" | "Float"));
+        match text.as_str() {
+            Some(text) if numeric && text.parse::<f64>().is_ok() => text.to_string(),
+            _ => text.to_string(),
+        }
+    };
+    // The request names columns; the client names fields.
+    let field_of = |column: &str| {
+        model
+            .scalars()
+            .find(|(_, s)| s.column == column)
+            .map(|(field, _)| field.to_string())
+    };
+    let name = accessor(&model.name);
+    let included = include(schema, model, hops, outbound, inbound, 1);
+    let included = match included.is_empty() {
+        true => String::new(),
+        false => format!("  include: {{\n{included}  }},\n"),
+    };
+    let mut out = String::new();
+    let start = match key {
+        Some(key) => {
+            let filter: Vec<String> = key
+                .iter()
+                .filter_map(|(column, text)| {
+                    Some(format!(
+                        "{}: {}",
+                        field_of(column)?,
+                        value(&field_of(column)?, text)
+                    ))
+                })
+                .collect();
+            out.push_str(&format!(
+                "const records = await db.{name}.findMany({{\n  where: {{ {} }},\n{included}}});\n",
+                filter.join(", ")
+            ));
+            Some(format!(
+                "[{}]",
+                model
+                    .primary_key
+                    .iter()
+                    .filter_map(|f| {
+                        let column = &model.scalar(f)?.column;
+                        Some(value(f, key.get(column)?))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
+        None => {
+            let order: Vec<String> = model
+                .primary_key
+                .iter()
+                .map(|f| format!("{f}: \"asc\""))
+                .collect();
+            let order = match order.is_empty() {
+                true => String::new(),
+                false => format!("  orderBy: {{ {} }},\n", order.join(", ")),
+            };
+            out.push_str(&format!(
+                "const records = await db.{name}.findMany({{\n{order}  take: {GRAPH_FAN},\n{included}}});\n"
+            ));
+            None
+        }
+    };
+    if !model.traversals.is_empty() {
+        out.push_str("\n// Edge models are walked by traversal, from one record's key.\n");
+        let from = start.unwrap_or_else(|| {
+            format!(
+                "[{}]",
+                model
+                    .primary_key
+                    .iter()
+                    .map(|f| format!("records[0].{f}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        for t in &model.traversals {
+            // A traversal that ends on another model cannot be walked on from there.
+            let steps = if t.model == model.name { hops } else { 1 };
+            out.push_str(&format!(
+                "const {} = await db.{name}.reach(\"{}\", {from}, {{ hops: {steps} }});\n",
+                t.name, t.name
+            ));
+        }
+    }
+    Some(out)
+}
+
 /// A console line as Redis arguments: words, with `"…"` and `'…'` holding spaces. Inside
 /// double quotes `\"`, `\\`, `\n`, `\r` and `\t` are escapes.
 pub fn redis_args(line: &str) -> Result<Vec<String>> {
@@ -928,6 +1074,19 @@ impl Session {
             Some(_) => Some(record_json(found, &request["key"])?.1),
             None => None,
         };
+        let client_text = client_query(
+            &self
+                .sources
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or("no such datasource")?
+                .part,
+            &table,
+            request["key"].as_object().filter(|key| !key.is_empty()),
+            hops,
+            request["outbound"].as_bool().unwrap_or(true),
+            request["inbound"].as_bool().unwrap_or(true),
+        );
         let build = |start: Option<&str>| {
             graph_query(
                 &tables,
@@ -1016,7 +1175,7 @@ impl Session {
         }
         Ok(json!({
             "kind": "Graph", "nodes": nodes, "edges": edges, "partial": partial,
-            "statements": [statement],
+            "statements": [statement], "client": client_text,
         }))
     }
 
@@ -1269,6 +1428,62 @@ mod tests {
                 "{table}"
             );
         }
+    }
+
+    #[test]
+    fn the_client_query_walks_edge_models_by_traversal() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/store/schema.udb");
+        let schema = udb_schema::parse_file(&path).unwrap();
+        let key = json!({"id": "1"});
+        let ann = client_query(&schema, "customers", key.as_object(), 2, true, true).unwrap();
+        assert!(
+            ann.contains("where: { id: 1 }") && ann.contains("    orders: {\n      include: {"),
+            "{ann}"
+        );
+        // Customer to customer can go on; a wishlist ends on products, so it is one step.
+        assert!(
+            ann.contains("db.customer.reach(\"following\", [1], { hops: 2 })"),
+            "{ann}"
+        );
+        assert!(
+            ann.contains("db.customer.reach(\"wishlist\", [1], { hops: 1 })"),
+            "{ann}"
+        );
+        let first = client_query(&schema, "customers", None, 1, true, true).unwrap();
+        assert!(
+            first.contains("reach(\"following\", [records[0].id], { hops: 1 })"),
+            "{first}"
+        );
+    }
+
+    #[test]
+    fn the_client_query_names_fields_and_quotes_values() {
+        let schema = udb_schema::parse(
+            "model Author {\n  id Int @id\n  name Text\n  posts Post[]\n}\n\
+             model Post {\n  id Int @id\n  title Text\n  authorId Int @map(\"author\")\n  author Author @relation(fields: [authorId], references: [id])\n  @@map(\"posts\")\n}\n",
+        )
+        .unwrap();
+        let all = client_query(&schema, "Author", None, 2, true, true).unwrap();
+        assert_eq!(
+            all,
+            "const records = await db.author.findMany({\n  orderBy: { id: \"asc\" },\n  take: 25,\n  include: {\n    posts: {\n      include: {\n        author: true,\n      },\n    },\n  },\n});\n"
+        );
+        // The request names the column; the client names the field, and a number is bare.
+        let key = json!({"author": "7", "id": "3"});
+        let one = client_query(&schema, "posts", key.as_object(), 1, true, false).unwrap();
+        assert_eq!(
+            one,
+            "const records = await db.post.findMany({\n  where: { authorId: 7, id: 3 },\n  include: {\n    author: true,\n  },\n});\n"
+        );
+        // Text stays a quoted string, whatever it holds; a direction with nothing drops include.
+        let text = json!({"title": "a\"; drop"});
+        let quoted = client_query(&schema, "posts", text.as_object(), 1, false, true).unwrap();
+        assert_eq!(
+            quoted,
+            "const records = await db.post.findMany({\n  where: { title: \"a\\\"; drop\" },\n});\n"
+        );
+        assert!(client_query(&schema, "not_in_schema", None, 1, true, true).is_none());
     }
 
     #[test]

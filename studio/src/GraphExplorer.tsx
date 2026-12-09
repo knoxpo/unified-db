@@ -1,6 +1,9 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import {
   Braces,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   CircleHelp,
   CirclePlay,
   Database,
@@ -14,6 +17,7 @@ import {
 import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
 import { request } from "./api";
+import { highlightSql, highlightTs, type Token } from "./highlight";
 import { Select } from "./Select";
 import type { Cell, GraphEdge, GraphNode, Reply, Table } from "./types";
 import "./graph-explorer.css";
@@ -93,6 +97,47 @@ function nodeLabel(node: GraphNode): string {
 const keyOf = (table: Table, node: GraphNode): Record<string, Cell> =>
   Object.fromEntries(table.primary_key.map((c) => [c, node.row[c] ?? null]));
 
+function Code({
+  title,
+  note,
+  text,
+  tokens,
+}: {
+  title: string;
+  note: string;
+  text: string;
+  tokens: Token[];
+}) {
+  return (
+    <div className="ge-code">
+      <div className="ge-code-heading">
+        <strong>{title}</strong>
+        <span>{note}</span>
+        <Button
+          className="icon"
+          aria-label={`Copy ${title}`}
+          title="Copy"
+          disabled={!text}
+          onClick={() => void navigator.clipboard.writeText(text)}
+        >
+          <Copy size={14} />
+        </Button>
+      </div>
+      <pre tabIndex={0} aria-label={title}>
+        {tokens.map((token, index) =>
+          token.cls ? (
+            <span key={index} className={token.cls}>
+              {token.text}
+            </span>
+          ) : (
+            token.text
+          ),
+        )}
+      </pre>
+    </div>
+  );
+}
+
 export function GraphExplorer({
   datasource,
   tables,
@@ -112,6 +157,7 @@ export function GraphExplorer({
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [showQueries, setShowQueries] = useState(true);
   const marker = useId().replaceAll(":", "");
   const table = tables.find((t) => t.name === tableName);
   const data: GraphData | null = reply?.ok
@@ -258,18 +304,6 @@ export function GraphExplorer({
           Partial graph. A view holds up to 200 records and 25 per relationship
           of one record; start from a key or lower the hops to see the rest.
         </div>
-      )}
-      {!!reply?.statements?.length && (
-        <details className="ge-preview">
-          <summary>
-            Query preview · one statement · {reply.elapsed_ms} ms
-          </summary>
-          <pre>{reply.statements.join(";\n\n")}</pre>
-          <p>
-            One recursive query reads the whole graph. It runs as shown in the
-            SQL console.
-          </p>
-        </details>
       )}
       <div className="ge-workspace">
         <div
@@ -428,6 +462,45 @@ export function GraphExplorer({
           </aside>
         )}
       </div>
+      {!!reply?.statements?.length && (
+        <section className="ge-queries" aria-label="Query preview">
+          <header>
+            <Button
+              className="ge-queries-toggle"
+              aria-expanded={showQueries}
+              onClick={() => setShowQueries(!showQueries)}
+            >
+              {showQueries ? (
+                <ChevronDown size={14} />
+              ) : (
+                <ChevronRight size={14} />
+              )}
+              Query preview
+            </Button>
+            <span>one statement · {reply.elapsed_ms} ms</span>
+          </header>
+          {showQueries && (
+            <div className="ge-queries-body">
+              <Code
+                title="SQL"
+                note="Runs as shown in the SQL console"
+                text={reply.statements[0]}
+                tokens={highlightSql(reply.statements[0])}
+              />
+              <Code
+                title="udb client · TypeScript"
+                note={
+                  reply.client
+                    ? "The same records, nested under each relation"
+                    : "No model of the schema is stored in this table"
+                }
+                text={reply.client ?? ""}
+                tokens={highlightTs(reply.client ?? "")}
+              />
+            </div>
+          )}
+        </section>
+      )}
       <footer className="ge-footer">
         <span>
           {layout.nodes.length} records · {layout.edges.length} references
