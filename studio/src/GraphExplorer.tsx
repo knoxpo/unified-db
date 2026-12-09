@@ -262,13 +262,12 @@ export function GraphExplorer({
       {!!reply?.statements?.length && (
         <details className="ge-preview">
           <summary>
-            Query preview · {reply.statements.length} statement
-            {reply.statements.length === 1 ? "" : "s"} · {reply.elapsed_ms} ms
+            Query preview · one statement · {reply.elapsed_ms} ms
           </summary>
           <pre>{reply.statements.join(";\n\n")}</pre>
           <p>
-            $1 is the record being followed, as JSON. Run a statement yourself
-            in the SQL console by writing the record in its place.
+            One recursive query reads the whole graph. It runs as shown in the
+            SQL console.
           </p>
         </details>
       )}

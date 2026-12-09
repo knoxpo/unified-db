@@ -26,6 +26,8 @@ const MAX_REQUEST: usize = 1024 * 1024;
 const GRAPH_FAN: usize = 25;
 const MAX_NODES: usize = 200;
 const MAX_HOPS: u64 = 3;
+/// The most rows a graph statement returns: a record arrives once for each way it is reached.
+const GRAPH_ROWS: usize = 5_000;
 /// The name of the one PostgreSQL database of a schema without a `datasource` block.
 const DEFAULT: &str = "default";
 /// Commands that would change what the shared connection is, or never answer.
@@ -232,6 +234,122 @@ fn record_json(found: &Table, values: &Value) -> Result<(Vec<String>, String)> {
     Ok((
         object.keys().cloned().collect(),
         Value::Object(object).to_string(),
+    ))
+}
+
+/// The one statement behind a graph: a recursive walk from the start rows along foreign
+/// keys, a step a hop. Each row is a record (table, row, key) and the reference it was
+/// reached by, from the row that holds the foreign key to the row it names. With `keyed`,
+/// `$1` is the start record's key as JSON; otherwise the table's first rows start it.
+pub fn graph_query(
+    tables: &BTreeMap<Name, Table>,
+    table: &str,
+    keyed: bool,
+    hops: u64,
+    outbound: bool,
+    inbound: bool,
+) -> Result<String> {
+    let (start, found) = find(tables, table)?;
+    if hops == 0 || hops > MAX_HOPS {
+        return Err(format!("a graph follows 1 to {MAX_HOPS} hops"));
+    }
+    let list = |alias: &str, names: &[String]| {
+        names
+            .iter()
+            .map(|c| format!("{alias}.{}", ident(c)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // A record's identity: its primary key values, or the whole row without one.
+    let key_of = |t: &Name, alias: &str| match tables[t].primary_key.as_slice() {
+        [] => format!("jsonb_build_array(to_jsonb({alias}))"),
+        key => format!("jsonb_build_array({})", list(alias, key)),
+    };
+    let key_in = |t: &Name| match tables[t].primary_key.as_slice() {
+        [] => "jsonb_build_array(w.rec)".to_string(),
+        key => format!(
+            "jsonb_build_array({})",
+            key.iter()
+                .map(|c| format!("w.rec -> {}", crate::literal(c)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let named = |t: &Name| format!("{}::text", crate::literal(&shown(t)));
+    let first = match (keyed, found.primary_key.as_slice()) {
+        (true, []) => return Err(format!("table `{table}` has no primary key to start from")),
+        (true, key) => format!(
+            "WHERE ({}) = (SELECT {} FROM jsonb_populate_record(NULL::{}, $1::text::jsonb) r)",
+            list("t", key),
+            list("r", key),
+            qualified(start)
+        ),
+        (false, []) => format!("LIMIT {GRAPH_FAN}"),
+        (false, key) => format!("ORDER BY {} LIMIT {GRAPH_FAN}", list("t", key)),
+    };
+    let none = "NULL::text, NULL::jsonb, NULL::text, NULL::jsonb, NULL::text";
+    let start_rows = format!(
+        "SELECT {}, to_jsonb(t), {}, 0, {none}\n  FROM (SELECT * FROM {} t {first}) t",
+        named(start),
+        key_of(start, "t"),
+        qualified(start)
+    );
+    let mut steps = Vec::new();
+    for (child, definition) in tables {
+        for key in &definition.foreign_keys {
+            let parent = &key.parent;
+            if !tables.contains_key(parent) {
+                continue;
+            }
+            let label = crate::literal(&key.columns.join(", "));
+            let ends = |from: String, to: String| {
+                format!(
+                    "{}, {from}, {}, {to}, {label}::text",
+                    named(child),
+                    named(parent)
+                )
+            };
+            // `w` is the row that holds the foreign key: step to the row it names.
+            if outbound {
+                steps.push(format!(
+                    "SELECT {}, to_jsonb(t), {}, {}\n      FROM {} t\n      WHERE w.tbl = {} AND ({}) = (SELECT {} FROM jsonb_populate_record(NULL::{}, w.rec) r)",
+                    named(parent),
+                    key_of(parent, "t"),
+                    ends(key_in(child), key_of(parent, "t")),
+                    qualified(parent),
+                    named(child),
+                    list("t", &key.parent_columns),
+                    list("r", &key.columns),
+                    qualified(child),
+                ));
+            }
+            // `w` is the row a foreign key names: step to the rows that hold it.
+            if inbound {
+                steps.push(format!(
+                    "(SELECT {}, to_jsonb(t), {}, {}\n      FROM {} t\n      WHERE w.tbl = {} AND ({}) = (SELECT {} FROM jsonb_populate_record(NULL::{}, w.rec) r)\n      LIMIT {})",
+                    named(child),
+                    key_of(child, "t"),
+                    ends(key_of(child, "t"), key_in(parent)),
+                    qualified(child),
+                    named(parent),
+                    list("t", &key.columns),
+                    list("r", &key.parent_columns),
+                    qualified(parent),
+                    GRAPH_FAN + 1,
+                ));
+            }
+        }
+    }
+    let columns = "tbl, rec::text, id::text, from_tbl, from_id::text, to_tbl, to_id::text, label";
+    if steps.is_empty() {
+        return Ok(format!(
+            "WITH walk(tbl, rec, id, depth, from_tbl, from_id, to_tbl, to_id, label) AS (\n  {start_rows}\n)\nSELECT {columns} FROM walk"
+        ));
+    }
+    Ok(format!(
+        "WITH RECURSIVE walk(tbl, rec, id, depth, from_tbl, from_id, to_tbl, to_id, label) AS (\n  {start_rows}\n  UNION\n  SELECT n.tbl, n.rec, n.id, w.depth + 1, n.from_tbl, n.from_id, n.to_tbl, n.to_id, n.label\n  FROM walk w\n  CROSS JOIN LATERAL (\n    {}\n  ) n(tbl, rec, id, from_tbl, from_id, to_tbl, to_id, label)\n  WHERE w.depth < {hops}\n)\nSELECT {columns} FROM walk LIMIT {}",
+        steps.join("\n    UNION ALL\n    "),
+        GRAPH_ROWS + 1
     ))
 }
 
@@ -789,7 +907,7 @@ impl Session {
 
     /// The records around a start record, following foreign keys: `outbound` to the rows a
     /// record points at, `inbound` to the rows that point at it, up to [`MAX_HOPS`] steps.
-    /// Without a start key the table's first rows start it.
+    /// Without a start key the table's first rows start it. One statement reads it all.
     fn graph(&mut self, request: &Value) -> Result<Value> {
         let source = self.source(request)?;
         if source.redis {
@@ -801,180 +919,102 @@ impl Session {
             .ok_or("graph needs a table")?
             .to_string();
         let hops = request["hops"].as_u64().unwrap_or(1).clamp(1, MAX_HOPS);
-        let outbound = request["outbound"].as_bool().unwrap_or(true);
-        let inbound = request["inbound"].as_bool().unwrap_or(true);
         // Read again each time: a foreign key added since the last look is an edge.
         self.catalog(request)?;
         let tables = self.tables[&name].clone();
-        let (start, found) = find(&tables, &table)?;
-        let select = |t: &Name| format!("SELECT to_jsonb(t)::text FROM {} t", qualified(t));
-        let pairs = |own: &[String], other: &[String], of: &Name| {
-            let own: Vec<String> = own.iter().map(|c| format!("t.{}", ident(c))).collect();
-            let other: Vec<String> = other.iter().map(|c| format!("r.{}", ident(c))).collect();
-            format!(
-                "WHERE ({}) = (SELECT {} FROM {} r)",
-                own.join(", "),
-                other.join(", "),
-                record(of, 1)
-            )
+        let (_, found) = find(&tables, &table)?;
+        let key = match request["key"].as_object().filter(|key| !key.is_empty()) {
+            Some(_) => Some(record_json(found, &request["key"])?.1),
+            None => None,
         };
-        let order = match found.primary_key.is_empty() {
-            true => String::new(),
-            false => format!(
-                " ORDER BY {}",
-                found
-                    .primary_key
-                    .iter()
-                    .map(|c| ident(c))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
+        let query = graph_query(
+            &tables,
+            &table,
+            key.is_some(),
+            hops,
+            request["outbound"].as_bool().unwrap_or(true),
+            request["inbound"].as_bool().unwrap_or(true),
+        )?;
         let client = self.postgres(&name)?;
-        let mut statements: Vec<String> = Vec::new();
-        let mut read =
-            |client: &mut Client, query: String, record: Option<&str>| -> Result<Vec<Value>> {
-                let rows = sql(match record {
-                    Some(record) => client.query(&query, &[&record]),
-                    None => client.query(&query, &[]),
-                })?;
-                if !statements.contains(&query) {
-                    statements.push(query);
-                }
-                rows.iter()
-                    .map(|r| {
-                        serde_json::from_str(r.get::<_, &str>(0))
-                            .map_err(|e| format!("PostgreSQL: {e}"))
-                    })
-                    .collect()
+        let rows = sql(match &key {
+            Some(key) => client.query(&query, &[key]),
+            None => client.query(&query, &[]),
+        })?;
+        let json = |text: Option<&str>| -> Result<Value> {
+            match text {
+                Some(text) => serde_json::from_str(text).map_err(|e| format!("PostgreSQL: {e}")),
+                None => Ok(Value::Null),
+            }
+        };
+        let (mut nodes, mut edges) = (Vec::new(), Vec::<Value>::new());
+        let mut seen: Vec<(String, Value)> = Vec::new();
+        // How many rows one relationship has already added to one record.
+        let mut fan: BTreeMap<String, usize> = BTreeMap::new();
+        let mut partial = rows.len() > GRAPH_ROWS;
+        for row in rows.iter().take(GRAPH_ROWS) {
+            let (at, record) = (row.get::<_, &str>(0), json(row.get(1))?);
+            let id = (at.to_string(), json(row.get(2))?);
+            let edge = match row.get::<_, Option<&str>>(3) {
+                None => None,
+                Some(from_table) => Some(json!({
+                    "from_table": from_table, "from": json(row.get(4))?,
+                    "to_table": row.get::<_, &str>(5), "to": json(row.get(6))?,
+                    "label": row.get::<_, &str>(7),
+                })),
             };
-        let first = match request["key"].as_object().filter(|key| !key.is_empty()) {
-            Some(_) => {
-                let (_, key) = record_json(found, &request["key"])?;
-                if found.primary_key.is_empty() {
-                    return Err(format!("table `{table}` has no primary key to start from"));
+            if !seen.contains(&id) {
+                // The row that points at a record arrives through that record: count it there.
+                let crowded = edge.as_ref().is_some_and(|edge| {
+                    let count = fan
+                        .entry(format!(
+                            "{}{}{}{}",
+                            edge["to_table"], edge["to"], edge["from_table"], edge["label"]
+                        ))
+                        .or_default();
+                    *count += 1;
+                    edge["from_table"] == at && edge["from"] == id.1 && *count > GRAPH_FAN
+                });
+                if crowded || seen.len() >= MAX_NODES {
+                    partial = true;
+                    continue;
                 }
-                let query = format!(
-                    "{} {}",
-                    select(start),
-                    pairs(&found.primary_key, &found.primary_key, start)
-                );
-                read(client, query, Some(&key))?
+                let shown_row: serde_json::Map<String, Value> = record
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(column, value)| {
+                        let text = match value {
+                            Value::Null => None,
+                            Value::String(text) => Some(text.clone()),
+                            other => Some(other.to_string()),
+                        };
+                        (column.clone(), cell(text.as_deref()))
+                    })
+                    .collect();
+                nodes.push(json!({"table": at, "key": id.1, "row": shown_row}));
+                seen.push(id);
             }
-            None => read(
-                client,
-                format!("{}{order} LIMIT {GRAPH_FAN}", select(start)),
-                None,
-            )?,
-        };
-        // A record is known by its table and primary key, or the whole row without one.
-        let identity = |t: &Name, row: &Value| -> Vec<Value> {
-            match tables[t].primary_key.as_slice() {
-                [] => vec![row.clone()],
-                key => key.iter().map(|c| row[c].clone()).collect(),
-            }
-        };
-        let (mut nodes, mut edges, mut partial) = (Vec::new(), Vec::new(), false);
-        let mut seen: Vec<(Name, Vec<Value>)> = Vec::new();
-        let mut frontier: Vec<(Name, Value)> = Vec::new();
-        let mut add = |t: &Name, row: Value, frontier: &mut Vec<(Name, Value)>| -> bool {
-            let id = (t.clone(), identity(t, &row));
-            if seen.contains(&id) {
-                return true;
-            }
-            if seen.len() >= MAX_NODES {
-                return false;
-            }
-            let shown_row: serde_json::Map<String, Value> = row
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(column, value)| {
-                    let text = match value {
-                        Value::Null => None,
-                        Value::String(text) => Some(text.clone()),
-                        other => Some(other.to_string()),
-                    };
-                    (column.clone(), cell(text.as_deref()))
-                })
-                .collect();
-            nodes.push(json!({"table": shown(t), "key": id.1, "row": shown_row}));
-            seen.push(id);
-            frontier.push((t.clone(), row));
-            true
-        };
-        for row in first {
-            partial |= !add(start, row, &mut frontier);
-        }
-        // ponytail: one query for each record and relationship. Batch a hop into one query
-        // per relationship if graphs of hundreds of records feel slow.
-        for _ in 0..hops {
-            let mut next = Vec::new();
-            for (at, row) in std::mem::take(&mut frontier) {
-                let text = row.to_string();
-                let from = identity(&at, &row);
-                if outbound {
-                    for key in &tables[&at].foreign_keys {
-                        if !tables.contains_key(&key.parent) {
-                            continue;
-                        }
-                        let query = format!(
-                            "{} {} LIMIT 1",
-                            select(&key.parent),
-                            pairs(&key.parent_columns, &key.columns, &at)
-                        );
-                        for parent in read(client, query, Some(&text))? {
-                            let to = identity(&key.parent, &parent);
-                            if add(&key.parent, parent, &mut next) {
-                                edges.push(json!({
-                                    "from_table": shown(&at), "from": from,
-                                    "to_table": shown(&key.parent), "to": to,
-                                    "label": key.columns.join(", "),
-                                }));
-                            } else {
-                                partial = true;
-                            }
-                        }
-                    }
-                }
-                if inbound {
-                    for (child, definition) in &tables {
-                        for key in definition.foreign_keys.iter().filter(|k| k.parent == at) {
-                            let query = format!(
-                                "{} {} LIMIT {}",
-                                select(child),
-                                pairs(&key.columns, &key.parent_columns, &at),
-                                GRAPH_FAN + 1
-                            );
-                            let found = read(client, query, Some(&text))?;
-                            partial |= found.len() > GRAPH_FAN;
-                            for row in found.into_iter().take(GRAPH_FAN) {
-                                let to = identity(child, &row);
-                                if add(child, row, &mut next) {
-                                    edges.push(json!({
-                                        "from_table": shown(child), "from": to,
-                                        "to_table": shown(&at), "to": from,
-                                        "label": key.columns.join(", "),
-                                    }));
-                                } else {
-                                    partial = true;
-                                }
-                            }
-                        }
-                    }
+            if let Some(edge) = edge {
+                let end = |table: &str, key: &str| {
+                    seen.iter()
+                        .any(|(t, k)| *t == edge[table] && *k == edge[key])
+                };
+                if end("from_table", "from") && end("to_table", "to") && !edges.contains(&edge) {
+                    edges.push(edge);
                 }
             }
-            frontier = next;
         }
-        let mut unique: Vec<Value> = Vec::new();
-        for edge in edges {
-            if !unique.contains(&edge) {
-                unique.push(edge);
-            }
-        }
+        // The preview is the statement with the start key written in, so it runs as shown.
+        let statement = match &key {
+            Some(key) => query.replace(
+                "$1::text::jsonb",
+                &format!("{}::jsonb", crate::literal(key)),
+            ),
+            None => query,
+        };
         Ok(json!({
-            "kind": "Graph", "nodes": nodes, "edges": unique, "partial": partial,
-            "statements": statements,
+            "kind": "Graph", "nodes": nodes, "edges": edges, "partial": partial,
+            "statements": [statement],
         }))
     }
 
@@ -1113,7 +1153,7 @@ pub fn launch(file: &str, port: u16, open: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Column;
+    use crate::{Column, ForeignKey};
 
     fn tables() -> BTreeMap<Name, Table> {
         let column = |name: &str| Column {
@@ -1183,6 +1223,50 @@ mod tests {
         .unwrap();
         assert_eq!(columns, ["id", "placed at"]);
         assert_eq!(values, r#"{"id":"1'; DROP","placed at":null}"#);
+    }
+
+    #[test]
+    fn a_graph_is_one_statement_that_names_only_catalog_tables() {
+        let mut tables = tables();
+        let key = ForeignKey {
+            name: "fk".into(),
+            columns: vec!["we\"ird".into()],
+            parent: ("public".into(), "orders".into()),
+            parent_columns: vec!["id".into()],
+            on_delete: 'r',
+        };
+        tables
+            .get_mut(&("t_acme".to_string(), "logs".to_string()))
+            .unwrap()
+            .foreign_keys = vec![key];
+        let both = graph_query(&tables, "orders", true, 2, true, true).unwrap();
+        assert!(both.starts_with("WITH RECURSIVE walk("), "{both}");
+        assert_eq!(both.matches("$1").count(), 1);
+        // One step out along the key and one step in, each guarded by the table it leaves.
+        assert!(both.contains("WHERE w.tbl = 't_acme.logs'::text AND (t.\"id\") = (SELECT r.\"we\"\"ird\" FROM jsonb_populate_record(NULL::\"t_acme\".\"logs\", w.rec) r)"), "{both}");
+        assert!(both.contains("WHERE w.tbl = 'orders'::text AND (t.\"we\"\"ird\") = (SELECT r.\"id\" FROM jsonb_populate_record(NULL::\"public\".\"orders\", w.rec) r)\n      LIMIT 26)"), "{both}");
+        assert!(both.contains("WHERE w.depth < 2") && both.ends_with("LIMIT 5001"));
+        let out = graph_query(&tables, "orders", false, 1, true, false).unwrap();
+        assert_eq!(out.matches("UNION ALL").count(), 0);
+        assert!(
+            out.contains("ORDER BY t.\"id\" LIMIT 25") && !out.contains("$1"),
+            "{out}"
+        );
+        // Nothing to follow: the start rows alone, without recursion.
+        let alone = graph_query(&tables, "orders", false, 1, false, false).unwrap();
+        assert!(alone.starts_with("WITH walk("), "{alone}");
+        for (table, keyed, hops) in [
+            ("orders'; DROP TABLE orders; --", false, 1),
+            ("orders", false, 0),
+            ("orders", false, MAX_HOPS + 1),
+            // No primary key to find the start record by.
+            ("t_acme.logs", true, 1),
+        ] {
+            assert!(
+                graph_query(&tables, table, keyed, hops, true, true).is_err(),
+                "{table}"
+            );
+        }
     }
 
     #[test]

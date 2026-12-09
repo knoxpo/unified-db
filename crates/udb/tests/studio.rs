@@ -272,11 +272,27 @@ fn records_are_changed_one_row_at_a_time_and_followed_along_foreign_keys() {
     let all = ask(json!({"action": "graph", "table": post, "hops": 1}));
     assert_eq!(all["nodes"].as_array().unwrap().len(), 4, "{all}");
     assert_eq!(all["edges"].as_array().unwrap().len(), 2);
-    assert!(all["statements"].as_array().unwrap().iter().all(|s| {
-        s.as_str()
-            .unwrap()
-            .starts_with("SELECT to_jsonb(t)::text FROM")
-    }));
+    // One statement reads a whole graph, and the preview runs as shown: the start key is
+    // written into it, quoted.
+    for reply in [&graph, &wider, &outbound, &all] {
+        let statements = reply["statements"].as_array().unwrap();
+        assert_eq!(statements.len(), 1, "{reply}");
+        let statement = statements[0].as_str().unwrap();
+        assert!(
+            statement.starts_with("WITH RECURSIVE walk(") && !statement.contains("$1"),
+            "{statement}"
+        );
+        let again = ask(json!({"action": "query", "query": statement}));
+        assert_eq!(again["ok"], true, "{again}");
+    }
+    let quoted =
+        ask(json!({"action": "graph", "table": author, "key": {"id": "1' OR '1'='1"}, "hops": 1}));
+    assert!(
+        quoted["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("PostgreSQL: ")),
+        "{quoted}"
+    );
 
     // Several keys go together or not at all: one unknown key keeps every row.
     let none =
