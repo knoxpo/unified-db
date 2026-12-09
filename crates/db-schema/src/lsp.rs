@@ -1523,7 +1523,7 @@ pub(crate) fn file_path(uri: &str) -> Option<std::path::PathBuf> {
     String::from_utf8(bytes).ok().map(std::path::PathBuf::from)
 }
 
-/// Warnings and hints for a file that parses: an imported name the file never uses, foreign
+/// Warnings and hints for a file that parses: a plugin function imported and never called, foreign
 /// key fields no index starts with, and an edge model no model walks.
 fn advice(document: &Document, schema: &crate::Schema) -> Vec<Json> {
     const WARNING: u8 = 2;
@@ -1538,7 +1538,12 @@ fn advice(document: &Document, schema: &crate::Schema) -> Vec<Json> {
             "message": message,
         }));
     };
+    // A name imported from another file joins the schema whether or not this file mentions
+    // it (a root file imports to include), so only a plugin's helpers are flagged.
     for import in logic::imports(&document.code) {
+        if !import.path.starts_with("udb:") {
+            continue;
+        }
         for name in &import.names {
             let used = document
                 .code
