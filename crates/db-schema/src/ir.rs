@@ -626,6 +626,24 @@ impl Schema {
         }
         if let Some(field) = &id.role {
             let s = scalar(field)?;
+            // A role that may update the role column could give itself another role: each one
+            // a rule lets update the model must be denied that column.
+            let denied = |role: &String| {
+                s.deny
+                    .iter()
+                    .any(|d| d.ops.contains(&Op::Update) && d.roles.contains(role))
+            };
+            let writers = model
+                .rules
+                .iter()
+                .filter(|r| r.ops.contains(&Op::Update))
+                .flat_map(|r| &r.roles);
+            if let Some(role) = writers.into_iter().find(|r| !denied(r)) {
+                return Err(at(format!(
+                    "role `{role}` may update `{}`.`{field}` and so change its own role: add `@deny(update, {role})` to `{field}`",
+                    model.name
+                )));
+            }
             match &s.ty {
                 Type::Text | Type::Varchar(_) => {}
                 Type::Enum(e) => {

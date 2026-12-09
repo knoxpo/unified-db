@@ -18,7 +18,9 @@ model Customer {
   id        Int          @id
   email     Text         @unique
   name      Text
-  role      CustomerRole @default(customer)
+  // Staff manage customers but may not change anyone's role, their own included: roles are
+  // set by the program's own login.
+  role      CustomerRole @default(customer) @deny(update, staff)
   tier      Tier         @default(standard)
   address   Address
   createdAt Timestamp    @default(now()) @map("created_at")

@@ -283,6 +283,12 @@ func main() {
 		show("admin sees orders", orderIDs(tx.Order.FindMany(ctx, byID))...)
 		return nil
 	}))
+	// The role column is denied to staff, and so to admin, which inherits staff.
+	err = db.As(ctx, store.Auth{UserId: 4}, func(tx *store.DB) error {
+		_, err := tx.Customer.Update(ctx, store.CustomerCols.Id.Eq(1), store.CustomerCols.Role.Set(store.CustomerRoleadmin))
+		return err
+	})
+	show("admin makes ann an admin refused", refused(err) != "accepted")
 	review := func(id, customer int64) string {
 		return refused(db.As(ctx, asAnn, func(tx *store.DB) error {
 			_, err := tx.Review.Create(ctx, store.ReviewCreate{Id: id, ProductId: 3, CustomerId: customer, Rating: 4, Body: "solid"})

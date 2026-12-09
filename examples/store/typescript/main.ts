@@ -131,6 +131,7 @@ try {
   show("cost hidden from ann", (await refused(db.as(asAnn, (tx) => tx.product.findMany()))) !== "accepted");
   await db.customer.create({ data: { id: 4, email: "dee@example.com", name: "Dee", role: "admin", address: { street: "1 Main St", city: "Oslo", country: "XX" } } });
   show("admin sees orders", ...ids(await db.as({ userId: 4 }, (tx) => tx.order.findMany({ orderBy: { id: "asc" } }))));
+  show("admin makes ann an admin refused", (await refused(db.as({ userId: 4 }, (tx) => tx.customer.update({ where: { id: 1 }, data: { role: "admin" } })))) !== "accepted");
   show("ann reviews claw hammer", (await refused(db.as(asAnn, (tx) => tx.review.create({ data: { id: 2, productId: 3, customerId: 1, rating: 4, body: "solid" } })))));
   show("ann reviews as bob refused", (await refused(db.as(asAnn, (tx) => tx.review.create({ data: { id: 3, productId: 3, customerId: 2, rating: 4, body: "fake" } })))) !== "accepted");
   show("unknown customer refused", (await refused(db.as({ userId: 99 }, (tx) => tx.order.findMany()))) !== "accepted");

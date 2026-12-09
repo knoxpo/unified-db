@@ -78,7 +78,8 @@ when Bun is installed, and the Go program. It exits non-zero if any output diffe
   only the id, `db.as({ userId: 1 }, …)` (Go: `db.As(ctx, store.Auth{UserId: 1}, …)`); the
   client reads that customer's role in the same transaction, then switches to it. Ann sees only
   her own order and customer row, may create an order and a review only for herself, and
-  cannot read costs; Dee, whose role is `admin`, sees every order; an id with no customer is
+  cannot read costs; Dee, whose role is `admin`, sees every order; staff (and so admin) may not
+  change anyone's role, since `role` carries `@deny(update, staff)`; an id with no customer is
   refused. To have the program pass the role itself, write `auth { userId Int }` instead. The
   programs' own connection is not restricted. PostgreSQL roles belong to the whole server, so
   two copies of this example on one server share them.

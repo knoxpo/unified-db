@@ -2344,11 +2344,25 @@ fn auth_from_a_model_reads_values_and_the_role_from_its_row() {
             ACCESS.replace("  region Text?", "  role Text"),
             "`role` names the role a request runs as",
         ),
+        // A role that may update the role column could promote itself.
+        (
+            IDENTITY.replace("  @@allow(read", "  @@allow(all, member)\n  @@allow(read"),
+            "role `member` may update `User`.`kind` and so change its own role: add `@deny(update, member)` to `kind`",
+        ),
     ];
     for (source, expected) in cases {
         let error = parse(&source).unwrap_err();
         assert!(error.message.contains(expected), "{expected}: {error}");
     }
+    // Denied that column, the role may update the rest of the row.
+    assert!(
+        parse(
+            &IDENTITY
+                .replace("  @@allow(read", "  @@allow(all, member)\n  @@allow(read")
+                .replace("  kind  Kind", "  kind  Kind @deny(update, member)")
+        )
+        .is_ok()
+    );
     // A `Text` role column is accepted; the client refuses a value that is no role.
     assert!(parse(&IDENTITY.replace("  kind  Kind", "  kind  Text")).is_ok());
 }

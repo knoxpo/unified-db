@@ -35,6 +35,7 @@ order for bob as ann refused: true
 ann sees customers: Ann
 cost hidden from ann: true
 admin sees orders: 100, 101
+admin makes ann an admin refused: true
 ann reviews claw hammer: accepted
 ann reviews as bob refused: true
 unknown customer refused: true

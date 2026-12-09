@@ -210,6 +210,10 @@ policy bigOrders on Order {
   login, when the transaction starts; no row, or a role the schema does not declare, is refused.
   Importing `auth` brings the model and every role its role column may hold. A schema has one
   of the two forms; `role` is not a value name in either.
+  A role a rule lets update that model must be denied the role column (`@deny(update, role)`),
+  or it could change its own role; the schema is refused otherwise. A role allowed to create rows
+  of the model can still choose the role of a row it creates: grant `create` there only to roles
+  trusted to make accounts.
 - `@@allow(ops, roles, where: …, check: …)` and the named form `policy name on Model { roles …
   allow … where … check … }` mean the same; the printer keeps the form written. `ops` is
   `read`, `create`, `update`, `delete`, `all`, or a list. `where` limits the existing rows a
