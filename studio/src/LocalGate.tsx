@@ -26,7 +26,11 @@ export function LocalGate({ children }: { children: ReactNode }) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    const fromUrl = location.hash.slice(1);
+    // The secret arrives in the address (--token) or, once, in the first page served.
+    const handed = document.querySelector('meta[name="studio-launch"]');
+    const fromUrl =
+      location.hash.slice(1) || (handed?.getAttribute("content") ?? "");
+    handed?.remove();
     const token = fromUrl || getLaunchToken();
     history.replaceState(null, "", location.pathname + location.search);
     void unlock(token).then((failure) => {
@@ -35,7 +39,7 @@ export function LocalGate({ children }: { children: ReactNode }) {
     });
     const locked = () => {
       setError(
-        "This Studio launch is locked. Paste the URL printed in the Studio terminal.",
+        "This Studio launch is locked. Start Studio again, or paste a URL printed by udb studio --token.",
       );
       setState("locked");
     };
@@ -50,8 +54,10 @@ export function LocalGate({ children }: { children: ReactNode }) {
       <section className="hosted-card">
         <h1>Unified Studio</h1>
         <p>
-          Paste the URL printed in the Studio terminal, or just the part after
-          #. This browser stays unlocked until Studio restarts.
+          Another browser opened this launch first, or Studio was restarted.
+          Stop it and start it again to open it here. With{" "}
+          <code>udb studio --token</code> the printed URL carries the secret:
+          paste it, or just the part after #.
         </p>
         {error && <p role="alert">{error}</p>}
         <form

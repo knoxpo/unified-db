@@ -40,23 +40,16 @@ function same(supplied: string, expected: string): boolean {
     timingSafeEqual(suppliedBytes, expectedBytes)
   );
 }
-/**
- * A request from this Studio's own page. The host must be this server's, which stops a
- * rebound name. Without a launch token the page is known by its origin, which a browser
- * sets on every POST and a page cannot forge: another site's request is refused, a
- * program on this machine that writes the header itself is not. With a token (`--token`)
- * the request must also carry it, which keeps other users of the machine out.
- */
+/** A request from this Studio's own page: right host, no foreign origin, the launch secret. */
 export function authorized(
   request: Request,
   origin: string,
   token: string,
 ): boolean {
-  const from = request.headers.get("origin");
-  if (request.headers.get("host") !== new URL(origin).host) return false;
-  if (!token) return from === origin;
   return (
-    (from === null || from === origin) &&
+    request.headers.get("host") === new URL(origin).host &&
+    (!request.headers.has("origin") ||
+      request.headers.get("origin") === origin) &&
     same(request.headers.get("authorization") ?? "", `Bearer ${token}`)
   );
 }
@@ -109,7 +102,7 @@ export function banner(started: Started): string {
     "",
     paint(
       "2",
-      `  ${started.token ? "The address holds this launch's secret: share it with nobody." : "Local only, 127.0.0.1."} Ctrl+C stops the Studio; the databases are untouched.`,
+      `  ${started.token ? "The address holds this launch's secret: share it with nobody." : "Local only. The first browser to open the address holds this launch."} Ctrl+C stops the Studio; the databases are untouched.`,
     ),
     "",
   );
@@ -121,7 +114,10 @@ export async function start(options: {
   bridge: string[];
   port: number;
   open?: boolean;
-  /** Require a secret from the printed URL, for a machine other people use. */
+  /**
+   * Print the launch secret in the address. Without this the address is plain and the
+   * secret goes, once, to the first browser that loads the page.
+   */
   token?: boolean;
   /** The schema file, as the start message names it. */
   schema?: string;
@@ -138,7 +134,12 @@ export async function start(options: {
   const assets = new Map<string, Blob>(
     build.outputs.map((asset) => [`/${basename(asset.path)}`, asset]),
   );
-  const token = options.token ? randomBytes(32).toString("hex") : "";
+  // Loopback is open to every user and program of the machine, so every launch has a
+  // secret and every API call must carry it.
+  const token = randomBytes(32).toString("hex");
+  // The plain address has no secret to give, so the first load of the page is handed it
+  // and keeps it in that browser. A later load, or another program, gets a locked page.
+  let claimable = !options.token;
   const styleNonce = randomBytes(16).toString("base64");
   const responseHeaders = {
     ...headers,
@@ -169,7 +170,7 @@ export async function start(options: {
           return reply(
             {
               error:
-                "This session is locked. Open the URL printed in the Studio terminal.",
+                "This session is locked. Another browser opened this launch first, or Studio restarted: start it again, or use --token for an address that carries the secret.",
             },
             403,
           );
@@ -237,10 +238,16 @@ export async function start(options: {
         return new Response(asset, {
           headers: { ...frameHeaders, "Content-Type": asset.type },
         });
-      const body = asset.type.startsWith("text/html")
+      const page = asset.type.startsWith("text/html");
+      const claim =
+        page && claimable
+          ? `<meta name="studio-launch" content="${token}">`
+          : "";
+      if (claim) claimable = false;
+      const body = page
         ? (await asset.text()).replace(
             "</head>",
-            `<meta name="studio-style-nonce" content="${styleNonce}"><meta property="csp-nonce" nonce="${styleNonce}"></head>`,
+            `${claim}<meta name="studio-style-nonce" content="${styleNonce}"><meta property="csp-nonce" nonce="${styleNonce}"></head>`,
           )
         : asset;
       return new Response(body, {
@@ -248,7 +255,7 @@ export async function start(options: {
       });
     },
   });
-  const url = `http://127.0.0.1:${server.port}/${token ? `#${token}` : ""}`;
+  const url = `http://127.0.0.1:${server.port}/${options.token ? `#${token}` : ""}`;
   let sources: Started["sources"] = [];
   try {
     sources =
@@ -263,7 +270,7 @@ export async function start(options: {
       url,
       schema: options.schema,
       sources,
-      token: !!token,
+      token: !!options.token,
       color: !!process.stdout.isTTY && !process.env.NO_COLOR,
     }),
   );

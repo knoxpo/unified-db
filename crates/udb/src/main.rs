@@ -214,7 +214,7 @@ static APP: App = App {
             ("--open", "Also open the address in the browser"),
             (
                 "--token",
-                "Require a secret carried in the address, for a machine other people use",
+                "Print the launch secret in the address, to open it in more than one browser",
             ),
         ])
         .examples(&["udb studio schema.udb", "udb studio schema.udb --port 0 --open"])

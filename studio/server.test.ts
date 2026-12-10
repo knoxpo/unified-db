@@ -205,10 +205,9 @@ test("only the diagram frame allows inline styles, and it can do nothing else", 
   expect(page).toContain("frame-ancestors 'none'");
 });
 
-test("without a launch token only this Studio's own page may ask", async () => {
+test("a plain address still needs the launch secret, which the first page load alone is handed", async () => {
   const open = await start({ bridge: [fake], port: 0 });
   try {
-    expect(open.token).toBe("");
     const here = `http://127.0.0.1:${open.server.port}`;
     const ask = (headers: Record<string, string>) =>
       fetch(here + "/api/request", {
@@ -216,30 +215,38 @@ test("without a launch token only this Studio's own page may ask", async () => {
         headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify({ action: "sources" }),
       }).then((response) => response.status);
-    // A browser puts the page's origin on every POST, and a page cannot change it.
-    expect(await ask({ Origin: here })).toBe(200);
+    // The right origin is not enough: any program on the machine can write that header.
     for (const headers of [
       {},
-      { Origin: "http://evil.example" },
-      { Origin: "null" },
-      { Origin: here.replace("127.0.0.1", "localhost") },
-      { Origin: here, Host: "evil.example" },
-      // A bearer value means nothing when no token was asked for.
-      { Authorization: "Bearer anything" },
+      { Origin: here },
+      { Origin: here, Authorization: "Bearer " },
+      { Origin: here, Authorization: "Bearer anything" },
     ] as Record<string, string>[])
       expect(await ask(headers)).toBe(403);
+    const handed = (html: string) =>
+      /<meta name="studio-launch" content="([0-9a-f]{64})">/.exec(html)?.[1];
+    // An asset is not the page: it claims nothing.
+    await fetch(here + "/diagram-frame.html");
+    const secret = handed(await (await fetch(here + "/")).text());
+    expect(secret).toBe(open.token);
+    // Whoever loads the page next, a second browser or another program, is handed nothing.
+    expect(handed(await (await fetch(here + "/")).text())).toBeUndefined();
+    expect(await ask({ Origin: here, Authorization: `Bearer ${secret}` })).toBe(
+      200,
+    );
     expect(
-      authorized(
-        new Request(here + "/api/request", {
-          headers: { host: new URL(here).host, origin: here },
-        }),
-        here,
-        "",
-      ),
-    ).toBe(true);
+      await ask({
+        Origin: "http://evil.example",
+        Authorization: `Bearer ${secret}`,
+      }),
+    ).toBe(403);
   } finally {
     open.dispose();
   }
+  // With --token the secret is in the printed address and no page carries it.
+  expect(await (await fetch(origin + "/")).text()).not.toContain(
+    "studio-launch",
+  );
 });
 
 test("the start message names the address and each datasource, and prints names as data", () => {
@@ -265,4 +272,5 @@ test("the start message names the address and each datasource, and prints names 
   expect(text).not.toContain("\x1b");
   expect(banner({ ...started, color: true })).not.toContain("\x1b[2J");
   expect(banner({ ...started, token: true, color: false })).toContain("secret");
+  expect(text).toContain("first browser to open the address");
 });

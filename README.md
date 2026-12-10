@@ -74,7 +74,7 @@ needs [Bun](https://bun.sh)) on every datasource of the schema:
 - live statistics, the same readings as `udb stats`, every two seconds;
 - an entity diagram of a PostgreSQL datasource.
 
-It serves `127.0.0.1` only and answers only its own page: every API call must come from the Studio's origin and host, so another site in the browser is refused. A program on the same machine is not; `--token` adds a secret to the address for a machine other people use. The browser opens only with `--open`. Connection URLs stay in
+It serves `127.0.0.1` only, and every API call must carry a secret made for that launch. The printed address is plain: the first browser to load the page is handed the secret and keeps it, and any later one gets a locked page. `--token` prints the secret in the address instead, to open it in more than one browser. The browser opens only with `--open`. Connection URLs stay in
 the `udb` process. A record is inserted, edited or deleted one at a time by its primary
 key; anything wider goes through the console, as written, and is not undone. A graph view
 follows foreign keys between records and shows the statements it read.
