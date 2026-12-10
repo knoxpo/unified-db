@@ -22,7 +22,7 @@ const TENANT_ALL: &str =
 const MIGRATE: &[Command] = &[
     Command::new(
         "dev",
-        "FILE [--name NAME] [--create-only] [--accept-data-loss]",
+        "[FILE] [--name NAME] [--create-only] [--accept-data-loss]",
         "Write the migration that takes the files to FILE, and apply it",
     )
     .flags(&[
@@ -39,18 +39,18 @@ const MIGRATE: &[Command] = &[
     ]),
     Command::new(
         "deploy",
-        "FILE",
+        "[FILE]",
         "Apply the migration files not yet applied",
     ),
     Command::new(
         "status",
-        "FILE",
+        "[FILE]",
         "List the migrations: applied, pending or changed",
     )
     .notes(&["Exits 1 unless every migration is applied and unchanged. Only reads."]),
     Command::new(
         "resolve",
-        "FILE --applied NAME | --rolled-back NAME",
+        "[FILE] --applied NAME | --rolled-back NAME",
         "Record a migration as applied, or forget that it was",
     )
     .flags(&[
@@ -65,7 +65,7 @@ const MIGRATE: &[Command] = &[
     ]),
     Command::new(
         "reset",
-        "FILE --accept-data-loss",
+        "[FILE] --accept-data-loss",
         "Drop everything in the database and apply every migration",
     )
     .flags(&[("--accept-data-loss", "Required: reset deletes all data")]),
@@ -80,13 +80,13 @@ static APP: App = App {
     commands: &[
         Command::new(
             "validate",
-            "FILE",
+            "[FILE]",
             "Check a schema file for its datasources without connecting",
         )
         .notes(&["A redis datasource is checked too; it has nothing to push."]),
         Command::new(
             "format",
-            "FILE",
+            "[FILE]",
             "Rewrite a schema file with standard spacing",
         )
         .notes(&["Comments are kept."]),
@@ -100,7 +100,7 @@ static APP: App = App {
             "",
             "Show the server version and optional capabilities",
         ),
-        Command::new("diff", "FILE", "Print the SQL that push would run")
+        Command::new("diff", "[FILE]", "Print the SQL that push would run")
             .flags(&[
                 (
                     "--tenant NAME",
@@ -114,7 +114,7 @@ static APP: App = App {
             .notes(&[TENANT_ONE, TENANT_ALL]),
         Command::new(
             "push",
-            "FILE [--accept-data-loss] [--prune]",
+            "[FILE] [--accept-data-loss] [--prune]",
             "Make the database match FILE in one transaction",
         )
         .flags(&[
@@ -144,7 +144,7 @@ static APP: App = App {
         ]),
         Command::new(
             "partitions",
-            "FILE [--accept-data-loss]",
+            "[FILE] [--accept-data-loss]",
             "Make the range partitions the date now needs",
         )
         .flags(&[
@@ -161,7 +161,7 @@ static APP: App = App {
         .notes(&["Safe to run from cron.", TENANT_ONE, TENANT_ALL]),
         Command::new(
             "migrate",
-            "dev|deploy|status|resolve|reset FILE",
+            "dev|deploy|status|resolve|reset [FILE]",
             "Write and apply migration files kept beside FILE",
         )
         .subcommands(MIGRATE)
@@ -182,7 +182,7 @@ static APP: App = App {
         ),
         Command::new(
             "advise",
-            "FILE [--json]",
+            "[FILE] [--json]",
             "Propose partitions and tenant schemas",
         )
         .flags(&[("--json", "Print the advice as JSON")])
@@ -191,7 +191,7 @@ static APP: App = App {
         ]),
         Command::new(
             "stats",
-            "FILE [--json]",
+            "[FILE] [--json]",
             "Show what each datasource's server reports about itself",
         )
         .flags(&[("--json", "Print the readings as JSON")])
@@ -206,7 +206,7 @@ static APP: App = App {
         ]),
         Command::new(
             "studio",
-            "FILE",
+            "[FILE]",
             "Open the web Studio on every datasource of the schema",
         )
         .flags(&[
@@ -226,7 +226,7 @@ static APP: App = App {
         Command::new("_studio-session", "FILE", "Answer the Studio's requests on stdin").hidden(),
         Command::new(
             "generate",
-            "FILE",
+            "[FILE]",
             "Write the clients the file's generator blocks name",
         )
         .flags(&[
@@ -256,7 +256,7 @@ static APP: App = App {
         ]),
         Command::new(
             "diagram",
-            "FILE --format mermaid|drawio --out DIR",
+            "[FILE] --format mermaid|drawio --out DIR",
             "Write diagrams of the schema into DIR",
         )
         .flags(&[
@@ -539,6 +539,30 @@ fn commit(
     Ok(())
 }
 
+/// Where a schema file is looked for when a command names none, in the directory the
+/// command runs in: the file itself, or kept with its migrations in a folder of its own.
+const SCHEMA_FILES: [&str; 2] = ["schema.udb", "udb/schema.udb"];
+
+/// The schema file of `dir` for a command that named none. Two candidates are refused
+/// rather than chosen between: a push must not land on the file that was not meant.
+fn default_schema(dir: &Path) -> Result<String> {
+    let found: Vec<&str> = SCHEMA_FILES
+        .into_iter()
+        .filter(|file| dir.join(file).is_file())
+        .collect();
+    match found.as_slice() {
+        [file] => Ok(file.to_string()),
+        [] => Err(usage(format!(
+            "no schema file: name one, or keep it at {} or {}",
+            SCHEMA_FILES[0], SCHEMA_FILES[1]
+        ))),
+        _ => Err(usage(format!(
+            "both {} and {} exist: name the one to use",
+            SCHEMA_FILES[0], SCHEMA_FILES[1]
+        ))),
+    }
+}
+
 fn run(args: &[String]) -> Result<()> {
     let style = Style::for_stdout();
     if let Some(text) = APP.builtin(&style, args)? {
@@ -633,6 +657,33 @@ fn run(args: &[String]) -> Result<()> {
             (false, None) => vec![None],
         })
     };
+    // A command that reads a schema finds the file itself when none is named.
+    let found;
+    let unnamed = match words.as_slice() {
+        [command] => matches!(
+            *command,
+            "generate"
+                | "diagram"
+                | "validate"
+                | "format"
+                | "diff"
+                | "advise"
+                | "stats"
+                | "studio"
+                | "push"
+                | "partitions"
+        ),
+        ["migrate", action] => {
+            matches!(*action, "dev" | "deploy" | "status" | "resolve" | "reset")
+        }
+        _ => false,
+    };
+    if unnamed {
+        found = default_schema(Path::new("."))?;
+        // Said aloud, so it is plain which file a push or a migration is about.
+        eprintln!("schema: {found}");
+        words.push(&found);
+    }
     match words.as_slice() {
         ["generate", file] => {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;

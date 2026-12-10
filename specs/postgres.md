@@ -30,6 +30,12 @@ udb help [COMMAND]         the full help of a command; also COMMAND --help
 udb completions bash|zsh|fish    a shell completion script
 ```
 
+`FILE` may be left out of every command that takes one. The command then uses `schema.udb`
+or `udb/schema.udb` of the directory it runs in and prints `schema: <path>` on standard
+error. With neither file, or with both, it stops with a usage error (exit 2) rather than
+choose. Migration files are kept beside the schema file, so `udb/schema.udb` has them in
+`udb/migrations/`.
+
 A wrong command line exits 2 and names the nearest command; a command that ran and
 failed exits 1.
 

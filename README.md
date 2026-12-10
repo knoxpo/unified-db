@@ -41,6 +41,16 @@ udb studio schema.udb          # browse, query and monitor every datasource in a
 udb --help                     # every command; udb help push for one
 ```
 
+The file can be left out: a command then uses `schema.udb` or `udb/schema.udb` of the
+directory it runs in, and says which. Kept as `udb/schema.udb`, the schema has its migrations
+beside it in `udb/migrations/`. With both files there, or neither, the command asks for a name.
+
+```
+udb push                       # the same, on udb/schema.udb
+udb migrate dev --name add_orders
+udb studio
+```
+
 Each datasource reads its connection URL from the variable its block names:
 
 ```
