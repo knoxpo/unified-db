@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Bridge, MAX_QUEUED } from "./bridge";
-import { authorized, start } from "./server";
+import { banner, authorized, start } from "./server";
 
 // A stand-in for `udb _studio-session`: answers each line with what it was asked. A request
 // whose action is "die" ends it without an answer; "hang" never answers.
@@ -21,7 +21,7 @@ for await (const line of console) {
 );
 chmodSync(fake, 0o755);
 
-const studio = await start({ bridge: [fake], port: 0 });
+const studio = await start({ bridge: [fake], port: 0, token: true });
 afterAll(() => studio.dispose());
 const origin = `http://127.0.0.1:${studio.server.port}`;
 const post = (
@@ -203,4 +203,66 @@ test("only the diagram frame allows inline styles, and it can do nothing else", 
   )!;
   expect(page).not.toContain("unsafe-inline");
   expect(page).toContain("frame-ancestors 'none'");
+});
+
+test("without a launch token only this Studio's own page may ask", async () => {
+  const open = await start({ bridge: [fake], port: 0 });
+  try {
+    expect(open.token).toBe("");
+    const here = `http://127.0.0.1:${open.server.port}`;
+    const ask = (headers: Record<string, string>) =>
+      fetch(here + "/api/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ action: "sources" }),
+      }).then((response) => response.status);
+    // A browser puts the page's origin on every POST, and a page cannot change it.
+    expect(await ask({ Origin: here })).toBe(200);
+    for (const headers of [
+      {},
+      { Origin: "http://evil.example" },
+      { Origin: "null" },
+      { Origin: here.replace("127.0.0.1", "localhost") },
+      { Origin: here, Host: "evil.example" },
+      // A bearer value means nothing when no token was asked for.
+      { Authorization: "Bearer anything" },
+    ] as Record<string, string>[])
+      expect(await ask(headers)).toBe(403);
+    expect(
+      authorized(
+        new Request(here + "/api/request", {
+          headers: { host: new URL(here).host, origin: here },
+        }),
+        here,
+        "",
+      ),
+    ).toBe(true);
+  } finally {
+    open.dispose();
+  }
+});
+
+test("the start message names the address and each datasource, and prints names as data", () => {
+  const started = {
+    url: "http://127.0.0.1:5555/",
+    schema: "schema.udb",
+    sources: [
+      { name: "store", provider: "postgresql", configured: true, url_env: "A" },
+      {
+        name: "ta\x1b[2Jsks",
+        provider: "redis",
+        configured: false,
+        url_env: "TASKS_URL",
+      },
+    ],
+    token: false,
+  };
+  const text = banner({ ...started, color: false });
+  expect(text).toContain("Open        http://127.0.0.1:5555/");
+  expect(text).toContain("Datasources store      PostgreSQL  ready");
+  expect(text).toContain("TASKS_URL is not set");
+  // No escape sequence without colour, and none from a schema's name with it.
+  expect(text).not.toContain("\x1b");
+  expect(banner({ ...started, color: true })).not.toContain("\x1b[2J");
+  expect(banner({ ...started, token: true, color: false })).toContain("secret");
 });

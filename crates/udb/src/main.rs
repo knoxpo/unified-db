@@ -211,9 +211,13 @@ static APP: App = App {
         )
         .flags(&[
             ("--port PORT", "Studio port (default 5555; 0 chooses a free port)"),
-            ("--no-open", "Print the URL without opening a browser"),
+            ("--open", "Also open the address in the browser"),
+            (
+                "--token",
+                "Require a secret carried in the address, for a machine other people use",
+            ),
         ])
-        .examples(&["udb studio schema.udb", "udb studio schema.udb --port 0 --no-open"])
+        .examples(&["udb studio schema.udb", "udb studio schema.udb --port 0 --open"])
         .notes(&[
             "Browse tables and keys, run SQL or Redis commands, and watch each server's statistics.",
             "Each datasource reads its URL from the variable its url env(\"NAME\") names.",
@@ -599,7 +603,8 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"diff") => &["--all-tenants"],
         Some(&"migrate") => &["--create-only", "--accept-data-loss"],
         Some(&("advise" | "stats")) => &["--json"],
-        Some(&"studio") => &["--no-open"],
+        // --no-open was the flag while opening was the default; it is still accepted.
+        Some(&"studio") => &["--open", "--token", "--no-open"],
         Some(&"generate") => &["--upgrade-runtime", "--yes"],
         _ => &[],
     };
@@ -922,7 +927,12 @@ fn run(args: &[String]) -> Result<()> {
                 Some(Ok(port)) => port,
                 Some(Err(_)) => return Err(usage("--port is a number from 0 to 65535")),
             };
-            udb::studio::launch(file, port, !flags.contains(&"--no-open"))?;
+            udb::studio::launch(
+                file,
+                port,
+                flags.contains(&"--open"),
+                flags.contains(&"--token"),
+            )?;
         }
         ["_studio-session", file] => {
             udb::studio::serve(file, io::stdin().lock(), io::stdout().lock())?;

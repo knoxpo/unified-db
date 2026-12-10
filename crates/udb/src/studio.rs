@@ -1458,7 +1458,7 @@ fn directory() -> Result<PathBuf> {
 
 /// Starts the web interface and waits for it. The schema is read first, so a mistake in it
 /// is reported here and not in a browser.
-pub fn launch(file: &str, port: u16, open: bool) -> Result<()> {
+pub fn launch(file: &str, port: u16, open: bool, token: bool) -> Result<()> {
     Session::open(file)?;
     let directory = directory()?;
     let bun = |args: &[&str]| {
@@ -1473,6 +1473,7 @@ pub fn launch(file: &str, port: u16, open: bool) -> Result<()> {
     {
         return Err("bun install failed in the Studio directory".into());
     }
+    let label = file;
     let file = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
     let bridge = std::env::current_exe().map_err(|e| e.to_string())?;
     let (file, bridge, port) = (
@@ -1489,9 +1490,15 @@ pub fn launch(file: &str, port: u16, open: bool) -> Result<()> {
         &bridge,
         "--port",
         &port,
+        // The path as it was typed, for the start message.
+        "--label",
+        label,
     ];
     if open {
         args.push("--open");
+    }
+    if token {
+        args.push("--token");
     }
     match bun(&args)?.success() {
         true => Ok(()),

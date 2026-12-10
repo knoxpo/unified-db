@@ -40,18 +40,80 @@ function same(supplied: string, expected: string): boolean {
     timingSafeEqual(suppliedBytes, expectedBytes)
   );
 }
-/** A request from this Studio's own page: right host, no foreign origin, the launch token. */
+/**
+ * A request from this Studio's own page. The host must be this server's, which stops a
+ * rebound name. Without a launch token the page is known by its origin, which a browser
+ * sets on every POST and a page cannot forge: another site's request is refused, a
+ * program on this machine that writes the header itself is not. With a token (`--token`)
+ * the request must also carry it, which keeps other users of the machine out.
+ */
 export function authorized(
   request: Request,
   origin: string,
   token: string,
 ): boolean {
+  const from = request.headers.get("origin");
+  if (request.headers.get("host") !== new URL(origin).host) return false;
+  if (!token) return from === origin;
   return (
-    request.headers.get("host") === new URL(origin).host &&
-    (!request.headers.has("origin") ||
-      request.headers.get("origin") === origin) &&
+    (from === null || from === origin) &&
     same(request.headers.get("authorization") ?? "", `Bearer ${token}`)
   );
+}
+
+type Started = {
+  url: string;
+  schema?: string;
+  sources: {
+    name: string;
+    provider: string;
+    configured: boolean;
+    url_env: string;
+  }[];
+  token: boolean;
+  color: boolean;
+};
+/** What the terminal shows once the Studio listens. Names from the schema are data. */
+export function banner(started: Started): string {
+  const paint = (code: string, text: string) =>
+    started.color ? `\x1b[${code}m${text}\x1b[0m` : text;
+  // A schema's names are printed as given, minus anything that would move the cursor.
+  const plain = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f]/g, "?");
+  const row = (label: string, value: string) =>
+    `  ${paint("2", label.padEnd(12))}${value}`;
+  const width = Math.max(0, ...started.sources.map((s) => s.name.length));
+  const lines = [
+    "",
+    `  ${paint("1;32", "◆ Unified Studio")}`,
+    "",
+    row("Open", paint("1;36", started.url)),
+  ];
+  if (started.schema) lines.push(row("Schema", plain(started.schema)));
+  started.sources.forEach((source, index) => {
+    const state = source.configured
+      ? paint("32", "ready")
+      : paint(
+          "33",
+          source.url_env
+            ? `${plain(source.url_env)} is not set`
+            : 'no url env("NAME")',
+        );
+    lines.push(
+      row(
+        index ? "" : "Datasources",
+        `${plain(source.name).padEnd(width)}  ${paint("2", source.provider === "redis" ? "Redis     " : "PostgreSQL")}  ${state}`,
+      ),
+    );
+  });
+  lines.push(
+    "",
+    paint(
+      "2",
+      `  ${started.token ? "The address holds this launch's secret: share it with nobody." : "Local only, 127.0.0.1."} Ctrl+C stops the Studio; the databases are untouched.`,
+    ),
+    "",
+  );
+  return lines.join("\n");
 }
 
 export async function start(options: {
@@ -59,6 +121,10 @@ export async function start(options: {
   bridge: string[];
   port: number;
   open?: boolean;
+  /** Require a secret from the printed URL, for a machine other people use. */
+  token?: boolean;
+  /** The schema file, as the start message names it. */
+  schema?: string;
 }) {
   const build = await Bun.build({
     entrypoints: [
@@ -72,7 +138,7 @@ export async function start(options: {
   const assets = new Map<string, Blob>(
     build.outputs.map((asset) => [`/${basename(asset.path)}`, asset]),
   );
-  const token = randomBytes(32).toString("hex");
+  const token = options.token ? randomBytes(32).toString("hex") : "";
   const styleNonce = randomBytes(16).toString("base64");
   const responseHeaders = {
     ...headers,
@@ -182,9 +248,24 @@ export async function start(options: {
       });
     },
   });
-  const url = `http://127.0.0.1:${server.port}/#${token}`;
+  const url = `http://127.0.0.1:${server.port}/${token ? `#${token}` : ""}`;
+  let sources: Started["sources"] = [];
+  try {
+    sources =
+      JSON.parse(
+        await requests.request({ request_id: "start", action: "sources" }),
+      ).sources ?? [];
+  } catch {
+    // The page reports a schema it cannot read; the address is still worth printing.
+  }
   console.log(
-    `\nUnified Studio\n${url}\n\nLocal session · Ctrl+C stops Studio; the databases are untouched.\n`,
+    banner({
+      url,
+      schema: options.schema,
+      sources,
+      token: !!token,
+      color: !!process.stdout.isTTY && !process.env.NO_COLOR,
+    }),
   );
   if (options.open) {
     const command =
@@ -218,6 +299,8 @@ if (import.meta.main) {
       bridge: { type: "string" },
       port: { type: "string", default: "5555" },
       open: { type: "boolean", default: false },
+      token: { type: "boolean", default: false },
+      label: { type: "string" },
     },
     strict: true,
   });
@@ -230,5 +313,7 @@ if (import.meta.main) {
     bridge: [resolve(values.bridge), "_studio-session", resolve(values.schema)],
     port,
     open: values.open,
+    token: values.token,
+    schema: values.label ?? values.schema,
   });
 }

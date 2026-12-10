@@ -22,7 +22,7 @@ udb partitions FILE [--accept-data-loss]    the range partitions the date now ne
 udb tenants                the tenants: schemas t_<tenant>
 udb advise FILE [--json]   propose partitions and tenant schemas
 udb stats FILE [--json]    what each datasource's server reports about itself
-udb studio FILE [--port PORT] [--no-open]    the web Studio on every datasource
+udb studio FILE [--port PORT] [--open] [--token]    the web Studio on every datasource
 udb generate FILE          every client and diagram the file's generator blocks name
 udb generate FILE --out DIR [--package NAME]    one Go client, by hand
 udb diagram FILE --format mermaid|drawio --out DIR [--diagrams LIST]
@@ -125,7 +125,7 @@ Source: `crates/udb/src/stats.rs`.
 
 ## Studio
 
-`udb studio FILE [--port PORT] [--no-open]` starts the web Studio (in `studio/`, needs Bun)
+`udb studio FILE [--port PORT] [--open] [--token]` starts the web Studio (in `studio/`, needs Bun)
 on every datasource of the schema. The port defaults to 5555; 0 picks a free one.
 
 - Browse tables (PostgreSQL) or the hashes under a model's key prefix (Redis).
@@ -135,7 +135,11 @@ on every datasource of the schema. The port defaults to 5555; 0 picks a free one
 - Insert, edit and delete one record. Values travel as parameters; PostgreSQL converts
   them to the column types.
 - A graph of records along foreign keys, with a preview of the statements read.
-- It serves 127.0.0.1 only, behind a token in the printed URL. Each datasource's URL is read
+- It serves 127.0.0.1 only and answers only its own page: every API call must carry the
+  Studio's own origin and host, which a browser sets and a page cannot forge, so another site
+  is refused. A program on the same machine can write that header itself; `--token` adds a
+  secret to the printed address and requires it, for a machine other people use. The browser
+  opens only with `--open`. Each datasource's URL is read
   from its `url env("NAME")` variable by the `udb` process and is never sent to the browser.
 
 Limits:

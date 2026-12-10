@@ -3,7 +3,7 @@
 A local web interface on the datasources of a schema file. Start it with the command line:
 
 ```sh
-udb studio schema.udb [--port PORT] [--no-open]
+udb studio schema.udb [--port PORT] [--open] [--token]
 ```
 
 `udb` finds this directory (`UDB_STUDIO_DIR`, else `studio/` of the checkout it was built
@@ -12,7 +12,7 @@ from), runs `bun install` on first use, and starts `server.ts`. Needs Bun 1.3 or
 ## How it works
 
 ```
-browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts (Bun, 127.0.0.1)
+browser ── POST /api/request, /api/stats (own origin; bearer token with --token) ──▶ server.ts (Bun, 127.0.0.1)
                                                              │ one JSON line per request
                                                              ▼
                                               udb _studio-session FILE (Rust)
@@ -21,7 +21,7 @@ browser ── POST /api/request, /api/stats (bearer token) ──▶ server.ts 
 ```
 
 - `server.ts` builds the page in memory at start, serves it with a strict Content Security
-  Policy, and checks Host, Origin and the launch token on every API call.
+  Policy, and checks Host and Origin on every API call, and with `--token` a launch secret too.
 - `bridge.ts` runs `udb _studio-session` and exchanges one JSON line per request, one at a
   time. Two processes run: one for the page's requests and one for statistics, so a long
   statement does not stall the charts. A process that fails or takes over two minutes is
