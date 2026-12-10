@@ -239,8 +239,18 @@ export async function start(options: {
           headers: { ...frameHeaders, "Content-Type": asset.type },
         });
       const page = asset.type.startsWith("text/html");
+      // Only a person opening the address claims the launch: a top-level navigation typed,
+      // bookmarked or reloaded. An image, frame, script or fetch that another site points
+      // here is none of those, so it cannot use the claim up.
+      const fetched = (name: string) =>
+        request.headers.get(`sec-fetch-${name}`);
+      const opened =
+        url.pathname === "/" &&
+        fetched("mode") === "navigate" &&
+        fetched("dest") === "document" &&
+        ["none", "same-origin"].includes(fetched("site") ?? "");
       const claim =
-        page && claimable
+        page && claimable && opened
           ? `<meta name="studio-launch" content="${token}">`
           : "";
       if (claim) claimable = false;

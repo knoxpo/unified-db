@@ -136,8 +136,9 @@ on every datasource of the schema. The port defaults to 5555; 0 picks a free one
   them to the column types.
 - A graph of records along foreign keys, with a preview of the statements read.
 - It serves 127.0.0.1 only. Every API call must carry a secret made for that launch, and the
-  Studio's own host and origin. The printed address is plain: the first load of the page is
-  handed the secret, once, and that browser keeps it; a later load, by another browser or
+  Studio's own host and origin. The printed address is plain: the first time the page is
+  opened as a page (a top-level navigation, not an image, frame or fetch that another site
+  points at it) it is handed the secret, once, and that browser keeps it; a later load, by another browser or
   program, gets a locked page. Whoever loads the page first holds the launch, so a locked
   page on your own first visit means something else got there. `--token` prints the secret
   in the address instead and hands it to no page. The browser

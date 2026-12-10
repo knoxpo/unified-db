@@ -227,10 +227,29 @@ test("a plain address still needs the launch secret, which the first page load a
       /<meta name="studio-launch" content="([0-9a-f]{64})">/.exec(html)?.[1];
     // An asset is not the page: it claims nothing.
     await fetch(here + "/diagram-frame.html");
-    const secret = handed(await (await fetch(here + "/")).text());
+    // Nor is a request another site can cause: an image, a frame, a fetch, a link from it.
+    const load = (site: string, mode = "navigate", dest = "document") =>
+      fetch(here + "/", {
+        headers: {
+          "Sec-Fetch-Site": site,
+          "Sec-Fetch-Mode": mode,
+          "Sec-Fetch-Dest": dest,
+        },
+      }).then((response) => response.text());
+    for (const text of [
+      await (await fetch(here + "/")).text(),
+      await load("cross-site", "no-cors", "image"),
+      await load("cross-site", "navigate", "iframe"),
+      await load("cross-site"),
+      await load("same-site"),
+      await load("none", "cors", "empty"),
+    ])
+      expect(handed(text)).toBeUndefined();
+    // A person opening the address does, once.
+    const secret = handed(await load("none"));
     expect(secret).toBe(open.token);
     // Whoever loads the page next, a second browser or another program, is handed nothing.
-    expect(handed(await (await fetch(here + "/")).text())).toBeUndefined();
+    expect(handed(await load("none"))).toBeUndefined();
     expect(await ask({ Origin: here, Authorization: `Bearer ${secret}` })).toBe(
       200,
     );
