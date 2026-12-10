@@ -92,7 +92,7 @@ A model at an end declares traversal fields: `following User[] @edge(Follows.fol
 the users reached by walking `Follows` edges towards their `followee` end, so it is declared
 on the model at the other end (`follower`'s). Walking towards `follower` instead gives
 `followers`. Traversal fields are optional; each becomes a client method with a hop count
-(`ReachUserFollowing` in Go, `db.user.reach("following", …)` in TypeScript). An edge between
+(`ReachUserFollowing` in Go, `db.user.reach.following(…)` in TypeScript). An edge between
 one model and itself may be walked up to eight steps and never returns the start; an edge
 between two models is walked one step, since a second step would read one model's keys as
 the other's.

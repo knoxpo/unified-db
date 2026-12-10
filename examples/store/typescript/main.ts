@@ -98,18 +98,18 @@ try {
   // Search and similarity.
   show("search", ...(await db.product.search("product_text", "hammer or bolt", 5)).map((hit) => hit.record.name));
   show("nearest", ...(await db.product.nearest("embedding", [1, 0, 0], { limit: 2 })).map((hit) => `${hit.record.name} ${hit.distance.toFixed(3)}`));
-  // The graph, through traversal fields: `reach(field, key, { hops })`, typed by the field.
+  // The graph, through traversal fields: `reach.field(key, { hops })`, typed by the field.
   const names = (found: { name: string }[]) => found.map((r) => r.name);
-  show("ann follows", ...names(await db.customer.reach("following", [1], { hops: 1 })));
-  show("ann reaches", ...names(await db.customer.reach("following", [1], { hops: 2 })));
-  show("cy followers within 2", ...names(await db.customer.reach("followers", [3], { hops: 2 })));
-  show("ann wishlist", ...names(await db.customer.reach("wishlist", [1], { hops: 1 })));
-  show("drill wished by", ...names(await db.product.reach("wishedBy", [4], { hops: 1 })));
-  show("wishlist 2 steps refused", (await refused(db.customer.reach("wishlist", [1], { hops: 2 }))) !== "accepted");
-  show("hammer add-ons within 2", ...names(await db.product.reach("addOns", [3], { hops: 2 })));
-  show("screw is an add-on for", ...names(await db.product.reach("addOnFor", [2], { hops: 1 })));
-  show("acme supplies", ...names(await db.supplier.reach("supplies", [1], { hops: 1 })));
-  show("bolt suppliers", ...names(await db.product.reach("suppliers", [1], { hops: 1 })));
+  show("ann follows", ...names(await db.customer.reach.following([1], { hops: 1 })));
+  show("ann reaches", ...names(await db.customer.reach.following([1], { hops: 2 })));
+  show("cy followers within 2", ...names(await db.customer.reach.followers([3], { hops: 2 })));
+  show("ann wishlist", ...names(await db.customer.reach.wishlist([1], { hops: 1 })));
+  show("drill wished by", ...names(await db.product.reach.wishedBy([4], { hops: 1 })));
+  show("wishlist 2 steps refused", (await refused(db.customer.reach.wishlist([1], { hops: 2 }))) !== "accepted");
+  show("hammer add-ons within 2", ...names(await db.product.reach.addOns([3], { hops: 2 })));
+  show("screw is an add-on for", ...names(await db.product.reach.addOnFor([2], { hops: 1 })));
+  show("acme supplies", ...names(await db.supplier.reach.supplies([1], { hops: 1 })));
+  show("bolt suppliers", ...names(await db.product.reach.suppliers([1], { hops: 1 })));
   // An edge is a table too: its own columns are read like any model's.
   show("bolt lead days", ...(await db.supplies.findMany({ where: { productId: 1 }, orderBy: { leadDays: "asc" } })).map((s) => s.leadDays));
 

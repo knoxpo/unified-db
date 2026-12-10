@@ -1368,6 +1368,10 @@ export class Orm {
    * The records within `hops` steps of the `model` record whose primary key is `start`, over
    * its traversal field `field` (such as `following Customer[] @edge(Follows.followee)`).
    */
+  /** The names of a model's traversal fields. */
+  traversals(model: string): string[] {
+    return (this.info(model).def.traversals ?? []).map((t) => t.name);
+  }
   reach(model: string, field: string, start: unknown[], args: { hops: number }): Promise<any[]> {
     const t = this.info(model).def.traversals?.find((t) => t.name === field);
     if (!t) throw invalid(`\`${model}.${field}\` is not a traversal field`);
@@ -1521,9 +1525,17 @@ export interface AggregateArgs<T extends ModelTypes> {
 export class Delegate<T extends ModelTypes> {
   private readonly orm: Orm;
   private readonly model: string;
+  /**
+   * One function a traversal field: `reach.following(start, { hops })` gives the records
+   * within `hops` steps (at most 8) of the record with primary key `start`.
+   */
+  readonly reach: { [K in keyof T["reach"]]: (start: unknown[], args: { hops: number }) => Promise<T["reach"][K][]> };
   constructor(orm: Orm, model: string) {
     this.orm = orm;
     this.model = model;
+    this.reach = Object.fromEntries(
+      orm.traversals(model).map((field) => [field, (start: unknown[], args: { hops: number }) => orm.reach(model, field, start, args)]),
+    ) as Delegate<T>["reach"];
   }
   findMany(args?: FindArgs<T>): Promise<T["model"][]> {
     return this.orm.findMany(this.model, args);
@@ -1587,9 +1599,5 @@ export class Delegate<T extends ModelTypes> {
    */
   traverse<R = unknown>(start: unknown[], args: { hops: number; inbound?: boolean }): Promise<R[]> {
     return this.orm.traverse(this.model, start, args);
-  }
-  /** The records within `hops` steps (at most 8) of the record with primary key `start`, over a traversal field. */
-  reach<K extends keyof T["reach"] & string>(field: K, start: unknown[], args: { hops: number }): Promise<T["reach"][K][]> {
-    return this.orm.reach(this.model, field, start, args);
   }
 }

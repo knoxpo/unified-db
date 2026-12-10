@@ -107,7 +107,7 @@ its expected file. Running it again is fine: the programs start by clearing thei
   `Follows` (customer to customer), `Wishes` (customer to product), `Pairs` (product to its
   add-ons) and `Supplies` (supplier to product, with `leadDays`). The models at the ends
   declare traversal fields such as `following Customer[] @edge(Follows.followee)`, and the
-  clients walk them: `db.customer.reach("following", [1], { hops: 2 })` /
+  clients walk them: `db.customer.reach.following([1], { hops: 2 })` /
   `db.ReachCustomerFollowing(ctx, 1, 2)`. An edge between two models is walked one step.
 - **Partitions**: `StockEvent` is stored one month per piece (`@@partition(range: at, every:
   month, ahead: 3, keep: 24)`); `udb partitions schema.udb` keeps the window current.

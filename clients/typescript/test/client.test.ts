@@ -294,9 +294,12 @@ test(`the generated client works over PostgreSQL through ${adapterName}`, { skip
     const followers = await db.follows.traverse<{ email: string }>([bob.id], { hops: 1, inbound: true });
     assert.deepEqual(followers.map((u) => u.email), ["ann@x"]);
     // The same walks through User's traversal fields, typed as User.
-    const following: { email: string }[] = await db.user.reach("following", [ann.id], { hops: 1 });
+    const following: { email: string }[] = await db.user.reach.following([ann.id], { hops: 1 });
     assert.deepEqual(following.map((u) => u.email), ["bob@x"]);
-    assert.deepEqual((await db.user.reach("followers", [bob.id], { hops: 1 })).map((u) => u.email), ["ann@x"]);
+    assert.deepEqual((await db.user.reach.followers([bob.id], { hops: 1 })).map((u) => u.email), ["ann@x"]);
+    // One function a traversal field and nothing else: a relation is not reached.
+    assert.deepEqual(Object.keys(db.user.reach).sort(), ["followers", "following"]);
+    assert.equal((db.user.reach as Record<string, unknown>).posts, undefined);
     await assert.rejects(async () => db.orm.reach("User", "posts", [ann.id], { hops: 1 }), /not a traversal field/);
     const hits = await db.post.search("post_text", "first", 5);
     assert.deepEqual(hits.map((hit) => hit.record.id), [1n]);

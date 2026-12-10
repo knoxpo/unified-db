@@ -533,7 +533,7 @@ pub fn client_query(
     let from = start(&|f| format!("records[0].{f}")).join(", ");
     for t in &model.traversals {
         ts.push_str(&format!(
-            "const {} = await db.{name}.reach(\"{}\", [{from}], {{ hops: {} }});\n",
+            "const {} = await db.{name}.reach.{}([{from}], {{ hops: {} }});\n",
             t.name,
             t.name,
             steps(t)
@@ -664,7 +664,7 @@ pub fn client_query(
         ts,
         further(&|at, t, left| {
             format!(
-                "const {} = await db.{}.reach(\"{}\", [{}], {{ hops: {left} }});\n",
+                "const {} = await db.{}.reach.{}([{}], {{ hops: {left} }});\n",
                 t.name,
                 lower(&at.name),
                 t.name,
@@ -1631,11 +1631,11 @@ mod tests {
             "{ts}"
         );
         assert!(
-            ts.contains("db.customer.reach(\"following\", [1], { hops: 2 })"),
+            ts.contains("db.customer.reach.following([1], { hops: 2 })"),
             "{ts}"
         );
         assert!(
-            ts.contains("db.customer.reach(\"wishlist\", [1], { hops: 1 })"),
+            ts.contains("db.customer.reach.wishlist([1], { hops: 1 })"),
             "{ts}"
         );
         assert!(
@@ -1663,7 +1663,7 @@ mod tests {
             "{ts}"
         );
         assert!(
-            ts.contains("reach(\"following\", [records[0].id], { hops: 1 })"),
+            ts.contains("reach.following([records[0].id], { hops: 1 })"),
             "{ts}"
         );
         assert!(
@@ -1681,11 +1681,11 @@ mod tests {
             "{ts}"
         );
         assert!(
-            ts.contains("await db.product.reach(\"addOns\", [product.id], { hops: 2 });"),
+            ts.contains("await db.product.reach.addOns([product.id], { hops: 2 });"),
             "{ts}"
         );
         assert!(
-            ts.contains("await db.product.reach(\"suppliers\", [product.id], { hops: 1 });"),
+            ts.contains("await db.product.reach.suppliers([product.id], { hops: 1 });"),
             "{ts}"
         );
         assert!(
@@ -1696,7 +1696,7 @@ mod tests {
         let (ts, go) = client_query(&schema, "categories", None, 1, true, true).unwrap();
         assert!(ts.contains("// Graph: Product is 1 hop away through `products`. The graph ends there; to walk on from each one:\n"), "{ts}");
         assert!(
-            ts.contains("await db.product.reach(\"addOns\", [product.id], { hops: 1 });"),
+            ts.contains("await db.product.reach.addOns([product.id], { hops: 1 });"),
             "{ts}"
         );
         assert!(
@@ -1706,7 +1706,7 @@ mod tests {
         // Outbound only, a category leads to no model with a traversal: nothing to reach.
         let (ts, _) = client_query(&schema, "categories", None, 1, true, false).unwrap();
         assert!(
-            !ts.contains("reach(") && ts.contains("within 1 hop:"),
+            !ts.contains(".reach.") && ts.contains("within 1 hop:"),
             "{ts}"
         );
     }
