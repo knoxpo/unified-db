@@ -1456,3 +1456,142 @@ fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
     assert!(plan.statements[0].starts_with("DROP FUNCTION \"public\".\"signOut\"("));
     drop();
 }
+
+const FUNCTION_FORMS: &str = r#"datasource main {
+  provider "postgresql"
+}
+
+datasource cache {
+  provider "redis"
+}
+
+model Product in main {
+  id    Int @id
+  stock Int
+  sold  Int @default(0)
+}
+
+model Item in main {
+  orderId   Int
+  productId Int
+  qty       Int
+
+  @@id([orderId, productId])
+}
+
+model Session in cache {
+  token     Text @id
+  productId Int
+}
+
+fn ordered(orderId: Int): Int {
+  let total = sum(Item, { orderId: orderId }, (item) => item.qty)
+  return coalesce(total, 0)
+}
+
+fn ship(orderId: Int) {
+  let items = findMany(Item, (item) => item.orderId == orderId && item.qty > 0)
+  each(items, (item) => {
+    let product = findOne(Product, { id: item.productId })
+    if (product.stock < item.qty) {
+      raise("not enough stock")
+    }
+    update(Product, { id: item.productId }, (product) => { stock: product.stock - item.qty })
+  })
+  delete(Item, { orderId: orderId })
+}
+
+@trigger(before, [update], on: Product, when: old.stock != new.stock)
+fn countSold(new: Product?, old: Product?) {
+  new.sold = old.sold + old.stock - new.stock
+}
+
+@action
+fn watch(productId: Int, token: Text): Product {
+  let product = findOne(Product, { id: productId })
+  if (product == null) {
+    raise("no such product")
+  }
+  afterCommit(() => set(Session, { token: token, productId: product.id }))
+  return product
+}
+
+@action(in: main)
+fn forget(token: Text) {
+  afterCommit(() => delete(Session, { token: token }))
+}
+
+@action
+fn low(under: Int): Product[] {
+  return findMany(Product, (product) => product.stock < under)
+}
+"#;
+
+/// Routines written as `fn` with the function forms push and run: the function, the row
+/// loop, the trigger with `when`, and the actions with what they queue for after the commit.
+#[test]
+fn function_forms_push_and_run_as_written() {
+    let Some((mut client, drop)) = database("function_forms") else {
+        return;
+    };
+    let schema = udb_schema::parse(FUNCTION_FORMS).unwrap();
+    push(&mut client, &desired(&schema.narrow("main")).unwrap());
+    client
+        .batch_execute(
+            "INSERT INTO \"Product\" VALUES (1, 10), (2, 3);
+             INSERT INTO \"Item\" VALUES (7, 1, 4), (7, 2, 3), (8, 2, 1);",
+        )
+        .unwrap();
+    let int = |client: &mut Client, sql: &str| -> i64 {
+        let row = client.query_one(&format!("SELECT ({sql})::bigint"), &[]);
+        row.unwrap().get(0)
+    };
+    assert_eq!(int(&mut client, "ordered(7)"), 7);
+    assert_eq!(int(&mut client, "ordered(99)"), 0);
+
+    client.batch_execute("CALL ship(7)").unwrap();
+    let rows = client
+        .query(
+            "SELECT id::int, stock::int, sold::int FROM \"Product\" ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    let rows: Vec<(i32, i32, i32)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        rows,
+        [(1, 6, 4), (2, 0, 3)],
+        "each updated its row and the trigger counted"
+    );
+    assert_eq!(int(&mut client, "SELECT count(*) FROM \"Item\""), 1);
+    // The loop's `raise` undoes the whole call.
+    let refused = client.batch_execute("CALL ship(8)").unwrap_err();
+    assert_eq!(refused.as_db_error().unwrap().message(), "not enough stock");
+    assert_eq!(int(&mut client, "SELECT count(*) FROM \"Item\""), 1);
+
+    let mut call = |sql: &str| -> serde_json::Value {
+        let row = client
+            .query_one(&format!("SELECT {sql}::text"), &[])
+            .unwrap();
+        serde_json::from_str(&row.get::<_, String>(0)).unwrap()
+    };
+    let json = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+    assert_eq!(
+        call("watch(1, 'tok')"),
+        json(
+            r#"{"result": ["1", "6", "4"],
+                "ops": [{"model": "Session", "key": "tok", "set": ["{\"Text\":\"tok\"}", "{\"Int\":1}"]}]}"#
+        )
+    );
+    assert_eq!(
+        call("forget('tok')"),
+        json(r#"{"ops": [{"model": "Session", "key": "tok"}]}"#)
+    );
+    assert_eq!(
+        call("low(5)"),
+        json(r#"{"result": [["2", "0", "3"]], "ops": []}"#)
+    );
+    drop();
+}
