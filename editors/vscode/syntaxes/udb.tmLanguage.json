@@ -368,7 +368,7 @@
     },
     "routine": {
       "name": "meta.routine.udb",
-      "begin": "^\\s*\\b(function|procedure|trigger|action)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "begin": "^\\s*\\b(fn|function|procedure|trigger|action)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "beginCaptures": {
         "1": {
           "name": "keyword.declaration.routine.udb"
@@ -407,7 +407,7 @@
           "name": "variable.language.udb"
         },
         {
-          "match": "\\b(now|coalesce|length|lower|upper|abs|round|concat|substring|padStart|toHex|hex|byteAt|randomBytes|epochSeconds|count|exists|sum|min|max|avg|one)(?=\\s*\\()",
+          "match": "\\b(now|coalesce|length|lower|upper|abs|round|concat|substring|padStart|toHex|hex|byteAt|randomBytes|epochSeconds|count|exists|sum|min|max|avg|one|findOne|findMany|each|batch|afterCommit)(?=\\s*\\()",
           "name": "support.function.builtin.udb"
         },
         {
@@ -430,7 +430,7 @@
           "name": "constant.numeric.udb"
         },
         {
-          "match": "==|!=|<=|>=|&&|\\|\\||[-+*/%<>!=]",
+          "match": "=>|==|!=|<=|>=|&&|\\|\\||[-+*/%<>!=]",
           "name": "keyword.operator.udb"
         },
         {
