@@ -15,7 +15,13 @@ export default grammar({
   extras: ($) => [/\s/, $.comment],
   // An argument such as `where: total > 0` holds a condition; a plain value looks the same
   // until an operator follows.
-  conflicts: ($) => [[$.call, $.call_expression]],
+  conflicts: ($) => [
+    [$.call, $.call_expression],
+    // `(row)` starts a function when `=>` follows, and is a value in parentheses otherwise.
+    [$.lambda, $._expression],
+  ],
+  // `{}` after `=>` is an empty block, not an empty record.
+  precedences: ($) => [[$.block, $.record]],
 
   rules: {
     source_file: ($) =>
@@ -24,6 +30,7 @@ export default grammar({
           $.enum_declaration,
           $.type_declaration,
           $.model_declaration,
+          $.fn_declaration,
           $.function_declaration,
           $.procedure_declaration,
           $.trigger_declaration,
@@ -84,7 +91,33 @@ export default grammar({
         seq(field("key", choice("where", "check")), field("condition", $._expression)),
       ),
 
-    // ---- routines: functions, procedures and triggers in the schema's own language ----
+    // ---- routines: functions, procedures, triggers and actions in the schema's own language ----
+
+    // `fn name(…)[: Type] { … }`, with `@procedure`, `@trigger(…)` or `@action` before it.
+    // The four keyword declarations below are the older forms.
+    fn_declaration: ($) =>
+      seq(
+        optional(field("attribute", $.routine_attribute)),
+        "fn",
+        field("name", $.identifier),
+        field("parameters", $.parameters),
+        optional(seq(":", field("returns", $.type))),
+        field("body", $.block),
+      ),
+    // `@trigger(after, [insert, update], on: Order, when: old.total != new.total)`
+    routine_attribute: ($) =>
+      seq(
+        "@",
+        field("name", alias(choice("procedure", "trigger", "action", $.identifier), $.identifier)),
+        optional(seq("(", commaSep($.routine_argument), ")")),
+      ),
+    routine_argument: ($) =>
+      choice(
+        field("timing", choice("before", "after")),
+        seq("[", commaSep1(field("event", $.trigger_event)), "]"),
+        seq(field("key", alias(choice("on", "in"), $.identifier)), ":", field("value", $.identifier)),
+        seq(field("key", alias("when", $.identifier)), ":", field("condition", $._expression)),
+      ),
 
     function_declaration: ($) =>
       seq(
@@ -120,7 +153,18 @@ export default grammar({
       ),
     trigger_event: (_) => choice("insert", "update", "delete"),
     parameters: ($) => seq("(", commaSep($.parameter), ")"),
+    // A trigger's parameters are `new` and `old`, the row after and before.
     parameter: ($) => seq(field("name", $.identifier), ":", field("type", $.type)),
+    // `(row) => row.qty > 0`, `(row) => { stock: row.stock - 1 }`, `(row) => { … }`,
+    // `() => set(…)`: the functions the data operations take.
+    lambda: ($) =>
+      seq(
+        "(",
+        optional(field("parameter", $.identifier)),
+        ")",
+        "=>",
+        field("body", choice($._expression, $.record, $.block)),
+      ),
 
     block: ($) => seq("{", repeat(seq($._statement, optional(";"))), "}"),
     _statement: ($) =>
@@ -213,11 +257,16 @@ export default grammar({
     member_expression: ($) =>
       prec(PREC.member, seq(field("object", $.identifier), ".", field("property", $.identifier))),
     // A call, or a query such as `count(Product where stock > 0)`.
+    // The data operations are calls too: `update(Order, { id: id }, { status: "paid" })`,
+    // `each(rows, (row) => { … })`. Five of their names are keywords of the older forms.
     call_expression: ($) =>
       seq(
-        field("function", $.identifier),
+        field(
+          "function",
+          choice($.identifier, alias(choice("raise", "insert", "update", "delete", "set"), $.identifier)),
+        ),
         "(",
-        optional(seq(commaSep($._expression), optional($.where_clause))),
+        optional(seq(commaSep(choice($._expression, $.record, $.lambda)), optional($.where_clause))),
         ")",
       ),
     parenthesized_expression: ($) => seq("(", $._expression, ")"),

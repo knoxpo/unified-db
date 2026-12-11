@@ -1,0 +1,36 @@
+@trigger(after, [insert, update], on: Order, when: old.total != new.total)
+// <- attribute
+// ^ attribute
+//       ^ keyword
+//               ^ keyword
+//                                ^ variable.parameter
+//                                    ^ type
+//                                           ^ variable.parameter
+//                                                 ^ variable.builtin
+fn keepTotal(new: Order?, old: Order?) {
+// <- keyword
+// ^ function
+//           ^ variable.parameter
+//                ^ type
+//                     ^ punctuation.special
+  update(Order, { id: new.id }, (order) => { total: order.total + 1 })
+//^ function.builtin
+//       ^ type
+//                ^ property
+//                               ^ variable.parameter
+//                                      ^ operator
+//                                           ^ property
+}
+@action(in: store)
+//      ^ variable.parameter
+//          ^ type
+fn signOut(token: Text) {
+  afterCommit(() => delete(Session, { token: token }))
+//^ function.builtin
+//               ^ operator
+//                  ^ function.builtin
+//                         ^ type
+  raise("gone")
+//^ function.builtin
+//      ^ string
+}

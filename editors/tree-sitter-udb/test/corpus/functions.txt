@@ -1,0 +1,401 @@
+==================
+A fn that returns a value, with an aggregate over rows
+==================
+
+fn orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem, { orderId: orderId }, (item) => item.qty * item.unitPrice)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+---
+
+(source_file
+  (fn_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (type
+      (identifier))
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (identifier)
+          (record
+            (record_field
+              (identifier)
+              (identifier)))
+          (lambda
+            (identifier)
+            (binary_expression
+              (member_expression
+                (identifier)
+                (identifier))
+              (member_expression
+                (identifier)
+                (identifier))))))
+      (if_statement
+        (binary_expression
+          (identifier)
+          (null))
+        (block
+          (return_statement
+            (number))))
+      (return_statement
+        (identifier)))))
+
+==================
+A procedure with findOne, findMany, each, raise and update
+==================
+
+@procedure
+fn payOrder(orderId: Int) {
+  let order = findOne(Order, { id: orderId })
+  if (order == null) {
+    raise("no such order")
+  }
+  let items = findMany(OrderItem, (item) => item.orderId == orderId && item.qty > 0)
+  each(items, (item) => {
+    update(Product, { id: item.productId }, (product) => { stock: product.stock - item.qty })
+  })
+  delete(OrderItem, { orderId: orderId })
+}
+
+---
+
+(source_file
+  (fn_declaration
+    (routine_attribute
+      (identifier))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (identifier)
+          (record
+            (record_field
+              (identifier)
+              (identifier)))))
+      (if_statement
+        (binary_expression
+          (identifier)
+          (null))
+        (block
+          (call_expression
+            (identifier)
+            (string
+              (string_content)))))
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (identifier)
+          (lambda
+            (identifier)
+            (binary_expression
+              (binary_expression
+                (member_expression
+                  (identifier)
+                  (identifier))
+                (identifier))
+              (binary_expression
+                (member_expression
+                  (identifier)
+                  (identifier))
+                (number))))))
+      (call_expression
+        (identifier)
+        (identifier)
+        (lambda
+          (identifier)
+          (block
+            (call_expression
+              (identifier)
+              (identifier)
+              (record
+                (record_field
+                  (identifier)
+                  (member_expression
+                    (identifier)
+                    (identifier))))
+              (lambda
+                (identifier)
+                (record
+                  (record_field
+                    (identifier)
+                    (binary_expression
+                      (member_expression
+                        (identifier)
+                        (identifier))
+                      (member_expression
+                        (identifier)
+                        (identifier))))))))))
+      (call_expression
+        (identifier)
+        (identifier)
+        (record
+          (record_field
+            (identifier)
+            (identifier)))))))
+
+==================
+Triggers as attributes, with new and old as parameters
+==================
+
+@trigger(before, [update], on: Product)
+fn touchProduct(new: Product?) {
+  new.updatedAt = now()
+}
+
+@trigger(after, [insert, update, delete], on: Product, when: old.stock != new.stock)
+fn auditStock(new: Product?, old: Product?) {
+  insert(StockEvent, { productId: new.id, delta: new.stock - old.stock })
+}
+
+---
+
+(source_file
+  (fn_declaration
+    (routine_attribute
+      (identifier)
+      (routine_argument)
+      (routine_argument
+        (trigger_event))
+      (routine_argument
+        (identifier)
+        (identifier)))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier)
+          (optional_suffix))))
+    (block
+      (assignment
+        (member_expression
+          (identifier)
+          (identifier))
+        (call_expression
+          (identifier)))))
+  (fn_declaration
+    (routine_attribute
+      (identifier)
+      (routine_argument)
+      (routine_argument
+        (trigger_event)
+        (trigger_event)
+        (trigger_event))
+      (routine_argument
+        (identifier)
+        (identifier))
+      (routine_argument
+        (identifier)
+        (binary_expression
+          (member_expression
+            (identifier)
+            (identifier))
+          (member_expression
+            (identifier)
+            (identifier)))))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier)
+          (optional_suffix)))
+      (parameter
+        (identifier)
+        (type
+          (identifier)
+          (optional_suffix))))
+    (block
+      (call_expression
+        (identifier)
+        (identifier)
+        (record
+          (record_field
+            (identifier)
+            (member_expression
+              (identifier)
+              (identifier)))
+          (record_field
+            (identifier)
+            (binary_expression
+              (member_expression
+                (identifier)
+                (identifier))
+              (member_expression
+                (identifier)
+                (identifier)))))))))
+
+==================
+Actions, afterCommit and batch
+==================
+
+@action
+fn signIn(customerId: Int, token: Text): Customer {
+  let customer = findOne(Customer, { id: customerId })
+  afterCommit(() => set(SessionCache, { token: token, customerId: customer.id }))
+  return customer
+}
+
+@action(in: store)
+fn signOut(token: Text) {
+  afterCommit(() => {
+    delete(SessionCache, { token: token })
+  })
+}
+
+@action
+fn ordersOf(customerId: Int): Order[] {
+  return findMany(Order, { customerId: customerId })
+}
+
+fn restockAll(amount: Int) {
+  batch(store, findMany(Product), (product) => {
+    update(Product, { id: product.id }, (row) => { stock: row.stock + amount })
+  })
+}
+
+---
+
+(source_file
+  (fn_declaration
+    (routine_attribute
+      (identifier))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier)))
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (type
+      (identifier))
+    (block
+      (let_statement
+        (identifier)
+        (call_expression
+          (identifier)
+          (identifier)
+          (record
+            (record_field
+              (identifier)
+              (identifier)))))
+      (call_expression
+        (identifier)
+        (lambda
+          (call_expression
+            (identifier)
+            (identifier)
+            (record
+              (record_field
+                (identifier)
+                (identifier))
+              (record_field
+                (identifier)
+                (member_expression
+                  (identifier)
+                  (identifier)))))))
+      (return_statement
+        (identifier))))
+  (fn_declaration
+    (routine_attribute
+      (identifier)
+      (routine_argument
+        (identifier)
+        (identifier)))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (block
+      (call_expression
+        (identifier)
+        (lambda
+          (block
+            (call_expression
+              (identifier)
+              (identifier)
+              (record
+                (record_field
+                  (identifier)
+                  (identifier)))))))))
+  (fn_declaration
+    (routine_attribute
+      (identifier))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (type
+      (identifier)
+      (array_suffix))
+    (block
+      (return_statement
+        (call_expression
+          (identifier)
+          (identifier)
+          (record
+            (record_field
+              (identifier)
+              (identifier)))))))
+  (fn_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (block
+      (call_expression
+        (identifier)
+        (identifier)
+        (call_expression
+          (identifier)
+          (identifier))
+        (lambda
+          (identifier)
+          (block
+            (call_expression
+              (identifier)
+              (identifier)
+              (record
+                (record_field
+                  (identifier)
+                  (member_expression
+                    (identifier)
+                    (identifier))))
+              (lambda
+                (identifier)
+                (record
+                  (record_field
+                    (identifier)
+                    (binary_expression
+                      (member_expression
+                        (identifier)
+                        (identifier))
+                      (identifier))))))))))))

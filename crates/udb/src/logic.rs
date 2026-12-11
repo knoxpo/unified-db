@@ -927,3 +927,60 @@ pub fn condition(schema: &Schema, model: &Model, table: &str, expr: &Expr) -> Re
     };
     c.expr(expr)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The store example's routines emit the same PL/pgSQL written as function forms as
+    /// they did written as keyword forms: only the spelling changed.
+    #[test]
+    fn function_forms_emit_what_the_keyword_forms_emitted() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let store = root.join("examples/store");
+        let modern = udb_schema::parse_file(&store.join("schema.udb")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(&store).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "udb") {
+                std::fs::copy(&path, dir.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let keywords = root.join("crates/udb-schema/src/testdata/store-logic-keywords.udb");
+        std::fs::copy(keywords, dir.path().join("logic.udb")).unwrap();
+        let old = udb_schema::parse_file(&dir.path().join("schema.udb")).unwrap();
+        let (modern, old) = (modern.narrow("store"), old.narrow("store"));
+        assert!(modern.routines.len() >= 11 && modern.routines.len() == old.routines.len());
+        for (new, old_routine) in modern.routines.iter().zip(&old.routines) {
+            let (new_sql, old_sql) = (compile(&modern, new), compile(&old, old_routine));
+            assert_eq!(
+                new_sql.unwrap().create,
+                old_sql.unwrap().create,
+                "{}",
+                new.name
+            );
+        }
+    }
+
+    /// A batch promises set-based statements, which are not emitted yet: it is refused by
+    /// name, not run as the row loop it looks like.
+    #[test]
+    fn a_batch_is_refused_until_it_is_compiled_set_based() {
+        let source = "datasource main {\n  provider \"postgresql\"\n}\nmodel Item in main {\n  id Int @id\n  qty Int\n}\nfn clear() {\n  batch(main, findMany(Item), (item) => {\n    update(Item, { id: item.id }, { qty: 0 })\n  })\n}\nfn clearEach() {\n  each(findMany(Item), (item) => {\n    update(Item, { id: item.id }, { qty: 0 })\n  })\n}\n";
+        let schema = udb_schema::parse(source).unwrap();
+        let error = compile(&schema, &schema.routines[0])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("`batch(main, …)` is checked but not compiled yet"),
+            "{error}"
+        );
+        assert!(
+            compile(&schema, &schema.routines[1])
+                .unwrap()
+                .create
+                .contains("LOOP")
+        );
+    }
+}

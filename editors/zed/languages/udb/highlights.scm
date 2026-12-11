@@ -1,6 +1,6 @@
 (comment) @comment
 
-["enum" "model" "type" "generator" "datasource" "function" "procedure" "trigger" "import" "from"] @keyword
+["enum" "model" "type" "generator" "datasource" "fn" "function" "procedure" "trigger" "action" "import" "from"] @keyword
 
 (import_declaration name: (identifier) @type)
 
@@ -48,8 +48,15 @@
 (datasource_setting key: (identifier) @property)
 
 ; Routines
+(fn_declaration name: (identifier) @function)
+(routine_attribute "@" @attribute name: (identifier) @attribute)
+(routine_argument key: (identifier) @variable.parameter)
+(routine_argument value: (identifier) @type)
+(lambda parameter: (identifier) @variable.parameter)
+"=>" @operator
 (function_declaration name: (identifier) @function)
 (procedure_declaration name: (identifier) @function)
+(action_declaration name: (identifier) @function)
 (trigger_declaration name: (identifier) @function)
 (trigger_declaration model: (identifier) @type)
 (parameter name: (identifier) @variable.parameter)
@@ -70,7 +77,11 @@
   (#any-of? @function.builtin
     "now" "coalesce" "length" "lower" "upper" "abs" "round" "concat"
     "substring" "padStart" "toHex" "hex" "byteAt" "randomBytes" "epochSeconds"
-    "count" "exists" "sum" "min" "max" "avg" "one"))
+    "count" "exists" "sum" "min" "max" "avg" "one"
+    "findOne" "findMany" "insert" "update" "delete" "set" "each" "batch" "afterCommit" "raise"))
+; A model named as an argument: `findOne(Order, …)`.
+((call_expression "(" (identifier) @type)
+  (#match? @type "^[A-Z]"))
 (null) @constant.builtin
 
 (binary_expression operator: _ @operator)
