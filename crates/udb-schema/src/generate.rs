@@ -112,87 +112,133 @@ const JS_RESERVED: [&str; 38] = [
     "void",
 ];
 
-/// Members of the client's `fn` object: one per function and procedure. Arguments are
-/// encoded as the schema types them and travel as parameters, never inside the statement.
-fn ts_calls(schema: &Schema) -> Result<String> {
+/// Names the generated module holds itself, which a routine's export cannot take.
+const TS_MODULE_NAMES: [&str; 6] = [
+    "SCHEMA",
+    "UnifiedDb",
+    "createClient",
+    "connect",
+    "rt",
+    "REDIS_MODELS",
+];
+
+/// What a routine's two spellings share: the export's `args` type, the values it sends, and
+/// the older positional member's parameters with the record that passes them on.
+struct TsParams {
+    /// `, args: { orderId: rt.IntInput }`, or nothing for a routine without parameters.
+    args: String,
+    values: String,
+    marks: String,
+    positional: String,
+    /// `, { orderId: orderId }`, or nothing.
+    record: String,
+}
+
+fn ts_params(routine: &crate::logic::Routine) -> Result<TsParams> {
+    let name = &routine.name;
+    if JS_RESERVED.contains(&name.as_str()) || TS_MODULE_NAMES.contains(&name.as_str()) {
+        return Err(SchemaError::new(format!(
+            "`{name}` cannot name a routine in the TypeScript client, which exports each one by name; rename it"
+        )));
+    }
+    let (mut fields, mut values, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut positional, mut record) = (Vec::new(), Vec::new());
+    for (i, param) in routine.params.iter().enumerate() {
+        if JS_RESERVED.contains(&param.name.as_str()) {
+            return Err(SchemaError::new(format!(
+                "{name}: `{}` cannot name a parameter in TypeScript; rename it",
+                param.name
+            )));
+        }
+        let ty = ts_type(&param.ty, true);
+        fields.push(format!("{}: {ty}", param.name));
+        values.push(format!(
+            "rt.encode({}, args.{1}, \"{1}\")",
+            js(&param.ty)?,
+            param.name
+        ));
+        marks.push(format!("${}", i + 1));
+        // A parameter named as its routine would hide the export the member calls.
+        let local = match param.name == *name {
+            true => format!("{}_", param.name),
+            false => param.name.clone(),
+        };
+        positional.push(format!("{local}: {ty}"));
+        record.push(format!("{}: {local}", param.name));
+    }
+    let some = !fields.is_empty();
+    Ok(TsParams {
+        args: match some {
+            true => format!(", args: {{ {} }}", fields.join("; ")),
+            false => String::new(),
+        },
+        values: values.join(", "),
+        marks: marks.join(", "),
+        positional: positional.join(", "),
+        record: match some {
+            true => format!(", {{ {} }}", record.join(", ")),
+            false => String::new(),
+        },
+    })
+}
+
+/// One export per function and procedure, `name(db, { param: value })`, and the members of
+/// the client's older `fn` object, which call them. Arguments are encoded as the schema
+/// types them and travel as parameters, never inside the statement.
+fn ts_calls(schema: &Schema) -> Result<(String, String)> {
     use crate::logic::RoutineKind;
-    let mut out = String::new();
+    let (mut exports, mut members) = (String::new(), String::new());
     for routine in &schema.routines {
         let returns = match &routine.kind {
             RoutineKind::Trigger { .. } | RoutineKind::Action { .. } => continue,
             RoutineKind::Function { returns } => Some(returns),
             RoutineKind::Procedure => None,
         };
-        let (mut params, mut values, mut marks) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, param) in routine.params.iter().enumerate() {
-            if JS_RESERVED.contains(&param.name.as_str()) {
-                return Err(SchemaError::new(format!(
-                    "{}: `{}` cannot name a parameter in TypeScript; rename it",
-                    routine.name, param.name
-                )));
-            }
-            let ty =
-                serde_json::to_string(&param.ty).map_err(|e| SchemaError::new(e.to_string()))?;
-            params.push(format!("{}: {}", param.name, ts_type(&param.ty, true)));
-            values.push(format!("rt.encode({ty}, {0}, \"{0}\")", param.name));
-            marks.push(format!("${}", i + 1));
-        }
-        let name = format!("\"public\".\"{}\"", routine.name);
-        let js =
-            |sql: String| serde_json::to_string(&sql).map_err(|e| SchemaError::new(e.to_string()));
-        let (params, values) = (params.join(", "), values.join(", "));
-        let _ = match returns {
+        let p = ts_params(routine)?;
+        let name = &routine.name;
+        let call = format!("\"public\".\"{name}\"({})", p.marks);
+        let (ty, body, what) = match returns {
             Some(returns) => {
-                let ty = ts_type(returns, false);
-                let sql = js(format!("SELECT {name}({})", marks.join(", ")))?;
-                writeln!(
-                    out,
-                    "    {}: async ({params}): Promise<{ty} | null> =>\n      (await this.orm.queryRaw({sql}, [{values}])).rows[0][0] as {ty} | null,",
-                    routine.name
-                )
+                let ty = format!("{} | null", ts_type(returns, false));
+                let sql = js(&format!("SELECT {call}"))?;
+                let body = format!(
+                    "return (await db.orm.queryRaw({sql}, [{}])).rows[0][0] as {ty};",
+                    p.values
+                );
+                (ty, body, "function; null when it returns null")
             }
             None => {
-                let sql = js(format!("CALL {name}({})", marks.join(", ")))?;
-                writeln!(
-                    out,
-                    "    {}: async ({params}): Promise<void> => {{\n      await this.orm.executeRaw({sql}, [{values}]);\n    }},",
-                    routine.name
-                )
+                let sql = js(&format!("CALL {call}"))?;
+                let body = format!("await db.orm.executeRaw({sql}, [{}]);", p.values);
+                ("void".to_string(), body, "procedure")
             }
         };
+        let _ = writeln!(
+            exports,
+            "\n/** The schema's `{name}` {what}. PostgreSQL only. */\nexport async function {name}(db: UnifiedDb{}): Promise<{ty}> {{\n  {body}\n}}",
+            p.args
+        );
+        let _ = writeln!(
+            members,
+            "    {name}: ({}): Promise<{ty}> => {name}(this{}),",
+            p.positional, p.record
+        );
     }
-    Ok(out)
+    Ok((exports, members))
 }
 
-/// Members of the client's `action` object: one per action. `model` gives a model's row type.
-fn ts_actions(schema: &Schema, model: &dyn Fn(&str) -> Result<String>) -> Result<String> {
+/// One export per action, and the members of the client's older `action` object, which call
+/// them. `model` gives a model's row type.
+fn ts_actions(schema: &Schema, model: &dyn Fn(&str) -> Result<String>) -> Result<(String, String)> {
     use crate::logic::{Returns, RoutineKind};
-    let mut out = String::new();
+    let (mut exports, mut members) = (String::new(), String::new());
     for routine in &schema.routines {
         let RoutineKind::Action { returns, .. } = &routine.kind else {
             continue;
         };
-        let (mut params, mut values, mut marks) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, param) in routine.params.iter().enumerate() {
-            if JS_RESERVED.contains(&param.name.as_str()) {
-                return Err(SchemaError::new(format!(
-                    "{}: `{}` cannot name a parameter in TypeScript; rename it",
-                    routine.name, param.name
-                )));
-            }
-            params.push(format!("{}: {}", param.name, ts_type(&param.ty, true)));
-            values.push(format!(
-                "rt.encode({}, {1}, \"{1}\")",
-                js(&param.ty)?,
-                param.name
-            ));
-            marks.push(format!("${}", i + 1));
-        }
-        let sql = format!(
-            "SELECT \"public\".\"{}\"({})::text",
-            routine.name,
-            marks.join(", ")
-        );
+        let p = ts_params(routine)?;
+        let name = &routine.name;
+        let sql = format!("SELECT \"public\".\"{name}\"({})::text", p.marks);
         let (ty, shape) = match returns {
             None => ("void".to_string(), "null".to_string()),
             Some(Returns::Value(ty)) => (
@@ -212,18 +258,28 @@ fn ts_actions(schema: &Schema, model: &dyn Fn(&str) -> Result<String>) -> Result
         let writes = crate::logic::models(routine)
             .iter()
             .any(|name| schema.action_models.iter().any(|m| m.name == *name));
-        let stores = if writes { ", REDIS_MODELS" } else { "" };
+        let (stores, after) = match writes {
+            true => (
+                ", REDIS_MODELS",
+                " The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`.",
+            ),
+            false => ("", ""),
+        };
         let _ = writeln!(
-            out,
-            "    {}: async ({}): Promise<{ty}> =>\n      (await this.orm.action({}, {}, [{}], {shape}{stores})) as {ty},",
-            routine.name,
-            params.join(", "),
-            js(&routine.name)?,
+            exports,
+            "\n/** The schema's `{name}` action. It runs in one PostgreSQL transaction.{after} */\nexport async function {name}(db: UnifiedDb{}): Promise<{ty}> {{\n  return (await db.orm.action({}, {}, [{}], {shape}{stores})) as {ty};\n}}",
+            p.args,
+            js(name)?,
             js(&sql)?,
-            values.join(", ")
+            p.values
+        );
+        let _ = writeln!(
+            members,
+            "    {name}: ({}): Promise<{ty}> => {name}(this{}),",
+            p.positional, p.record
         );
     }
-    Ok(out)
+    Ok((exports, members))
 }
 
 /// A value as a JavaScript literal: its JSON.
@@ -701,18 +757,18 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
     for (_, ty, delegate) in &models {
         let _ = writeln!(w, "  readonly {delegate}: rt.Delegate<{ty}Types>;");
     }
-    let calls = ts_calls(schema)?;
+    let (call_exports, calls) = ts_calls(schema)?;
     if !calls.is_empty() {
         let _ = writeln!(
             w,
-            "  /** The schema's functions and procedures. PostgreSQL only; a function's result is null when it returns null. */\n  readonly fn = {{\n{calls}  }};"
+            "  /** @deprecated Each function and procedure is an export of this module: `name(db, {{ param: value }})`. These take the same values in order. */\n  readonly fn = {{\n{calls}  }};"
         );
     }
-    let actions = ts_actions(schema, &lookup)?;
+    let (action_exports, actions) = ts_actions(schema, &lookup)?;
     if !actions.is_empty() {
         let _ = writeln!(
             w,
-            "  /**\n   * The schema's actions. Each runs in one PostgreSQL transaction. The redis writes it queues are\n   * made after that commits, in order: they are not part of it, and one that fails leaves\n   * PostgreSQL committed and says which it was. Such an action cannot run inside `transaction` or `as`.\n   */\n  readonly action = {{\n{actions}  }};"
+            "  /** @deprecated Each action is an export of this module: `name(db, {{ param: value }})`. These take the same values in order. */\n  readonly action = {{\n{actions}  }};"
         );
     }
     let _ = writeln!(w, "  constructor(orm: rt.Orm) {{\n    this.orm = orm;");
@@ -815,7 +871,8 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
          {as_method}{shard_method}\
          \x20 close(): void {{\n    (this.orm.client as {{ close?(): void }}).close?.();\n  }}\n}}\n\n\
          /**\n * A client over PostgreSQL through an adapter from ./adapters, such as\n * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.\n */\n\
-         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string{shard_option}{redis_option} }} = {{}}): Promise<UnifiedDb> {{\n{open}}}{auth_type}{stores}"
+         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string{shard_option}{redis_option} }} = {{}}): Promise<UnifiedDb> {{\n{open}}}{auth_type}{stores}{}",
+        format!("{call_exports}{action_exports}").trim_end()
     );
     Ok(out)
 }

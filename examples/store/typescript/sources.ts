@@ -8,6 +8,7 @@ import { createClient as redis } from "redis";
 import { nodePostgres } from "./adapters/node-postgres.ts";
 import { nodeRedis } from "./adapters/node-redis.ts";
 import { createClient } from "./unified_db.ts";
+import { signIn, signOut } from "./unified_db_store.ts";
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -54,11 +55,11 @@ try {
   // An action reaches two datasources in one call: it reads the customer in the store and
   // queues the session, which is written to Redis once the store has committed. The two are
   // not one transaction; an action that raises writes neither.
-  const signedIn = await store.action.signIn(900, "t-zed-2");
+  const signedIn = await signIn(store, { customerId: 900, token: "t-zed-2" });
   show("signed in", signedIn?.name, (await tasks.sessionCache.get("t-zed-2"))?.customerId);
-  await store.action.signOut("t-zed-2");
+  await signOut(store, { token: "t-zed-2" });
   show("signed out", await tasks.sessionCache.get("t-zed-2"));
-  show("unknown customer refused", await refused(store.action.signIn(901, "t-nobody")), await tasks.sessionCache.get("t-nobody"));
+  show("unknown customer refused", await refused(signIn(store, { customerId: 901, token: "t-nobody" })), await tasks.sessionCache.get("t-nobody"));
 
   // A background task: kept until it is deleted, and a write replaces the whole row.
   await tasks.task.set({ id: "task-1", kind: "email", status: "queued", payload: { to: account.email }, attempts: 0 });

@@ -94,13 +94,13 @@ its expected file. Running it again is fine: the programs start by clearing thei
 - **Database-made identifiers**: an order's `ref` is `@default(objectId())`, filled by
   PostgreSQL with a function the crypto plugin defines in the schema language.
 - **Logic in the schema language**, compiled to PL/pgSQL by `udb push`:
-  - `orderTotal` (function), called from the clients as `db.fn.orderTotal(100)` / `db.OrderTotal(ctx, 100)`;
+  - `orderTotal` (function), called from the clients as `orderTotal(db, { orderId: 100 })` / `db.OrderTotal(ctx, 100)`;
   - `restock` and `payOrder` (procedures), which raise a message the caller receives as written;
   - `touchProduct`, `auditStock`, `keepOrderTotal`, `checkRating`, `promoteGold` (triggers):
     a stamp, an audit row per stock change, a total kept in step with items, a refused
     rating, and a customer promoted once paid orders reach 1000 cents.
 - **Actions**, named operations a client runs: `ordersOf` returns rows
-  (`db.action.ordersOf(1)` / `db.OrdersOf(ctx, 1)`); `signIn` reads the customer in the store
+  (`ordersOf(db, { customerId: 1 })` / `db.OrdersOf(ctx, 1)`); `signIn` reads the customer in the store
   and writes the session to Redis, and `signOut` deletes it (`sources.ts`). The store commits
   first and Redis is written after it: the two are not one transaction.
 - **A graph of four edges**, each an edge model with `@edge(from, …)` and `@edge(to, …)` ends:

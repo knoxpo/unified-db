@@ -261,7 +261,7 @@ const WORDS: [(&str, &str); 59] = [
     ),
     (
         "function",
-        "Older form of `fn name(…): Type { … }`: a routine that returns a value. Callable from other routines and from the clients: `db.fn.name(…)` in TypeScript, `db.Name(ctx, …)` in Go. Runs on PostgreSQL.",
+        "Older form of `fn name(…): Type { … }`: a routine that returns a value. Callable from other routines and from the clients: `name(db, { … })` in TypeScript, `db.Name(ctx, …)` in Go. Runs on PostgreSQL.",
     ),
     (
         "trigger",
@@ -269,7 +269,7 @@ const WORDS: [(&str, &str); 59] = [
     ),
     (
         "action",
-        "`@action` or `@action(in: datasource)` before `fn name(param: Type, …)[: Type | Model | Model[]] { … }`: a routine a client runs, `db.action.name(…)` in TypeScript, `db.Name(ctx, …)` in Go. It runs in one PostgreSQL database; a write to a redis model goes in `afterCommit`. The older form is `action name(…)[: Type] [in datasource] { … }`.",
+        "`@action` or `@action(in: datasource)` before `fn name(param: Type, …)[: Type | Model | Model[]] { … }`: a routine a client runs, `name(db, { … })` in TypeScript, `db.Name(ctx, …)` in Go. It runs in one PostgreSQL database; a write to a redis model goes in `afterCommit`. The older form is `action name(…)[: Type] [in datasource] { … }`.",
     ),
     (
         "let",

@@ -664,31 +664,18 @@ export class UnifiedDb {
   readonly pairs: rt.Delegate<PairsTypes>;
   readonly supplies: rt.Delegate<SuppliesTypes>;
   readonly stockEvent: rt.Delegate<StockEventTypes>;
-  /** The schema's functions and procedures. PostgreSQL only; a function's result is null when it returns null. */
+  /** @deprecated Each function and procedure is an export of this module: `name(db, { param: value })`. These take the same values in order. */
   readonly fn = {
-    objectId: async (): Promise<string | null> =>
-      (await this.orm.queryRaw("SELECT \"public\".\"objectId\"()", [])).rows[0][0] as string | null,
-    orderTotal: async (orderId: rt.IntInput): Promise<bigint | null> =>
-      (await this.orm.queryRaw("SELECT \"public\".\"orderTotal\"($1)", [rt.encode("Int", orderId, "orderId")])).rows[0][0] as bigint | null,
-    restock: async (productId: rt.IntInput, amount: rt.IntInput): Promise<void> => {
-      await this.orm.executeRaw("CALL \"public\".\"restock\"($1, $2)", [rt.encode("Int", productId, "productId"), rt.encode("Int", amount, "amount")]);
-    },
-    payOrder: async (orderId: rt.IntInput): Promise<void> => {
-      await this.orm.executeRaw("CALL \"public\".\"payOrder\"($1)", [rt.encode("Int", orderId, "orderId")]);
-    },
+    objectId: (): Promise<string | null> => objectId(this),
+    orderTotal: (orderId: rt.IntInput): Promise<bigint | null> => orderTotal(this, { orderId: orderId }),
+    restock: (productId: rt.IntInput, amount: rt.IntInput): Promise<void> => restock(this, { productId: productId, amount: amount }),
+    payOrder: (orderId: rt.IntInput): Promise<void> => payOrder(this, { orderId: orderId }),
   };
-  /**
-   * The schema's actions. Each runs in one PostgreSQL transaction. The redis writes it queues are
-   * made after that commits, in order: they are not part of it, and one that fails leaves
-   * PostgreSQL committed and says which it was. Such an action cannot run inside `transaction` or `as`.
-   */
+  /** @deprecated Each action is an export of this module: `name(db, { param: value })`. These take the same values in order. */
   readonly action = {
-    signIn: async (customerId: rt.IntInput, token: string): Promise<Customer | null> =>
-      (await this.orm.action("signIn", "SELECT \"public\".\"signIn\"($1, $2)::text", [rt.encode("Int", customerId, "customerId"), rt.encode("Text", token, "token")], { row: "Customer" }, REDIS_MODELS)) as Customer | null,
-    signOut: async (token: string): Promise<void> =>
-      (await this.orm.action("signOut", "SELECT \"public\".\"signOut\"($1)::text", [rt.encode("Text", token, "token")], null, REDIS_MODELS)) as void,
-    ordersOf: async (customerId: rt.IntInput): Promise<Order[]> =>
-      (await this.orm.action("ordersOf", "SELECT \"public\".\"ordersOf\"($1)::text", [rt.encode("Int", customerId, "customerId")], { rows: "Order" })) as Order[],
+    signIn: (customerId: rt.IntInput, token: string): Promise<Customer | null> => signIn(this, { customerId: customerId, token: token }),
+    signOut: (token: string): Promise<void> => signOut(this, { token: token }),
+    ordersOf: (customerId: rt.IntInput): Promise<Order[]> => ordersOf(this, { customerId: customerId }),
   };
   constructor(orm: rt.Orm) {
     this.orm = orm;
@@ -733,3 +720,37 @@ export type Auth = { userId: rt.IntInput };
 
 /** The redis models the actions write: where a row is stored and its columns in order. */
 const REDIS_MODELS: Record<string, rt.ActionStore> = {"SessionCache":{"fields":["token","customerId"],"table":"session","ttl":1800}};
+/** The schema's `objectId` function; null when it returns null. PostgreSQL only. */
+export async function objectId(db: UnifiedDb): Promise<string | null> {
+  return (await db.orm.queryRaw("SELECT \"public\".\"objectId\"()", [])).rows[0][0] as string | null;
+}
+
+/** The schema's `orderTotal` function; null when it returns null. PostgreSQL only. */
+export async function orderTotal(db: UnifiedDb, args: { orderId: rt.IntInput }): Promise<bigint | null> {
+  return (await db.orm.queryRaw("SELECT \"public\".\"orderTotal\"($1)", [rt.encode("Int", args.orderId, "orderId")])).rows[0][0] as bigint | null;
+}
+
+/** The schema's `restock` procedure. PostgreSQL only. */
+export async function restock(db: UnifiedDb, args: { productId: rt.IntInput; amount: rt.IntInput }): Promise<void> {
+  await db.orm.executeRaw("CALL \"public\".\"restock\"($1, $2)", [rt.encode("Int", args.productId, "productId"), rt.encode("Int", args.amount, "amount")]);
+}
+
+/** The schema's `payOrder` procedure. PostgreSQL only. */
+export async function payOrder(db: UnifiedDb, args: { orderId: rt.IntInput }): Promise<void> {
+  await db.orm.executeRaw("CALL \"public\".\"payOrder\"($1)", [rt.encode("Int", args.orderId, "orderId")]);
+}
+
+/** The schema's `signIn` action. It runs in one PostgreSQL transaction. The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`. */
+export async function signIn(db: UnifiedDb, args: { customerId: rt.IntInput; token: string }): Promise<Customer | null> {
+  return (await db.orm.action("signIn", "SELECT \"public\".\"signIn\"($1, $2)::text", [rt.encode("Int", args.customerId, "customerId"), rt.encode("Text", args.token, "token")], { row: "Customer" }, REDIS_MODELS)) as Customer | null;
+}
+
+/** The schema's `signOut` action. It runs in one PostgreSQL transaction. The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`. */
+export async function signOut(db: UnifiedDb, args: { token: string }): Promise<void> {
+  return (await db.orm.action("signOut", "SELECT \"public\".\"signOut\"($1)::text", [rt.encode("Text", args.token, "token")], null, REDIS_MODELS)) as void;
+}
+
+/** The schema's `ordersOf` action. It runs in one PostgreSQL transaction. */
+export async function ordersOf(db: UnifiedDb, args: { customerId: rt.IntInput }): Promise<Order[]> {
+  return (await db.orm.action("ordersOf", "SELECT \"public\".\"ordersOf\"($1)::text", [rt.encode("Int", args.customerId, "customerId")], { rows: "Order" })) as Order[];
+}

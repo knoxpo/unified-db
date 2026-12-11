@@ -2252,7 +2252,9 @@ fn an_action_is_refused_at_the_word_that_cannot_be_honored() {
 }
 
 /// The clients the TypeScript action tests run are what the generator writes today: an
-/// `action` member per action on the postgresql client, which is handed the redis adapter.
+/// export per action, `name(db, { param: value })`, the older `action` member that calls
+/// it, and a postgresql client that is handed the redis adapter. With
+/// `UDB_UPDATE_FIXTURES` set, the test writes them instead.
 #[test]
 fn the_typescript_action_test_clients_are_current() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2262,6 +2264,9 @@ fn the_typescript_action_test_clients_are_current() {
     let files = crate::generate::typescript_files(&parts, "../../runtime").unwrap();
     assert_eq!(files.len(), 3);
     for (name, text) in files {
+        if std::env::var_os("UDB_UPDATE_FIXTURES").is_some() {
+            std::fs::write(dir.join(&name), &text).unwrap();
+        }
         let held = std::fs::read_to_string(dir.join(&name)).unwrap();
         assert!(
             held == text,
@@ -2269,8 +2274,17 @@ fn the_typescript_action_test_clients_are_current() {
         );
     }
     let main = std::fs::read_to_string(dir.join("unified_db_main.ts")).unwrap();
-    assert!(main.contains("signOut: async (token: string): Promise<void> =>"));
-    assert!(main.contains("orders: async (customerId: rt.IntInput): Promise<Order[]> =>"));
+    assert!(main.contains(
+        "export async function signOut(db: UnifiedDb, args: { token: string }): Promise<void> {"
+    ));
+    assert!(main.contains(
+        "export async function orders(db: UnifiedDb, args: { customerId: rt.IntInput }): Promise<Order[]> {"
+    ));
+    // The older positional members pass their values on by name.
+    assert!(main.contains(
+        "    signOut: (token: string): Promise<void> => signOut(this, { token: token }),"
+    ));
+    assert!(main.contains("  /** @deprecated Each action is an export of this module"));
     // Only an action that writes redis is given the stores.
     assert!(main.contains("{ rows: \"Order\" })) as Order[]"));
     assert!(main.contains("null, REDIS_MODELS)) as void"));

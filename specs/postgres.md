@@ -584,11 +584,13 @@ and sent as parameters.
 
 - Go: `db.OrderTotal(ctx, orderID) (*int64, error)`, nil when the function returns null;
   `db.Restock(ctx, productID, amount) error`.
-- TypeScript: `db.fn.orderTotal(orderId): Promise<bigint | null>`,
-  `db.fn.restock(productId, amount): Promise<void>`.
+- TypeScript: an export per routine, the client first and the arguments by name:
+  `orderTotal(db, { orderId }): Promise<bigint | null>`,
+  `restock(db, { productId, amount }): Promise<void>`. The older `db.fn.name(…)` still works
+  and is marked deprecated.
 - A name the target language cannot use (a Go or JavaScript keyword, `ctx`, a method the Go
   client already has) is refused with a message. Triggers get no call.
-- Actions are `db.action.name(…)` in TypeScript and `db.Name(ctx, [redis,] …)` in Go
+- Actions are `name(db, { … })` in TypeScript (older: `db.action.name(…)`) and `db.Name(ctx, [redis,] …)` in Go
   ([schema-language.md](schema-language.md), Actions).
 
 `examples/store` runs the same program in both languages against one schema.

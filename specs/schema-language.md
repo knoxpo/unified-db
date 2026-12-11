@@ -592,7 +592,7 @@ Limits:
 
 Clients (`examples/store` calls one from both):
 
-- TypeScript: `db.action.signIn(1, "t"): Promise<Customer | null>`, `Promise<Order[]>`,
+- TypeScript: `signIn(db, { customerId: 1, token: "t" }): Promise<Customer | null>`, `Promise<Order[]>`,
   `Promise<T | null>` for a value, `Promise<void>`. The PostgreSQL client takes the redis
   connection as `createClient(adapter, { redis })`; the `unified_db.ts` that opens every
   datasource passes the redis datasource's adapter itself. A failed redis write is a
@@ -986,6 +986,44 @@ diagnostics from the same parser as `udb validate`, formatting from the same cod
 packages, a tree-sitter grammar, their limits and what must be set before publishing are
 in [editors/README.md](../editors/README.md). The parser stops at the first error, so
 an editor shows one problem per file at a time.
+
+### Routines as exports
+
+Each function, procedure and action of the schema is a named export of the generated
+file, called with the client first and the arguments by name:
+
+```ts
+import { createClient, orderTotal, payOrder, signIn } from "./unified_db_store.ts";
+
+const db = await createClient(adapter);
+await payOrder(db, { orderId: 100 });
+const total = await orderTotal(db, { orderId: 100 }); // bigint | null
+const customer = await signIn(db, { customerId: 1, token: "t" });
+await db.transaction((tx) => payOrder(tx, { orderId: 101 }));
+```
+
+A routine without parameters takes the client alone. The choices made, each the smaller of
+the options the design drew:
+
+- **File layout: the one generated file per datasource stays.** Exports are added to
+  `unified_db.ts`, or to `unified_db_<datasource>.ts` in a client of several, the file of
+  the datasource that runs the routine. A tree of `./udb/models.ts`, `core.ts`, `logic.ts`
+  was not made: `udb generate` owns and replaces exactly one file per datasource, and five
+  files would hold the same text.
+- **Models keep `db.order.create(…)`.** There is no `create(db, Order, …)`. A delegate
+  carries its model's types; a second spelling of every model call would add surface and
+  remove no round trip. Only routine calls changed.
+- **`db.fn.name(…)` and `db.action.name(…)` remain, marked `@deprecated`.** They take the
+  same values in order and call the export, so the two cannot drift. Nothing dates their
+  removal.
+- **A routine name the module cannot export is refused** by `udb generate` with a message:
+  a JavaScript reserved word, or a name the generated file holds itself (`SCHEMA`,
+  `UnifiedDb`, `createClient`, `connect`, `rt`, `REDIS_MODELS`). A reserved word cannot name
+  a parameter either, as before.
+- **Go keeps methods: `db.PayOrder(ctx, orderID)`.** Go has no named arguments, so the
+  typed positional parameters of a method are already what the compiler checks, and a
+  package-level `PayOrder` would share the package's one namespace with the generated model
+  types. The Go client is unchanged and nothing in it is deprecated.
 
 ## Generated Go client
 

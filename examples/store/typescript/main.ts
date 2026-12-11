@@ -4,7 +4,7 @@
 // UDB_ADAPTER=bun bun main.ts (README.md has the steps before it).
 // unified_db_store.ts is generated; runtime/ and adapters/ were written once by udb generate
 // and belong to this project: no client package is installed.
-import { createClient } from "./unified_db_store.ts";
+import { createClient, orderTotal, ordersOf, payOrder, restock } from "./unified_db_store.ts";
 
 const url = process.env.STORE_DATABASE_URL;
 if (!url) throw new Error("set STORE_DATABASE_URL");
@@ -73,22 +73,22 @@ try {
   await db.order.create({ data: { id: 100, customerId: 1 } });
   await db.orderItem.createMany({ data: [{ orderId: 100, productId: 1, qty: 10, unitPrice: 25 }, { orderId: 100, productId: 3, qty: 1, unitPrice: 1500 }] });
   show("order total from trigger", (await db.order.findUnique({ where: { id: 100 } }))?.total);
-  show("order total from function", await db.fn.orderTotal(100));
+  show("order total from function", await orderTotal(db, { orderId: 100 }));
   // Made by the database with objectId() from the crypto plugin: 24 hex digits.
   const ref = (await db.order.findUnique({ where: { id: 100 } }))?.ref ?? "";
   show("order ref", ref.length, /^[0-9a-f]+$/.test(ref));
 
   // A procedure that refuses a bad amount; the auditStock trigger records each change.
-  await db.fn.restock(1, 50);
-  show("restock 0", await refused(db.fn.restock(1, 0)));
+  await restock(db, { productId: 1, amount: 50 });
+  show("restock 0", await refused(restock(db, { productId: 1, amount: 0 })));
 
   // Paying takes stock and promotes the customer through two more triggers.
-  await db.fn.payOrder(100);
+  await payOrder(db, { orderId: 100 });
   show("order 100", (await db.order.findUnique({ where: { id: 100 } }))?.status);
   show("stock", ...(await db.product.findMany({ where: { id: { in: [1, 3] } }, orderBy: { id: "asc" } })).map((p) => `${p.name} ${p.stock}`));
   show("stock events", ...(await db.stockEvent.findMany({ orderBy: { delta: "asc" } })).map((e) => e.delta));
   show("ann tier", (await db.customer.findUnique({ where: { id: 1 } }))?.tier);
-  show("pay again", await refused(db.fn.payOrder(100)));
+  show("pay again", await refused(payOrder(db, { orderId: 100 })));
 
   // The checkRating trigger.
   show("rating 7", await refused(db.review.create({ data: { id: 1, productId: 3, customerId: 1, rating: 7, body: "great" } })));
@@ -144,7 +144,7 @@ try {
   show("price after rollback", (await db.product.findUnique({ where: { id: 1 } }))?.price);
 
   // An action: a named operation the schema declares, run in the database in one call.
-  show("ann orders by action", ...(await db.action.ordersOf(1)).map((o) => o.id));
+  show("ann orders by action", ...(await ordersOf(db, { customerId: 1 })).map((o) => o.id));
 } finally {
   db.close();
 }

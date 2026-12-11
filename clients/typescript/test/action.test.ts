@@ -12,7 +12,7 @@ import type { RedisAdapter } from "../runtime/kv.ts";
 import { nodeRedis } from "../adapters/node-redis.ts";
 import { adapter } from "./adapter.ts";
 import { createClient } from "./action/unified_db.ts";
-import { createClient as createMain } from "./action/unified_db_main.ts";
+import { createClient as createMain, find, orders as ordersOf, place, signIn, signOut, spent, welcome } from "./action/unified_db_main.ts";
 
 const url = process.env.UDB_PG_URL;
 const udb = process.env.UDB_BIN ?? fileURLToPath(new URL("../../../target/debug/udb", import.meta.url));
@@ -75,9 +75,9 @@ async function seed(db: Awaited<ReturnType<typeof open>>["db"]) {
   await db.main.customer.create({ data: { id: 1, name: 'Ann "A" é', tier: "gold", joined } });
   await db.main.customer.create({ data: { id: 2, name: "Bo", tier: "standard" } });
   await db.main.customer.create({ data: { id: big, name: "Cy", tier: "gold" } });
-  assert.equal(await db.main.action.place(7, 1, 2.5), 1n);
-  assert.equal(await db.main.action.place(3, 1, 1e-7), 2n);
-  assert.equal(await db.main.action.place(5, 2, 4), 1n);
+  assert.equal(await place(db.main, { id: 7, customerId: 1, total: 2.5 }), 1n);
+  assert.equal(await place(db.main, { id: 3, customerId: 1, total: 1e-7 }), 2n);
+  assert.equal(await place(db.main, { id: 5, customerId: 2, total: 4 }), 1n);
 }
 
 test("an action returns what the model API reads and writes redis as the key-value client does", { skip }, async () => {
@@ -87,15 +87,15 @@ test("an action returns what the model API reads and writes redis as the key-val
     await seed(db);
     // A row, rows and a value come back as the model API returns them, exact beyond 2^53.
     const ann = await db.main.customer.findUnique({ where: { id: 1 } });
-    assert.deepEqual(await db.main.action.signIn(1, "s1", ref), ann);
-    assert.deepEqual(await db.main.action.find(big), await db.main.customer.findUnique({ where: { id: big } }));
-    assert.equal(await db.main.action.find(404), null);
+    assert.deepEqual(await signIn(db.main, { customerId: 1, token: "s1", ref: ref }), ann);
+    assert.deepEqual(await find(db.main, { customerId: big }), await db.main.customer.findUnique({ where: { id: big } }));
+    assert.equal(await find(db.main, { customerId: 404 }), null);
     const orders = await db.main.order.findMany({ where: { customerId: 1 }, orderBy: { id: "asc" } });
     assert.equal(orders.length, 2);
-    assert.deepEqual(await db.main.action.orders(1), orders);
-    assert.deepEqual(await db.main.action.orders(404), []);
-    assert.equal(await db.main.action.spent(1), 2.5000001);
-    assert.equal(await db.main.action.spent(404), 0);
+    assert.deepEqual(await ordersOf(db.main, { customerId: 1 }), orders);
+    assert.deepEqual(await ordersOf(db.main, { customerId: 404 }), []);
+    assert.equal(await spent(db.main, { customerId: 1 }), 2.5000001);
+    assert.equal(await spent(db.main, { customerId: 404 }), 0);
 
     // The row in redis is the one the key-value client reads, and byte for byte the one it writes.
     const session = {
@@ -123,9 +123,9 @@ test("an action returns what the model API reads and writes redis as the key-val
     ]);
 
     // A delete by key, and a row whose nullable columns are left out.
-    await db.main.action.signOut("s1");
+    await signOut(db.main, { token: "s1" });
     assert.equal(await db.cache.session.get("s1"), null);
-    await db.main.action.welcome("w", 2);
+    await welcome(db.main, { token: "w", customerId: 2 });
     assert.deepEqual(await db.cache.session.get("w-2"), {
       token: "w-2",
       customerId: 2n,
@@ -147,12 +147,12 @@ test("an action that fails writes nothing; a redis write that fails leaves postg
   try {
     await seed(db);
     // Raised in the database: nothing is committed and redis is not touched.
-    await assert.rejects(db.main.action.signIn(404, "s", ref), /no such customer/);
+    await assert.rejects(signIn(db.main, { customerId: 404, token: "s", ref: ref }), /no such customer/);
     assert.deepEqual(redis.log, []);
 
     // The second of two writes fails: the order is committed, the first write stays, and the
     // error says which step it was.
-    await assert.rejects(db.main.action.welcome("w", 2), {
+    await assert.rejects(welcome(db.main, { token: "w", customerId: 2 }), {
       code: "Transport",
       message: /action `welcome`: redis step 2 of 2 \(set Session\) failed; postgres is committed: connection lost/,
     });
@@ -177,9 +177,9 @@ test("an action that fails writes nothing; a redis write that fails leaves postg
     // Without a redis connection such an action is refused before it runs.
     const alone = await createMain(adapter(at));
     try {
-      await assert.rejects(alone.action.welcome("x", 1), { code: "Configuration" });
+      await assert.rejects(welcome(alone, { token: "x", customerId: 1 }), { code: "Configuration" });
       assert.equal(await alone.order.findUnique({ where: { id: -1 } }), null);
-      assert.equal((await alone.action.orders(2)).length, 2);
+      assert.equal((await ordersOf(alone, { customerId: 2 })).length, 2);
     } finally {
       alone.close();
     }
@@ -197,12 +197,12 @@ test("the same writes over a Redis server", { skip: skip || (!redisUrl && "set U
   try {
     await seed(db);
     const token = `t${process.pid}`;
-    await db.main.action.signIn(1, token, ref);
+    await signIn(db.main, { customerId: 1, token: token, ref: ref });
     const found = await db.cache.session.get(token);
     assert.deepEqual(found && [found.customerId, found.note, found.seenAt, found.ref, found.score], [1n, 'Ann "A" é', BigInt(joined.getTime()) * 1000n, ref, 1.5]);
     const left = await db.cache.session.ttl(token);
     assert.ok(typeof left === "number" && left > 0 && left <= 60, String(left));
-    await db.main.action.signOut(token);
+    await signOut(db.main, { token: token });
     assert.equal(await db.cache.session.get(token), null);
   } finally {
     await done();
