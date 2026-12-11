@@ -132,6 +132,18 @@ pub enum Stmt {
         name: String,
         args: Vec<Expr>,
     },
+    /// `afterCommit(() => …)` in an action: `set` and `delete` of redis models. Their values
+    /// are evaluated in the transaction; the writes are made after it commits.
+    AfterCommit(Vec<Stmt>),
+    /// `batch(datasource, rows, (row) => { … })`: a loop over rows that must run as set-based
+    /// statements. Every model in it belongs to `source`.
+    Batch {
+        source: String,
+        row: String,
+        model: String,
+        filter: Option<Expr>,
+        body: Vec<Stmt>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
@@ -257,6 +269,8 @@ enum Ty {
     /// A type that only matches itself: `Uuid`, `Timestamp`, `Json`, ….
     Other(Type),
     Row(String),
+    /// What `findMany` gives: rows to pass to `each` or `batch`, or to return.
+    Rows(String),
 }
 impl Ty {
     fn of(ty: &Type) -> Ty {
@@ -286,6 +300,7 @@ impl Ty {
             Ty::Num(ty) | Ty::Other(ty) => crate::print::type_name(ty),
             Ty::Enum(name) => name.clone(),
             Ty::Row(model) => format!("a {model} row"),
+            Ty::Rows(model) => format!("{model} rows"),
         }
     }
     /// The declared type a variable of this kind gets; none for null and rows.
@@ -295,7 +310,7 @@ impl Ty {
             Ty::Text => Some(Type::Text),
             Ty::Num(ty) | Ty::Other(ty) => Some(ty.clone()),
             Ty::Enum(name) => Some(Type::Enum(name.clone())),
-            Ty::Null | Ty::Row(_) => None,
+            Ty::Null | Ty::Row(_) | Ty::Rows(_) => None,
         }
     }
 }
@@ -336,11 +351,75 @@ struct Checker<'a> {
     redis: Option<&'a str>,
     /// Every action's name: a routine cannot call one.
     actions: &'a [String],
+    /// Declared with `fn`: a redis write is refused outside `afterCommit`.
+    modern: bool,
+    /// Of `new` and `old`, those a trigger declared with `fn` did not take as parameters.
+    absent: Vec<&'static str>,
+    /// A lambda's parameter standing for a row of the model it queries: `row.field` is the
+    /// model's field.
+    alias: Option<(String, &'a Model)>,
+    /// Inside `afterCommit`.
+    after: bool,
+    /// Inside `batch`: the datasource it names.
+    batch: Option<&'a Datasource>,
+    /// What `findMany` variables hold. Their rows are read where they are used, so a use
+    /// must see what the declaration saw: no write in between (`writes`), same loop (`loops`).
+    rows: Vec<Rows>,
+    writes: usize,
+    loops: usize,
 }
+struct Rows {
+    name: String,
+    model: String,
+    filter: Option<Expr>,
+    writes: usize,
+    loops: usize,
+}
+/// Function forms that are statements, and those that give a value to `let` or `return`.
+const FORMS: [&str; 10] = [
+    "raise",
+    "insert",
+    "update",
+    "set",
+    "delete",
+    "each",
+    "batch",
+    "afterCommit",
+    "findOne",
+    "findMany",
+];
 
 type Result<T> = std::result::Result<T, SchemaError>;
 
 impl<'a> Checker<'a> {
+    fn new(schema: &'a Schema, signatures: &'a BTreeMap<String, Signature>) -> Self {
+        Checker {
+            p: Parser {
+                toks: Vec::new(),
+                i: 0,
+            },
+            schema,
+            signatures,
+            vars: Vec::new(),
+            trigger: None,
+            query: None,
+            policy: None,
+            columns: 0,
+            result: None,
+            action: None,
+            host: None,
+            redis: None,
+            actions: &[],
+            modern: false,
+            absent: Vec::new(),
+            alias: None,
+            after: false,
+            batch: None,
+            rows: Vec::new(),
+            writes: 0,
+            loops: 0,
+        }
+    }
     fn word(&self, word: &str) -> bool {
         matches!(self.p.peek(), Some(Tok::Ident(name)) if name == word)
     }
@@ -381,6 +460,7 @@ impl<'a> Checker<'a> {
             .model(&name)
             .ok_or(())
             .or_else(|()| at(pos, format!("unknown model `{name}`")))?;
+        self.in_batch(model, pos)?;
         self.place(model, pos, false)?;
         Ok(model)
     }
@@ -726,6 +806,7 @@ impl<'a> Checker<'a> {
                 let Some((model, _, events)) = self.trigger.clone() else {
                     return at(pos, format!("`{name}` exists only in a trigger"));
                 };
+                self.declared_row(&name, pos)?;
                 let (absent, event) = match name.as_str() {
                     "new" => (events == [Event::Delete], "delete"),
                     _ => (events == [Event::Insert], "insert"),
@@ -768,6 +849,13 @@ impl<'a> Checker<'a> {
         }
         if self.eat_op(".") {
             let (field_pos, field) = (self.p.pos(), self.p.ident()?);
+            // A lambda's row, which hides a variable of the same name.
+            if let Some(model) = (self.alias.as_ref()).and_then(|(a, m)| (*a == name).then_some(*m)) {
+                self.columns += 1;
+                let ty = self.field(model, &field, field_pos)?;
+                let model = model.name.clone();
+                return Ok((Expr::Column { model, field }, ty));
+            }
             // `Model.field` inside a query over that model, else a row variable's field.
             if let Some(model) = self.query.filter(|m| m.name == name) {
                 self.columns += 1;
@@ -796,6 +884,12 @@ impl<'a> Checker<'a> {
         // A variable wins over a field of the same name; `Model.field` reaches the field.
         if let Some(var) = self.vars.iter_mut().find(|v| v.name == name) {
             var.used = true;
+            if matches!(var.ty, Ty::Rows(_)) {
+                return at(
+                    pos,
+                    format!("`{name}` holds rows: pass it to `each` or `batch`, or return it from an action"),
+                );
+            }
             return Ok((Expr::Var(name), var.ty.clone()));
         }
         if let Some(model) = self.query
@@ -823,6 +917,12 @@ impl<'a> Checker<'a> {
     /// After `name(`: a query, a built-in or a declared function.
     fn call(&mut self, name: String, pos: Pos) -> Result<(Expr, Ty)> {
         if let Some(&(_, kind)) = QUERIES.iter().find(|(n, _)| *n == name) {
+            // `sum(Model, …)` is the function form; `sum(Model.field where …)` the older one.
+            let form = matches!(self.p.peek(), Some(Tok::Ident(n)) if self.schema.model(n).is_some())
+                && self.next_is(1, &Tok::Sym(','));
+            if form {
+                return self.query_form(kind);
+            }
             return self.query(kind, pos);
         }
         let args = self.args()?;
@@ -936,6 +1036,8 @@ impl<'a> Checker<'a> {
                     return at(pos, format!("`{name}` is a procedure and has no value"));
                 };
                 self.arguments(&name, signature, &args, pos)?;
+                // A function may write, so rows read before it are not the rows after it.
+                self.writes += 1;
                 (Ty::of(returns), false)
             }
         };
@@ -1039,26 +1141,249 @@ impl<'a> Checker<'a> {
                     format!("the value uses no field of `{}`", model.name),
                 );
             }
-            let ty = match (kind, ty) {
-                (QueryKind::Avg, Ty::Num(Type::Int)) => Ty::Num(Type::Float),
-                (QueryKind::Sum | QueryKind::Avg, Ty::Num(ty)) => Ty::Num(ty),
-                (QueryKind::Min | QueryKind::Max, ty)
-                    if !matches!(ty, Ty::Bool | Ty::Row(_) | Ty::Null) =>
-                {
-                    ty
-                }
-                (_, ty) => {
-                    return at(
-                        value_pos,
-                        format!("this aggregate cannot be taken over {}", ty.name()),
-                    );
-                }
-            };
+            let ty = Self::aggregate(kind, ty, value_pos)?;
             (model, Some(Box::new(value)), ty)
         };
         let filter = match self.eat_word("where") {
             true => Some(Box::new(self.filter(model)?)),
             false => None,
+        };
+        self.p.expect(')')?;
+        let query = Expr::Query {
+            kind,
+            model: model.name.clone(),
+            value,
+            filter,
+        };
+        Ok((query, ty))
+    }
+
+    /// What an aggregate over values of type `ty` gives.
+    fn aggregate(kind: QueryKind, ty: Ty, value_pos: Pos) -> Result<Ty> {
+        Ok(match (kind, ty) {
+            (QueryKind::Avg, Ty::Num(Type::Int)) => Ty::Num(Type::Float),
+            (QueryKind::Sum | QueryKind::Avg, Ty::Num(ty)) => Ty::Num(ty),
+            (QueryKind::Min | QueryKind::Max, ty)
+                if !matches!(ty, Ty::Bool | Ty::Row(_) | Ty::Null) =>
+            {
+                ty
+            }
+            (_, ty) => {
+                return at(
+                    value_pos,
+                    format!("this aggregate cannot be taken over {}", ty.name()),
+                );
+            }
+        })
+    }
+
+    // ---- function forms ----
+
+    /// Whether a lambda with one parameter starts here: `(name) =>`.
+    fn starts_lambda(&self) -> bool {
+        self.p.peek() == Some(&Tok::Sym('('))
+            && matches!(self.p.toks.get(self.p.i + 1), Some((Tok::Ident(_), _)))
+            && self.next_is(2, &Tok::Sym(')'))
+            && self.next_is(3, &Tok::Op("=>"))
+    }
+    /// `(name) =>`: the parameter and where it is.
+    fn lambda(&mut self) -> Result<(String, Pos)> {
+        if !self.starts_lambda() {
+            return at(self.p.pos(), "expected a function, as in `(row) => …`");
+        }
+        self.p.i += 1;
+        let (pos, name) = (self.p.pos(), self.name()?);
+        self.p.i += 2;
+        Ok((name, pos))
+    }
+    /// Which rows of `model` a function form means: `{ field: value }`, equal on every field
+    /// named, or `(row) => condition`.
+    fn predicate(&mut self, model: &'a Model) -> Result<Expr> {
+        let pos = self.p.pos();
+        if self.starts_lambda() {
+            let (name, _) = self.lambda()?;
+            let outer = (
+                self.alias.replace((name, model)),
+                self.query.take(),
+                self.columns,
+            );
+            let found = self.expr();
+            let used = self.columns > outer.2;
+            (self.alias, self.query, self.columns) = outer;
+            let (cond, ty) = found?;
+            if ty != Ty::Bool {
+                return at(pos, format!("a condition is Bool, found {}", ty.name()));
+            }
+            if !used {
+                return at(
+                    pos,
+                    format!("the condition uses no field of the `{}` row", model.name),
+                );
+            }
+            return Ok(cond);
+        }
+        if self.p.peek() != Some(&Tok::Sym('{')) {
+            return at(
+                pos,
+                "expected the rows meant: `{ field: value }` or `(row) => condition`",
+            );
+        }
+        let outer = self.alias.take();
+        let values = self.values(model, false);
+        self.alias = outer;
+        let column = |field: String| Expr::Column {
+            model: model.name.clone(),
+            field,
+        };
+        let equal = |(field, value): (String, Expr)| Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(column(field)),
+            right: Box::new(value),
+        };
+        let all = values?.into_iter().map(equal).reduce(|left, right| Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        });
+        all.ok_or(()).or_else(|()| {
+            at(
+                pos,
+                "`{}` names no field and would mean every row; leave the argument out for that",
+            )
+        })
+    }
+    /// The values an `update` sets: `{ field: value }`, or `(row) => { field: value }` when
+    /// a value is computed from the row.
+    fn changes(&mut self, model: &'a Model) -> Result<Vec<(String, Expr)>> {
+        let alias = match self.starts_lambda() {
+            true => Some((self.lambda()?.0, model)),
+            false => None,
+        };
+        let outer = std::mem::replace(&mut self.alias, alias);
+        let values = self.values(model, false);
+        self.alias = outer;
+        values
+    }
+    /// After `findMany(`: the model and which of its rows.
+    fn find_many(&mut self) -> Result<(&'a Model, Option<Expr>)> {
+        let model = self.model()?;
+        let filter = match self.p.eat(',') {
+            true => Some(self.predicate(model)?),
+            false => None,
+        };
+        self.p.expect(')')?;
+        Ok((model, filter))
+    }
+    /// Rows to loop over or return: `findMany(…)`, or a variable that holds one.
+    fn many(&mut self) -> Result<(&'a Model, Option<Expr>)> {
+        let (pos, name) = (self.p.pos(), self.p.ident()?);
+        if name == "findMany" && self.p.eat('(') {
+            return self.find_many();
+        }
+        let Some(rows) = self.rows.iter().find(|r| r.name == name) else {
+            return at(
+                pos,
+                "expected rows: `findMany(Model, …)` or a variable that holds one",
+            );
+        };
+        if (rows.writes, rows.loops) != (self.writes, self.loops) {
+            return at(
+                pos,
+                format!(
+                    "the rows of `{name}` are read here, not where it is declared, and a write or a loop lies between the two; write `findMany(…)` here"
+                ),
+            );
+        }
+        let model = (self.schema.model(&rows.model)).expect("rows name a model");
+        let filter = rows.filter.clone();
+        if let Some(var) = self.vars.iter_mut().find(|v| v.name == name) {
+            var.used = true;
+        }
+        self.in_batch(model, pos)?;
+        Ok((model, filter))
+    }
+    /// Inside `batch`, every model belongs to the datasource the batch names.
+    fn in_batch(&self, model: &Model, pos: Pos) -> Result<()> {
+        let (Some(batch), Some(source)) = (self.batch, self.schema.datasource_of(model)) else {
+            return Ok(());
+        };
+        if source.name == batch.name {
+            return Ok(());
+        }
+        at(
+            pos,
+            format!(
+                "`{}` is on datasource `{}` ({}); this is `batch {}` ({}). Every model in a `batch` must belong to the datasource it names",
+                model.name, source.name, source.provider, batch.name, batch.provider
+            ),
+        )
+    }
+    /// A trigger declared with `fn` reaches `new` and `old` as its parameters.
+    fn declared_row(&self, name: &str, pos: Pos) -> Result<()> {
+        match (self.absent.iter().find(|a| **a == name), &self.trigger) {
+            (Some(_), Some((model, ..))) => at(
+                pos,
+                format!(
+                    "this trigger does not take `{name}`; declare it: `{name}: {}?`",
+                    model.name
+                ),
+            ),
+            _ => Ok(()),
+        }
+    }
+    /// `sum(Model, where, (row) => value)` and the like, after the `(`; `count` and `exists`
+    /// take no value, and `where` may be left out of any of them.
+    fn query_form(&mut self, kind: QueryKind) -> Result<(Expr, Ty)> {
+        let model = self.model()?;
+        let counted = matches!(kind, QueryKind::Count | QueryKind::Exists);
+        // Of two arguments after the model, the first says which rows.
+        let mut depth = 0usize;
+        let mut more = false;
+        for (tok, _) in self.p.toks.iter().skip(self.p.i + 1) {
+            match tok {
+                Tok::Sym('(' | '[' | '{') => depth += 1,
+                Tok::Sym(',') if depth == 0 => more = true,
+                Tok::Sym(')' | ']' | '}') if depth == 0 => break,
+                Tok::Sym(')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+        }
+        self.p.expect(',')?;
+        let filter = match counted || more {
+            true => Some(Box::new(self.predicate(model)?)),
+            false => None,
+        };
+        let (value, ty) = if counted {
+            let ty = match kind {
+                QueryKind::Count => Ty::Num(Type::Int),
+                _ => Ty::Bool,
+            };
+            (None, ty)
+        } else {
+            if filter.is_some() {
+                self.p.expect(',')?;
+            }
+            let value_pos = self.p.pos();
+            let (name, _) = self.lambda()?;
+            let outer = (
+                self.alias.replace((name, model)),
+                self.query.take(),
+                self.columns,
+            );
+            let found = self.expr();
+            let used = self.columns > outer.2;
+            (self.alias, self.query, self.columns) = outer;
+            let (value, ty) = found?;
+            if !used {
+                return at(
+                    value_pos,
+                    format!("the value uses no field of the `{}` row", model.name),
+                );
+            }
+            (
+                Some(Box::new(value)),
+                Self::aggregate(kind, ty, value_pos)?,
+            )
         };
         self.p.expect(')')?;
         let query = Expr::Query {
@@ -1076,10 +1401,38 @@ impl<'a> Checker<'a> {
         self.p.expect('{')?;
         let mut body = Vec::new();
         while !self.p.eat('}') {
-            body.push(self.statement()?);
+            // `let rows = findMany(…)` is no statement of its own: the rows are read where
+            // `each`, `batch` or `return` uses them.
+            if self.word("let")
+                && self.next_is(2, &Tok::Op("="))
+                && self.next_is(3, &Tok::Ident("findMany".into()))
+                && self.next_is(4, &Tok::Sym('('))
+            {
+                self.p.i += 1;
+                let (pos, name) = (self.p.pos(), self.name()?);
+                self.p.i += 3;
+                let (model, filter) = self.find_many()?;
+                self.declare(&name, Ty::Rows(model.name.clone()), pos, true)?;
+                self.rows.push(Rows {
+                    name,
+                    model: model.name.clone(),
+                    filter,
+                    writes: self.writes,
+                    loops: self.loops,
+                });
+            } else {
+                body.push(self.statement()?);
+            }
             self.eat_op(";");
         }
         Ok(body)
+    }
+    /// The body of a loop: rows read outside it are not passed in.
+    fn loop_body(&mut self) -> Result<Vec<Stmt>> {
+        self.loops += 1;
+        let body = self.block();
+        self.loops -= 1;
+        body
     }
     fn condition(&mut self) -> Result<Expr> {
         self.p.expect('(')?;
@@ -1122,8 +1475,300 @@ impl<'a> Checker<'a> {
         Ok(values)
     }
     fn statement(&mut self) -> Result<Stmt> {
+        let stmt = self.one_statement()?;
+        let writes = matches!(
+            stmt,
+            Stmt::Assign { .. }
+                | Stmt::SetNew { .. }
+                | Stmt::Insert { .. }
+                | Stmt::Update { .. }
+                | Stmt::Delete { .. }
+                | Stmt::Call { .. }
+        );
+        self.writes += usize::from(writes);
+        Ok(stmt)
+    }
+    /// A function form that is a statement, after its name: `update(…)`, `each(…)`, ….
+    fn form(&mut self, word: &str, pos: Pos) -> Result<Stmt> {
+        self.p.expect('(')?;
+        let stmt = match word {
+            "raise" => match self.p.peek().cloned() {
+                Some(Tok::Str(text)) => {
+                    self.p.i += 1;
+                    Stmt::Raise(text)
+                }
+                _ => return at(self.p.pos(), "expected the message as a quoted string"),
+            },
+            "insert" => {
+                let model = self.model()?;
+                self.p.expect(',')?;
+                let values = self.changes(model)?;
+                self.insert(model, values, pos)?
+            }
+            "update" => {
+                let model = self.model()?;
+                self.p.expect(',')?;
+                let filter = self.predicate(model)?;
+                self.p.expect(',')?;
+                let values = self.changes(model)?;
+                if values.is_empty() {
+                    return at(pos, "nothing to set");
+                }
+                Stmt::Update {
+                    model: model.name.clone(),
+                    values,
+                    filter,
+                }
+            }
+            "set" => {
+                self.committed(pos, "set")?;
+                let (model, model_pos) = self.redis_target(pos)?;
+                self.p.expect(',')?;
+                let values = self.changes(model)?;
+                self.set(model, values, model_pos)?
+            }
+            "delete" if self.action.is_some() && self.redis_model().is_some() => {
+                self.committed(pos, "delete")?;
+                let (model, model_pos) = self.redis_target(pos)?;
+                self.p.expect(',')?;
+                let key = model.primary_key[0].clone();
+                let value_pos = self.p.pos();
+                let mut values = match self.p.peek() {
+                    Some(Tok::Sym('{')) => self.changes(model)?,
+                    _ => Vec::new(),
+                };
+                let value = match values.pop() {
+                    Some((field, value)) if field == key && values.is_empty() => value,
+                    _ => {
+                        return at(
+                            value_pos,
+                            format!(
+                                "a redis row is deleted by its key: `delete({}, {{ {key}: value }})`",
+                                model.name
+                            ),
+                        );
+                    }
+                };
+                self.redis_delete(model, key, value, model_pos)
+            }
+            "delete" => {
+                let model = self.model()?;
+                self.p.expect(',')?;
+                let filter = self.predicate(model)?;
+                Stmt::Delete {
+                    model: model.name.clone(),
+                    filter,
+                }
+            }
+            "each" => {
+                let (model, filter) = self.many()?;
+                self.p.expect(',')?;
+                let (row, row_pos) = self.lambda()?;
+                self.declare(&row, Ty::Row(model.name.clone()), row_pos, false)?;
+                let body = self.loop_body()?;
+                Stmt::For {
+                    row,
+                    model: model.name.clone(),
+                    filter,
+                    body,
+                }
+            }
+            "batch" => {
+                if self.batch.is_some() {
+                    return at(pos, "a `batch` inside a `batch` is refused");
+                }
+                let sources: Vec<String> = (self.schema.datasources.iter())
+                    .map(|d| format!("`{}` ({})", d.name, d.provider))
+                    .collect();
+                let sources = match sources.is_empty() {
+                    true => "this schema declares no datasource".to_string(),
+                    false => format!("this schema has {}", sources.join(" and ")),
+                };
+                let source_pos = self.p.pos();
+                let first = match self.p.peek() {
+                    Some(Tok::Ident(name)) => name.clone(),
+                    _ => String::new(),
+                };
+                let found = self.schema.datasources.iter().find(|d| d.name == first);
+                let Some(source) = found else {
+                    // Rows, a function or nothing where the datasource goes: none was named.
+                    let rows = first.is_empty()
+                        || first == "findMany"
+                        || self.rows.iter().any(|r| r.name == first);
+                    return match rows {
+                        true => at(
+                            pos,
+                            format!(
+                                "`batch` needs a datasource: write `batch(NAME, rows, (row) => {{ … }})`; {sources}"
+                            ),
+                        ),
+                        false => at(
+                            source_pos,
+                            format!("`{first}` is not a datasource; {sources}"),
+                        ),
+                    };
+                };
+                if source.provider == "redis" {
+                    return at(
+                        source_pos,
+                        format!(
+                            "`batch` over redis datasource `{first}` is not supported yet: a redis loop is one function call already"
+                        ),
+                    );
+                }
+                self.p.i += 1;
+                self.p.expect(',')?;
+                self.batch = Some(source);
+                let (model, filter) = self.many()?;
+                self.p.expect(',')?;
+                let (row, row_pos) = self.lambda()?;
+                self.declare(&row, Ty::Row(model.name.clone()), row_pos, false)?;
+                let body = self.loop_body()?;
+                self.batch = None;
+                Stmt::Batch {
+                    source: first,
+                    row,
+                    model: model.name.clone(),
+                    filter,
+                    body,
+                }
+            }
+            "afterCommit" => {
+                if self.action.is_none() {
+                    return at(pos, "`afterCommit` exists only in an action");
+                }
+                if self.after {
+                    return at(pos, "`afterCommit` inside `afterCommit`: one is enough");
+                }
+                if let Some(batch) = self.batch {
+                    return at(
+                        pos,
+                        format!(
+                            "`afterCommit` writes redis and this is `batch {}` ({}). Every model in a `batch` must belong to the datasource it names; move the redis write out of it",
+                            batch.name, batch.provider
+                        ),
+                    );
+                }
+                if !(self.p.eat('(') && self.p.eat(')') && self.eat_op("=>")) {
+                    return at(
+                        self.p.pos(),
+                        "expected a function that takes nothing: `afterCommit(() => …)`",
+                    );
+                }
+                self.after = true;
+                let body = match self.p.peek() {
+                    Some(Tok::Sym('{')) => self.block(),
+                    _ => self.statement().map(|stmt| vec![stmt]),
+                };
+                self.after = false;
+                let body = body?;
+                let queued = |stmt: &Stmt| match stmt {
+                    Stmt::Set { .. } => true,
+                    Stmt::Delete { model, .. } => (self.schema.model(model))
+                        .and_then(|m| self.schema.datasource_of(m))
+                        .is_some_and(|d| d.provider == "redis"),
+                    _ => false,
+                };
+                if body.is_empty() || !body.iter().all(queued) {
+                    return at(
+                        pos,
+                        "`afterCommit` holds only `set` and `delete` of redis models: nothing else can be made after the commit",
+                    );
+                }
+                Stmt::AfterCommit(body)
+            }
+            _ => unreachable!("`form` is called for a statement form"),
+        };
+        self.p.expect(')')?;
+        Ok(stmt)
+    }
+    /// A redis write is made after the commit, and a routine declared with `fn` says so.
+    fn committed(&self, pos: Pos, word: &str) -> Result<()> {
+        if self.after || self.action.is_none() {
+            return Ok(());
+        }
+        at(
+            pos,
+            format!(
+                "a redis write is made after the action's database commits, not in its transaction: write `afterCommit(() => {word}(…))`"
+            ),
+        )
+    }
+    /// The redis model a `set` or `delete` names next, taken.
+    fn redis_target(&mut self, pos: Pos) -> Result<(&'a Model, Pos)> {
+        if self.action.is_none() {
+            return at(pos, "`set` exists only in an action");
+        }
+        let model_pos = self.p.pos();
+        let Some(model) = self.redis_model() else {
+            let model = self.model()?;
+            return at(
+                model_pos,
+                format!(
+                    "`set` writes a redis model; use `insert` or `update` for `{}`",
+                    model.name
+                ),
+            );
+        };
+        self.p.i += 1;
+        self.in_batch(model, model_pos)?;
+        self.place(model, model_pos, true)?;
+        self.writable(model, model_pos)?;
+        Ok((model, model_pos))
+    }
+    fn insert(&self, model: &Model, values: Vec<(String, Expr)>, pos: Pos) -> Result<Stmt> {
+        for (field, scalar) in model.scalars() {
+            let given = values.iter().any(|(name, _)| name == field);
+            if !given && !scalar.nullable && scalar.default.is_none() {
+                return at(
+                    pos,
+                    format!("`{}.{field}` is required and has no default", model.name),
+                );
+            }
+        }
+        Ok(Stmt::Insert {
+            model: model.name.clone(),
+            values,
+        })
+    }
+    fn set(&self, model: &Model, values: Vec<(String, Expr)>, pos: Pos) -> Result<Stmt> {
+        for (field, scalar) in model.scalars() {
+            let given = values.iter().any(|(name, _)| name == field);
+            if !given && !scalar.nullable {
+                return at(
+                    pos,
+                    format!(
+                        "`{}.{field}` is required: `set` writes every column",
+                        model.name
+                    ),
+                );
+            }
+        }
+        Ok(Stmt::Set {
+            model: model.name.clone(),
+            values,
+        })
+    }
+    fn redis_delete(&self, model: &Model, key: String, value: Expr, _pos: Pos) -> Stmt {
+        Stmt::Delete {
+            model: model.name.clone(),
+            filter: Expr::Binary {
+                op: BinaryOp::Eq,
+                left: Box::new(Expr::Column {
+                    model: model.name.clone(),
+                    field: key,
+                }),
+                right: Box::new(value),
+            },
+        }
+    }
+    fn one_statement(&mut self) -> Result<Stmt> {
         let pos = self.p.pos();
         let word = self.p.ident()?;
+        let form = FORMS[..8].contains(&word.as_str()) && self.p.peek() == Some(&Tok::Sym('('));
+        if form {
+            return self.form(&word, pos);
+        }
         match word.as_str() {
             "let" => {
                 let (name_pos, name) = (self.p.pos(), self.name()?);
@@ -1134,15 +1779,17 @@ impl<'a> Checker<'a> {
                 if !self.eat_op("=") {
                     return at(self.p.pos(), "expected `=`");
                 }
-                if self.word("one") && self.next_is(1, &Tok::Sym('(')) {
+                let find = self.word("findOne");
+                if (find || self.word("one")) && self.next_is(1, &Tok::Sym('(')) {
                     if declared.is_some() {
                         return at(name_pos, "a row variable takes no type");
                     }
                     self.p.i += 2;
                     let model = self.model()?;
-                    let filter = match self.eat_word("where") {
-                        true => Some(self.filter(model)?),
-                        false => None,
+                    let filter = match find {
+                        true if self.p.eat(',') => Some(self.predicate(model)?),
+                        false if self.eat_word("where") => Some(self.filter(model)?),
+                        _ => None,
                     };
                     self.p.expect(')')?;
                     self.declare(&name, Ty::Row(model.name.clone()), name_pos, true)?;
@@ -1217,7 +1864,7 @@ impl<'a> Checker<'a> {
                     let to = bound(self)?;
                     self.p.expect(')')?;
                     self.declare(&row, Ty::Num(Type::Int), row_pos, false)?;
-                    let body = self.block()?;
+                    let body = self.loop_body()?;
                     return Ok(Stmt::Range {
                         var: row,
                         from,
@@ -1232,7 +1879,7 @@ impl<'a> Checker<'a> {
                 };
                 self.p.expect(')')?;
                 self.declare(&row, Ty::Row(model.name.clone()), row_pos, false)?;
-                let body = self.block()?;
+                let body = self.loop_body()?;
                 Ok(Stmt::For {
                     row,
                     model: model.name.clone(),
@@ -1260,14 +1907,27 @@ impl<'a> Checker<'a> {
                         };
                     }
                     Some(Returns::Rows(wanted)) => {
-                        if !(self.eat_word("all") && self.p.eat('(')) {
-                            return at(
-                                self.p.pos(),
-                                format!(
-                                    "this action returns {wanted}[]: write `return all({wanted} where …)`"
-                                ),
-                            );
+                        if !(self.word("all") && self.next_is(1, &Tok::Sym('('))) {
+                            let rows_pos = self.p.pos();
+                            let rows = matches!(self.p.peek(), Some(Tok::Ident(n)) if n == "findMany" || self.rows.iter().any(|r| r.name == *n));
+                            if !rows {
+                                return at(
+                                    rows_pos,
+                                    format!(
+                                        "this action returns {wanted}[]: write `return findMany({wanted}, …)`"
+                                    ),
+                                );
+                            }
+                            let (model, filter) = self.many()?;
+                            if model.name != wanted {
+                                return at(rows_pos, format!("this action returns {wanted}[]"));
+                            }
+                            return Ok(Stmt::ReturnRows {
+                                model: wanted,
+                                filter,
+                            });
                         }
+                        self.p.i += 2;
                         let (model_pos, model) = (self.p.pos(), self.model()?);
                         if model.name != wanted {
                             return at(model_pos, format!("this action returns {wanted}[]"));
@@ -1320,19 +1980,7 @@ impl<'a> Checker<'a> {
             "insert" => {
                 let model = self.model()?;
                 let values = self.values(model, false)?;
-                for (field, scalar) in model.scalars() {
-                    let given = values.iter().any(|(name, _)| name == field);
-                    if !given && !scalar.nullable && scalar.default.is_none() {
-                        return at(
-                            pos,
-                            format!("`{}.{field}` is required and has no default", model.name),
-                        );
-                    }
-                }
-                Ok(Stmt::Insert {
-                    model: model.name.clone(),
-                    values,
-                })
+                self.insert(model, values, pos)
             }
             "update" => {
                 let model = self.model()?;
@@ -1350,47 +1998,18 @@ impl<'a> Checker<'a> {
                 })
             }
             "set" => {
-                if self.action.is_none() {
-                    return at(pos, "`set` exists only in an action");
+                if self.modern {
+                    self.committed(pos, "set")?;
                 }
-                let model_pos = self.p.pos();
-                let Some(model) = self.redis_model() else {
-                    let model = self.model()?;
-                    return at(
-                        model_pos,
-                        format!(
-                            "`set` writes a redis model; use `insert` or `update` for `{}`",
-                            model.name
-                        ),
-                    );
-                };
-                self.p.i += 1;
-                self.place(model, model_pos, true)?;
-                self.writable(model, model_pos)?;
+                let (model, _) = self.redis_target(pos)?;
                 let values = self.values(model, false)?;
-                for (field, scalar) in model.scalars() {
-                    let given = values.iter().any(|(name, _)| name == field);
-                    if !given && !scalar.nullable {
-                        return at(
-                            pos,
-                            format!(
-                                "`{}.{field}` is required: `set` writes every column",
-                                model.name
-                            ),
-                        );
-                    }
-                }
-                Ok(Stmt::Set {
-                    model: model.name.clone(),
-                    values,
-                })
+                self.set(model, values, pos)
             }
             "delete" if self.action.is_some() && self.redis_model().is_some() => {
-                let model_pos = self.p.pos();
-                let model = self.redis_model().expect("the guard saw a redis model");
-                self.p.i += 1;
-                self.place(model, model_pos, true)?;
-                self.writable(model, model_pos)?;
+                if self.modern {
+                    self.committed(pos, "delete")?;
+                }
+                let (model, model_pos) = self.redis_target(pos)?;
                 let key = model.primary_key[0].clone();
                 let shape = format!(
                     "a redis row is deleted by its key: `delete {} where {key} == value`",
@@ -1406,17 +2025,7 @@ impl<'a> Checker<'a> {
                 let value_pos = self.p.pos();
                 let (value, found) = self.expr()?;
                 self.fit(&expected, &found, &value, value_pos, &format!("`{key}`"))?;
-                Ok(Stmt::Delete {
-                    model: model.name.clone(),
-                    filter: Expr::Binary {
-                        op: BinaryOp::Eq,
-                        left: Box::new(Expr::Column {
-                            model: model.name.clone(),
-                            field: key,
-                        }),
-                        right: Box::new(value),
-                    },
-                })
+                Ok(self.redis_delete(model, key, value, model_pos))
             }
             "delete" => {
                 let model = self.model()?;
@@ -1434,6 +2043,7 @@ impl<'a> Checker<'a> {
                 if word == "old" {
                     return at(pos, "`old` cannot be changed");
                 }
+                self.declared_row(&word, pos)?;
                 if !before || events == [Event::Delete] {
                     return at(
                         pos,
@@ -1489,8 +2099,8 @@ impl<'a> Checker<'a> {
 }
 
 /// Every operator, two-character ones first so the lexer takes the longest.
-const ALL_OPERATORS: [&str; 18] = [
-    "||", "&&", "==", "!=", "<=", ">=", "..", "<", ">", "+", "-", "*", "/", "%", "!", ".", ";", "=",
+const ALL_OPERATORS: [&str; 19] = [
+    "||", "&&", "==", "!=", "<=", ">=", "..", "=>", "<", ">", "+", "-", "*", "/", "%", "!", ".", ";", "=",
 ];
 
 /// The operator spelled `text`, as the lexer names it.
@@ -1535,6 +2145,12 @@ pub(crate) fn routines(
         params: Vec<Param>,
         /// Where the trigger's `when (` or the body's `{` begins.
         rest: usize,
+        /// Declared with `fn`.
+        modern: bool,
+        /// Of `new` and `old`, those a trigger declared with `fn` does not take.
+        absent: Vec<&'static str>,
+        /// Where the condition of `@trigger(…, when: condition)` begins.
+        when_at: Option<usize>,
     }
     let empty = BTreeMap::new();
     let mut headers = Vec::new();
@@ -1545,42 +2161,154 @@ pub(crate) fn routines(
                 i: start,
             },
             schema,
-            signatures: &empty,
-            vars: Vec::new(),
-            trigger: None,
-            query: None,
-            policy: None,
-            columns: 0,
-            result: None,
-            action: None,
-            host: None,
-            redis: None,
-            actions: &[],
+            ..Checker::new(schema, &empty)
         };
+        // An attribute before `fn` says what runs the routine: `@trigger(…)`, `@action`.
+        let mut attribute = None;
+        let (mut trigger, mut host, mut when_at) = (None, None, None);
+        let event = |c: &mut Checker| -> Result<Event> {
+            let event_pos = c.p.pos();
+            match c.p.ident()?.as_str() {
+                "insert" => Ok(Event::Insert),
+                "update" => Ok(Event::Update),
+                "delete" => Ok(Event::Delete),
+                _ => at(event_pos, "expected `insert`, `update` or `delete`"),
+            }
+        };
+        let timing = |c: &mut Checker| -> Result<bool> {
+            let timing_pos = c.p.pos();
+            match c.p.ident()?.as_str() {
+                "before" => Ok(true),
+                "after" => Ok(false),
+                _ => at(timing_pos, "expected `before` or `after`"),
+            }
+        };
+        // The postgresql datasource an action names to run in.
+        let named_host = |c: &mut Checker| -> Result<String> {
+            let (source_pos, source) = (c.p.pos(), c.p.ident()?);
+            match schema.datasources.iter().find(|d| d.name == source) {
+                Some(found) if found.provider != "redis" => Ok(source),
+                Some(_) => at(
+                    source_pos,
+                    format!("datasource `{source}` is redis; an action runs in a postgresql one"),
+                ),
+                None => at(
+                    source_pos,
+                    format!("datasource `{source}` is not declared"),
+                ),
+            }
+        };
+        if c.p.eat('@') {
+            let (attribute_pos, name) = (c.p.pos(), c.p.ident()?);
+            match name.as_str() {
+                "procedure" => {}
+                "action" => {
+                    if c.p.eat('(') {
+                        c.expect_word("in")?;
+                        c.p.expect(':')?;
+                        host = Some(named_host(&mut c)?);
+                        c.p.expect(')')?;
+                    }
+                }
+                "trigger" => {
+                    c.p.expect('(')?;
+                    let before = timing(&mut c)?;
+                    c.p.expect(',')?;
+                    c.p.expect('[')?;
+                    let mut events = Vec::new();
+                    while !c.p.eat(']') {
+                        if !events.is_empty() {
+                            c.p.expect(',')?;
+                        }
+                        let event_pos = c.p.pos();
+                        let event = event(&mut c)?;
+                        if events.contains(&event) {
+                            return at(event_pos, "an event is listed twice");
+                        }
+                        events.push(event);
+                    }
+                    if events.is_empty() {
+                        return at(c.p.pos(), "expected `insert`, `update` or `delete`");
+                    }
+                    c.p.expect(',')?;
+                    c.expect_word("on")?;
+                    c.p.expect(':')?;
+                    let model = c.model()?.name.clone();
+                    // `when: condition` is read with the body, once the functions are known.
+                    if c.p.eat(',') {
+                        c.expect_word("when")?;
+                        c.p.expect(':')?;
+                        when_at = Some(c.p.i);
+                        let mut depth = 0usize;
+                        loop {
+                            match c.p.peek() {
+                                Some(Tok::Sym('(')) => depth += 1,
+                                Some(Tok::Sym(')')) if depth == 0 => break,
+                                Some(Tok::Sym(')')) => depth -= 1,
+                                Some(_) => {}
+                                None => return at(attribute_pos, "`@trigger(` is not closed"),
+                            }
+                            c.p.i += 1;
+                        }
+                    }
+                    c.p.expect(')')?;
+                    trigger = Some((before, events, model));
+                }
+                _ => {
+                    return at(
+                        attribute_pos,
+                        format!(
+                            "`@{name}` is not a routine attribute; there are `@procedure`, `@trigger(…)` and `@action`"
+                        ),
+                    );
+                }
+            }
+            if c.p.peek() == Some(&Tok::Sym('@')) {
+                return at(c.p.pos(), "a routine takes one attribute");
+            }
+            attribute = Some((attribute_pos, name));
+        }
+        let keyword_pos = c.p.pos();
         let keyword = c.p.ident()?;
+        let modern = keyword == "fn";
+        if attribute.is_some() && !modern {
+            return at(keyword_pos, "an attribute is followed by `fn`");
+        }
         let (pos, name) = (c.p.pos(), c.name()?);
         if !valid_name(&name)
             || BUILTINS.contains(&name.as_str())
+            || FORMS.contains(&name.as_str())
             || QUERIES.iter().any(|(q, _)| *q == name)
         {
             return at(pos, format!("`{name}` cannot name a routine"));
         }
         let mut params = Vec::new();
+        let mut absent = Vec::new();
+        // What an action hands back, after the `:`.
+        let handed = |c: &mut Checker| -> Result<Option<Returns>> {
+            Ok(match c.p.eat(':') {
+                false => None,
+                true => match c.p.peek().cloned() {
+                    Some(Tok::Ident(model)) if schema.model(&model).is_some() => {
+                        c.p.i += 1;
+                        match c.p.eat('[') {
+                            true => {
+                                c.p.expect(']')?;
+                                Some(Returns::Rows(model))
+                            }
+                            false => Some(Returns::Row(model)),
+                        }
+                    }
+                    _ => Some(Returns::Value(c.ty()?)),
+                },
+            })
+        };
         let kind = if keyword == "trigger" {
-            let before = match c.p.ident()?.as_str() {
-                "before" => true,
-                "after" => false,
-                _ => return at(c.p.pos(), "expected `before` or `after`"),
-            };
+            let before = timing(&mut c)?;
             let mut events = Vec::new();
             loop {
                 let event_pos = c.p.pos();
-                let event = match c.p.ident()?.as_str() {
-                    "insert" => Event::Insert,
-                    "update" => Event::Update,
-                    "delete" => Event::Delete,
-                    _ => return at(event_pos, "expected `insert`, `update` or `delete`"),
-                };
+                let event = event(&mut c)?;
                 if events.contains(&event) {
                     return at(event_pos, "an event is listed twice");
                 }
@@ -1591,6 +2319,36 @@ pub(crate) fn routines(
             }
             c.expect_word("on")?;
             let model = c.model()?.name.clone();
+            RoutineKind::Trigger {
+                before,
+                events,
+                model,
+                when: None,
+            }
+        } else if let Some((before, events, model)) = trigger {
+            // The rows it sees are its parameters: `new: Model?`, `old: Model?`.
+            absent = vec!["new", "old"];
+            c.p.expect('(')?;
+            while !c.p.eat(')') {
+                if absent.len() < 2 {
+                    c.p.expect(',')?;
+                }
+                let (param_pos, param) = (c.p.pos(), c.p.ident()?);
+                let shape = format!(
+                    "a trigger on `{model}` takes `new: {model}?` and `old: {model}?`, or either"
+                );
+                let Some(index) = absent.iter().position(|a| *a == param) else {
+                    return at(param_pos, shape);
+                };
+                absent.remove(index);
+                c.p.expect(':')?;
+                if !(c.eat_word(&model) && c.p.eat('?')) {
+                    return at(c.p.pos(), shape);
+                }
+            }
+            if c.p.peek() == Some(&Tok::Sym(':')) {
+                return at(c.p.pos(), "a trigger returns no value");
+            }
             RoutineKind::Trigger {
                 before,
                 events,
@@ -1613,51 +2371,35 @@ pub(crate) fn routines(
                     ty: c.ty()?,
                 });
             }
+            let attribute = attribute.as_ref().map(|(_, name)| name.as_str());
             if keyword == "function" {
                 c.p.expect(':')?;
                 RoutineKind::Function { returns: c.ty()? }
             } else if keyword == "action" {
-                let returns = match c.p.eat(':') {
-                    false => None,
-                    true => match c.p.peek().cloned() {
-                        Some(Tok::Ident(model)) if schema.model(&model).is_some() => {
-                            c.p.i += 1;
-                            match c.p.eat('[') {
-                                true => {
-                                    c.p.expect(']')?;
-                                    Some(Returns::Rows(model))
-                                }
-                                false => Some(Returns::Row(model)),
-                            }
-                        }
-                        _ => Some(Returns::Value(c.ty()?)),
-                    },
-                };
+                let returns = handed(&mut c)?;
                 // `in NAME` says which postgresql datasource runs it.
                 let source = match c.eat_word("in") {
                     false => None,
-                    true => {
-                        let (source_pos, source) = (c.p.pos(), c.p.ident()?);
-                        match schema.datasources.iter().find(|d| d.name == source) {
-                            Some(found) if found.provider != "redis" => Some(source),
-                            Some(_) => {
-                                return at(
-                                    source_pos,
-                                    format!(
-                                        "datasource `{source}` is redis; an action runs in a postgresql one"
-                                    ),
-                                );
-                            }
-                            None => {
-                                return at(
-                                    source_pos,
-                                    format!("datasource `{source}` is not declared"),
-                                );
-                            }
-                        }
-                    }
+                    true => Some(named_host(&mut c)?),
                 };
                 RoutineKind::Action { returns, source }
+            } else if attribute == Some("action") {
+                RoutineKind::Action {
+                    returns: handed(&mut c)?,
+                    source: host,
+                }
+            } else if attribute == Some("procedure") {
+                if c.p.peek() == Some(&Tok::Sym(':')) {
+                    return at(
+                        c.p.pos(),
+                        "a procedure returns no value; without `@procedure`, a `fn` that returns one is a function",
+                    );
+                }
+                RoutineKind::Procedure
+            } else if modern && c.p.eat(':') {
+                // A plain `fn` that returns a value is a function, and one that does not is
+                // a procedure.
+                RoutineKind::Function { returns: c.ty()? }
             } else {
                 RoutineKind::Procedure
             }
@@ -1668,6 +2410,9 @@ pub(crate) fn routines(
             kind,
             params,
             rest: c.p.i,
+            modern,
+            absent,
+            when_at,
         });
     }
     let mut signatures = BTreeMap::new();
@@ -1724,17 +2469,7 @@ pub(crate) fn routines(
                 i: header.rest,
             },
             schema,
-            signatures: &signatures,
-            vars: Vec::new(),
-            trigger: None,
-            query: None,
-            policy: None,
-            columns: 0,
-            result: None,
-            action: None,
-            host: None,
-            redis: None,
-            actions: &[],
+            ..Checker::new(schema, &signatures)
         };
         for param in &header.params {
             c.declare(&param.name, Ty::of(&param.ty), header.pos, false)?;
@@ -1757,10 +2492,26 @@ pub(crate) fn routines(
                 );
             }
             c.trigger = Some((model, *before, events.clone()));
-            if c.eat_word("when") {
+            c.absent = header.absent.clone();
+            if c.eat_word("when") || header.when_at.is_some() {
                 // The database evaluates this before the row exists or after it is gone.
                 let when_pos = c.p.pos();
-                let cond = c.condition()?;
+                let cond = match header.when_at {
+                    None => c.condition()?,
+                    Some(start) => {
+                        c.p.i = start;
+                        let (cond, ty) = c.expr()?;
+                        let end = c.p.pos();
+                        if ty != Ty::Bool {
+                            return at(end, format!("a condition is Bool, found {}", ty.name()));
+                        }
+                        if c.p.peek() != Some(&Tok::Sym(')')) {
+                            return at(end, "unexpected text after the condition");
+                        }
+                        c.p.i = header.rest;
+                        cond
+                    }
+                };
                 let uses = |row: &str| mentions(&cond, row);
                 if (uses("old") && events.contains(&Event::Insert))
                     || (uses("new") && events.contains(&Event::Delete))
@@ -1780,6 +2531,7 @@ pub(crate) fn routines(
             c.result = Some(Ty::of(returns));
         }
         c.actions = &actions;
+        c.modern = header.modern;
         if let RoutineKind::Action { returns, source } = &header.kind {
             c.action = Some(returns.clone());
             c.host = (schema.datasources.iter())
@@ -1879,16 +2631,8 @@ pub(crate) fn condition(
         p: Parser { toks, i: start },
         schema,
         signatures: &signatures,
-        vars: Vec::new(),
-        trigger: None,
-        query: None,
         policy: Some(model),
-        columns: 0,
-        result: None,
-        action: None,
-        host: None,
-        redis: None,
-        actions: &[],
+        ..Checker::new(schema, &signatures)
     };
     let pos = c.p.pos();
     let (cond, ty) = c.expr()?;
@@ -2117,7 +2861,60 @@ fn body_text(out: &mut String, body: &[Stmt], depth: usize) {
                 let args: Vec<String> = args.iter().map(expr_text).collect();
                 let _ = writeln!(out, "{pad}{name}({})", args.join(", "));
             }
+            Stmt::AfterCommit(body) => {
+                let _ = writeln!(out, "{pad}afterCommit(() => {{");
+                body_text(out, body, depth + 1);
+                let _ = writeln!(out, "{pad}}})");
+            }
+            Stmt::Batch {
+                source,
+                row,
+                model,
+                filter,
+                body,
+            } => {
+                // The loop's row names the rows in the condition too: it is free there.
+                let rows = match filter {
+                    Some(filter) => {
+                        let cond = expr_text(&as_row(filter, model, row));
+                        format!("findMany({model}, ({row}) => {cond})")
+                    }
+                    None => format!("findMany({model})"),
+                };
+                let _ = writeln!(out, "{pad}batch({source}, {rows}, ({row}) => {{");
+                body_text(out, body, depth + 1);
+                let _ = writeln!(out, "{pad}}})");
+            }
         }
+    }
+}
+
+/// `expr` with the fields of `model` written as fields of the row `row`, as a lambda over
+/// the model's rows spells them. A query inside it has its own rows and is left as it is.
+fn as_row(expr: &Expr, model: &str, row: &str) -> Expr {
+    let again = |inner: &Expr| Box::new(as_row(inner, model, row));
+    match expr {
+        Expr::Column { model: of, field } if of == model => Expr::Field {
+            row: row.into(),
+            field: field.clone(),
+        },
+        Expr::Not(inner) => Expr::Not(again(inner)),
+        Expr::Neg(inner) => Expr::Neg(again(inner)),
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: again(left),
+            right: again(right),
+        },
+        Expr::Call {
+            name,
+            args,
+            builtin,
+        } => Expr::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| as_row(a, model, row)).collect(),
+            builtin: *builtin,
+        },
+        other => other.clone(),
     }
 }
 
@@ -2345,6 +3142,17 @@ fn refs(routine: &Routine) -> Refs {
                 Stmt::Call { name, args } => {
                     out.calls.insert(name.clone());
                     args.iter().for_each(|a| expr(a, out));
+                }
+                Stmt::AfterCommit(inner) => body(inner, out),
+                Stmt::Batch {
+                    model,
+                    filter,
+                    body: inner,
+                    ..
+                } => {
+                    out.models.insert(model.clone());
+                    filter.iter().for_each(|f| expr(f, out));
+                    body(inner, out);
                 }
             }
         }

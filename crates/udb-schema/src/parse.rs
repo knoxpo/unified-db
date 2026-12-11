@@ -1466,7 +1466,28 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     let mut declared = BTreeSet::new();
     while parser.peek().is_some() {
         let pos = parser.pos();
+        // A routine's attribute, `@action` or `@trigger(…)`, comes before its `fn`. Here it
+        // is only stepped over; the routine is read after the models.
+        let start = parser.i;
+        while parser.eat('@') {
+            parser.ident()?;
+            let mut depth = 0usize;
+            while depth > 0 || parser.peek() == Some(&Tok::Sym('(')) {
+                match parser.peek() {
+                    Some(Tok::Sym('(')) => depth += 1,
+                    Some(Tok::Sym(')')) => depth -= 1,
+                    Some(_) => {}
+                    None => return at(pos, "this attribute is not closed"),
+                }
+                parser.i += 1;
+            }
+        }
+        let attributed = parser.i > start;
+        let keyword_pos = parser.pos();
         let keyword = parser.ident()?;
+        if attributed && keyword != "fn" {
+            return at(keyword_pos, "an attribute is followed by `fn`");
+        }
         // `import { a, b } from "path"`
         if keyword == "import" {
             parser.expect('{')?;
@@ -1512,10 +1533,10 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
             "type" => raw_types.push(parser.block()?),
             // A routine is read after the models it refers to; here only its extent is found:
             // from the keyword to the brace that closes its body.
-            "function" | "procedure" | "trigger" | "action" | "policy" => {
+            "fn" | "function" | "procedure" | "trigger" | "action" | "policy" => {
                 match keyword.as_str() {
                     "policy" => policy_starts.push(parser.i - 1),
-                    _ => routine_starts.push(parser.i - 1),
+                    _ => routine_starts.push(start),
                 }
                 while parser.peek().is_some_and(|t| *t != Tok::Sym('{')) {
                     parser.i += 1;
@@ -2145,9 +2166,18 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     let own = crate::logic::routines(&parser.toks, &routine_starts, &schema, &known)?;
     let starts: BTreeMap<String, usize> = routine_starts
         .iter()
-        .filter_map(|&i| match parser.toks.get(i + 1) {
-            Some((Tok::Ident(name), _)) => Some((name.clone(), i)),
-            _ => None,
+        .filter_map(|&i| {
+            // The name follows the keyword, which follows the attribute when there is one.
+            let attributed = parser.toks[i].0 == Tok::Sym('@');
+            let is_fn = |t: &(Tok, Pos)| t.0 == Tok::Ident("fn".into());
+            let keyword = match attributed {
+                true => i + parser.toks[i..].iter().position(is_fn)?,
+                false => i,
+            };
+            match parser.toks.get(keyword + 1) {
+                Some((Tok::Ident(name), _)) => Some((name.clone(), i)),
+                _ => None,
+            }
         })
         .collect();
     let mut origin = routine_origin;

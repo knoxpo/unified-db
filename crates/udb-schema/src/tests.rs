@@ -2276,3 +2276,46 @@ fn the_typescript_action_test_clients_are_current() {
     assert!(main.contains("null, REDIS_MODELS)) as void"));
     assert!(!main.contains("asession\\\"") && main.contains("\"table\":\"asession\",\"ttl\":60"));
 }
+
+/// The store example's routines in the function forms mean what they meant in the keyword
+/// forms, statement for statement; the one difference is that a redis write now sits in
+/// `afterCommit`.
+#[test]
+fn function_forms_mean_what_the_keyword_forms_meant() {
+    use crate::logic::Stmt;
+    let store = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/store");
+    let modern = crate::parse_file(&store.join("schema.udb")).unwrap();
+    let dir = std::env::temp_dir().join(format!("udb-keyword-forms-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(&store).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "udb") {
+            std::fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let keywords = include_str!("testdata/store-logic-keywords.udb");
+    std::fs::write(dir.join("logic.udb"), keywords).unwrap();
+    let old = crate::parse_file(&dir.join("schema.udb"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let old = old.unwrap();
+    fn flat(body: &[Stmt]) -> Vec<Stmt> {
+        body.iter()
+            .flat_map(|stmt| match stmt {
+                Stmt::AfterCommit(inner) => inner.clone(),
+                other => vec![other.clone()],
+            })
+            .collect()
+    }
+    assert_eq!(modern.routines.len(), old.routines.len());
+    for (new, old) in modern.routines.iter().zip(&old.routines) {
+        assert_eq!((&new.name, &new.kind), (&old.name, &old.kind));
+        assert_eq!(new.params, old.params, "{}", new.name);
+        assert_eq!(flat(&new.body), old.body, "{}", new.name);
+    }
+    let wrapped = |name: &str| {
+        let routine = modern.routines.iter().find(|r| r.name == name).unwrap();
+        routine.body.iter().any(|s| matches!(s, Stmt::AfterCommit(_)))
+    };
+    assert!(wrapped("signIn") && wrapped("signOut"));
+    assert_eq!(parse(&print(&modern)).unwrap(), modern, "printing keeps afterCommit");
+}

@@ -1,0 +1,92 @@
+// Database logic, compiled to PL/pgSQL by `udb push`. Importing the models brings the rest
+// of them, and the types and roles they use.
+
+import { Customer, Product, Order, OrderItem, Review } from "./models.udb"
+import { StockEvent } from "./storage.udb"
+import { SessionCache } from "./tasks.udb"
+
+// The total of an order from its items; 0 when it has none.
+function orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+// Adds stock. A non-positive amount is refused.
+procedure restock(productId: Int, amount: Int) {
+  if (amount <= 0) {
+    raise "restock amount must be positive"
+  }
+  update Product set { stock: stock + amount } where id == productId
+}
+
+// Pays a pending order and takes its items out of stock, all or nothing.
+procedure payOrder(orderId: Int) {
+  let order = one(Order where id == orderId)
+  if (order == null) {
+    raise "no such order"
+  }
+  if (order.status != "pending") {
+    raise "only a pending order can be paid"
+  }
+  for (item in OrderItem where OrderItem.orderId == orderId) {
+    let product = one(Product where id == item.productId)
+    if (product.stock < item.qty) {
+      raise "not enough stock"
+    }
+    update Product set { stock: stock - item.qty } where id == item.productId
+  }
+  update Order set { status: "paid" } where id == orderId
+}
+
+trigger touchProduct before update on Product {
+  new.updatedAt = now()
+}
+
+// Every stock change leaves a row in StockEvent.
+trigger auditStock after update on Product when (old.stock != new.stock) {
+  insert StockEvent { productId: new.id, delta: new.stock - old.stock }
+}
+
+// An order's total follows its items.
+trigger keepOrderTotal after insert, update, delete on OrderItem {
+  let orderId = coalesce(new.orderId, old.orderId)
+  update Order set { total: orderTotal(orderId) } where id == orderId
+}
+
+trigger checkRating before insert, update on Review {
+  if (new.rating < 1 || new.rating > 5) {
+    raise "rating must be between 1 and 5"
+  }
+}
+
+// A customer whose paid orders reach 1000 cents becomes gold.
+trigger promoteGold after update on Order when (old.status != new.status) {
+  let spent = sum(Order.total where Order.customerId == new.customerId && Order.status == "paid")
+  if (spent != null && spent >= 1000) {
+    update Customer set { tier: "gold" } where id == new.customerId
+  }
+}
+
+// Actions are run by a client. Each runs in the store database; a `set` or `delete` of a
+// redis model is queued, and the client makes it after the store commits. The two are not
+// one transaction: a session that fails to write leaves the store as the action left it.
+action signIn(customerId: Int, token: Text): Customer {
+  let customer = one(Customer where id == customerId)
+  if (customer == null) {
+    raise "no such customer"
+  }
+  set SessionCache { token: token, customerId: customer.id }
+  return customer
+}
+
+action signOut(token: Text) in store {
+  delete SessionCache where token == token
+}
+
+// A read the model API could make too, kept in the schema under a name.
+action ordersOf(customerId: Int): Order[] {
+  return all(Order where Order.customerId == customerId)
+}
