@@ -264,7 +264,10 @@ fn writes(body: &[Stmt], out: &mut Vec<String>) {
                 writes(then, out);
                 writes(otherwise, out);
             }
-            Stmt::For { body, .. } | Stmt::Range { body, .. } => writes(body, out),
+            Stmt::For { body, .. }
+            | Stmt::Range { body, .. }
+            | Stmt::Batch { body, .. }
+            | Stmt::AfterCommit(body) => writes(body, out),
             _ => {}
         }
     }

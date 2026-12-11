@@ -656,6 +656,17 @@ impl<'a> Compiler<'a> {
                         qualified(&("public".into(), name.clone()))
                     );
                 }
+                // The writes inside are queued where they stand; the client makes them
+                // after the commit, as it does for one written without `afterCommit`.
+                Stmt::AfterCommit(inner) => self.body(out, inner, kind, depth)?,
+                // A row loop would give the same rows changed, not the set-based statements
+                // `batch` promises, so it is refused until those are emitted.
+                Stmt::Batch { source, .. } => {
+                    return Err(format!(
+                        "`batch({source}, …)` is checked but not compiled yet: a loop is not rewritten to set-based statements; use `each` to run it row by row"
+                    )
+                    .into());
+                }
             }
         }
         Ok(())
@@ -724,6 +735,9 @@ fn declared(body: &[Stmt], out: &mut Vec<(String, Holds)>) {
                 declared(otherwise, out);
             }
             Stmt::For {
+                row, model, body, ..
+            }
+            | Stmt::Batch {
                 row, model, body, ..
             } => {
                 out.push((row.clone(), Holds::Row(model.clone())));

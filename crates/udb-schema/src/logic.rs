@@ -850,7 +850,8 @@ impl<'a> Checker<'a> {
         if self.eat_op(".") {
             let (field_pos, field) = (self.p.pos(), self.p.ident()?);
             // A lambda's row, which hides a variable of the same name.
-            if let Some(model) = (self.alias.as_ref()).and_then(|(a, m)| (*a == name).then_some(*m)) {
+            if let Some(model) = (self.alias.as_ref()).and_then(|(a, m)| (*a == name).then_some(*m))
+            {
                 self.columns += 1;
                 let ty = self.field(model, &field, field_pos)?;
                 let model = model.name.clone();
@@ -887,7 +888,9 @@ impl<'a> Checker<'a> {
             if matches!(var.ty, Ty::Rows(_)) {
                 return at(
                     pos,
-                    format!("`{name}` holds rows: pass it to `each` or `batch`, or return it from an action"),
+                    format!(
+                        "`{name}` holds rows: pass it to `each` or `batch`, or return it from an action"
+                    ),
                 );
             }
             return Ok((Expr::Var(name), var.ty.clone()));
@@ -1240,11 +1243,14 @@ impl<'a> Checker<'a> {
             left: Box::new(column(field)),
             right: Box::new(value),
         };
-        let all = values?.into_iter().map(equal).reduce(|left, right| Expr::Binary {
-            op: BinaryOp::And,
-            left: Box::new(left),
-            right: Box::new(right),
-        });
+        let all = values?
+            .into_iter()
+            .map(equal)
+            .reduce(|left, right| Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
         all.ok_or(()).or_else(|()| {
             at(
                 pos,
@@ -1380,10 +1386,7 @@ impl<'a> Checker<'a> {
                     format!("the value uses no field of the `{}` row", model.name),
                 );
             }
-            (
-                Some(Box::new(value)),
-                Self::aggregate(kind, ty, value_pos)?,
-            )
+            (Some(Box::new(value)), Self::aggregate(kind, ty, value_pos)?)
         };
         self.p.expect(')')?;
         let query = Expr::Query {
@@ -2100,7 +2103,8 @@ impl<'a> Checker<'a> {
 
 /// Every operator, two-character ones first so the lexer takes the longest.
 const ALL_OPERATORS: [&str; 19] = [
-    "||", "&&", "==", "!=", "<=", ">=", "..", "=>", "<", ">", "+", "-", "*", "/", "%", "!", ".", ";", "=",
+    "||", "&&", "==", "!=", "<=", ">=", "..", "=>", "<", ">", "+", "-", "*", "/", "%", "!", ".",
+    ";", "=",
 ];
 
 /// The operator spelled `text`, as the lexer names it.
@@ -2192,10 +2196,7 @@ pub(crate) fn routines(
                     source_pos,
                     format!("datasource `{source}` is redis; an action runs in a postgresql one"),
                 ),
-                None => at(
-                    source_pos,
-                    format!("datasource `{source}` is not declared"),
-                ),
+                None => at(source_pos, format!("datasource `{source}` is not declared")),
             }
         };
         if c.p.eat('@') {

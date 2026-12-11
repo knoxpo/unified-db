@@ -2314,8 +2314,410 @@ fn function_forms_mean_what_the_keyword_forms_meant() {
     }
     let wrapped = |name: &str| {
         let routine = modern.routines.iter().find(|r| r.name == name).unwrap();
-        routine.body.iter().any(|s| matches!(s, Stmt::AfterCommit(_)))
+        routine
+            .body
+            .iter()
+            .any(|s| matches!(s, Stmt::AfterCommit(_)))
     };
     assert!(wrapped("signIn") && wrapped("signOut"));
-    assert_eq!(parse(&print(&modern)).unwrap(), modern, "printing keeps afterCommit");
+    assert_eq!(
+        parse(&print(&modern)).unwrap(),
+        modern,
+        "printing keeps afterCommit"
+    );
+}
+
+mod function_forms {
+    use super::*;
+    use crate::logic::{Event, Returns, RoutineKind, Stmt};
+
+    fn other() -> String {
+        format!(
+            "{TWO_SOURCES}datasource other {{\n  provider \"postgresql\"\n}}\n\nmodel Audit in other {{\n  id Int @id\n}}\n"
+        )
+    }
+    /// The error `routine` gets after `before`: its message, and its line and column within
+    /// the routine.
+    fn refused(before: &str, routine: &str) -> (String, usize, usize) {
+        let error = parse(&format!("{before}{routine}\n")).unwrap_err();
+        let lines = before.matches('\n').count();
+        (error.message, error.line - lines, error.column)
+    }
+
+    /// `fn` declares every routine: what it returns and its attribute say which kind.
+    #[test]
+    fn an_attribute_and_the_return_type_say_what_a_fn_is() {
+        let source = format!(
+            "{TWO_SOURCES}
+fn total(id: Int): Int {{
+  return count(Order, {{ customerId: id }})
+}}
+
+fn plain(id: Int) {{
+  delete(Order, {{ id: id }})
+}}
+
+@procedure
+fn marked(id: Int) {{
+  plain(id)
+}}
+
+@trigger(before, [insert, update], on: Order, when: new.customerId > 0)
+fn guard(new: Order?) {{
+  if (new.id < 0) {{
+    raise(\"no\")
+  }}
+}}
+
+@action(in: main)
+fn signOut(token: Text) {{
+  afterCommit(() => delete(Session, {{ token: token }}))
+}}
+
+@action
+fn orders(id: Int): Order[] {{
+  let rows = findMany(Order, (o) => o.customerId == id && o.id > 0)
+  return rows
+}}
+"
+        );
+        let schema = parse(&source).unwrap();
+        let kind = |name: &str| {
+            &schema
+                .routines
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .kind
+        };
+        assert_eq!(kind("total"), &RoutineKind::Function { returns: Type::Int });
+        assert_eq!(kind("plain"), &RoutineKind::Procedure);
+        assert_eq!(kind("marked"), &RoutineKind::Procedure);
+        let RoutineKind::Trigger {
+            before,
+            events,
+            model,
+            when,
+        } = kind("guard")
+        else {
+            panic!("guard is a trigger");
+        };
+        assert!(*before && model == "Order" && when.is_some());
+        assert_eq!(events, &[Event::Insert, Event::Update]);
+        assert_eq!(
+            kind("signOut"),
+            &RoutineKind::Action {
+                returns: None,
+                source: Some("main".into())
+            }
+        );
+        assert_eq!(
+            kind("orders"),
+            &RoutineKind::Action {
+                returns: Some(Returns::Rows("Order".into())),
+                source: None
+            }
+        );
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+
+        // The same routines in the keyword forms give the same tree, `afterCommit` aside.
+        let keywords = format!(
+            "{TWO_SOURCES}
+function total(id: Int): Int {{
+  return count(Order where customerId == id)
+}}
+
+procedure plain(id: Int) {{
+  delete Order where Order.id == id
+}}
+
+procedure marked(id: Int) {{
+  plain(id)
+}}
+
+trigger guard before insert, update on Order when (new.customerId > 0) {{
+  if (new.id < 0) {{
+    raise \"no\"
+  }}
+}}
+
+action signOut(token: Text) in main {{
+  delete Session where token == token
+}}
+
+action orders(id: Int): Order[] {{
+  return all(Order where customerId == id && Order.id > 0)
+}}
+"
+        );
+        let keywords = parse(&keywords).unwrap();
+        for (new, old) in schema.routines.iter().zip(&keywords.routines) {
+            assert_eq!((&new.name, &new.kind), (&old.name, &old.kind));
+            match new.body.as_slice() {
+                [Stmt::AfterCommit(inner)] => assert_eq!(inner, &old.body),
+                body => assert_eq!(body, old.body),
+            }
+        }
+    }
+
+    /// A batch names its datasource and holds only that datasource's models; a valid one
+    /// is kept as a batch, not as a loop.
+    #[test]
+    fn a_batch_names_its_datasource_and_stays_in_it() {
+        let before = other();
+        let sources =
+            "this schema has `main` (postgresql) and `cache` (redis) and `other` (postgresql)";
+        let cases = [
+            (
+                "fn p(id: Int) {\n  batch(findMany(Order, { customerId: id }), (o) => {\n  })\n}",
+                format!("`batch` needs a datasource: write `batch(NAME, rows, (row) => {{ … }})`; {sources}"),
+                (2, 3),
+            ),
+            (
+                "fn p(id: Int) {\n  let rows = findMany(Order, { customerId: id })\n  batch(rows, (o) => {\n  })\n}",
+                format!("`batch` needs a datasource: write `batch(NAME, rows, (row) => {{ … }})`; {sources}"),
+                (3, 3),
+            ),
+            (
+                "fn p() {\n  batch(mian, findMany(Order), (o) => {\n  })\n}",
+                format!("`mian` is not a datasource; {sources}"),
+                (2, 9),
+            ),
+            (
+                "fn p() {\n  batch(main, findMany(Order), (o) => {\n    delete(Audit, { id: o.id })\n  })\n}",
+                "`Audit` is on datasource `other` (postgresql); this is `batch main` (postgresql). Every model in a `batch` must belong to the datasource it names".into(),
+                (3, 12),
+            ),
+            (
+                "fn p() {\n  batch(main, findMany(Audit), (a) => {\n  })\n}",
+                "`Audit` is on datasource `other` (postgresql); this is `batch main` (postgresql). Every model in a `batch` must belong to the datasource it names".into(),
+                (2, 24),
+            ),
+            (
+                "fn p() {\n  let rows = findMany(Audit)\n  batch(main, rows, (a) => {\n  })\n}",
+                "`Audit` is on datasource `other` (postgresql); this is `batch main` (postgresql). Every model in a `batch` must belong to the datasource it names".into(),
+                (3, 15),
+            ),
+            (
+                "@action\nfn p() {\n  batch(main, findMany(Order), (o) => {\n    afterCommit(() => delete(Session, { token: \"t\" }))\n  })\n}",
+                "`afterCommit` writes redis and this is `batch main` (postgresql). Every model in a `batch` must belong to the datasource it names; move the redis write out of it".into(),
+                (4, 5),
+            ),
+            (
+                "fn p() {\n  batch(cache, findMany(Order), (o) => {\n  })\n}",
+                "`batch` over redis datasource `cache` is not supported yet: a redis loop is one function call already".into(),
+                (2, 9),
+            ),
+            (
+                "fn p() {\n  batch(main, findMany(Order), (o) => {\n    batch(main, findMany(Customer), (c) => {\n    })\n  })\n}",
+                "a `batch` inside a `batch` is refused".into(),
+                (3, 5),
+            ),
+        ];
+        for (routine, message, place) in cases {
+            let (found, line, column) = refused(&before, routine);
+            assert_eq!(
+                (found.as_str(), (line, column)),
+                (message.as_str(), place),
+                "{routine}"
+            );
+        }
+
+        let valid = format!(
+            "{before}fn p(id: Int) {{\n  batch(main, findMany(Order, {{ customerId: id }}), (o) => {{\n    update(Customer, {{ id: o.customerId }}, {{ tier: \"gold\" }})\n  }})\n}}\n"
+        );
+        let schema = parse(&valid).unwrap();
+        let [
+            Stmt::Batch {
+                source,
+                row,
+                model,
+                filter,
+                body,
+            },
+        ] = schema.routines[0].body.as_slice()
+        else {
+            panic!("{:?}", schema.routines[0].body);
+        };
+        assert_eq!(
+            (source.as_str(), row.as_str(), model.as_str()),
+            ("main", "o", "Order")
+        );
+        assert!(filter.is_some() && matches!(body.as_slice(), [Stmt::Update { .. }]));
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    }
+
+    /// A redis write is not part of the action's transaction, and a `fn` has to say so.
+    #[test]
+    fn a_redis_write_outside_after_commit_is_refused() {
+        let after = "a redis write is made after the action's database commits, not in its transaction: write `afterCommit(() => ";
+        let cases = [
+            (
+                "@action\nfn a(t: Text) {\n  set(Session, { token: t, customerId: 1, tier: \"gold\" })\n}",
+                format!("{after}set(…))`"),
+                (3, 3),
+            ),
+            (
+                "@action\nfn a(t: Text) {\n  delete(Session, { token: t })\n}",
+                format!("{after}delete(…))`"),
+                (3, 3),
+            ),
+            // The keyword forms inside a `fn` are held to the same rule.
+            (
+                "@action\nfn a(t: Text) {\n  set Session { token: t, customerId: 1, tier: \"gold\" }\n}",
+                format!("{after}set(…))`"),
+                (3, 3),
+            ),
+            (
+                "@action\nfn a(t: Text) {\n  delete Session where token == t\n}",
+                format!("{after}delete(…))`"),
+                (3, 3),
+            ),
+            (
+                "@action\nfn a(id: Int) {\n  afterCommit(() => delete(Order, { id: id }))\n}",
+                "`afterCommit` holds only `set` and `delete` of redis models: nothing else can be made after the commit".into(),
+                (3, 3),
+            ),
+            (
+                "@action\nfn a(t: Text) {\n  afterCommit(() => {\n    afterCommit(() => delete(Session, { token: t }))\n  })\n}",
+                "`afterCommit` inside `afterCommit`: one is enough".into(),
+                (4, 5),
+            ),
+            (
+                "fn p(t: Text) {\n  afterCommit(() => delete(Session, { token: t }))\n}",
+                "`afterCommit` exists only in an action".into(),
+                (2, 3),
+            ),
+            (
+                "@action\nfn a(t: Text) {\n  afterCommit(() => delete(Session, { customerId: 1 }))\n}",
+                "a redis row is deleted by its key: `delete(Session, { token: value })`".into(),
+                (3, 37),
+            ),
+        ];
+        for (routine, message, place) in cases {
+            let (found, line, column) = refused(TWO_SOURCES, routine);
+            assert_eq!(
+                (found.as_str(), (line, column)),
+                (message.as_str(), place),
+                "{routine}"
+            );
+        }
+        // Declared with the `action` keyword, the bare write still parses, as it did.
+        let old =
+            format!("{TWO_SOURCES}action a(t: Text) {{\n  delete Session where token == t\n}}\n");
+        assert!(matches!(
+            parse(&old).unwrap().routines[0].body[0],
+            Stmt::Delete { .. }
+        ));
+        // Several writes share one `afterCommit`.
+        let both = format!(
+            "{TWO_SOURCES}@action\nfn a(t: Text) {{\n  afterCommit(() => {{\n    delete(Session, {{ token: t }})\n    set(Session, {{ token: t, customerId: 1, tier: \"gold\" }})\n  }})\n}}\n"
+        );
+        let schema = parse(&both).unwrap();
+        assert!(
+            matches!(&schema.routines[0].body[..], [Stmt::AfterCommit(inner)] if inner.len() == 2)
+        );
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    }
+
+    #[test]
+    fn mistakes_in_the_function_forms_are_errors_at_their_place() {
+        let cases = [
+            (
+                "@procedure\nfn f(): Int {\n  return 1\n}",
+                "a procedure returns no value; without `@procedure`, a `fn` that returns one is a function",
+                (2, 7),
+            ),
+            (
+                "@index\nfn f() {\n}",
+                "`@index` is not a routine attribute; there are `@procedure`, `@trigger(…)` and `@action`",
+                (1, 2),
+            ),
+            (
+                "@action\nprocedure f() {\n}",
+                "an attribute is followed by `fn`",
+                (2, 1),
+            ),
+            (
+                "@action @procedure\nfn f() {\n}",
+                "a routine takes one attribute",
+                (1, 9),
+            ),
+            ("fn each() {\n}", "`each` cannot name a routine", (1, 4)),
+            (
+                "@trigger(after, [update], on: Order)\nfn t(row: Order?) {\n}",
+                "a trigger on `Order` takes `new: Order?` and `old: Order?`, or either",
+                (2, 6),
+            ),
+            (
+                "@trigger(after, [update], on: Order)\nfn t(new: Customer?) {\n}",
+                "a trigger on `Order` takes `new: Order?` and `old: Order?`, or either",
+                (2, 11),
+            ),
+            (
+                "@trigger(after, [update], on: Order)\nfn t(new: Order?) {\n  delete(Order, { id: old.id })\n}",
+                "this trigger does not take `old`; declare it: `old: Order?`",
+                (3, 23),
+            ),
+            (
+                "@trigger(after, [update], on: Order, when: old.id > 0)\nfn t(new: Order?) {\n}",
+                "this trigger does not take `old`; declare it: `old: Order?`",
+                (1, 44),
+            ),
+            (
+                "@trigger(sometimes, [update], on: Order)\nfn t() {\n}",
+                "expected `before` or `after`",
+                (1, 10),
+            ),
+            (
+                "fn p(id: Int) {\n  delete(Order, {})\n}",
+                "`{}` names no field and would mean every row; leave the argument out for that",
+                (2, 17),
+            ),
+            (
+                "fn p(id: Int) {\n  delete(Order, (o) => id > 0)\n}",
+                "the condition uses no field of the `Order` row",
+                (2, 17),
+            ),
+            (
+                "fn p(id: Int) {\n  update(Order, { id: id }, { nope: 1 })\n}",
+                "`Order` has no field `nope`",
+                (2, 31),
+            ),
+            (
+                "fn p(id: Int) {\n  update(Order, { id: \"x\" }, { customerId: 1 })\n}",
+                "`id` is Int, but the value is Text",
+                (2, 23),
+            ),
+            // Rows are read where they are used, so nothing may change them on the way.
+            (
+                "fn p(id: Int) {\n  let rows = findMany(Order, { customerId: id })\n  delete(Order, { id: id })\n  each(rows, (o) => {\n  })\n}",
+                "the rows of `rows` are read here, not where it is declared, and a write or a loop lies between the two; write `findMany(…)` here",
+                (4, 8),
+            ),
+            (
+                "fn p(id: Int) {\n  let rows = findMany(Order, { customerId: id })\n  let n = rows\n}",
+                "`rows` holds rows: pass it to `each` or `batch`, or return it from an action",
+                (3, 11),
+            ),
+            (
+                "fn p(id: Int) {\n  let rows = findMany(Order, { customerId: id })\n}",
+                "`rows` is never used",
+                (2, 7),
+            ),
+            (
+                "fn f(id: Int): Int {\n  return sum(Order, { customerId: id }, (o) => id)\n}",
+                "the value uses no field of the `Order` row",
+                (2, 41),
+            ),
+        ];
+        for (routine, message, place) in cases {
+            let (found, line, column) = refused(TWO_SOURCES, routine);
+            assert_eq!(
+                (found.as_str(), (line, column)),
+                (message, place),
+                "{routine}"
+            );
+        }
+    }
 }
