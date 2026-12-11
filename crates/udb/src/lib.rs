@@ -811,7 +811,9 @@ pub fn parts(schema: &Schema, only: Option<&str>) -> Result<Vec<Schema>> {
     schema.validate().map_err(|e| e.to_string())?;
     if let Some(name) = only {
         return match schema.datasources.iter().find(|d| d.name == name) {
-            Some(d) if d.provider == "postgresql" => Ok(vec![schema.narrow(name)]),
+            Some(d) if d.provider == udb_schema::Provider::Postgresql => {
+                Ok(vec![schema.narrow(name)])
+            }
             Some(d) => Err(format!(
                 "datasource `{name}` is {}: its models are keys, so there is nothing to push or compare",
                 d.provider
@@ -825,7 +827,7 @@ pub fn parts(schema: &Schema, only: Option<&str>) -> Result<Vec<Schema>> {
     Ok(schema
         .datasources
         .iter()
-        .filter(|d| d.provider == "postgresql")
+        .filter(|d| d.provider == udb_schema::Provider::Postgresql)
         .map(|d| schema.narrow(&d.name))
         .collect())
 }
@@ -856,7 +858,7 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     if let Some(d) = schema
         .datasources
         .iter()
-        .find(|d| d.provider != "postgresql")
+        .find(|d| d.provider != udb_schema::Provider::Postgresql)
     {
         return Err(format!(
             "datasource `{}` is {}, not PostgreSQL: take the PostgreSQL part of the schema with `parts`",

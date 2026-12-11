@@ -88,7 +88,8 @@ impl<'a> Compiler<'a> {
     fn queued(&self, model: &Model) -> bool {
         let held = |m: &&Model| m.name == model.name;
         self.schema.action_models.iter().any(|m| held(&m))
-            || (self.schema.datasource_of(model)).is_some_and(|d| d.provider == "redis")
+            || (self.schema.datasource_of(model))
+                .is_some_and(|d| d.provider == udb_schema::Provider::Redis)
     }
     /// Puts `values`, one per column in `columns`, into `_udb_raw` as text, each read once,
     /// and refuses a null key before anything is queued.

@@ -2,6 +2,7 @@
 //! routine, asks only for what its datasource has. One table, so the parser, the language
 //! server and each backend refuse the same things with the same words.
 
+use crate::Provider;
 use crate::ir::{Datasource, Model, Result, Schema, SchemaError, Type};
 use crate::model::StoragePolicy;
 use std::collections::BTreeSet;
@@ -81,14 +82,11 @@ const REDIS: Caps = Caps {
     ttl: true,
 };
 
-/// The providers a `datasource` block takes.
-pub const PROVIDERS: [&str; 2] = ["postgresql", "redis"];
-
-/// What `source` supports. The parser admits only `PROVIDERS`.
+/// What `source` supports. Every engine is named: none is what the others fall back to.
 pub fn of(source: &Datasource) -> Caps {
-    match source.provider.as_str() {
-        "redis" => REDIS,
-        _ => POSTGRESQL,
+    match source.provider {
+        Provider::Redis => REDIS,
+        Provider::Postgresql => POSTGRESQL,
     }
 }
 

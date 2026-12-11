@@ -5,7 +5,7 @@
 // One connection, one request at a time, like the native client.
 import { Orm } from "./orm.ts";
 import type { Schema } from "./orm.ts";
-import { UnifiedDbError, parse, stringify } from "./values.ts";
+import { UnifiedDbError, model, parse, stringify } from "./values.ts";
 import type { Executor, Type, Value } from "./values.ts";
 
 /** A statement's result: column names and type OIDs, each value in PostgreSQL's text form. */
@@ -315,7 +315,7 @@ export class PostgresExecutor implements Executor {
     if (tenant !== undefined && !/^[a-z][a-z0-9_]{0,39}$/.test(tenant)) {
       throw invalid("tenant: use 1 to 40 lowercase letters, digits and underscores, starting with a letter");
     }
-    const executor = new PostgresExecutor(adapter, typeof schema === "string" ? parse(schema) : schema);
+    const executor = new PostgresExecutor(adapter, typeof schema === "string" ? model(schema) : schema);
     for (const setting of ["SET TIME ZONE 'UTC'", "SET datestyle = 'ISO'", "SET intervalstyle = 'iso_8601'", "SET bytea_output = 'hex'"]) {
       await executor.query(setting);
     }

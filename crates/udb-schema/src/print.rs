@@ -107,7 +107,7 @@ pub fn print(schema: &Schema) -> String {
             out,
             "datasource {} {{\n  provider {}",
             d.name,
-            quote(&d.provider)
+            quote(d.provider.as_str())
         );
         if !d.versions.is_empty() {
             let versions: Vec<String> = d.versions.iter().map(u32::to_string).collect();

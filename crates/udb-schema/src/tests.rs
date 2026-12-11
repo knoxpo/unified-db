@@ -1864,8 +1864,8 @@ fn models_are_placed_in_one_of_several_datasources() {
     let (main, cache) = (schema.narrow("main"), schema.narrow("cache"));
     assert_eq!(names(&main), ["Customer", "Order"]);
     assert_eq!(names(&cache), ["Session"]);
-    assert_eq!(main.datasource().unwrap().provider, "postgresql");
-    assert_eq!(cache.datasource().unwrap().provider, "redis");
+    assert_eq!(main.datasource().unwrap().provider, Provider::Postgresql);
+    assert_eq!(cache.datasource().unwrap().provider, Provider::Redis);
     assert_eq!((main.enums.len(), cache.enums.len()), (1, 1));
     main.validate().unwrap();
     cache.validate().unwrap();
@@ -2917,4 +2917,105 @@ action orders(id: Int): Order[] {{
             );
         }
     }
+}
+
+/// Every generated client the TypeScript tests run is what the generator writes today,
+/// the embedded model's version included. With `UDB_UPDATE_FIXTURES` set, the test writes
+/// them instead.
+#[test]
+fn the_typescript_test_clients_are_current() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tests = root.join("clients/typescript/test");
+    // (the schema, where its clients are, the runtime as they import it)
+    let sets = [
+        ("crates/udb-schema/src/fixtures/shop.udb", "", "../runtime"),
+        (
+            "clients/typescript/test/kv/cache.udb",
+            "kv",
+            "../../runtime",
+        ),
+        (
+            "clients/typescript/test/vector/docs.udb",
+            "vector",
+            "../../runtime",
+        ),
+    ];
+    for (source, dir, runtime) in sets {
+        let schema = parse_file(&root.join(source)).unwrap();
+        let parts: Vec<Schema> = match schema.datasources.len() {
+            0 | 1 => vec![schema.clone()],
+            _ => (schema.datasources.iter())
+                .map(|d| schema.narrow(&d.name))
+                .collect(),
+        };
+        let files = match parts.as_slice() {
+            [one] => vec![(
+                "unified_db.ts".to_string(),
+                crate::generate::typescript_at(one, runtime).unwrap(),
+            )],
+            parts => crate::generate::typescript_files(parts, runtime).unwrap(),
+        };
+        for (name, text) in files {
+            let path = tests.join(dir).join(&name);
+            if std::env::var_os("UDB_UPDATE_FIXTURES").is_some() {
+                std::fs::write(&path, &text).unwrap();
+            }
+            let held = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                held == text,
+                "{dir}/{name} is stale: run this test with UDB_UPDATE_FIXTURES=1"
+            );
+            // The file that opens several clients together embeds no model.
+            let opens = name == "unified_db.ts" && !text.contains("export const SCHEMA");
+            assert!(opens || text.contains("export const SCHEMA = \"{\\\"version\\\":1,"));
+        }
+    }
+}
+
+/// No engine is a default. A provider the parser does not know is an error that lists the
+/// ones it does, and one that is missing is an error too.
+#[test]
+fn an_unknown_or_missing_provider_is_refused_never_assumed() {
+    let unknown = parse("datasource db {\n  provider \"mysql\"\n}\n").unwrap_err();
+    assert_eq!(
+        (unknown.message.as_str(), unknown.line, unknown.column),
+        ("provider `mysql`: use \"postgresql\" or \"redis\"", 2, 3)
+    );
+    let missing = parse("datasource db {\n  version \"17\"\n}\n").unwrap_err();
+    assert_eq!(
+        missing.message,
+        "a datasource needs `provider \"postgresql\"`"
+    );
+    for provider in Provider::ALL {
+        assert_eq!(Provider::named(provider.as_str()), Some(provider));
+        let source = format!("datasource db {{\n  provider \"{provider}\"\n}}\n");
+        assert_eq!(parse(&source).unwrap().datasources[0].provider, provider);
+    }
+    assert_eq!(Provider::named("Postgresql"), None);
+}
+
+/// The embedded model says which version it is, and a model of another version is not read.
+#[test]
+fn the_embedded_model_carries_its_version() {
+    let schema = parse("model A {\n  id Int @id\n}\n").unwrap();
+    let json = serde_json::to_string(&schema).unwrap();
+    assert!(
+        json.starts_with(&format!("{{\"version\":{MODEL_VERSION},")),
+        "{json}"
+    );
+    assert_eq!(serde_json::from_str::<Schema>(&json).unwrap(), schema);
+    // One written before versions is the current one; any other number is refused.
+    let unversioned = json.replacen(&format!("\"version\":{MODEL_VERSION},"), "", 1);
+    assert_eq!(
+        serde_json::from_str::<Schema>(&unversioned).unwrap(),
+        schema
+    );
+    let newer = json.replacen(&format!("\"version\":{MODEL_VERSION}"), "\"version\":99", 1);
+    let error = serde_json::from_str::<Schema>(&newer)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("schema model version 99; this udb reads version 1"),
+        "{error}"
+    );
 }

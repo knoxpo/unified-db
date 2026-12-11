@@ -1619,9 +1619,11 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
             "datasource" => {
                 let name = parser.ident()?;
                 parser.expect('{')?;
+                // Replaced below: a datasource without a provider is refused, never assumed.
+                let mut provider = None;
                 let mut source = Datasource {
                     name,
-                    provider: String::new(),
+                    provider: Provider::Postgresql,
                     versions: Vec::new(),
                     url_env: None,
                     rules: RulesAt::Database,
@@ -1657,15 +1659,17 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     };
                     parser.i += 1;
                     match key.as_str() {
-                        "provider" if crate::caps::PROVIDERS.contains(&value.as_str()) => {
-                            source.provider = value
-                        }
-                        "provider" => {
-                            return at(
-                                key_pos,
-                                format!("provider `{value}`: use \"postgresql\" or \"redis\""),
-                            );
-                        }
+                        "provider" => match Provider::named(&value) {
+                            Some(found) => provider = Some(found),
+                            None => {
+                                let known: Vec<String> =
+                                    (Provider::ALL.iter()).map(|p| format!("\"{p}\"")).collect();
+                                return at(
+                                    key_pos,
+                                    format!("provider `{value}`: use {}", known.join(" or ")),
+                                );
+                            }
+                        },
                         // Checked below, once the provider is known whatever the order.
                         "version" => {
                             for part in value.split(',').map(str::trim) {
@@ -1699,12 +1703,13 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                         }
                     }
                 }
-                if source.provider.is_empty() {
+                let Some(provider) = provider else {
                     return at(pos, "a datasource needs `provider \"postgresql\"`");
-                }
-                let (floor, example) = match source.provider.as_str() {
-                    "redis" => (7, "7, 8"),
-                    _ => (17, "17, 19"),
+                };
+                source.provider = provider;
+                let (floor, example, server) = match provider {
+                    Provider::Redis => (7, "7, 8", "Redis"),
+                    Provider::Postgresql => (17, "17, 19", "PostgreSQL"),
                 };
                 for (major, part) in versions {
                     match major {
@@ -1713,11 +1718,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                             return at(
                                 version_pos,
                                 format!(
-                                    "version `{part}`: list {} major versions, {floor} or later, such as \"{example}\"",
-                                    match floor {
-                                        7 => "Redis",
-                                        _ => "PostgreSQL",
-                                    }
+                                    "version `{part}`: list {server} major versions, {floor} or later, such as \"{example}\""
                                 ),
                             );
                         }

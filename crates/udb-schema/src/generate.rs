@@ -426,7 +426,9 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
         ));
     }
     // A redis datasource: one key-value store per model, not the SQL client.
-    let kv = schema.datasource().is_some_and(|d| d.provider == "redis");
+    let kv = schema
+        .datasource()
+        .is_some_and(|d| d.provider == Provider::Redis);
     let mut out = String::new();
     let w = &mut out;
     let json = serde_json::to_string(schema).map_err(|e| SchemaError::new(e.to_string()))?;

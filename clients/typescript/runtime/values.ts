@@ -30,6 +30,24 @@ if (typeof J.rawJSON !== "function" || J.parse("1", (_k, _v, context) => context
 }
 
 /** JSON text to values. An integer too large for a number becomes a bigint. */
+/** The version of the embedded schema model this runtime reads. */
+export const MODEL_VERSION = 1;
+
+/**
+ * A generated client's `SCHEMA`. Its version must be the one this runtime reads: the client
+ * file is regenerated on every `udb generate` and these runtime files are not, so the two
+ * can come from different versions of `udb`.
+ */
+export function model(text: string): any {
+  const out = parse(text);
+  if (out?.version !== MODEL_VERSION) {
+    throw new Error(
+      `the generated client embeds schema model version ${out?.version ?? "none"} and this runtime reads version ${MODEL_VERSION}: run \`udb generate --upgrade-runtime\``,
+    );
+  }
+  return out;
+}
+
 export function parse(text: string): any {
   return J.parse(text, (_key, value, context) =>
     typeof value === "number" &&

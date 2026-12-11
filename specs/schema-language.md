@@ -949,6 +949,16 @@ each model with its fields (scalar or relation), keys, indexes, search indexes a
 definition. It is the contract between the language and every generator. The TypeScript
 client embeds it as `SCHEMA` and needs no other description of the data.
 
+The model starts with `"version"`, today `1`. The client file is regenerated on every
+`udb generate` and the runtime files beside it are written once, so the two can come from
+different versions of `udb`; a runtime reads one version and refuses any other, naming both
+and `udb generate --upgrade-runtime`. `udb` reads a model without a version as the current
+one and refuses any other number.
+
+A datasource's engine is one of a closed list, `postgresql` and `redis`. There is no
+default: a provider outside the list is a parse error that names the list, and code that
+depends on the engine names each one, so nothing falls back to PostgreSQL.
+
 ## Generated TypeScript client
 
 A `typescript` generator block makes `udb generate` write `unified_db.ts`, regenerated

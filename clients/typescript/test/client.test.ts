@@ -353,3 +353,13 @@ test(`the generated client works over PostgreSQL through ${adapterName}`, { skip
     db.close();
   }
 });
+
+test("a client whose embedded model is another version is refused, not misread", async () => {
+  const { model, MODEL_VERSION } = await import("../runtime/values.ts");
+  assert.equal(model(`{"version":${MODEL_VERSION},"enums":[],"models":[]}`).version, MODEL_VERSION);
+  assert.throws(() => model('{"enums":[],"models":[]}'), /embeds schema model version none and this runtime reads version 1/);
+  assert.throws(() => model(`{"version":${MODEL_VERSION + 1},"enums":[],"models":[]}`), /version 2 and this runtime reads version 1: run `udb generate --upgrade-runtime`/);
+  // The generated client hands its text to the runtime, which is where it is checked.
+  assert.throws(() => new Orm(new Fake(), '{"enums":[],"models":[]}'), /embeds schema model version none/);
+  new Orm(new Fake(), SCHEMA);
+});

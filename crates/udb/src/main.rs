@@ -410,7 +410,8 @@ fn selected(schema: &udb_schema::Schema, list: Option<&str>) -> Result<Vec<udb_s
 }
 
 fn is_redis(part: &udb_schema::Schema) -> bool {
-    part.datasource().is_some_and(|d| d.provider == "redis")
+    part.datasource()
+        .is_some_and(|d| d.provider == udb_schema::Provider::Redis)
 }
 
 /// Tenant schemas the database has, as tenant names.
@@ -841,7 +842,11 @@ fn run(args: &[String]) -> Result<()> {
                 println!("{file}: valid for PostgreSQL, {} tables", part.models.len());
             }
             // A redis datasource has no tables: its models are checked, and never pushed.
-            for d in schema.datasources.iter().filter(|d| d.provider == "redis") {
+            for d in schema
+                .datasources
+                .iter()
+                .filter(|d| d.provider == udb_schema::Provider::Redis)
+            {
                 if wanted(Some(d)) {
                     println!(
                         "{file}: datasource {}: valid for Redis, {} models stored as keys",

@@ -1,7 +1,7 @@
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
 // only ever travel as parameters; names come only from the schema model.
-import { UnifiedDbError, decode, encode, parse, requestId, stringify } from "./values.ts";
+import { UnifiedDbError, decode, encode, model, parse, requestId, stringify } from "./values.ts";
 import type { Executor, Type, Value } from "./values.ts";
 import type { RedisAdapter } from "./kv.ts";
 export type { RedisAdapter } from "./kv.ts";
@@ -240,7 +240,7 @@ export class Orm {
   /** `schema` is the schema model, as an object or as the JSON a generated client embeds. */
   constructor(client: Executor, schema: Schema | string, transaction: unknown = null) {
     this.client = client;
-    this.schema = typeof schema === "string" ? parse(schema) : schema;
+    this.schema = typeof schema === "string" ? model(schema) : schema;
     this.tx = transaction;
     this.scoped = transaction !== null;
     if (!Array.isArray(this.schema?.models)) throw invalid("not a schema model");

@@ -2,7 +2,7 @@
 // `table:key`, found by its primary key alone. A field is stored as its wire value in JSON
 // text, the form every other backend is sent, so each schema type reads back exactly.
 // Portable: no Node or Bun APIs.
-import { UnifiedDbError, decode, encode, parse, stringify } from "./values.ts";
+import { UnifiedDbError, decode, encode, model, parse, stringify } from "./values.ts";
 import type { Type, Value } from "./values.ts";
 
 /** A connection to Redis, from ./adapters. */
@@ -31,7 +31,7 @@ const invalid = (message: string) => new UnifiedDbError("Invalid", message);
 
 /** A generated client's `SCHEMA`, read once for all its stores. */
 export function schema(text: string): SchemaDef {
-  return parse(text) as SchemaDef;
+  return model(text) as SchemaDef;
 }
 
 /** A HGETALL reply as a map: clients answer with a flat list, a Map or an object. */

@@ -4,7 +4,7 @@ import { connect } from "../../runtime/postgres.ts";
 import type { Adapter } from "../../runtime/postgres.ts";
 
 /** The schema model this client was generated from. */
-export const SCHEMA = "{\"enums\":[],\"types\":[],\"models\":[{\"name\":\"Customer\",\"table\":\"Customer\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null}],\"datasource\":{\"name\":\"main\",\"provider\":\"postgresql\",\"rules\":\"database\"}}";
+export const SCHEMA = "{\"version\":1,\"enums\":[],\"types\":[],\"models\":[{\"name\":\"Customer\",\"table\":\"Customer\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null}],\"datasource\":{\"name\":\"main\",\"provider\":\"postgresql\",\"rules\":\"database\"}}";
 
 export interface Customer {
   id: bigint;

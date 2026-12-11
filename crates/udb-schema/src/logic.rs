@@ -473,7 +473,7 @@ impl<'a> Checker<'a> {
         if self.action.is_none() {
             return Ok(());
         }
-        let redis = source.provider == "redis";
+        let redis = source.provider == Provider::Redis;
         if redis && !write {
             return at(
                 pos,
@@ -508,7 +508,7 @@ impl<'a> Checker<'a> {
         };
         let model = self.schema.model(name)?;
         let source = self.schema.datasource_of(model)?;
-        (source.provider == "redis").then_some(model)
+        (source.provider == Provider::Redis).then_some(model)
     }
     /// A redis model an action writes holds only what the database can hand over as the
     /// text a client stores: one key, and columns of plain types.
@@ -1611,7 +1611,7 @@ impl<'a> Checker<'a> {
                         ),
                     };
                 };
-                if source.provider == "redis" {
+                if source.provider == Provider::Redis {
                     return at(
                         source_pos,
                         format!(
@@ -1680,7 +1680,7 @@ impl<'a> Checker<'a> {
                     Stmt::Set { .. } => true,
                     Stmt::Delete { model, .. } => (self.schema.model(model))
                         .and_then(|m| self.schema.datasource_of(m))
-                        .is_some_and(|d| d.provider == "redis"),
+                        .is_some_and(|d| d.provider == Provider::Redis),
                     _ => false,
                 };
                 if body.is_empty() || !body.iter().all(queued) {
@@ -2202,7 +2202,7 @@ pub(crate) fn routines(
         let named_host = |c: &mut Checker| -> Result<String> {
             let (source_pos, source) = (c.p.pos(), c.p.ident()?);
             match schema.datasources.iter().find(|d| d.name == source) {
-                Some(found) if found.provider != "redis" => Ok(source),
+                Some(found) if found.provider != Provider::Redis => Ok(source),
                 Some(_) => at(
                     source_pos,
                     format!("datasource `{source}` is redis; an action runs in a postgresql one"),
@@ -2587,7 +2587,7 @@ pub(crate) fn routines(
             );
         }
         if c.action.is_some() && c.host.is_none() {
-            let mut hosts = (schema.datasources.iter()).filter(|d| d.provider != "redis");
+            let mut hosts = (schema.datasources.iter()).filter(|d| d.provider != Provider::Redis);
             let trouble = match (hosts.next(), hosts.next()) {
                 (None, _) if !schema.datasources.is_empty() => {
                     Some("needs a postgresql datasource to run in")
@@ -2997,7 +2997,7 @@ pub fn action_host<'a>(schema: &'a Schema, routine: &Routine) -> Option<&'a str>
     let RoutineKind::Action { source, .. } = &routine.kind else {
         return None;
     };
-    let hosts = |d: &&Datasource| d.provider != "redis";
+    let hosts = |d: &&Datasource| d.provider != Provider::Redis;
     if let Some(named) = schema
         .datasources
         .iter()

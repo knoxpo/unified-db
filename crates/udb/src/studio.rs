@@ -802,7 +802,7 @@ impl Session {
                 .iter()
                 .map(|d| Source {
                     name: d.name.clone(),
-                    redis: d.provider == "redis",
+                    redis: d.provider == udb_schema::Provider::Redis,
                     part: schema.narrow(&d.name),
                     // DATABASE_URL would name none of several in particular.
                     url_env: match (&d.url_env, schema.datasources.len()) {
