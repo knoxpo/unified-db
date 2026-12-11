@@ -5,6 +5,7 @@ use super::{Block, CLASS, Document, Entry, FIELD, KEYWORD, Kind, PROPERTY, Token
 
 pub(super) const FUNCTION: u8 = 3;
 const VARIABLE: u8 = 6;
+const MODULE: u8 = 9;
 
 /// A routine as written: enough to describe it and to resolve the names inside it.
 pub(super) struct Routine<'a> {
@@ -46,7 +47,8 @@ fn closing(code: &[Token], open: usize) -> usize {
     code.len().saturating_sub(1)
 }
 
-/// Routines and generator blocks, found by their keyword at the top level.
+/// Routines and generator blocks, found by their keyword at the top level. A routine is
+/// `fn`, with or without an attribute before it, or one of the older keywords.
 pub(super) fn declarations<'a>(
     source: &'a str,
     code: &[Token<'a>],
@@ -56,11 +58,29 @@ pub(super) fn declarations<'a>(
     let (mut i, mut depth) = (0, 0usize);
     while i < code.len() {
         let token = code[i];
-        let named = code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident);
-        let keyword = matches!(
-            token.text,
-            "function" | "procedure" | "trigger" | "action" | "generator" | "datasource"
-        );
+        // `@name` or `@name(…)` before `fn`: the keyword is where the attribute ends.
+        let mut at = i;
+        if depth == 0 && token.text == "@" {
+            at += 2;
+            let mut inner = 0usize;
+            while at < code.len() && (inner > 0 || code[at].text == "(") {
+                inner = match code[at].text {
+                    "(" => inner + 1,
+                    ")" => inner - 1,
+                    _ => inner,
+                };
+                at += 1;
+            }
+        }
+        let word = code.get(at).map_or("", |t| t.text);
+        let named = code.get(at + 1).is_some_and(|t| t.kind == Kind::Ident);
+        let keyword = match at > i {
+            true => word == "fn",
+            false => matches!(
+                word,
+                "fn" | "function" | "procedure" | "trigger" | "action" | "generator" | "datasource"
+            ),
+        };
         if depth > 0 || !keyword || !named {
             depth = match token.text {
                 "{" => depth + 1,
@@ -70,15 +90,15 @@ pub(super) fn declarations<'a>(
             i += 1;
             continue;
         }
-        let Some(open) = (i..code.len()).find(|&j| code[j].text == "{") else {
+        let Some(open) = (at..code.len()).find(|&j| code[j].text == "{") else {
             break;
         };
         let close = closing(code, open);
         let (start, end) = (token.line, code[close].line);
-        if matches!(token.text, "generator" | "datasource") {
+        if matches!(word, "generator" | "datasource") {
             generators.push(Generator {
-                datasource: token.text == "datasource",
-                name: code[i + 1],
+                datasource: word == "datasource",
+                name: code[at + 1],
                 start,
                 end,
             });
@@ -89,14 +109,26 @@ pub(super) fn declarations<'a>(
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let head = &code[i..open];
-        let model = head
-            .iter()
-            .position(|t| t.text == "on")
-            .and_then(|at| head.get(at + 1))
+        // The attribute, then the declaration from its keyword to the body.
+        let (attribute, head) = (&code[i..at], &code[at..open]);
+        // `on Model`, or `on: Model` in `@trigger(…)`.
+        let model = (attribute.iter().chain(head))
+            .skip_while(|t| t.text != "on")
+            .skip(1)
+            .find(|t| t.text != ":")
             .map(|t| t.text);
+        let returns = (head.iter().rposition(|t| t.text == ")"))
+            .is_some_and(|close| head.get(close + 1).is_some_and(|t| t.text == ":"));
+        let kind = match (word, attribute.get(1).map(|t| t.text)) {
+            ("fn", Some("trigger")) => "trigger",
+            ("fn", Some("action")) => "action",
+            ("fn", None) if returns => "function",
+            ("fn", _) => "procedure",
+            _ => word,
+        };
         let mut names = Vec::new();
-        // Parameters: a name followed by `:` inside the header's parentheses.
+        // Parameters: a name followed by `:` inside the header's parentheses. A trigger's
+        // are `new` and `old`, rows of its model.
         let mut inside = false;
         for (j, t) in head.iter().enumerate() {
             match t.text {
@@ -106,28 +138,37 @@ pub(super) fn declarations<'a>(
                     && t.kind == Kind::Ident
                     && head.get(j + 1).is_some_and(|n| n.text == ":") =>
                 {
-                    names.push((t.text, None));
+                    names.push((t.text, model.filter(|_| kind == "trigger")));
                 }
                 _ => {}
             }
         }
         let body = &code[open..=close];
+        // What `let rows = findMany(Model, …)` variables hold, for the loops over them.
+        let mut rows: Vec<(&str, &str)> = Vec::new();
         for (j, t) in body.iter().enumerate() {
             let next = |k: usize| body.get(j + k).map_or("", |t| t.text);
             match t.text {
-                // `let x = one(Model …)` holds a row; any other `let` a value.
+                // `let x = findOne(Model, …)` holds a row; any other `let` a value.
                 "let" if body.get(j + 1).is_some_and(|n| n.kind == Kind::Ident) => {
-                    let row =
-                        (next(2) == "=" && next(3) == "one" && next(4) == "(").then(|| next(5));
+                    let found = next(2) == "=" && next(4) == "(";
+                    let row = (found && matches!(next(3), "one" | "findOne")).then(|| next(5));
+                    if found && next(3) == "findMany" {
+                        rows.push((next(1), next(5)));
+                    }
                     names.push((next(1), row.filter(|m| !m.is_empty())));
                 }
                 "for" if next(1) == "(" && next(3) == "in" => names.push((next(2), Some(next(4)))),
+                // `(row) =>`: a row of the model its call is about.
+                "(" if next(2) == ")" && next(3) == "=>" && j > 0 => {
+                    names.push((next(1), lambda_model(&body[..j], &rows)));
+                }
                 _ => {}
             }
         }
         routines.push(Routine {
-            kind: token.text,
-            name: code[i + 1],
+            kind,
+            name: code[at + 1],
             header,
             model,
             start,
@@ -139,8 +180,67 @@ pub(super) fn declarations<'a>(
     (routines, generators)
 }
 
+/// The model a lambda's row belongs to, from the tokens before the lambda: the call it is an
+/// argument of names the model first, or, for `each` and `batch`, the rows it loops over.
+fn lambda_model<'a>(before: &[Token<'a>], rows: &[(&'a str, &'a str)]) -> Option<&'a str> {
+    // The `(` of the enclosing call.
+    let mut depth = 0usize;
+    let open = before.iter().rposition(|t| {
+        match t.text {
+            ")" | "]" | "}" => depth += 1,
+            "(" | "[" | "{" if depth > 0 => depth -= 1,
+            "(" => return true,
+            _ => {}
+        }
+        false
+    })?;
+    let callee = before.get(open.checked_sub(1)?)?.text;
+    let args = &before[open + 1..];
+    let first = match callee {
+        // After the datasource.
+        "batch" => args.iter().position(|t| t.text == ",").map(|at| at + 1)?,
+        _ => 0,
+    };
+    let subject = args.get(first)?;
+    if !matches!(callee, "each" | "batch") {
+        return Some(subject.text);
+    }
+    match subject.text {
+        "findMany" => args.get(first + 2).map(|t| t.text),
+        name => rows.iter().find(|(n, _)| *n == name).map(|(_, m)| *m),
+    }
+}
+
 /// Keywords, built-ins and generator settings, with what they mean.
-const WORDS: [(&str, &str); 53] = [
+const WORDS: [(&str, &str); 59] = [
+    (
+        "fn",
+        "`fn name(param: Type, …)[: Type] { … }` declares a routine. One that returns a value is a function and one that does not is a procedure; both are callable from other routines and from the clients. An attribute before it says what else runs it: `@procedure`, `@trigger(before|after, [insert, update, delete], on: Model[, when: condition])` with the parameters `new: Model?` and `old: Model?`, or `@action` / `@action(in: datasource)` for one a client runs. Runs on PostgreSQL.",
+    ),
+    (
+        "findOne",
+        "`findOne(Model, { field: value })` or `findOne(Model, (row) => condition)`: the first matching row in primary key order, or null. Only in `let`.",
+    ),
+    (
+        "findMany",
+        "`findMany(Model)`, `findMany(Model, { field: value })` or `findMany(Model, (row) => condition)`: the matching rows in primary key order, for `each`, `batch` or an action's `return`. A variable that holds them reads them where it is used, so nothing may write between the two.",
+    ),
+    (
+        "each",
+        "`each(rows, (row) => { … })` runs the body once per row, in primary key order, inside the database. Each run sees what the one before it wrote.",
+    ),
+    (
+        "batch",
+        "`batch(datasource, rows, (row) => { … })`: a loop that must run as set-based statements. It names its datasource, and every model in it must belong to that datasource. It is checked today and not compiled yet: `udb push` refuses a routine that holds one.",
+    ),
+    (
+        "afterCommit",
+        "`afterCommit(() => set(RedisModel, { … }))` in an action: the values are taken in the transaction and the redis write is made after the database commits. It holds only `set` and `delete` of redis models, and those are refused outside it.",
+    ),
+    (
+        "procedure",
+        "`@procedure` before `fn` says the routine changes data and returns nothing; a `fn` without a return type is one already. The older form is `procedure name(param: Type, …) { … }`.",
+    ),
     (
         "env",
         "`env(\"NAME\")`: the environment variable holding a value, read when a command runs. In a datasource, `url env(\"DATABASE_URL\")` names the variable holding the connection URL; `--url` overrides it.",
@@ -161,23 +261,19 @@ const WORDS: [(&str, &str); 53] = [
     ),
     (
         "function",
-        "`function name(param: Type, …): Type { … }` returns a value. Callable from other routines and from the clients: `db.fn.name(…)` in TypeScript, `db.Name(ctx, …)` in Go. Runs on PostgreSQL.",
-    ),
-    (
-        "procedure",
-        "`procedure name(param: Type, …) { … }` changes data and returns nothing. Called with `name(…)` from another routine, `db.fn.name(…)` in TypeScript, `db.Name(ctx, …)` in Go.",
+        "Older form of `fn name(…): Type { … }`: a routine that returns a value. Callable from other routines and from the clients: `db.fn.name(…)` in TypeScript, `db.Name(ctx, …)` in Go. Runs on PostgreSQL.",
     ),
     (
         "trigger",
-        "`trigger name before|after insert, update, delete on Model [when (condition)] { … }` runs once per changed row. `new` is the row being written, `old` the row before.",
+        "`@trigger(before|after, [insert, update, delete], on: Model[, when: condition])` before `fn name(new: Model?, old: Model?) { … }` runs it once per changed row. `new` is the row being written, `old` the row before. The older form is `trigger name before|after insert, update, delete on Model [when (condition)] { … }`.",
     ),
     (
         "action",
-        "`action name(param: Type, …)[: Type | Model | Model[]] [in datasource] { … }` is run by a client: `db.action.name(…)` in TypeScript, `db.Name(ctx, …)` in Go. It runs in one PostgreSQL database and may `set` and `delete` rows of a redis model; the client makes those writes after the database commits, and they are not part of that transaction.",
+        "`@action` or `@action(in: datasource)` before `fn name(param: Type, …)[: Type | Model | Model[]] { … }`: a routine a client runs, `db.action.name(…)` in TypeScript, `db.Name(ctx, …)` in Go. It runs in one PostgreSQL database; a write to a redis model goes in `afterCommit`. The older form is `action name(…)[: Type] [in datasource] { … }`.",
     ),
     (
         "let",
-        "Declares a variable: `let x = value`, `let x: Type = value`, or `let row = one(Model where …)`.",
+        "Declares a variable: `let x = value`, `let x: Type = value`, `let row = findOne(Model, { … })` or `let rows = findMany(Model, { … })`.",
     ),
     (
         "if",
@@ -189,36 +285,39 @@ const WORDS: [(&str, &str); 53] = [
     ),
     (
         "for",
-        "Loops over rows in primary key order: `for (row in Model where condition) { … }`.",
+        "`for (i in from..to) { … }` counts Ints from `from` up to, not including, `to`. Over rows, `each(rows, (row) => { … })` replaces the older `for (row in Model where condition) { … }`.",
     ),
-    ("in", "Names the model a `for` loop reads."),
+    (
+        "in",
+        "`@action(in: datasource)` names the PostgreSQL datasource an action runs in. In a `for`, what the loop runs over.",
+    ),
     (
         "return",
-        "Ends the routine. A function returns a value on every path; a procedure or trigger returns none. An action with a result returns a value, a row variable (`: Model`) or `all(Model where …)` (`: Model[]`).",
+        "Ends the routine. A function returns a value on every path; a procedure or trigger returns none. An action with a result returns a value, a row variable (`: Model`) or `findMany(Model, …)` (`: Model[]`).",
     ),
     (
         "raise",
-        "`raise \"message\"` stops with an error. The caller receives the message as written and the change rolls back.",
+        "`raise(\"message\")` stops with an error. The caller receives the message as written and the change rolls back. The older form is `raise \"message\"`.",
     ),
     (
         "insert",
-        "`insert Model { field: value, … }`. Every required field without a default must be given.",
+        "`insert(Model, { field: value, … })`. Every required field without a default must be given. The older form is `insert Model { … }`.",
     ),
     (
         "update",
-        "`update Model set { field: value, … } where condition`. In `set` and `where` a bare name is a variable when one exists, else a field of `Model`.",
+        "`update(Model, { field: value }, { field: value, … })`: which rows, then the new values. A value computed from the row is a function of it: `(row) => { stock: row.stock - 1 }`. The older form is `update Model set { … } where condition`.",
     ),
     (
         "delete",
-        "`delete Model where condition`. In an action, `delete RedisModel where key == value` removes one redis row after the database commits.",
+        "`delete(Model, { field: value })` or `delete(Model, (row) => condition)`. In an action, `afterCommit(() => delete(RedisModel, { key: value }))` removes one redis row after the database commits. The older form is `delete Model where condition`.",
     ),
     (
         "set",
-        "The new values of an `update`: `set { field: value, … }`. In an action, `set RedisModel { field: value, … }` writes the whole row of a redis model after the database commits; a column left out is null.",
+        "`afterCommit(() => set(RedisModel, { field: value, … }))` in an action writes the whole row of a redis model after the database commits; a column left out is null. The older forms are `set RedisModel { … }` and the `set { … }` of an `update`.",
     ),
     (
         "where",
-        "A condition over the queried model. It must use one of the model's fields; write `Model.field` for a field that shares a variable's name.",
+        "Older form: a condition over the queried model, as in `delete Model where condition`. The function forms take `{ field: value }` or `(row) => condition` instead.",
     ),
     (
         "before",
@@ -249,28 +348,31 @@ const WORDS: [(&str, &str); 53] = [
     ("false", "Bool."),
     (
         "one",
-        "`one(Model where …)`: the first matching row in primary key order, or null. Only in `let`.",
+        "Older form of `findOne(Model, { … })`: `one(Model where …)`, the first matching row in primary key order, or null. Only in `let`.",
     ),
-    ("count", "`count(Model where …)`: how many rows match. Int."),
+    (
+        "count",
+        "`count(Model)` or `count(Model, { field: value })`: how many rows match. Int.",
+    ),
     (
         "exists",
-        "`exists(Model where …)`: whether any row matches. Bool.",
+        "`exists(Model, { field: value })`: whether any row matches. Bool.",
     ),
     (
         "sum",
-        "`sum(Model.field where …)`: the sum over matching rows, or null when none match.",
+        "`sum(Model, { field: value }, (row) => row.field)`: the sum over matching rows, or null when none match. Which rows may be left out.",
     ),
     (
         "min",
-        "`min(Model.field where …)`: the smallest value, or null when no row matches.",
+        "`min(Model, { field: value }, (row) => row.field)`: the smallest value, or null when no row matches.",
     ),
     (
         "max",
-        "`max(Model.field where …)`: the largest value, or null when no row matches.",
+        "`max(Model, { field: value }, (row) => row.field)`: the largest value, or null when no row matches.",
     ),
     (
         "avg",
-        "`avg(Model.field where …)`: the average, or null when no row matches. Float for Int fields.",
+        "`avg(Model, { field: value }, (row) => row.field)`: the average, or null when no row matches. Float for Int fields.",
     ),
     (
         "now",
@@ -347,6 +449,30 @@ const SETTINGS: [(&str, &str); 6] = [
 const STATEMENTS: [&str; 8] = [
     "let", "if", "for", "return", "raise", "insert", "update", "delete",
 ];
+/// The function forms, each with the snippet that writes it.
+const FORMS: [(&str, &str); 10] = [
+    ("findOne", "findOne(${1:Model}, { ${2:id}: $3 })"),
+    ("findMany", "findMany(${1:Model}, { ${2:field}: $3 })"),
+    ("insert", "insert(${1:Model}, { ${2:field}: $3 })"),
+    (
+        "update",
+        "update(${1:Model}, { ${2:id}: $3 }, { ${4:field}: $5 })",
+    ),
+    ("delete", "delete(${1:Model}, { ${2:id}: $3 })"),
+    ("set", "set(${1:Model}, { ${2:field}: $3 })"),
+    ("each", "each(${1:rows}, (${2:row}) => {\n  $0\n})"),
+    (
+        "batch",
+        "batch(${1:datasource}, ${2:rows}, (${3:row}) => {\n  $0\n})",
+    ),
+    ("afterCommit", "afterCommit(() => $0)"),
+    ("raise", "raise(\"$1\")"),
+];
+/// Forms whose first argument is a model.
+const MODEL_FIRST: [&str; 13] = [
+    "findOne", "findMany", "insert", "update", "delete", "set", "count", "exists", "sum", "min",
+    "max", "avg", "one",
+];
 const BUILTINS: [&str; 21] = [
     "now",
     "coalesce",
@@ -379,60 +505,86 @@ fn word(text: &str) -> Option<&'static str> {
 }
 
 /// A line of code using each word, shown under its documentation.
-const EXAMPLES: [(&str, &str); 33] = [
+const EXAMPLES: [(&str, &str); 41] = [
+    (
+        "fn",
+        "fn orderTotal(orderId: Int): Int {\n  return coalesce(sum(OrderItem, { orderId: orderId }, (item) => item.qty * item.unitPrice), 0)\n}",
+    ),
+    (
+        "procedure",
+        "@procedure\nfn restock(productId: Int, amount: Int) {\n  update(Product, { id: productId }, (product) => { stock: product.stock + amount })\n}",
+    ),
+    (
+        "trigger",
+        "@trigger(after, [insert, update, delete], on: OrderItem)\nfn keepOrderTotal(new: OrderItem?, old: OrderItem?) {\n  let orderId = coalesce(new.orderId, old.orderId)\n  update(Order, { id: orderId }, { total: orderTotal(orderId) })\n}",
+    ),
+    (
+        "action",
+        "@action(in: store)\nfn signOut(token: Text) {\n  afterCommit(() => delete(SessionCache, { token: token }))\n}",
+    ),
+    ("findOne", "let order = findOne(Order, { id: orderId })"),
+    (
+        "findMany",
+        "let items = findMany(OrderItem, { orderId: orderId })",
+    ),
+    (
+        "each",
+        "each(items, (item) => {\n  update(Product, { id: item.productId }, (product) => { stock: product.stock - item.qty })\n})",
+    ),
+    (
+        "batch",
+        "batch(store, items, (item) => {\n  update(Product, { id: item.productId }, (product) => { stock: product.stock - item.qty })\n})",
+    ),
+    (
+        "afterCommit",
+        "afterCommit(() => set(SessionCache, { token: token, customerId: customer.id }))",
+    ),
     ("let", "let total = orderTotal(orderId)"),
     (
         "if",
-        "if (amount <= 0) {\n  raise \"amount must be positive\"\n}",
+        "if (amount <= 0) {\n  raise(\"amount must be positive\")\n}",
     ),
-    (
-        "for",
-        "for (item in OrderItem where OrderItem.orderId == orderId) {\n  total = total + item.qty\n}",
-    ),
+    ("for", "for (i in 0..count) {\n  total = total + i\n}"),
     ("return", "return coalesce(total, 0)"),
-    ("raise", "raise \"not enough stock\""),
+    ("raise", "raise(\"not enough stock\")"),
     (
         "insert",
-        "insert StockEvent { productId: new.id, delta: new.stock - old.stock }",
+        "insert(StockEvent, { productId: new.id, delta: new.stock - old.stock })",
     ),
     (
         "update",
-        "update Product set { stock: stock + amount } where id == productId",
+        "update(Product, { id: productId }, (product) => { stock: product.stock + amount })",
     ),
-    ("delete", "delete Review where productId == id"),
+    ("delete", "delete(Review, { productId: id })"),
     (
         "when",
-        "trigger audit after update on Product when (old.stock != new.stock) { … }",
+        "@trigger(after, [update], on: Product, when: old.stock != new.stock)\nfn audit(new: Product?, old: Product?) { … }",
     ),
-    ("one", "let order = one(Order where id == orderId)"),
     (
         "count",
-        "if (count(OrderItem where orderId == id) == 0) {\n  raise \"empty order\"\n}",
+        "if (count(OrderItem, { orderId: id }) == 0) {\n  raise(\"empty order\")\n}",
     ),
     (
         "exists",
-        "if (exists(Review where productId == id && rating < 2)) { … }",
+        "if (exists(Review, (review) => review.productId == id && review.rating < 2)) { … }",
     ),
     (
         "sum",
-        "let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)",
+        "let total = sum(OrderItem, { orderId: orderId }, (item) => item.qty * item.unitPrice)",
     ),
     (
         "min",
-        "let cheapest = min(Product.price where Product.categoryId == id)",
+        "let cheapest = min(Product, { categoryId: id }, (product) => product.price)",
     ),
     (
         "max",
-        "let latest = max(Order.createdAt where Order.customerId == id)",
+        "let latest = max(Order, { customerId: id }, (order) => order.createdAt)",
     ),
     (
         "avg",
-        "let rating = avg(Review.rating where Review.productId == id)",
+        "let rating = avg(Review, { productId: id }, (review) => review.rating)",
     ),
-    (
-        "now",
-        "update Order set { paidAt: now() } where id == orderId",
-    ),
+    ("now", "update(Order, { id: orderId }, { paidAt: now() })"),
     ("coalesce", "return coalesce(total, 0)"),
     (
         "length",
@@ -453,7 +605,7 @@ const EXAMPLES: [(&str, &str); 33] = [
     ("env", "datasource db {\n  url env(\"DATABASE_URL\")\n}"),
     (
         "new",
-        "trigger touch before update on Product {\n  new.updatedAt = now()\n}",
+        "@trigger(before, [update], on: Product)\nfn touch(new: Product?) {\n  new.updatedAt = now()\n}",
     ),
 ];
 
@@ -592,6 +744,7 @@ pub(super) fn hover(document: &Document, i: usize) -> Option<String> {
             | "type"
             | "generator"
             | "datasource"
+            | "fn"
             | "function"
             | "procedure"
             | "trigger"
@@ -619,30 +772,30 @@ pub(super) fn definition<'a>(document: &Document<'a>, name: &str) -> Option<Toke
 pub(super) fn top_level() -> Vec<Entry> {
     vec![
         Entry {
-            label: "function".into(),
+            label: "fn".into(),
             kind: KEYWORD,
-            insert: Some("function ${1:name}(${2:id}: ${3:Int}): ${4:Int} {\n  $0\n}".into()),
-            doc: "A routine that returns a value. Runs on PostgreSQL.",
+            insert: Some("fn ${1:name}(${2:id}: ${3:Int}): ${4:Int} {\n  $0\n}".into()),
+            doc: "A routine. With a return type it is a function; without one, a procedure. Runs on PostgreSQL.",
         },
         Entry {
-            label: "procedure".into(),
+            label: "@procedure".into(),
             kind: KEYWORD,
-            insert: Some("procedure ${1:name}(${2:id}: ${3:Int}) {\n  $0\n}".into()),
+            insert: Some("@procedure\nfn ${1:name}(${2:id}: ${3:Int}) {\n  $0\n}".into()),
             doc: "A routine that changes data and returns nothing. Runs on PostgreSQL.",
         },
         Entry {
-            label: "trigger".into(),
+            label: "@trigger".into(),
             kind: KEYWORD,
             insert: Some(
-                "trigger ${1:name} ${2:before} ${3:update} on ${4:Model} {\n  $0\n}".into(),
+                "@trigger(${1:before}, [${2:update}], on: ${3:Model})\nfn ${4:name}(new: ${3:Model}?, old: ${3:Model}?) {\n  $0\n}".into(),
             ),
             doc: "Runs once per changed row of a model. Runs on PostgreSQL.",
         },
         Entry {
-            label: "action".into(),
+            label: "@action".into(),
             kind: KEYWORD,
-            insert: Some("action ${1:name}(${2:id}: ${3:Int}) {\n  $0\n}".into()),
-            doc: "An operation a client runs: one PostgreSQL database, then writes to redis.",
+            insert: Some("@action\nfn ${1:name}(${2:id}: ${3:Int}) {\n  $0\n}".into()),
+            doc: "An operation a client runs: one PostgreSQL database, then writes to redis after it commits.",
         },
         Entry {
             label: "generator".into(),
@@ -739,11 +892,24 @@ pub(super) fn in_routine(document: &Document, before: &[Token], line: usize) -> 
         );
     }
     let last = before.last().map_or("", |t| t.text);
-    // After a keyword that names a model: the models.
-    if matches!(last, "insert" | "update" | "delete" | "in" | "on")
-        || (last == "("
-            && before.len() > 1
-            && matches!(before[before.len() - 2].text, "count" | "exists" | "one"))
+    let callee = match (last, before.len()) {
+        ("(", 2..) => before[before.len() - 2].text,
+        _ => "",
+    };
+    // The first argument of `batch` is the datasource it runs in.
+    if callee == "batch" {
+        return Some(entries(
+            document
+                .generators
+                .iter()
+                .filter(|g| g.datasource)
+                .map(|g| g.name.text),
+            MODULE,
+        ));
+    }
+    // After a word that names a model, or as the first argument of a form that takes one:
+    // the models.
+    if matches!(last, "insert" | "update" | "delete" | "in" | "on") || MODEL_FIRST.contains(&callee)
     {
         return Some(entries(
             document
@@ -756,7 +922,9 @@ pub(super) fn in_routine(document: &Document, before: &[Token], line: usize) -> 
     }
     let mut out: Vec<Entry> = STATEMENTS
         .iter()
-        .chain(["else", "where", "set", "null", "true", "false", "one"].iter())
+        .chain(["else", "null", "true", "false"].iter())
+        // A word that is a function form is offered as one, below.
+        .filter(|w| !FORMS.iter().any(|(form, _)| form == *w))
         .map(|w| Entry {
             label: w.to_string(),
             kind: KEYWORD,
@@ -764,6 +932,12 @@ pub(super) fn in_routine(document: &Document, before: &[Token], line: usize) -> 
             doc: word(w).unwrap_or(""),
         })
         .collect();
+    out.extend(FORMS.iter().map(|(name, insert)| Entry {
+        label: name.to_string(),
+        kind: FUNCTION,
+        insert: Some(insert.to_string()),
+        doc: word(name).unwrap_or(""),
+    }));
     out.extend(BUILTINS.iter().map(|name| Entry {
         label: name.to_string(),
         kind: FUNCTION,
@@ -926,7 +1100,7 @@ pub(super) fn imported(document: &Document) -> Vec<Imported> {
 
 /// The result type of `function name(): T`, for a function without parameters.
 pub(super) fn no_argument_result(header: &str) -> Option<String> {
-    let rest = header.strip_prefix("function ")?;
+    let rest = (header.strip_prefix("fn ")).or_else(|| header.strip_prefix("function "))?;
     let (_, after) = rest.split_once("()")?;
     let ty = after.trim().strip_prefix(':')?.trim();
     let ty = ty.split(|c: char| c.is_whitespace() || c == '{').next()?;
@@ -1011,4 +1185,73 @@ pub(super) fn imported_field_type(document: &Document, owner: &str, field: &str)
     let block = other.blocks.iter().find(|b| b.name.text == owner)?;
     let (_, ty) = block.fields.iter().find(|(n, _)| n.text == field)?;
     ty.map(|t| t.text.to_string())
+}
+
+/// The older keyword forms in the file's routines, each with what replaces it. They parse
+/// as before; an editor shows them as deprecated.
+pub(super) fn deprecated<'a>(document: &Document<'a>) -> Vec<(Token<'a>, String)> {
+    let code = &document.code;
+    let mut out = Vec::new();
+    for routine in &document.routines {
+        let same = |t: &Token| (t.line, t.col) == (routine.name.line, routine.name.col);
+        let Some(name) = code.iter().position(same) else {
+            continue;
+        };
+        let keyword = code[name.saturating_sub(1)];
+        let replaced = match keyword.text {
+            "function" => "`fn name(…): Type { … }`",
+            "procedure" => "`fn name(…) { … }`, with `@procedure` before it to say so",
+            "trigger" => {
+                "`@trigger(before|after, [events], on: Model)` before `fn name(new: Model?, old: Model?) { … }`"
+            }
+            "action" => "`@action` before `fn name(…) { … }`",
+            _ => "",
+        };
+        if !replaced.is_empty() {
+            out.push((
+                keyword,
+                format!("`{}` is the older form: write {replaced}", keyword.text),
+            ));
+        }
+        // From the body's brace on: a header has `insert`, `update` and `in` of its own.
+        let body = (name..code.len())
+            .skip_while(|&i| code[i].text != "{")
+            .take_while(|&i| code[i].line <= routine.end);
+        for i in body {
+            let token = code[i];
+            let next = |k: usize| code.get(i + k).map_or("", |t| t.text);
+            let kind = |k: usize| code.get(i + k).map(|t| t.kind);
+            if token.kind != Kind::Ident || code[i - 1].text == "." {
+                continue;
+            }
+            let ranged = || {
+                (code[i..].iter())
+                    .take_while(|t| t.text != ")")
+                    .any(|t| t.text == "..")
+            };
+            let form = match token.text {
+                "where" if next(1) != ":" => "`{ field: value }` or `(row) => condition`",
+                "raise" if kind(1) == Some(Kind::Str) => "`raise(\"message\")`",
+                "insert" if kind(1) == Some(Kind::Ident) => "`insert(Model, { field: value })`",
+                "update" if kind(1) == Some(Kind::Ident) => {
+                    "`update(Model, { field: value }, { field: value })`"
+                }
+                "delete" if kind(1) == Some(Kind::Ident) => "`delete(Model, { field: value })`",
+                "set" if kind(1) == Some(Kind::Ident) => {
+                    "`afterCommit(() => set(Model, { field: value }))`"
+                }
+                "one" if next(1) == "(" => "`findOne(Model, { field: value })`",
+                "all" if next(1) == "(" => "`findMany(Model, { field: value })`",
+                "for" if next(1) == "(" && next(3) == "in" && !ranged() => {
+                    "`each(findMany(Model, { field: value }), (row) => { … })`"
+                }
+                _ => continue,
+            };
+            out.push((
+                token,
+                format!("`{}` is the older form: write {form}", token.text),
+            ));
+        }
+    }
+    out
 }

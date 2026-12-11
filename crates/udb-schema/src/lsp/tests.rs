@@ -159,10 +159,10 @@ fn completion_follows_the_position_in_the_file() {
             "model",
             "type",
             "enum",
-            "function",
-            "procedure",
-            "trigger",
-            "action",
+            "fn",
+            "@procedure",
+            "@trigger",
+            "@action",
             "generator",
             "datasource",
             "role",
@@ -176,10 +176,10 @@ fn completion_follows_the_position_in_the_file() {
             "model",
             "type",
             "enum",
-            "function",
-            "procedure",
-            "trigger",
-            "action",
+            "fn",
+            "@procedure",
+            "@trigger",
+            "@action",
             "generator",
             "datasource",
             "role",
@@ -665,35 +665,56 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
             "field of model `Customer`",
         ),
         ("@@index([categoryId]", 10, "categoryId  Int"),
-        ("sum(OrderItem.qty", 15, "field of model `OrderItem`"),
+        (
+            "(item) => item.qty * item.unitPrice",
+            15,
+            "field of model `OrderItem`",
+        ),
         ("new.stock - old.stock", 6, "field of model `Product`"),
         ("order.status != ", 7, "status     OrderStatus"),
-        ("  let order = one", 7, "a row of `Order`, in `payOrder`"),
         (
-            "function orderTotal",
-            12,
-            "function orderTotal(orderId: Int): Int",
+            "  let order = findOne",
+            7,
+            "a row of `Order`, in `payOrder`",
         ),
+        ("fn orderTotal", 5, "fn orderTotal(orderId: Int): Int"),
         (
             "total: orderTotal(orderId)",
             9,
-            "function orderTotal(orderId: Int): Int",
+            "fn orderTotal(orderId: Int): Int",
         ),
-        ("trigger auditStock", 2, "runs once per changed row"),
-        ("action signIn", 2, "is run by a client"),
-        ("action signOut", 9, "action signOut(token: Text) in store"),
+        // A lambda's row is a row of the model its call is about.
+        ("each(items, (item) =>", 14, "a row of `OrderItem`"),
         (
-            "set SessionCache {",
+            "(product) => { stock: product.stock - ",
+            2,
+            "a row of `Product`",
+        ),
+        (
+            "@trigger(after, [update], on: Product, when:",
+            2,
+            "once per changed row",
+        ),
+        ("@action\nfn signIn", 2, "a routine a client runs"),
+        (
+            "fn signOut",
+            4,
+            "@action(in: store) fn signOut(token: Text)",
+        ),
+        (
+            "set(SessionCache",
             1,
             "writes the whole row of a redis model",
         ),
+        ("afterCommit(() => set", 3, "after the database commits"),
+        ("fn restock", 1, "One that returns a value is a function"),
         (
             "  output   \"./typescript\"",
             3,
             "relative to this schema file",
         ),
         ("generator go", 11, "datasources \"store\""),
-        ("raise \"no such order\"", 2, "rolls back"),
+        ("raise(\"no such order\")", 2, "rolls back"),
         ("@@vectorIndex", 3, "Nearest-neighbour index"),
     ];
     for (at, offset, expected) in cases {
@@ -709,24 +730,33 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
         "a relation is not a value: {fields:?}"
     );
     has(
-        &store_labels(&marked("item.productId)", 5)),
+        &store_labels(&marked("item.productId }", 5)),
         &["qty", "unitPrice"],
     );
     has(
-        &store_labels(&marked("sum(Order.total", 10)),
+        &store_labels(&marked("(order) => order.total", 17)),
         &["customerId", "total"],
     );
     has(
-        &store_labels(&marked("insert StockEvent {", 7)),
+        &store_labels(&marked("insert(StockEvent", 7)),
         &["StockEvent", "Product"],
     );
-    // Anywhere else in a body: statements, built-ins, routines, variables, models.
-    let body = store_labels(&marked("  update Order set { status: \"paid\" }", 2));
+    // Anywhere else in a body: statements, the function forms, built-ins, routines,
+    // variables, models.
+    let body = store_labels(&marked(
+        "  update(Order, { id: orderId }, { status: \"paid\" })",
+        2,
+    ));
     has(
         &body,
         &[
             "let",
             "raise",
+            "findOne",
+            "findMany",
+            "each",
+            "batch",
+            "afterCommit",
             "count",
             "coalesce",
             "orderTotal",
@@ -755,7 +785,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
         &json!("file:///s.udb"),
         &json!({"line": line, "character": col}),
     );
-    let declared = STORE[..STORE.find("function orderTotal").unwrap()]
+    let declared = STORE[..STORE.find("fn orderTotal").unwrap()]
         .matches('\n')
         .count();
     assert_eq!(found["range"]["start"]["line"], declared);
@@ -788,11 +818,11 @@ fn imported_names_hover_jump_and_complete_across_files() {
     std::fs::create_dir(&lib).unwrap();
     std::fs::write(
         lib.join("billing.udb"),
-        "type Money {\n  amount Int\n}\nmodel Account {\n  id Int @id\n  balance Money\n}\nfunction cents(amount: Int): Int {\n  return amount * 100\n}\n",
+        "type Money {\n  amount Int\n}\nmodel Account {\n  id Int @id\n  balance Money\n}\nfn cents(amount: Int): Int {\n  return amount * 100\n}\n",
     )
     .unwrap();
     let main = dir.path().join("main.udb");
-    let source = "import { Money, cents } from \"./lib/billing.udb\"\nimport { nanoid } from \"udb:crypto\"\nmodel Order {\n  id Text @id @default(nanoid())\n  total Money\n}\nfunction charge(amount: Int): Int {\n  return cents(amount)\n}\n";
+    let source = "import { Money, cents } from \"./lib/billing.udb\"\nimport { nanoid } from \"udb:crypto\"\nmodel Order {\n  id Text @id @default(nanoid())\n  total Money\n}\nfn charge(amount: Int): Int {\n  return cents(amount)\n}\n";
     std::fs::write(&main, source).unwrap();
     let uri = format!("file://{}", main.display().to_string().replace(' ', "%20"));
     let at = |needle: &str, offset: usize| {
@@ -816,7 +846,7 @@ fn imported_names_hover_jump_and_complete_across_files() {
         hover_text("  total Money", 9)
             .contains("```udb\ntype Money {\n  amount Int\n}\n```\ntype with 1 field: a JSON value the database checks\n\nfrom \"./lib/billing.udb\"")
     );
-    assert!(hover_text("return cents", 8).contains("function cents(amount: Int): Int"));
+    assert!(hover_text("return cents", 8).contains("fn cents(amount: Int): Int"));
     assert!(hover_text("@default(nanoid", 10).contains("from \"udb:crypto\""));
 
     let (line, character) = at("return cents", 8);
@@ -1357,8 +1387,9 @@ fn hover_and_completion_show_declarations_and_documented_builtins() {
     // Built-in functions show their signature as code, then an example.
     let sum = hover_at(&mark("sum(", 1));
     assert!(
-        sum.starts_with("```udb\nsum(Model.field where …)\n```\nthe sum over")
-            && sum.contains("**Example**\n```udb\nlet total = sum("),
+        sum.starts_with(
+            "```udb\nsum(Model, { field: value }, (row) => row.field)\n```\nthe sum over"
+        ) && sum.contains("**Example**\n```udb\nlet total = sum("),
         "{sum}"
     );
     let env = hover_at(&mark("env(", 1));
@@ -1380,7 +1411,10 @@ fn hover_and_completion_show_declarations_and_documented_builtins() {
             .unwrap_or_else(|| panic!("{label}: {items}"))
             .clone()
     };
-    assert_eq!(item("sum")["detail"], "sum(Model.field where …)");
+    assert_eq!(
+        item("sum")["detail"],
+        "sum(Model, { field: value }, (row) => row.field)"
+    );
     assert!(
         item("sum")["documentation"]["value"]
             .as_str()
@@ -1407,4 +1441,83 @@ fn hover_and_completion_show_declarations_and_documented_builtins() {
         shown.contains("  f19 Int\n  …\n}\n```") && !shown.contains("f20"),
         "{shown}"
     );
+}
+
+/// The keyword forms parse and are flagged as deprecated, each at its own word; the
+/// function forms are not flagged.
+#[test]
+fn keyword_forms_are_deprecation_warnings_and_function_forms_are_not() {
+    let models = "model Order {\n  id Int @id\n  total Int\n}\n";
+    let old = format!(
+        "{models}function total(key: Int): Int {{\n  let order = one(Order where id == key)\n  return coalesce(sum(Order.total where Order.id == key), order.total)\n}}\nprocedure clear(id: Int) {{\n  for (o in Order where Order.id == id) {{\n    update Order set {{ total: 0 }} where Order.id == o.id\n  }}\n  for (i in 0..id) {{\n    delete Order where Order.id == i\n  }}\n  if (id < 0) {{\n    raise \"no\"\n  }}\n}}\ntrigger t before insert on Order {{\n  new.total = 0\n}}\n"
+    );
+    let found = diagnostics(&old, None);
+    let found = found.as_array().unwrap();
+    let at: Vec<(u64, String)> = found
+        .iter()
+        .map(|d| {
+            assert_eq!(
+                (&d["severity"], &d["tags"]),
+                (&json!(2), &json!([2])),
+                "{d}"
+            );
+            let message = d["message"].as_str().unwrap();
+            let word = message.split('`').nth(1).unwrap().to_string();
+            (d["range"]["start"]["line"].as_u64().unwrap(), word)
+        })
+        .collect();
+    let expected = [
+        (4, "function"),
+        (5, "one"),
+        (5, "where"),
+        (6, "where"),
+        (8, "procedure"),
+        (9, "for"),
+        (9, "where"),
+        (10, "update"),
+        (10, "where"),
+        (13, "delete"),
+        (13, "where"),
+        (16, "raise"),
+        (19, "trigger"),
+    ];
+    let expected: Vec<(u64, String)> = expected.iter().map(|(l, w)| (*l, w.to_string())).collect();
+    assert_eq!(at, expected);
+
+    let new = format!(
+        "{models}fn total(id: Int): Int {{\n  let order = findOne(Order, {{ id: id }})\n  return coalesce(sum(Order, {{ id: id }}, (o) => o.total), order.total)\n}}\nfn clear(id: Int) {{\n  each(findMany(Order, {{ id: id }}), (o) => {{\n    update(Order, {{ id: o.id }}, {{ total: 0 }})\n  }})\n  for (i in 0..id) {{\n    delete(Order, {{ id: i }})\n  }}\n  if (id < 0) {{\n    raise(\"no\")\n  }}\n}}\n@trigger(before, [insert], on: Order)\nfn t(new: Order?) {{\n  new.total = 0\n}}\n"
+    );
+    assert_eq!(diagnostics(&new, None), json!([]));
+    // An error in a function form is a diagnostic at its place.
+    let wrong = new.replace(
+        "delete(Order, { id: i })",
+        "batch(findMany(Order), (o) => {\n    })",
+    );
+    let found = diagnostics(&wrong, None);
+    assert_eq!(
+        (&found[0]["severity"], &found[0]["range"]["start"]["line"]),
+        (&json!(1), &json!(13))
+    );
+    assert!(
+        found[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("`batch` needs a datasource")
+    );
+}
+
+/// Formatting lays the function forms out and keeps their meaning.
+#[test]
+fn function_forms_format_to_themselves() {
+    let source = include_str!("../../../../examples/store/logic.udb");
+    let routines = &source[source.find("// The total of an order").unwrap()..];
+    let crowded = routines
+        .replace("\n  ", "\n      ")
+        .replace(" => ", "=>")
+        .replace(", {", ",{");
+    assert_ne!(crowded, routines);
+    for text in [routines, crowded.as_str()] {
+        let tidy: Vec<String> = text.split("\n\n").map(format_routine).collect();
+        assert_eq!(tidy.join("\n\n"), routines.trim_end());
+    }
 }

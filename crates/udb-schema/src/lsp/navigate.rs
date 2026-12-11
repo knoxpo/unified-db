@@ -93,16 +93,15 @@ pub(super) fn index<'a>(document: &Document<'a>) -> Index<'a> {
     let mut i = 0;
     while i < code.len() {
         let token = code[i];
-        let next = |k: usize| code.get(i + k).map_or("", |t| t.text);
         match token.text {
             "model" | "type" if code.get(i + 1).is_some_and(|t| t.kind == Kind::Ident) => {
                 i = block_body(document, &mut index, i + 1);
             }
-            "function" | "procedure" | "trigger" | "action"
-                if document
-                    .routines
-                    .iter()
-                    .any(|r| r.start == token.line && r.name.text == next(1)) =>
+            "fn" | "function" | "procedure" | "trigger" | "action"
+                if document.routines.iter().any(|r| {
+                    let name = code.get(i + 1);
+                    name.is_some_and(|n| (r.name.line, r.name.col) == (n.line, n.col))
+                }) =>
             {
                 i = routine_body(document, &mut index, i + 1);
             }
@@ -372,13 +371,19 @@ fn routine_body<'a>(document: &Document<'a>, index: &mut Index<'a>, name: usize)
                 let declared = match prev {
                     "let" => Some(
                         code.get(i + 3)
-                            .filter(|_| next(1) == "=" && next(2) == "one")
+                            .filter(|_| next(1) == "=" && matches!(next(2), "one" | "findOne"))
                             .map(|_| next(4).to_string()),
                     ),
                     "(" if next(1) == "in" => {
                         Some(Some(next(2).to_string()).filter(|m| is_model(document, m)))
                     }
                     "(" | "," if next(1) == ":" && token.line == routine.name.line => Some(None),
+                    // `(row) =>`: a row of the model its call is about.
+                    "(" if next(1) == ")" && next(2) == "=>" => Some(
+                        (routine.names.iter())
+                            .find(|(n, m)| *n == token.text && m.is_some())
+                            .and_then(|(_, m)| m.map(str::to_string)),
+                    ),
                     _ => None,
                 };
                 if let Some(row) = declared {
@@ -432,8 +437,24 @@ fn resolve(
     let token = code[i];
     let prev = i.checked_sub(1).map_or("", |j| code[j].text);
     let next = code.get(i + 1).map_or("", |t| t.text);
+    // A model after a keyword of the older forms, or first in a function form: a record
+    // inside the form's parentheses then names the model's fields.
+    let form = |word: &str| {
+        matches!(
+            word,
+            "count"
+                | "exists"
+                | "one"
+                | "findOne"
+                | "findMany"
+                | "insert"
+                | "update"
+                | "delete"
+                | "set"
+        ) || (next == "," && matches!(word, "sum" | "min" | "max" | "avg"))
+    };
     let after_query_keyword = matches!(prev, "insert" | "update" | "delete" | "in" | "on")
-        || (prev == "(" && i >= 2 && matches!(code[i - 2].text, "count" | "exists" | "one"));
+        || (prev == "(" && i >= 2 && form(code[i - 2].text));
     if after_query_keyword && is_model(document, token.text) {
         // `( … )` queries close with their paren; statements end at the next statement.
         let close = (prev == "(").then_some(depth);

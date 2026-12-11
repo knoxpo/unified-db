@@ -179,8 +179,8 @@ fn format_routine(text: &str) -> String {
             let before = i.checked_sub(2).map(|j| code[j]);
             let space = match (previous, token.text) {
                 (None, _) => false,
-                (_, "," | ")" | "]" | ";" | "." | ":" | "..") => false,
-                (Some(p), _) if matches!(p.text, "(" | "[" | "." | ".." | "!") => false,
+                (_, "," | ")" | "]" | ";" | "." | ":" | ".." | "?") => false,
+                (Some(p), _) if matches!(p.text, "(" | "[" | "." | ".." | "!" | "@") => false,
                 // A unary minus: after an operator, an opening bracket, a comma or `return`.
                 (Some(p), _)
                     if p.text == "-"
@@ -280,12 +280,14 @@ fn laid_out(source: &str, routines: bool) -> String {
             i += 1;
             continue;
         }
+        // A routine starts at its attribute when it has one: `@action` before `fn`.
         let routine = depth == 0
-            && token.kind == Kind::Ident
-            && matches!(
-                token.text,
-                "function" | "procedure" | "trigger" | "action" | "policy"
-            );
+            && (token.text == "@"
+                || (token.kind == Kind::Ident
+                    && matches!(
+                        token.text,
+                        "fn" | "function" | "procedure" | "trigger" | "action" | "policy"
+                    )));
         if routine {
             let start = offset(token);
             while i < tokens.len() && tokens[i].text != "{" {
@@ -1556,6 +1558,16 @@ fn advice(document: &Document, schema: &crate::Schema) -> Vec<Json> {
     const INFORMATION: u8 = 3;
     const HINT: u8 = 4;
     let mut out = Vec::new();
+    // The keyword forms still parse; tag 2 has an editor strike them through as deprecated.
+    for (token, message) in logic::deprecated(document) {
+        out.push(json!({
+            "range": document.range(&token),
+            "severity": WARNING,
+            "source": "unified-db",
+            "tags": [2],
+            "message": message,
+        }));
+    }
     let mut note = |token: &Token, severity: u8, message: String| {
         out.push(json!({
             "range": document.range(token),

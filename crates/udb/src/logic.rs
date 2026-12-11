@@ -664,8 +664,7 @@ impl<'a> Compiler<'a> {
                 Stmt::Batch { source, .. } => {
                     return Err(format!(
                         "`batch({source}, …)` is checked but not compiled yet: a loop is not rewritten to set-based statements; use `each` to run it row by row"
-                    )
-                    .into());
+                    ));
                 }
             }
         }
