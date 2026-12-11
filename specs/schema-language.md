@@ -435,6 +435,77 @@ handling and integer division.
 
 Formatting keeps a routine's text exactly as written, comments included.
 
+### Function forms
+
+The same routines are written with one declaration, `fn`, and with data operations that
+are functions. This is the current spelling; the keyword forms in the rest of this section
+(`function`, `procedure`, `trigger`, `action`, `update … set … where`, `one(… where …)`)
+still parse, mean the same, and are shown as deprecated by the language server.
+`examples/store/logic.udb` is written this way.
+
+```
+fn orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem, { orderId: orderId }, (item) => item.qty * item.unitPrice)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+@trigger(after, [insert, update, delete], on: OrderItem)
+fn keepOrderTotal(new: OrderItem?, old: OrderItem?) {
+  let orderId = coalesce(new.orderId, old.orderId)
+  update(Order, { id: orderId }, { total: orderTotal(orderId) })
+}
+
+@action
+fn signIn(customerId: Int, token: Text): Customer {
+  let customer = findOne(Customer, { id: customerId })
+  if (customer == null) {
+    raise("no such customer")
+  }
+  afterCommit(() => set(SessionCache, { token: token, customerId: customer.id }))
+  return customer
+}
+```
+
+- **Declarations.** A `fn` with a return type is a function; without one it is a procedure,
+  which `@procedure` may say outright. `@trigger(before|after, [events], on: Model)` makes
+  it a trigger, with `when: condition` as an optional last argument; its parameters are
+  `new: Model?` and `old: Model?`, either or both, and a row it does not take cannot be
+  used. `@action` makes it an action; `@action(in: datasource)` names the PostgreSQL
+  datasource it runs in. A routine takes one attribute.
+- **Which rows.** A record, `{ field: value }`, is equality on every field named; its values
+  are variables and expressions, never the model's own fields. Anything else is a function
+  of the row: `(row) => row.qty > 0 && row.orderId == orderId`. An empty record is refused.
+- **Reads.** `let row = findOne(Model, rows)`; `findMany(Model)` or `findMany(Model, rows)`
+  for `each`, `batch` and an action's `return`; `count(Model, rows)`, `exists(Model, rows)`,
+  and `sum`, `min`, `max`, `avg` as `sum(Model, rows, (row) => value)` with `rows` optional.
+- **Writes.** `insert(Model, { … })`, `update(Model, rows, { … })`, `delete(Model, rows)`. A
+  value computed from the row being updated is a function of it:
+  `update(Product, { id: id }, (product) => { stock: product.stock - 1 })`.
+- **`raise("message")`**, and `let`, `if`, `return`, `for (i in a..b)` and `new.field = value`
+  as before.
+- **`each(rows, (row) => { … })`** runs row by row in primary key order, each run seeing
+  what the one before wrote. `let rows = findMany(…)` is not held: the rows are read where
+  `each`, `batch` or `return` uses the variable, so a write, a call or a loop between the two
+  is refused. Write `findMany(…)` at the use instead.
+- **`afterCommit(() => …)`** holds the `set` and `delete` of redis models an action makes,
+  one or a block of them. Their values are taken in the transaction and the writes are made
+  after it commits. In a `fn`, a redis write outside `afterCommit` is an error; nothing else
+  may go inside it. It emits what the bare `set` of the keyword form emits.
+- **`batch(datasource, rows, (row) => { … })`** is a loop that must run as set-based
+  statements. It names its datasource: leaving it out, or naming one the schema does not
+  declare, is an error that lists the datasources. Every model in it, the rows included, must
+  belong to that datasource; a model of another one is an error at the model that names
+  both, and so is `afterCommit`. A `batch` inside a `batch` and a `batch` over a redis
+  datasource are refused. **A batch is checked and not compiled yet:** the rewrite to
+  set-based statements and its independence proof are not written, so `udb push` refuses a
+  routine that holds one rather than run it as the row loop it resembles.
+
+Not in the function forms yet: list parameters (`Int[]`) and loops over them, a `findMany`
+variable that is held across writes, and lambdas anywhere but the argument places above.
+
 ## Actions
 
 An action is an operation a client runs by name, written in the routine language. It is the

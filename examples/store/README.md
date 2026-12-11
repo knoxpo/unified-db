@@ -22,7 +22,7 @@ TypeScript program, `typescript/sources.ts`, uses all three together.
 | `access.udb` | Roles, and the enum of role names a customer's `role` column holds |
 | `models.udb` | `auth from Customer` (who a request runs as), the tables, their graph edges and the access rules on each: they refer to one another, so they share a file |
 | `storage.udb` | A partitioned history table |
-| `logic.udb` | The function, procedures, triggers and actions |
+| `logic.udb` | The function, procedures, triggers and actions, each a `fn` |
 | `typescript/main.ts`, `go/main.go` | The two programs over `store` |
 | `typescript/sources.ts` | One program over all three datasources |
 | `typescript/unified_db_identity.ts`, `unified_db_store.ts`, `unified_db_tasks.ts` | A generated client per datasource; the `tasks` one is a key-value client |
