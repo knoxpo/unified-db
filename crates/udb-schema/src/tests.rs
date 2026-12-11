@@ -2538,7 +2538,7 @@ action orders(id: Int): Order[] {{
         }
 
         let valid = format!(
-            "{before}fn p(id: Int) {{\n  batch(main, findMany(Order, {{ customerId: id }}), (o) => {{\n    update(Customer, {{ id: o.customerId }}, {{ tier: \"gold\" }})\n  }})\n}}\n"
+            "{before}fn p(id: Int) {{\n  batch(main, findMany(Customer, {{ id: id }}), (c) => {{\n    update(Order, {{ id: c.id }}, {{ customerId: c.id }})\n  }})\n}}\n"
         );
         let schema = parse(&valid).unwrap();
         let [
@@ -2555,10 +2555,193 @@ action orders(id: Int): Order[] {{
         };
         assert_eq!(
             (source.as_str(), row.as_str(), model.as_str()),
-            ("main", "o", "Order")
+            ("main", "c", "Customer")
         );
         assert!(filter.is_some() && matches!(body.as_slice(), [Stmt::Update { .. }]));
         assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    }
+
+    const STOCK: &str = "datasource main {\n  provider \"postgresql\"\n}\n\nmodel Product in main {\n  id Int @id\n  stock Int\n}\n\nmodel Item in main {\n  orderId Int\n  productId Int\n  qty Int\n\n  @@id([orderId, productId])\n}\n\nmodel Loose in main {\n  id Int @id\n  orderId Int\n  productId Int\n  qty Int\n}\n\nmodel Log in main {\n  productId Int @id\n  qty Int\n}\n\nfn total(orderId: Int): Int {\n  return count(Item, { orderId: orderId })\n}\n\n";
+
+    /// A `batch` is accepted only when the schema's keys show that no run reads or rewrites
+    /// what another run wrote; anything else is refused at the `batch`, with the reason.
+    #[test]
+    fn a_batch_is_set_based_only_when_its_runs_are_shown_independent() {
+        // The store's loop: the items of one order name distinct products, by the item's key.
+        let ship = "fn ship(orderId: Int) {\n  batch(main, findMany(Item, { orderId: orderId }), (item) => {\n    let product = findOne(Product, { id: item.productId })\n    if (product == null) {\n      raise(\"no such product\")\n    }\n    if (product.stock < item.qty) {\n      raise(\"not enough stock\")\n    }\n    update(Product, { id: item.productId }, (p) => { stock: p.stock - item.qty })\n    insert(Log, { productId: item.productId, qty: item.qty })\n  })\n}";
+        let schema = parse(&format!("{STOCK}{ship}\n")).unwrap();
+        let Stmt::Batch {
+            row,
+            model,
+            filter,
+            body,
+            ..
+        } = &schema.routines[1].body[0]
+        else {
+            panic!("ship holds a batch");
+        };
+        let plan = crate::batch::plan(&schema, row, model, filter.as_ref(), body).unwrap();
+        assert_eq!(
+            (plan.joins.len(), plan.checks.len(), plan.writes.len()),
+            (1, 2, 2)
+        );
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+
+        let body = |source: &str, statements: &str| {
+            format!(
+                "fn p(orderId: Int) {{\n  batch(main, {source}, (item) => {{\n{statements}\n  }})\n}}"
+            )
+        };
+        let items = "findMany(Item, { orderId: orderId })";
+        let take =
+            "    update(Product, { id: item.productId }, (p) => { stock: p.stock - item.qty })";
+        let cases = [
+            // Without a key over (orderId, productId), two rows may name one product.
+            (
+                body("findMany(Loose, { orderId: orderId })", take),
+                "two rows of `Loose` may name the same `Product`: (productId) is not unique among the rows looped over. Add `@@unique([orderId, productId])` to `Loose` if it is",
+            ),
+            // Nor are the items of every order distinct by product.
+            (
+                body("findMany(Item)", take),
+                "two rows of `Item` may name the same `Product`: (productId) is not unique among the rows looped over",
+            ),
+            (
+                body(
+                    items,
+                    "    update(Product, { id: orderId }, { stock: item.qty })",
+                ),
+                "two rows of `Item` may name the same `Product`: (no field of the row) is not unique",
+            ),
+            (
+                body(
+                    items,
+                    "    update(Product, { stock: item.qty }, { stock: 0 })",
+                ),
+                "`update(Product, …)` may match several `Product` rows: (stock) is not the key or a unique index of `Product`",
+            ),
+            (
+                body(
+                    items,
+                    "    update(Product, (p) => p.id > item.productId, { stock: 0 })",
+                ),
+                "`update(Product, …)` must name its `Product` row by equality on a key",
+            ),
+            (
+                body(
+                    items,
+                    "    update(Product, { id: item.productId }, { id: item.qty })",
+                ),
+                "`update(Product, …)` changes `id`, which is how it finds its row",
+            ),
+            (
+                body(
+                    items,
+                    &format!(
+                        "{take}\n    update(Product, {{ id: item.productId }}, {{ stock: 0 }})"
+                    ),
+                ),
+                "`Product` is written twice; a `batch` writes a model once",
+            ),
+            (
+                body(
+                    items,
+                    "    delete(Item, { orderId: item.orderId, productId: item.productId })",
+                ),
+                "`delete(Item, …)` writes `Item`, the model the `batch` loops over",
+            ),
+            (
+                body(
+                    items,
+                    &format!("{take}\n    if (item.qty < 0) {{\n      raise(\"no\")\n    }}"),
+                ),
+                "a check comes after a write; in a `batch`, reads and checks come before the writes",
+            ),
+            (
+                body(
+                    items,
+                    &format!(
+                        "{take}\n    let product = findOne(Product, {{ id: item.productId }})\n    insert(Log, {{ productId: product.id, qty: 1 }})"
+                    ),
+                ),
+                "`let product` comes after a write",
+            ),
+            (
+                body(
+                    items,
+                    &format!(
+                        "    let product = findOne(Product, {{ id: item.productId }})\n{take}\n    insert(Log, {{ productId: item.productId, qty: product.stock }})"
+                    ),
+                ),
+                "`insert(Log, …)` uses `product`, a row of `Product`, after the `batch` wrote `Product`",
+            ),
+            (
+                body(
+                    items,
+                    "    update(Product, { id: item.productId }, { stock: total(item.orderId) })",
+                ),
+                "`update(Product, …)` calls `total`, which may read what another row wrote",
+            ),
+            (
+                body(
+                    items,
+                    "    update(Product, { id: item.productId }, { stock: count(Item, { productId: item.productId }) })",
+                ),
+                "`update(Product, …)` queries `Item`, which is read again for every row",
+            ),
+            (
+                body(items, "    each(findMany(Log), (l) => {\n    })"),
+                "it holds a loop inside it",
+            ),
+            (
+                body(
+                    items,
+                    "    if (item.qty > 0) {\n      delete(Log, { productId: item.productId })\n    }",
+                ),
+                "it holds an `if` that does more than `raise`",
+            ),
+            (
+                body(
+                    "findMany(Item, (i) => i.orderId == orderId && exists(Product, { id: orderId }))",
+                    take,
+                ),
+                "the rows looped over are chosen by a query of `Product`, which the `batch` writes",
+            ),
+        ];
+        for (routine, reason) in cases {
+            let (found, line, column) = refused(STOCK, &routine);
+            assert!(
+                found.starts_with("this `batch` cannot run as set-based statements: ")
+                    && found.contains(reason)
+                    && found.ends_with("; use `each` to run it row by row"),
+                "{routine}\n-> {found}"
+            );
+            assert_eq!((line, column), (2, 3), "{routine}");
+            // The same body is accepted row by row.
+            let each = routine.replacen("batch(main, ", "each(", 1);
+            if !routine.contains("each(findMany(Log)") {
+                parse(&format!("{STOCK}{each}\n")).unwrap_or_else(|e| panic!("{each}\n-> {e:?}"));
+            }
+        }
+
+        // A trigger the writes fire must not write what the batch reads: that needs every
+        // routine, so it is found once the schema is whole, at the routine.
+        let trigger = "@trigger(after, [update], on: Product)\nfn restock(new: Product?) {\n  update(Item, { orderId: 0, productId: new.id }, { qty: 0 })\n}\n";
+        let error = parse(&format!("{STOCK}{trigger}{ship}\n")).unwrap_err();
+        assert_eq!(
+            error.message,
+            "the `batch` in `ship` cannot run as set-based statements: a trigger its writes fire writes `Item`, which the `batch` reads or writes; use `each` to run it row by row"
+        );
+        assert_eq!(
+            error.line,
+            STOCK.matches('\n').count() + trigger.matches('\n').count() + 1
+        );
+        // One that writes elsewhere is no obstacle.
+        let harmless = trigger.replace(
+            "update(Item, { orderId: 0, productId: new.id }, { qty: 0 })",
+            "delete(Loose, { id: new.id })",
+        );
+        parse(&format!("{STOCK}{harmless}{ship}\n")).unwrap();
     }
 
     /// A redis write is not part of the action's transaction, and a `fn` has to say so.

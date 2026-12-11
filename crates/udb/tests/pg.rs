@@ -1595,3 +1595,146 @@ fn function_forms_push_and_run_as_written() {
     );
     drop();
 }
+
+const BATCH: &str = r#"datasource main {
+  provider "postgresql"
+}
+
+model Product in main {
+  id    Int @id
+  stock Int
+  sold  Int @default(0)
+}
+
+model Item in main {
+  orderId   Int
+  productId Int
+  qty       Int
+
+  @@id([orderId, productId])
+}
+
+model Shipped in main {
+  orderId   Int
+  productId Int
+  qty       Int
+  left      Int
+
+  @@id([orderId, productId])
+}
+
+@trigger(before, [update], on: Product, when: old.stock != new.stock)
+fn countSold(new: Product?, old: Product?) {
+  new.sold = old.sold + old.stock - new.stock
+}
+
+fn shipRows(orderId: Int) {
+  each(findMany(Item, { orderId: orderId }), (item) => {
+    let product = findOne(Product, { id: item.productId })
+    if (product == null) {
+      raise("no such product")
+    }
+    if (product.stock < item.qty) {
+      raise("not enough stock")
+    }
+    insert(Shipped, { orderId: item.orderId, productId: item.productId, qty: item.qty, left: product.stock - item.qty })
+    update(Product, { id: item.productId }, (p) => { stock: p.stock - item.qty })
+  })
+}
+
+fn shipSet(orderId: Int) {
+  batch(main, findMany(Item, { orderId: orderId }), (item) => {
+    let product = findOne(Product, { id: item.productId })
+    if (product == null) {
+      raise("no such product")
+    }
+    if (product.stock < item.qty) {
+      raise("not enough stock")
+    }
+    insert(Shipped, { orderId: item.orderId, productId: item.productId, qty: item.qty, left: product.stock - item.qty })
+    update(Product, { id: item.productId }, (p) => { stock: p.stock - item.qty })
+  })
+}
+
+fn clearRows(orderId: Int) {
+  each(findMany(Shipped, { orderId: orderId }), (done) => {
+    delete(Item, { orderId: done.orderId, productId: done.productId })
+  })
+}
+
+fn clearSet(orderId: Int) {
+  batch(main, findMany(Shipped, { orderId: orderId }), (done) => {
+    delete(Item, { orderId: done.orderId, productId: done.productId })
+  })
+}
+"#;
+
+/// A `batch` and the row loop with the same body leave the same rows, raise the same
+/// message for the same data, and a batch that raises changes nothing: the same procedures
+/// run on the same data in two databases, which are then compared table by table.
+#[test]
+fn a_batch_gives_what_the_row_loop_gives() {
+    let (Some((mut rows, drop_rows)), Some((mut set, drop_set))) =
+        (database("batch_rows"), database("batch_set"))
+    else {
+        return;
+    };
+    let schema = udb_schema::parse(BATCH).unwrap();
+    let data = "INSERT INTO \"Product\" VALUES (1, 10), (2, 3), (3, 0), (4, 100);
+         INSERT INTO \"Item\" VALUES (7, 1, 4), (7, 2, 3), (7, 4, 1), (8, 2, 1), (8, 3, 1), (8, 9, 1), (9, 9, 1), (9, 3, 5), (10, 4, 2);";
+    for client in [&mut rows, &mut set] {
+        push(client, &desired(&schema).unwrap());
+        client.batch_execute(data).unwrap();
+    }
+    let tables = |client: &mut Client| -> Vec<String> {
+        ["Product", "Item", "Shipped"]
+            .iter()
+            .map(|table| {
+                let sql = format!(
+                    "SELECT coalesce(string_agg(t::text, ';' ORDER BY t::text), '') FROM \"{table}\" t"
+                );
+                client.query_one(&sql, &[]).unwrap().get::<_, String>(0)
+            })
+            .collect()
+    };
+    let run = |client: &mut Client, call: &str| -> Result<(), String> {
+        client.batch_execute(call).map_err(|e| {
+            e.as_db_error()
+                .map_or(e.to_string(), |d| d.message().to_string())
+        })
+    };
+    // Order 7 ships; 8 lacks stock for product 2 before it meets the missing product 9; 9
+    // meets a product short of stock (3) before the missing one (9), in key order; 10 ships;
+    // 11 has no items. Then the shipped items are cleared.
+    for order in [7, 8, 9, 10, 11] {
+        let by_rows = run(&mut rows, &format!("CALL \"shipRows\"({order})"));
+        let by_set = run(&mut set, &format!("CALL \"shipSet\"({order})"));
+        assert_eq!(by_rows, by_set, "order {order}");
+        assert_eq!(tables(&mut rows), tables(&mut set), "order {order}");
+    }
+    assert_eq!(
+        run(&mut set, "CALL \"shipSet\"(8)").unwrap_err(),
+        "not enough stock"
+    );
+    assert_eq!(
+        run(&mut set, "CALL \"shipSet\"(9)").unwrap_err(),
+        "not enough stock"
+    );
+    let shipped = tables(&mut set);
+    assert_eq!(
+        shipped[0], "(1,6,4);(2,0,3);(3,0,0);(4,97,3)",
+        "stock taken once per item, and the trigger counted each"
+    );
+    assert_eq!(shipped[2], "(10,4,2,97);(7,1,4,6);(7,2,3,0);(7,4,1,99)");
+    for order in [7, 10] {
+        run(&mut rows, &format!("CALL \"clearRows\"({order})")).unwrap();
+        run(&mut set, &format!("CALL \"clearSet\"({order})")).unwrap();
+        assert_eq!(tables(&mut rows), tables(&mut set), "cleared {order}");
+    }
+    assert_eq!(
+        tables(&mut set)[1],
+        "(8,2,1);(8,3,1);(8,9,1);(9,3,5);(9,9,1)"
+    );
+    drop_rows();
+    drop_set();
+}

@@ -231,7 +231,7 @@ const WORDS: [(&str, &str); 59] = [
     ),
     (
         "batch",
-        "`batch(datasource, rows, (row) => { … })`: a loop that must run as set-based statements. It names its datasource, and every model in it must belong to that datasource. It is checked today and not compiled yet: `udb push` refuses a routine that holds one.",
+        "`batch(datasource, rows, (row) => { … })`: a loop that must run as set-based statements. It names its datasource, and every model in it must belong to that datasource. The body is reads (`findOne` by key), then checks (`if (…) { raise(…) }`), then one write per model; it is accepted only when the schema's keys show that no row's run reads or rewrites what another's wrote, and refused with the reason otherwise.",
     ),
     (
         "afterCommit",

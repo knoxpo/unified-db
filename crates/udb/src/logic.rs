@@ -69,6 +69,9 @@ struct Compiler<'a> {
     vars: BTreeMap<String, Holds>,
     /// Models being queried, innermost last, with their aliases.
     scopes: Vec<(String, String)>,
+    /// Inside a `batch`: its row and its `let` rows, each with the alias of the table it is
+    /// a row of in the statement being written, and its model.
+    joined: Vec<(String, String, String)>,
     aliases: usize,
     /// Extensions the compiled body calls into.
     extensions: std::collections::BTreeSet<&'static str>,
@@ -206,6 +209,10 @@ impl<'a> Compiler<'a> {
                     .find(|a| &a.name == field)
                     .map(|a| a.ty.clone()),
                 "new" | "old" => scalar(self.trigger?, field),
+                _ if self.joined.iter().any(|(name, ..)| name == row) => {
+                    let (_, _, model) = self.joined.iter().rev().find(|(n, ..)| n == row)?;
+                    scalar(self.schema.model(model)?, field)
+                }
                 _ => match self.vars.get(row) {
                     Some(Holds::Row(model)) => scalar(self.schema.model(model)?, field),
                     _ => None,
@@ -232,7 +239,16 @@ impl<'a> Compiler<'a> {
             Expr::Int(value) => value.to_string(),
             Expr::Float(value) => format!("{value:?}::float8"),
             Expr::Text(value) => literal(value),
-            Expr::Var(name) => var(name),
+            // A `batch` row as a whole is its table's alias: null when no row was found.
+            Expr::Var(name) => match self.joined.iter().rev().find(|(n, ..)| n == name) {
+                Some((_, alias, _)) => alias.clone(),
+                None => var(name),
+            },
+            Expr::Field { row, field } if self.joined.iter().any(|(name, ..)| name == row) => {
+                let found = self.joined.iter().rev().find(|(n, ..)| n == row);
+                let (_, alias, model) = found.cloned().ok_or("a batch row")?;
+                format!("{alias}.{}", self.column(self.model(&model)?, field)?)
+            }
             Expr::Field { row, field } => match row.as_str() {
                 "auth" => {
                     let value = self
@@ -659,15 +675,126 @@ impl<'a> Compiler<'a> {
                 // The writes inside are queued where they stand; the client makes them
                 // after the commit, as it does for one written without `afterCommit`.
                 Stmt::AfterCommit(inner) => self.body(out, inner, kind, depth)?,
-                // A row loop would give the same rows changed, not the set-based statements
-                // `batch` promises, so it is refused until those are emitted.
-                Stmt::Batch { source, .. } => {
-                    return Err(format!(
-                        "`batch({source}, …)` is checked but not compiled yet: a loop is not rewritten to set-based statements; use `each` to run it row by row"
-                    ));
-                }
+                Stmt::Batch {
+                    row,
+                    model,
+                    filter,
+                    body,
+                    ..
+                } => self.batch(out, &pad, row, model, filter.as_ref(), body)?,
             }
         }
+        Ok(())
+    }
+    /// A `batch` as set-based statements: one that finds the first check to fail, in the
+    /// order the row loop would meet it, then one per write. `udb_schema::batch::plan` has
+    /// shown that they give what the row loop gives.
+    fn batch(
+        &mut self,
+        out: &mut String,
+        pad: &str,
+        row: &str,
+        model: &str,
+        filter: Option<&Expr>,
+        body: &[Stmt],
+    ) -> Result<()> {
+        let plan = udb_schema::batch::plan(self.schema, row, model, filter, body)
+            .map_err(|reason| format!("a `batch` cannot run as set-based statements: {reason}"))?;
+        let source = self.model(model)?;
+        let order = self.order(source)?;
+        let alias = |c: &mut Self| {
+            c.aliases += 1;
+            format!("_t{}", c.aliases)
+        };
+        // The rows looped over, each `let` row joined to the row that names it.
+        let from = alias(self);
+        self.scopes.push((source.name.clone(), from.clone()));
+        let chosen = filter.map(|f| self.expr(f));
+        self.scopes.pop();
+        let chosen = chosen.transpose()?.unwrap_or_else(|| "TRUE".into());
+        let outer = self.joined.len();
+        self.joined
+            .push((row.to_string(), from.clone(), model.to_string()));
+        let mut rows = format!("{} AS {from}", qualified(&table(source)?));
+        for (name, of, key) in &plan.joins {
+            let read = self.model(of)?;
+            let to = alias(self);
+            self.scopes.push((read.name.clone(), to.clone()));
+            let on = self.expr(key);
+            self.scopes.pop();
+            let _ = write!(
+                rows,
+                " LEFT JOIN {} AS {to} ON {}",
+                qualified(&table(read)?),
+                on?
+            );
+            self.joined.push((name.to_string(), to, of.to_string()));
+        }
+        if !plan.checks.is_empty() {
+            let failed = (plan.checks.iter())
+                .map(|(cond, _)| self.expr(cond))
+                .collect::<Result<Vec<_>>>()?;
+            let cases: Vec<String> = (failed.iter().enumerate())
+                .map(|(at, cond)| format!("WHEN {cond} THEN {}", at + 1))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{pad}SELECT CASE {} END INTO _udb_check FROM {rows} WHERE {chosen} AND ({}) ORDER BY {} LIMIT 1;",
+                cases.join(" "),
+                failed.join(" OR "),
+                order(&from)
+            );
+            for (at, (_, message)) in plan.checks.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "{pad}IF _udb_check = {} THEN RAISE EXCEPTION USING MESSAGE = {}; END IF;",
+                    at + 1,
+                    literal(message)
+                );
+            }
+        }
+        for write in &plan.writes {
+            let (Stmt::Insert { model: of, .. }
+            | Stmt::Update { model: of, .. }
+            | Stmt::Delete { model: of, .. }) = write
+            else {
+                return Err("a batch writes with insert, update or delete".into());
+            };
+            let target = self.model(of)?;
+            let (into, to) = (qualified(&table(target)?), alias(self));
+            self.scopes.push((target.name.clone(), to.clone()));
+            let statement = match write {
+                Stmt::Insert { values, .. } => self.values(target, values).map(|pairs| {
+                    let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
+                    let exprs: Vec<&str> = pairs.iter().map(|(_, e)| e.as_str()).collect();
+                    format!(
+                        "INSERT INTO {into} ({}) SELECT {} FROM {rows} WHERE {chosen} ORDER BY {}",
+                        columns.join(", "),
+                        exprs.join(", "),
+                        order(&from)
+                    )
+                }),
+                Stmt::Update { values, filter, .. } => {
+                    self.values(target, values).and_then(|pairs| {
+                        let set: Vec<String> = (pairs.iter())
+                            .map(|(column, value)| format!("{column} = {value}"))
+                            .collect();
+                        Ok(format!(
+                            "UPDATE {into} AS {to} SET {} FROM {rows} WHERE {chosen} AND {}",
+                            set.join(", "),
+                            self.expr(filter)?
+                        ))
+                    })
+                }
+                Stmt::Delete { filter, .. } => self.expr(filter).map(|key| {
+                    format!("DELETE FROM {into} AS {to} USING {rows} WHERE {chosen} AND {key}")
+                }),
+                _ => unreachable!("the pattern above took the three writes"),
+            };
+            self.scopes.pop();
+            let _ = writeln!(out, "{pad}{};", statement?);
+        }
+        self.joined.truncate(outer);
         Ok(())
     }
     /// The model's primary key as an ORDER BY over an alias, so loops and `one` are stable.
@@ -733,10 +860,8 @@ fn declared(body: &[Stmt], out: &mut Vec<(String, Holds)>) {
                 declared(then, out);
                 declared(otherwise, out);
             }
+            // A `batch` declares nothing: its rows are tables in set-based statements.
             Stmt::For {
-                row, model, body, ..
-            }
-            | Stmt::Batch {
                 row, model, body, ..
             } => {
                 out.push((row.clone(), Holds::Row(model.clone())));
@@ -783,6 +908,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         trigger,
         vars: BTreeMap::new(),
         scopes: Vec::new(),
+        joined: Vec::new(),
         aliases: 0,
         extensions: Default::default(),
     };
@@ -813,6 +939,10 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     let mut body = String::new();
     c.body(&mut body, &routine.body, &routine.kind, 1)
         .map_err(context)?;
+    // Which check of a `batch` failed first.
+    if body.contains(" INTO _udb_check ") {
+        declare.push_str("  _udb_check integer;\n");
+    }
     let (kind, returns) = match &routine.kind {
         RoutineKind::Function { returns } => ('f', Some(routine_type(returns).map_err(context)?)),
         RoutineKind::Procedure => ('p', None),
@@ -922,6 +1052,7 @@ pub fn condition(schema: &Schema, model: &Model, table: &str, expr: &Expr) -> Re
         trigger: None,
         vars: BTreeMap::new(),
         scopes: vec![(model.name.clone(), ident(table))],
+        joined: Vec::new(),
         aliases: 0,
         extensions: Default::default(),
     };
@@ -962,25 +1093,39 @@ mod tests {
         }
     }
 
-    /// A batch promises set-based statements, which are not emitted yet: it is refused by
-    /// name, not run as the row loop it looks like.
+    /// A batch is statements over the whole set: one that finds the first check to fail,
+    /// then one per write, and no loop.
     #[test]
-    fn a_batch_is_refused_until_it_is_compiled_set_based() {
-        let source = "datasource main {\n  provider \"postgresql\"\n}\nmodel Item in main {\n  id Int @id\n  qty Int\n}\nfn clear() {\n  batch(main, findMany(Item), (item) => {\n    update(Item, { id: item.id }, { qty: 0 })\n  })\n}\nfn clearEach() {\n  each(findMany(Item), (item) => {\n    update(Item, { id: item.id }, { qty: 0 })\n  })\n}\n";
+    fn a_batch_compiles_to_set_based_statements() {
+        let source = "datasource main {\n  provider \"postgresql\"\n}\nmodel Product in main {\n  id Int @id\n  stock Int\n}\nmodel Item in main {\n  orderId Int\n  productId Int\n  qty Int\n\n  @@id([orderId, productId])\n}\nmodel Log in main {\n  productId Int @id\n  qty Int\n}\nfn ship(orderId: Int) {\n  batch(main, findMany(Item, { orderId: orderId }), (item) => {\n    let product = findOne(Product, { id: item.productId })\n    if (product == null) {\n      raise(\"no such product\")\n    }\n    if (product.stock < item.qty) {\n      raise(\"not enough stock\")\n    }\n    update(Product, { id: item.productId }, (p) => { stock: p.stock - item.qty })\n    insert(Log, { productId: item.productId, qty: item.qty })\n  })\n}\nfn shipEach(orderId: Int) {\n  each(findMany(Item, { orderId: orderId }), (item) => {\n    update(Product, { id: item.productId }, (p) => { stock: p.stock - item.qty })\n  })\n}\n";
         let schema = udb_schema::parse(source).unwrap();
-        let error = compile(&schema, &schema.routines[0])
-            .err()
-            .unwrap()
-            .to_string();
+        let ship = compile(&schema, &schema.routines[0]).unwrap().create;
+        let rows = "\"public\".\"Item\" AS _t1 LEFT JOIN \"public\".\"Product\" AS _t2 ON (_t2.\"id\" = _t1.\"productId\")";
+        let chosen = "(_t1.\"orderId\" = \"_v_orderId\")";
+        let expected = [
+            "  _udb_check integer;".to_string(),
+            format!(
+                "  SELECT CASE WHEN (_t2 IS NULL) THEN 1 WHEN (_t2.\"stock\" < _t1.\"qty\") THEN 2 END INTO _udb_check FROM {rows} WHERE {chosen} AND ((_t2 IS NULL) OR (_t2.\"stock\" < _t1.\"qty\")) ORDER BY _t1.\"orderId\", _t1.\"productId\" LIMIT 1;"
+            ),
+            "  IF _udb_check = 1 THEN RAISE EXCEPTION USING MESSAGE = 'no such product'; END IF;"
+                .to_string(),
+            "  IF _udb_check = 2 THEN RAISE EXCEPTION USING MESSAGE = 'not enough stock'; END IF;"
+                .to_string(),
+            format!(
+                "  UPDATE \"public\".\"Product\" AS _t3 SET \"stock\" = (_t3.\"stock\" - _t1.\"qty\") FROM {rows} WHERE {chosen} AND (_t3.\"id\" = _t1.\"productId\");"
+            ),
+            format!(
+                "  INSERT INTO \"public\".\"Log\" (\"productId\", \"qty\") SELECT _t1.\"productId\", _t1.\"qty\" FROM {rows} WHERE {chosen} ORDER BY _t1.\"orderId\", _t1.\"productId\";"
+            ),
+        ];
+        for line in &expected {
+            assert!(ship.lines().any(|l| l == line), "{line}\nnot in\n{ship}");
+        }
         assert!(
-            error.contains("`batch(main, …)` is checked but not compiled yet"),
-            "{error}"
+            !ship.contains("LOOP") && !ship.contains("_v_item"),
+            "{ship}"
         );
-        assert!(
-            compile(&schema, &schema.routines[1])
-                .unwrap()
-                .create
-                .contains("LOOP")
-        );
+        let each = compile(&schema, &schema.routines[1]).unwrap().create;
+        assert!(each.contains("LOOP"));
     }
 }

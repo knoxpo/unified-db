@@ -2184,6 +2184,14 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     origin.extend(starts.keys().map(|name| (name.clone(), file.to_string())));
     known.extend(own);
     schema.routines = known;
+    // A `batch` is independent of the triggers its writes fire only if none of them writes
+    // what it reads; that needs every routine, so it is checked here, at the routine.
+    crate::batch::triggers(&schema).or_else(|(routine, message)| {
+        let pos = (starts.get(&routine))
+            .and_then(|&i| parser.toks.get(i))
+            .map_or((1, 1), |t| t.1);
+        at(pos, message)
+    })?;
     for start in policy_starts {
         raw_rules.push(policy(&parser.toks, start, &schema)?);
     }

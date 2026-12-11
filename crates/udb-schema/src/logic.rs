@@ -1628,6 +1628,17 @@ impl<'a> Checker<'a> {
                 self.declare(&row, Ty::Row(model.name.clone()), row_pos, false)?;
                 let body = self.loop_body()?;
                 self.batch = None;
+                // Set-based statements give what the row loop gives only when no run reads
+                // or rewrites what another wrote; the schema's keys have to show it.
+                crate::batch::plan(self.schema, &row, &model.name, filter.as_ref(), &body)
+                    .or_else(|reason| {
+                        at(
+                            pos,
+                            format!(
+                                "this `batch` cannot run as set-based statements: {reason}; use `each` to run it row by row"
+                            ),
+                        )
+                    })?;
                 Stmt::Batch {
                     source: first,
                     row,

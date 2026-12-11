@@ -499,12 +499,80 @@ fn signIn(customerId: Int, token: Text): Customer {
   declare, is an error that lists the datasources. Every model in it, the rows included, must
   belong to that datasource; a model of another one is an error at the model that names
   both, and so is `afterCommit`. A `batch` inside a `batch` and a `batch` over a redis
-  datasource are refused. **A batch is checked and not compiled yet:** the rewrite to
-  set-based statements and its independence proof are not written, so `udb push` refuses a
-  routine that holds one rather than run it as the row loop it resembles.
+  datasource are refused. What makes a batch set-based is in "Batch" below.
 
 Not in the function forms yet: list parameters (`Int[]`) and loops over them, a `findMany`
 variable that is held across writes, and lambdas anywhere but the argument places above.
+
+### Batch
+
+`udb push` compiles a `batch` to statements over the whole set, whatever the number of
+rows: one that finds the first check to fail, then one per write.
+
+```
+fn ship(orderId: Int) {
+  batch(store, findMany(Item, { orderId: orderId }), (item) => {
+    let product = findOne(Product, { id: item.productId })
+    if (product.stock < item.qty) {
+      raise("not enough stock")
+    }
+    update(Product, { id: item.productId }, (p) => { stock: p.stock - item.qty })
+  })
+}
+```
+
+```sql
+SELECT CASE WHEN (p.stock < i.qty) THEN 1 END INTO _udb_check
+  FROM item i LEFT JOIN product p ON p.id = i.product_id
+  WHERE i.order_id = $1 AND (p.stock < i.qty) ORDER BY i.order_id, i.product_id LIMIT 1;
+IF _udb_check = 1 THEN RAISE EXCEPTION USING MESSAGE = 'not enough stock'; END IF;
+UPDATE product t SET stock = t.stock - i.qty
+  FROM item i LEFT JOIN product p ON p.id = i.product_id
+  WHERE i.order_id = $1 AND t.id = i.product_id;
+```
+
+Row by row, a run sees what the runs before it wrote; set-based, a statement sees the rows
+as they were before it. The two agree only when no run reads or rewrites what another
+wrote. The parser proves that from the schema, or refuses at the `batch` with the reason and
+points to `each`; a body that is independent in fact but not by these rules is refused,
+never run wrongly. A batch therefore gives exactly what `each` with the same body gives,
+except the order in which rows are written, which a batch says does not matter. The rules:
+
+- **Shape.** Reads first, `let x = findOne(Model, key)`; then checks,
+  `if (condition) { raise("…") }` with no `else`; then writes, `insert`, `update` and
+  `delete`. Anything else in the body is refused by name: a loop, a `let` of a value, an
+  assignment, a procedure call, an `if` that does more than `raise`, `return`.
+- **Keys.** `findOne`, `update` and `delete` name their row by equality on every field of
+  the model's key or of one of its unique indexes, with values taken from the loop's row and
+  from what is fixed outside the loop. So each finds at most one row, and `findOne` is a
+  join.
+- **An update's rows are distinct.** The fields of the row that an `update`'s key uses,
+  together with the fields the rows were chosen by with `{ field: value }`, must hold a key
+  or unique index of the model looped over. `Item` above has `@@id([orderId, productId])`
+  and the loop fixes `orderId`, so two of its rows cannot name one product. Without that the
+  error says which `@@unique` would do.
+- **One write per model**, never to the model looped over, and never changing a field the
+  write finds its row by. An `insert` does not go to a model `findOne` reads. A `let` row is
+  not used by a write that comes after its model was written.
+- **Nothing reads behind the proof's back.** No declared function is called and no model is
+  queried inside the body; the rows looped over are not chosen by a query of a model the
+  batch writes, nor by a declared function if it writes anything. A `delete`, or an `update`
+  of a referenced field, must not reach through a foreign key the rows of a model the batch
+  reads.
+- **Triggers.** No trigger the writes fire, nor anything such a trigger calls or sets off,
+  may write a model the batch reads or writes. This needs every routine, so it is found when
+  the whole schema is read, as an error at the routine that holds the batch. A file parsed
+  alone does not see triggers declared in a file that imports it.
+- **Checks** are found in the order the row loop would meet them: the first row in key
+  order that fails any check, and that row's first failing check, give the message.
+
+`crates/udb/tests/pg.rs` runs the same bodies as `each` and as `batch` on the same data in
+two databases and compares every table, with orders that ship, that fail a check, and that
+fail two different checks on different rows.
+
+Not done: a batch over a list parameter, a batch over a redis datasource, conditional
+writes, and aggregating rows that name the same target (`group by`), which would lift the
+distinct-rows rule.
 
 ## Actions
 
