@@ -59,13 +59,45 @@ Everything else is refused when the schema is read, by name, such as
   `EXEC`: a reader sees the old row or the new one, never a mix, and a row never outlives its
   time because a write was cut short.
 - Whether keys survive a restart is the server's persistence setting, not the schema's.
-- Nothing is pushed: `udb validate` checks the models, and `udb diff`, `push` and
-  `partitions` skip a redis datasource. Removing a model leaves its keys in the server.
+- `udb validate` checks the models; `udb push` and `udb diff` record them (see Push);
+  `partitions` and `advise` have nothing to do for a redis datasource.
 - `udb stats` and `udb studio` connect to a redis datasource through its `url env("NAME")`:
   `stats` reads the server's `INFO`, and the Studio browses the hashes under each model's
   prefix and runs one command at a time (see Statistics and Studio in
   [postgres.md](postgres.md)). No other `udb` command connects to Redis.
-- `version` is recorded and not checked against the server.
+- `udb stats` and the Studio do not check `version` against the server; `udb push` and
+  `udb diff` do.
+
+## Push
+
+Redis has no catalog, so what a push recorded is the introspection. `udb push FILE` covers
+each redis datasource after the PostgreSQL ones; `--datasource NAME` picks one. With `--url`
+and no `--datasource` the URL names the PostgreSQL database, so a redis datasource beside it
+is skipped, and said.
+
+1. The server is checked before anything: its major version is one the datasource lists
+   (7 or later when it lists none); it is not a Redis Cluster; and the rows it holds are in
+   the format this udb writes (`udb:meta` `format`, absent on a server never pushed to).
+   Each refusal names what was found.
+2. The file is compared with the hash `udb:meta`, which holds the row format (`1`) and each
+   model as it was last pushed, by key prefix.
+3. A model the file no longer has keeps its keys and its place in the record, with a note.
+   `--prune` removes its keys (`SCAN` and `UNLINK` under `prefix:`), and since that loses
+   data it also needs `--accept-data-loss`. Nothing else is removed: not another model's
+   keys, not a key outside every prefix.
+4. The record and one entry of the list `udb:history` (server time, the steps, the schema
+   file's text) are written in one `MULTI`.
+
+`udb diff FILE` prints the steps and writes nothing. Pushing the same file again plans
+nothing and records nothing. A push is not one transaction here: removing keys walks the
+keyspace. Each step is safe to run again and the record is written last, so a push that
+stops early leaves the old record and the next push plans the same steps.
+
+A changed model (a new column, another type, another `@@ttl`) is recorded and reported;
+rows already written keep the shape they were written with. No model may use the key prefix
+`udb`.
+
+Source: `crates/udb/src/redis_push.rs`.
 
 ## TypeScript client
 
@@ -102,4 +134,22 @@ await db.session.delete("abc"); // false when there was none
   Actions.
 - Secondary indexes, scans, counters, lists, sets, streams and publish/subscribe.
 - Defaults, relations and references checked across datasources.
-- Checking the server's version, or its persistence setting.
+- Checking the server's persistence setting.
+- Waiting on where Redis will run in production (whether it has `FUNCTION`): the function
+  library and everything that needs several keys to change together, which is `@unique`,
+  `@@index`, composite keys, `@default`, queries, routines, relations, `@was` and `@@was`,
+  the outbox with its per-row version, and a Go model API.
+- Waiting on whether rows in the present format exist anywhere outside this repository:
+  row format 2 (plain text per field) and `udb push --reencode`. The generated clients do
+  not read `udb:meta` yet, so a client is not refused by a server in another format.
+
+## Evidence
+
+Run on 2026-12-12 against `redis:8` in Docker: `UDB_REDIS_URL=... cargo test -p udb --test
+redis`. `udb diff` prints the steps and writes nothing; a push records the models and plans
+nothing the second time; a dropped model's keys stay without `--prune`, stay when
+`--prune` comes without `--accept-data-loss`, and go with both, leaving the other model's
+row; a server of an unlisted major version and a server whose `udb:meta` says another row
+format are refused before anything is written. Not run: Redis 7, Valkey, a Redis Cluster
+(its refusal is read from `INFO` and was not exercised), TLS, a schema with a postgresql
+and a redis datasource pushed together with `--url`.

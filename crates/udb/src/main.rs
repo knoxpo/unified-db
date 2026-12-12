@@ -94,7 +94,7 @@ static APP: App = App {
             "[FILE]",
             "Check a schema file for its datasources without connecting",
         )
-        .notes(&["A redis datasource is checked too; it has nothing to push."]),
+        .notes(&["A redis datasource is checked too."]),
         Command::new(
             "format",
             "[FILE]",
@@ -429,6 +429,93 @@ fn selected(schema: &udb_schema::Schema, list: Option<&str>) -> Result<Vec<udb_s
         return Err("datasources: name at least one datasource".into());
     }
     Ok(parts)
+}
+
+/// The redis parts of the schema at `path` that a push or diff covers, and whether the
+/// command's PostgreSQL side runs: it does not when `only` names a redis datasource or the
+/// schema has no postgresql one. With `--url` and no `--datasource`, the URL names the
+/// PostgreSQL database, so a redis datasource beside it is skipped and said.
+fn redis_parts(
+    path: &str,
+    only: Option<&str>,
+    one_url: bool,
+) -> Result<(Vec<udb_schema::Schema>, bool)> {
+    let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let schema =
+        udb_schema::parse_at(&source, Path::new(path)).map_err(|e| format!("{path}:{e}"))?;
+    schema.validate().map_err(|e| format!("{path}: {e}"))?;
+    let redis = |d: &udb_schema::Datasource| match d.provider {
+        udb_schema::Provider::Redis => true,
+        udb_schema::Provider::Postgresql => false,
+    };
+    let named = schema
+        .datasources
+        .iter()
+        .any(|d| redis(d) && only == Some(d.name.as_str()));
+    let postgres =
+        !named && (schema.datasources.is_empty() || schema.datasources.iter().any(|d| !redis(d)));
+    let mut parts = Vec::new();
+    for d in schema.datasources.iter().filter(|d| redis(d)) {
+        if only.is_some_and(|name| name != d.name) {
+            continue;
+        }
+        if one_url && postgres {
+            eprintln!(
+                "note: datasource {0} (redis) is skipped: --url names the PostgreSQL database; add --datasource {0}",
+                d.name
+            );
+            continue;
+        }
+        parts.push(schema.narrow(&d.name));
+    }
+    Ok((parts, postgres))
+}
+
+/// `udb push` and `udb diff` for one redis datasource: check the server, compare the file
+/// with what the last push recorded, and (unless `dry`) run the steps and record them.
+fn push_redis(
+    part: &udb_schema::Schema,
+    url: &str,
+    source: &str,
+    (prune, accept, dry): (bool, bool, bool),
+) -> Result<()> {
+    let name = part.datasource().map_or("", |d| d.name.as_str());
+    println!("-- datasource {name} (redis)");
+    let mut redis = udb::redis::Redis::connect(url)?;
+    udb::redis_push::check(&mut redis, part)?;
+    let recorded = udb::redis_push::recorded(&mut redis)?;
+    let plan = udb::redis_push::plan(part, &recorded, prune)?;
+    for note in &plan.notes {
+        eprintln!("note: {note}");
+    }
+    let steps = plan.steps();
+    if dry {
+        for step in &steps {
+            println!("{step}");
+        }
+        for line in &plan.destructive {
+            eprintln!("data loss: {line}");
+        }
+        return Ok(());
+    }
+    if !plan.destructive.is_empty() && !accept {
+        return Err(format!(
+            "this push can lose data; pass --accept-data-loss to run it:
+  {}",
+            plan.destructive.join(
+                "
+  "
+            )
+        )
+        .into());
+    }
+    if steps.is_empty() {
+        println!("already up to date");
+        return Ok(());
+    }
+    let removed = udb::redis_push::apply(&mut redis, &plan, source)?;
+    println!("applied {} steps, removed {removed} keys", steps.len());
+    Ok(())
 }
 
 fn is_redis(part: &udb_schema::Schema) -> bool {
@@ -1021,7 +1108,7 @@ fn run(args: &[String]) -> Result<()> {
                 heading(&parts, part);
                 println!("{file}: valid for PostgreSQL, {} tables", part.models.len());
             }
-            // A redis datasource has no tables: its models are checked, and never pushed.
+            // A redis datasource has no tables: its models are checked here.
             for d in schema
                 .datasources
                 .iter()
@@ -1056,7 +1143,14 @@ fn run(args: &[String]) -> Result<()> {
             println!("vector extension available: {}", caps.vector);
         }
         ["diff", file] => {
-            let (_, parts) = load_parts(file, only, one_url)?;
+            let (redis, postgres) = redis_parts(file, only, one_url)?;
+            let parts = match postgres {
+                true => load_parts(file, only, one_url)?.1,
+                false => Vec::new(),
+            };
+            for part in &redis {
+                push_redis(part, &url_for(Some(part))?, "", (false, false, true))?;
+            }
             for schema in &parts {
                 heading(&parts, schema);
                 let mut client = connect(Some(schema))?;
@@ -1184,7 +1278,11 @@ fn run(args: &[String]) -> Result<()> {
         // Each datasource is its own database: one transaction and one history each, in the
         // order the schema declares them. A later one failing leaves the earlier ones applied.
         ["push", file] => {
-            let (source, parts) = load_parts(file, only, one_url)?;
+            let (redis, postgres) = redis_parts(file, only, one_url)?;
+            let (source, parts) = match postgres {
+                true => load_parts(file, only, one_url)?,
+                false => (fs::read_to_string(file)?, Vec::new()),
+            };
             let (prune, accept) = (
                 flags.contains(&"--prune"),
                 flags.contains(&"--accept-data-loss"),
@@ -1216,6 +1314,10 @@ fn run(args: &[String]) -> Result<()> {
                     },
                 )?;
                 cluster_report(&mut client, schema, skip)?;
+            }
+            for part in &redis {
+                let modes = (prune, accept, false);
+                push_redis(part, &url_for(Some(part))?, &source, modes)?;
             }
         }
         ["cluster", "check", file] => {

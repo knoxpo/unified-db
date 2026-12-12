@@ -52,7 +52,7 @@ datasources): `validate`, `diff`, `push`, `partitions` and `advise` cover each `
 datasource in turn, with the models placed in it and nothing else, each over its own
 connection, in its own transaction, with its own `public._udb_migrations`. `--datasource
 NAME` picks one, and `--url` needs it; each datasource names its own `url env("NAME")`. A
-`redis` datasource ([redis.md](redis.md)) has no tables: `validate` checks its models, `stats`
+`redis` datasource ([redis.md](redis.md)) has no tables: `validate` checks its models, `push` and `diff` record them, `stats`
 and `studio` read it, and the other commands skip it.
 
 `udb generate FILE` runs each `generator` block in the file (see Generators below):

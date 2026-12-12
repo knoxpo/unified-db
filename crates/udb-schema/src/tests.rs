@@ -3126,6 +3126,11 @@ mod cluster {
                 2,
             ),
             (
+                "    system {\n      shared_preload_libraries \"evil\"\n    }",
+                "`shared_preload_libraries` decides what code the server loads or who may connect; set it on the server, not in a schema file",
+                2,
+            ),
+            (
                 "    system {\n      Wal \"a\"\n    }",
                 "`Wal` is not a parameter name",
                 2,

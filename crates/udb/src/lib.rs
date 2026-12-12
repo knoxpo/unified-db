@@ -13,6 +13,7 @@ pub mod introspect;
 pub mod logic;
 pub mod migrate;
 pub mod redis;
+pub mod redis_push;
 pub mod stats;
 pub mod studio;
 
@@ -816,7 +817,7 @@ pub fn parts(schema: &Schema, only: Option<&str>) -> Result<Vec<Schema>> {
                 Ok(vec![schema.narrow(name)])
             }
             Some(d) => Err(format!(
-                "datasource `{name}` is {}: its models are keys, so there is nothing to push or compare",
+                "datasource `{name}` is {}: its models are keys, so this command has nothing to do for it; `udb push` and `udb diff` cover it",
                 d.provider
             )),
             None => Err(format!("the schema declares no datasource `{name}`")),
@@ -1024,7 +1025,7 @@ mod tests {
                 && !state.tables.keys().any(|(_, t)| t == "Counter")
         );
         let named = super::parts(&schema, Some("cache")).unwrap_err();
-        assert!(named.contains("nothing to push"), "{named}");
+        assert!(named.contains("its models are keys"), "{named}");
         let missing = super::parts(&schema, Some("archive")).unwrap_err();
         assert!(missing.contains("no datasource `archive`"), "{missing}");
 

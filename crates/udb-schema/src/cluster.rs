@@ -178,6 +178,18 @@ fn settings(p: &mut Parser, block: &str) -> Result<Vec<(String, String)>> {
                 ),
             );
         }
+        // Nor code to load, nor the file that says who may connect.
+        let loads = name.ends_with("_library")
+            || name.ends_with("_libraries")
+            || name == "dynamic_library_path";
+        if loads || ["hba_file", "ident_file"].contains(&name.as_str()) {
+            return at(
+                pos,
+                format!(
+                    "`{name}` decides what code the server loads or who may connect; set it on the server, not in a schema file"
+                ),
+            );
+        }
         out.push((name, value));
     }
     if out.is_empty() {
