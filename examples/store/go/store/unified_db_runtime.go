@@ -1,4 +1,4 @@
-// udb:owned 6c240eace98f5f1c — written by `udb generate`; this file is yours to edit.
+// udb:owned e4cf055e778c89ba — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -543,6 +544,193 @@ func queryOne[T any](ctx context.Context, q Querier, sql string, values ...any) 
 	return out, rows.Close()
 }
 
+// Route says where the last read that could go to a standby went. Target is "primary" or
+// "standby"; Standby names it; Pinned says why a read stayed on the primary: "after-write"
+// (no standby shows this client's last write yet), "lag" (none is within its bound) or
+// "standby-error".
+type Route struct {
+	Target  string
+	Standby string
+	Pinned  string
+}
+
+// standbyConn is a standby a client may read from.
+type standbyConn struct {
+	name string
+	q    Querier
+	// lag bounds how far behind the primary a read from it may be.
+	lag time.Duration
+	// freshUntil is until when its last check holds; mustSee, when set, is the primary's
+	// position after this client's last write: nothing older is read from it.
+	freshUntil time.Time
+	mustSee    string
+}
+
+// router sends reads outside a transaction to a standby and keeps everything else on the
+// primary. A client never reads from a standby anything older than its own last write:
+// after a write the primary's position is taken, and a standby is used only once it has
+// replayed up to it. Otherwise a standby must have replayed the position the primary had
+// its lag ago; that is asked at most once a second per standby, so a read may be up to one
+// second staler than the bound.
+type router struct {
+	mu       sync.Mutex
+	primary  Querier
+	standbys []*standbyConn
+	turn     int
+	written  bool
+	samples  []positionSample
+	last     Route
+}
+
+type positionSample struct {
+	at  time.Time
+	lsn string
+}
+
+// newRouter checks that primary is the primary and every standby given is one, so that a
+// miswired address is refused before any call. A standby whose Querier is nil is left out.
+func newRouter(ctx context.Context, primary Querier, standbys []standbyConn) (*router, error) {
+	if _, ok := primary.(beginner); !ok {
+		return nil, errors.New("Route needs a client over a *sql.DB or *sql.Conn")
+	}
+	recovering := func(q Querier) (bool, error) {
+		found, err := queryOne[bool](ctx, q, "SELECT pg_is_in_recovery()")
+		return found != nil && *found, err
+	}
+	if standby, err := recovering(primary); err != nil || standby {
+		return nil, errors.Join(err, errors.New("the client's own connection is a standby: it must be the primary"))
+	}
+	r := &router{primary: primary, last: Route{Target: "primary"}}
+	for i := range standbys {
+		s := standbys[i]
+		if s.q == nil {
+			continue
+		}
+		if standby, err := recovering(s.q); err != nil || !standby {
+			return nil, errors.Join(err, fmt.Errorf("%s is not a standby: it is not in recovery", s.name))
+		}
+		r.standbys = append(r.standbys, &s)
+	}
+	return r, nil
+}
+
+// tracked is the primary as everything but a routed read uses it. Whatever is sent through
+// it may have written, so the next routed read checks a standby against the primary's
+// position first. Marking a statement that only read costs that check and nothing else.
+type tracked struct{ r *router }
+
+func (t tracked) wrote() {
+	t.r.mu.Lock()
+	t.r.written = true
+	t.r.mu.Unlock()
+}
+func (t tracked) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	t.wrote()
+	return t.r.primary.QueryContext(ctx, query, args...)
+}
+func (t tracked) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	t.wrote()
+	return t.r.primary.ExecContext(ctx, query, args...)
+}
+func (t tracked) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	t.wrote()
+	return t.r.primary.(beginner).BeginTx(ctx, opts)
+}
+
+// pick gives the standby the next read may use, or nil: then it runs on the primary.
+func (r *router) pick(ctx context.Context) *standbyConn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	position := func() (string, bool) {
+		lsn, err := queryOne[string](ctx, r.primary, "SELECT pg_current_wal_lsn()::text")
+		if err != nil || lsn == nil {
+			return "", false
+		}
+		r.samples = append(r.samples, positionSample{now, *lsn})
+		return *lsn, true
+	}
+	if r.written {
+		lsn, ok := position()
+		if !ok {
+			r.last = Route{Target: "primary", Pinned: "standby-error"}
+			return nil
+		}
+		for _, s := range r.standbys {
+			s.mustSee = lsn
+		}
+		r.written = false
+	}
+	pinned := "lag"
+	for i := range r.standbys {
+		at := (r.turn + i) % len(r.standbys)
+		s := r.standbys[at]
+		use := func() *standbyConn {
+			r.turn = (at + 1) % len(r.standbys)
+			r.last = Route{Target: "standby", Standby: s.name}
+			return s
+		}
+		if s.mustSee == "" && s.freshUntil.After(now) {
+			return use()
+		}
+		bound := s.mustSee
+		if bound == "" {
+			if len(r.samples) == 0 || !r.samples[len(r.samples)-1].at.After(now.Add(-time.Second)) {
+				if _, ok := position(); !ok {
+					pinned = "standby-error"
+					continue
+				}
+				// Keep what the longest bound needs, and one sample older than that.
+				longest := time.Duration(0)
+				for _, each := range r.standbys {
+					longest = max(longest, each.lag)
+				}
+				for len(r.samples) > 1 && r.samples[1].at.Before(now.Add(-longest-2*time.Second)) {
+					r.samples = r.samples[1:]
+				}
+			}
+			// The newest position at least lag old. Before one exists the oldest known
+			// position stands in: it is stricter, never looser.
+			bound = r.samples[0].lsn
+			for _, sample := range r.samples {
+				if !sample.at.After(now.Add(-s.lag)) {
+					bound = sample.lsn
+				}
+			}
+		}
+		reached, err := queryOne[bool](ctx, s.q, "SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn", bound)
+		switch {
+		case err != nil:
+			pinned = "standby-error"
+		case reached != nil && *reached:
+			s.mustSee, s.freshUntil = "", now.Add(time.Second)
+			return use()
+		case s.mustSee != "":
+			pinned = "after-write"
+		}
+		s.freshUntil = time.Time{}
+	}
+	r.last = Route{Target: "primary", Pinned: pinned}
+	return nil
+}
+
+// read runs a read on a standby when one may serve it, else on the primary. A standby that
+// fails it (it cancelled the query to replay, or is gone) is retried once on the primary,
+// which is safe because nothing was written.
+func (r *router) read(ctx context.Context, read func(q Querier) error) error {
+	s := r.pick(ctx)
+	if s == nil {
+		return read(r.primary)
+	}
+	if err := read(s.q); err != nil {
+		r.mu.Lock()
+		s.freshUntil, r.last = time.Time{}, Route{Target: "primary", Pinned: "standby-error"}
+		r.mu.Unlock()
+		return read(r.primary)
+	}
+	return nil
+}
+
 // ClusterStatus is what a server reports of its replication, and how that differs from the
 // schema's cluster block: the reading of DB.Cluster, udb stats --json and udb cluster check.
 // No address, host or connection string is in it.
@@ -1031,7 +1219,9 @@ type searchIndex struct {
 
 // Table reads and writes one model's rows. C is the model's create input.
 type Table[M any, C any] struct {
-	q       Querier
+	q Querier
+	// route, when the client has standbys, sends this table's reads to one of them.
+	route   *router
 	name    string
 	columns []string
 	key     []string
@@ -1191,7 +1381,21 @@ func (t Table[M, C]) FindMany(ctx context.Context, query Query) ([]M, error) {
 	if query.Offset > 0 {
 		sql += " OFFSET " + strconv.Itoa(query.Offset)
 	}
-	return queryAll(ctx, t.q, t.dests, nil, sql, query.Where.args...)
+	var rows []M
+	err = t.reads(ctx, func(q Querier) (err error) {
+		rows, err = queryAll(ctx, q, t.dests, nil, sql, query.Where.args...)
+		return err
+	})
+	return rows, err
+}
+
+// reads runs a read of this table where it may be served: on a standby when the client has
+// any and is not inside a transaction or As, else on its own connection.
+func (t Table[M, C]) reads(ctx context.Context, read func(q Querier) error) error {
+	if t.route == nil || t.role != "" {
+		return read(t.q)
+	}
+	return t.route.read(ctx, read)
 }
 
 // FindFirst returns the first row a query selects, or nil when there is none.
@@ -1219,7 +1423,11 @@ func (t Table[M, C]) Count(ctx context.Context, where Cond) (int64, error) {
 	if where.sql != "" {
 		sql += " WHERE " + number(where.sql, 0)
 	}
-	n, err := queryOne[int64](ctx, t.q, sql, where.args...)
+	var n *int64
+	err = t.reads(ctx, func(q Querier) (err error) {
+		n, err = queryOne[int64](ctx, q, sql, where.args...)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}

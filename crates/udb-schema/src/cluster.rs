@@ -507,3 +507,67 @@ pub(crate) fn text(cluster: &Cluster) -> String {
     out.push_str("  }\n");
     out
 }
+
+/// Whether a datasource's clients may read from somewhere other than its primary: the block
+/// names a standby with a `url`, or a `reader`.
+pub fn routed(source: &Datasource) -> bool {
+    (source.cluster.as_ref()).is_some_and(|c| c.reader || c.standbys.iter().any(|s| s.routed))
+}
+
+/// Whether a function only reads, so a client may run it on a standby: its body has no
+/// write, calls no procedure and only functions that themselves only read, and names no
+/// `MemoryOnly` model, whose table a standby does not have. The proof is conservative: a
+/// function it cannot show to be read-only stays on the primary.
+pub fn reads_only(schema: &Schema, routine: &crate::logic::Routine) -> bool {
+    use crate::logic::{Expr, Routine, RoutineKind, Stmt};
+    fn clean(schema: &Schema, body: &[Stmt], seen: &mut Vec<String>) -> bool {
+        body.iter().all(|s| {
+            let writes = matches!(
+                s,
+                Stmt::Insert { .. }
+                    | Stmt::Update { .. }
+                    | Stmt::Delete { .. }
+                    | Stmt::Set { .. }
+                    | Stmt::SetNew { .. }
+                    | Stmt::AfterCommit(_)
+                    | Stmt::Batch { .. }
+                    | Stmt::Call { .. }
+            );
+            let mut calls = true;
+            for e in crate::redis::exprs(s) {
+                crate::redis::each_expr(e, &mut |e| {
+                    if let Expr::Call {
+                        name,
+                        builtin: false,
+                        ..
+                    } = e
+                    {
+                        calls &= function(schema, name, seen);
+                    }
+                });
+            }
+            let inner = crate::redis::blocks(s);
+            !writes && calls && inner.into_iter().all(|block| clean(schema, block, seen))
+        })
+    }
+    fn function(schema: &Schema, name: &str, seen: &mut Vec<String>) -> bool {
+        // One already being looked at adds nothing: its own body decides.
+        if seen.iter().any(|s| s == name) {
+            return true;
+        }
+        let Some(called) = schema.routines.iter().find(|r| r.name == name) else {
+            return false;
+        };
+        seen.push(name.to_string());
+        whole(schema, called, seen)
+    }
+    fn whole(schema: &Schema, r: &Routine, seen: &mut Vec<String>) -> bool {
+        let stored = |name: &String| {
+            (schema.model(name)).is_none_or(|m| m.storage != crate::StoragePolicy::MemoryOnly)
+        };
+        matches!(r.kind, RoutineKind::Function { .. })
+            && crate::logic::models(r).iter().all(stored)
+            && clean(schema, &r.body, seen)
+    }
+    whole(schema, routine, &mut vec![routine.name.clone()])
+}

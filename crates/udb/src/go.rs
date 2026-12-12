@@ -306,11 +306,22 @@ fn calls(schema: &Schema, methods: &mut String) -> Result<()> {
             Some(returns) => {
                 let ty = column_type(returns)?.0;
                 let sql = quoted(&format!("SELECT {name}({})", marks.join(", ")))?;
-                writeln!(
-                    methods,
-                    "// {method} runs the function {}. The result is nil when it returns null.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nif d.role != \"\" {{\nreturn nil, errUnchecked\n}}\nreturn queryOne[{ty}](ctx, d.q, {sql}{args})\n}}\n",
-                    routine.name
-                )
+                // A function proven to write nothing may run on a standby, when the schema
+                // lets clients read from one; any other stays on the primary.
+                let reads = (schema.datasource()).is_some_and(udb_schema::cluster::routed)
+                    && udb_schema::cluster::reads_only(schema, routine);
+                match reads {
+                    true => writeln!(
+                        methods,
+                        "// {method} runs the function {}. The result is nil when it returns null. It only reads,\n// so after Route it may run on a standby.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nif d.role != \"\" {{\nreturn nil, errUnchecked\n}}\nvar out *{ty}\nerr := d.reads(ctx, func(q Querier) (err error) {{\nout, err = queryOne[{ty}](ctx, q, {sql}{args})\nreturn err\n}})\nreturn out, err\n}}\n",
+                        routine.name
+                    ),
+                    false => writeln!(
+                        methods,
+                        "// {method} runs the function {}. The result is nil when it returns null.\nfunc (d *DB) {method}(ctx context.Context{params}) (*{ty}, error) {{\nif d.role != \"\" {{\nreturn nil, errUnchecked\n}}\nreturn queryOne[{ty}](ctx, d.q, {sql}{args})\n}}\n",
+                        routine.name
+                    ),
+                }
             }
             None => {
                 let sql = quoted(&format!("CALL {name}({})", marks.join(", ")))?;
@@ -843,6 +854,63 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             );
         }
     }
+    // With a standby clients may read from, or a `reader`: the connections to them, and
+    // `Route`, which hands them to the client.
+    let cluster = (schema.datasource())
+        .filter(|d| udb_schema::cluster::routed(d))
+        .and_then(|d| d.cluster.as_ref());
+    let routing = match cluster {
+        Some(_) => {
+            "\t// route, after Route, sends reads outside a transaction to a standby.\n\troute *router\n"
+        }
+        None => "",
+    };
+    if let Some(cluster) = cluster {
+        // The smallest bound of the block, or five seconds: what a reader endpoint is held to.
+        let bounds = cluster.standbys.iter().filter_map(|s| s.lag_ms);
+        let loosest = bounds.min().unwrap_or(5000);
+        let mut held: Vec<(String, String, u64)> = (cluster.standbys.iter())
+            .filter(|s| s.routed)
+            .map(|s| (exported(&s.name), s.name.clone(), s.lag_ms.unwrap_or(5000)))
+            .collect();
+        if cluster.reader {
+            held.push(("Reader".into(), "reader".into(), loosest));
+        }
+        let members: Vec<String> = held
+            .iter()
+            .map(|(go, _, _)| format!("\t{go} Querier\n"))
+            .collect();
+        let conns: Vec<String> = (held.iter())
+            .map(|(go, name, lag)| {
+                Ok(format!(
+                    "\t\t{{name: {}, q: s.{go}, lag: {lag} * time.Millisecond}},\n",
+                    quoted(name)?
+                ))
+            })
+            .collect::<Result<_>>()?;
+        // A MemoryOnly table is unlogged: a standby does not have it, so it is read on the primary.
+        let tables: Vec<String> = (schema.models.iter())
+            .map(|m| {
+                let name = exported(&m.name);
+                match m.storage {
+                    udb_schema::StoragePolicy::MemoryOnly => format!("\td.{name}.q = d.q\n"),
+                    udb_schema::StoragePolicy::Durable => {
+                        format!("\td.{name}.q, d.{name}.route = d.q, r\n")
+                    }
+                }
+            })
+            .collect();
+        let _ = write!(
+            methods,
+            "// Standbys are connections to the servers the schema's cluster block lets clients read\n// from, each a *sql.DB or *sql.Conn. One left nil is not read from.\ntype Standbys struct {{\n{}}}\n\n\
+             // Route gives the client standbys to read from. Table reads outside a transaction (FindMany,\n// FindFirst, Count), and functions that only read, then go to one of them in turn; everything\n// else stays on the primary. A client never reads from a standby anything older than its own\n// last write, nor one further behind than the schema's lag for it. It checks first that the\n// client's own connection is the primary and each standby is one, and refuses otherwise.\nfunc (d *DB) Route(ctx context.Context, s Standbys) error {{\n\tr, err := newRouter(ctx, d.q, []standbyConn{{\n{}\t}})\n\tif err != nil {{\n\t\treturn err\n\t}}\n\td.q, d.route = tracked{{r}}, r\n{}\treturn nil\n}}\n\n\
+             // Routed says where the last read that could go to a standby went, and why.\nfunc (d *DB) Routed() Route {{\n\tif d.route == nil {{\n\t\treturn Route{{Target: \"primary\"}}\n\t}}\n\td.route.mu.Lock()\n\tdefer d.route.mu.Unlock()\n\treturn d.route.last\n}}\n\n\
+             // reads runs a read where it may be served: on a standby after Route, else on the primary.\nfunc (d *DB) reads(ctx context.Context, read func(q Querier) error) error {{\n\tif d.route == nil || d.role != \"\" {{\n\t\treturn read(d.q)\n\t}}\n\treturn d.route.read(ctx, read)\n}}\n\n",
+            members.concat(),
+            conns.concat(),
+            tables.concat()
+        );
+    }
     calls(schema, &mut methods)?;
     // With a `cluster` block: the status reading, by the statement `udb stats` sends.
     if let Some(sql) = &schema.cluster_status_sql {
@@ -863,7 +931,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
 
     let _ = writeln!(
         w,
-        "// DB is the client: one Table per model.\ntype DB struct {{\n\tq Querier\n\t// role, inside As with client-checked rules, is the role whose rules apply.\n\trole string\n{fields}}}\n"
+        "// DB is the client: one Table per model.\ntype DB struct {{\n\tq Querier\n\t// role, inside As with client-checked rules, is the role whose rules apply.\n\trole string\n{routing}{fields}}}\n"
     );
     // checkedAs gives every table the role whose rules it applies.
     let mut roles_set = String::new();
@@ -1311,5 +1379,51 @@ mod tests {
         assert!(files(reserved).unwrap_err().contains("rename"));
         let schema = udb_schema::parse("model T {\n  id Int @id\n}").unwrap();
         assert!(generate(&schema, "not a package").is_err());
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    /// A datasource whose cluster block lets clients read from a standby gets `Standbys`,
+    /// `Route` and `Routed`, and a function proven to only read is routed with the table
+    /// reads; the checked-in client the Go routing test runs on is current.
+    #[test]
+    fn a_routed_datasource_gets_route_and_read_only_functions_follow_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut schema =
+            udb_schema::parse_file(&root.join("clients/go/routed/routed.udb")).unwrap();
+        // As `udb generate` hands it over: with the status statement of its cluster block.
+        let declared = crate::cluster::declared_of(&schema).unwrap();
+        schema.cluster_status_sql = Some(crate::cluster::status_sql(declared.as_ref()));
+        let generated = generate(&schema, "routed").unwrap().remove(0).1;
+        let dense = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let regenerate =
+            "regenerate: udb generate clients/go/routed/routed.udb --upgrade-runtime --yes";
+        assert_eq!(
+            dense(&generated),
+            dense(include_str!("../../../clients/go/routed/unified_db.go")),
+            "{regenerate}"
+        );
+        assert_eq!(
+            udb_schema::owned::with_header(&runtime("routed").unwrap()),
+            include_str!("../../../clients/go/routed/unified_db_runtime.go"),
+            "{regenerate}"
+        );
+        for expected in [
+            "type Standbys struct {\n\tReplica Querier\n}",
+            "{name: \"replica\", q: s.Replica, lag: 5000 * time.Millisecond},",
+            "\td.Note.q, d.Note.route = d.q, r\n",
+            // `notes` only reads; `clear` is a procedure and stays on the primary.
+            "err := d.reads(ctx, func(q Querier) (err error) {\nout, err = queryOne[int64](ctx, q, \"SELECT \\\"public\\\".\\\"notes\\\"()\")",
+        ] {
+            assert!(generated.contains(expected), "{expected}\n{generated}");
+        }
+        assert!(!generated.contains(
+            "d.reads(ctx, func(q Querier) (err error) {\nout, err = queryOne[int64](ctx, q, \"CALL"
+        ));
+        // No address and no variable name is in what is generated.
+        assert!(!generated.contains("UDB_PG") && !generated.contains("://"));
     }
 }

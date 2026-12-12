@@ -1,0 +1,31 @@
+// A datasource whose cluster block lets clients read from a standby: the Go client's
+// routing is tested against a real primary and standby (routed_test.go).
+datasource main {
+  provider "postgresql"
+  url      env("UDB_PG_URL")
+
+  cluster {
+    standby replica {
+      lag "5s"
+      url env("UDB_PG_REPLICA_URL")
+    }
+  }
+}
+
+model Note {
+  id   Int  @id
+  body Text
+}
+
+function notes(): Int {
+  return count(Note)
+}
+
+procedure clear() {
+  delete Note where Note.id > 0
+}
+
+generator go {
+  output  "."
+  package "routed"
+}

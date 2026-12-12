@@ -3318,3 +3318,29 @@ fn an_action_does_not_write_a_redis_model_with_a_key_of_several_fields() {
     );
     assert_eq!(error.line, 20, "{error}");
 }
+
+/// A function goes to a standby only when it provably writes nothing: no write of its own,
+/// no procedure, only functions that themselves only read, and no `MemoryOnly` model, whose
+/// table a standby does not have.
+#[test]
+fn a_function_is_read_only_only_when_nothing_it_reaches_writes() {
+    let schema = parse(
+        "model Note {\n  id Int @id\n  n Int\n}\nmodel Hit {\n  id Int @id\n\n  @@storage(MemoryOnly)\n}\n\
+         function total(): Int {\n  return count(Note)\n}\n\
+         function twice(): Int {\n  return total() + total()\n}\n\
+         function bump(id: Int): Int {\n  update Note set { n: n + 1 } where Note.id == id\n  return 1\n}\n\
+         function viaBump(): Int {\n  return bump(1)\n}\n\
+         procedure clear() {\n  delete Note where Note.id > 0\n}\n\
+         function viaClear(): Int {\n  clear()\n  return 0\n}\n\
+         function hits(): Int {\n  return count(Hit)\n}\n",
+    )
+    .unwrap();
+    let reads = |name: &str| {
+        let routine = schema.routines.iter().find(|r| r.name == name).unwrap();
+        crate::cluster::reads_only(&schema, routine)
+    };
+    assert!(reads("total") && reads("twice"));
+    for writes in ["bump", "viaBump", "clear", "viaClear", "hits"] {
+        assert!(!reads(writes), "{writes}");
+    }
+}

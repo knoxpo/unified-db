@@ -201,11 +201,22 @@ fn ts_calls(schema: &Schema) -> Result<(String, String)> {
             Some(returns) => {
                 let ty = format!("{} | null", ts_type(returns, false));
                 let sql = js(&format!("SELECT {call}"))?;
+                // A function proven to write nothing may run on a standby, when the schema
+                // lets clients read from one; any other stays on the primary.
+                let reads = (schema.datasource()).is_some_and(crate::cluster::routed)
+                    && crate::cluster::reads_only(schema, routine);
+                let (run, what) = match reads {
+                    true => (
+                        "readRaw",
+                        "function; null when it returns null. It only reads, so it may run on a standby",
+                    ),
+                    false => ("queryRaw", "function; null when it returns null"),
+                };
                 let body = format!(
-                    "return (await db.orm.queryRaw({sql}, [{}])).rows[0][0] as {ty};",
+                    "return (await db.orm.{run}({sql}, [{}])).rows[0][0] as {ty};",
                     p.values
                 );
-                (ty, body, "function; null when it returns null")
+                (ty, body, what)
             }
             None => {
                 let sql = js(&format!("CALL {call}"))?;
@@ -932,6 +943,26 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             "; /** Refuse, not warn about, a query on a sharded model that does not pin its key. */ strictShards?: boolean",
         ),
     };
+    // With a standby clients may read from, or a `reader`: a connection to each, by name.
+    let cluster = (schema.datasource())
+        .filter(|d| crate::cluster::routed(d))
+        .and_then(|d| d.cluster.as_ref());
+    let mut standby_option = String::new();
+    if let Some(cluster) = cluster {
+        let names: Vec<String> = (cluster.standbys.iter().filter(|s| s.routed))
+            .map(|s| format!("{}?: Adapter | Promise<Adapter>", s.name))
+            .collect();
+        if !names.is_empty() {
+            let _ = write!(
+                standby_option,
+                "; /** A connection to each standby the schema lets clients read from. Reads outside a transaction, and functions that only read, go to one of them; one left out is not read from. */ standbys?: {{ {} }}",
+                names.join("; ")
+            );
+        }
+        if cluster.reader {
+            standby_option += "; /** A connection to the schema's `reader` endpoint, read from like a standby. */ reader?: Adapter | Promise<Adapter>";
+        }
+    }
     // The redis models the actions write, and the connection they are written over.
     let (redis_option, open, stores) = match schema.action_models.is_empty() {
         true => (
@@ -953,7 +984,7 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
          {as_method}{shard_method}\
          \x20 close(): void {{\n    (this.orm.client as {{ close?(): void }}).close?.();\n  }}\n}}\n\n\
          /**\n * A client over PostgreSQL through an adapter from ./adapters, such as\n * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.\n */\n\
-         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string{shard_option}{redis_option} }} = {{}}): Promise<UnifiedDb> {{\n{open}}}{auth_type}{stores}{}",
+         export async function createClient(adapter: Adapter | Promise<Adapter>, options: {{ tenant?: string{shard_option}{redis_option}{standby_option} }} = {{}}): Promise<UnifiedDb> {{\n{open}}}{auth_type}{stores}{}",
         format!("{call_exports}{action_exports}").trim_end()
     );
     Ok(out)

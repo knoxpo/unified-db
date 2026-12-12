@@ -229,7 +229,65 @@ place of the Replicas tile: standbys with state, sync role, lag and slot; slots 
 write-ahead log each holds back; the declared parameters with what the server holds and
 `restart needed`; publications; and every drift line. No address is in the reading.
 
-Not built: `subscription` and mirrored models; read routing and `reader`; `ALTER SYSTEM
+**Read routing.** Nothing in PostgreSQL sends a query to a standby: a standby answers what
+connects to it. A `standby` with a `url`, or a `reader`, lets the generated client read
+there. The schema decides what may be routed; the application hands over one connection
+per name; the client chooses per call.
+
+```ts
+const db = await createClient(nodePostgres(process.env.DATABASE_URL!), {
+  standbys: { eu: nodePostgres(process.env.DATABASE_EU_URL!) }, // keys are the schema's standbys
+  reader: nodePostgres(process.env.DATABASE_READER_URL!),       // with `reader` in the block
+});
+db.orm.routed; // where the last routable read went: { target: "standby", standby: "eu" }
+```
+
+```go
+db := store.New(primary)                                   // a *sql.DB
+err := db.Route(ctx, store.Standbys{Eu: eu, Reader: reader}) // each a *sql.DB; nil: not read from
+db.Routed()                                                // Route{Target, Standby, Pinned}
+```
+
+| Call | Goes to |
+| --- | --- |
+| a model read outside a transaction: TypeScript `findMany`, `findFirst`, `findUnique`, `count`, `aggregate`, `groupBy`, includes, `traverse`, `search`, `nearest`; Go `FindMany`, `FindFirst`, `Count` | a standby |
+| a `function` proven to only read (no write, no procedure, only functions that themselves only read, no `MemoryOnly` model) | a standby |
+| any other function, a `procedure`, an `action`, every write | the primary |
+| anything inside `transaction`/`Tx` or `as`/`As`; `queryRaw`, `executeRaw` | the primary |
+| a read of a `@@storage(MemoryOnly)` model | the primary: an unlogged table is not on a standby |
+
+- **Connect.** The client asks each connection `pg_is_in_recovery()`: the first must be the
+  primary and each standby a standby, or the client is refused before any call. A name the
+  schema's block does not let clients read from is refused. A standby left out is not read
+  from; with none the client is what it was.
+- **Your own writes.** A client never reads from a standby anything older than its own
+  last committed write. After a write, the next routable read takes the primary's
+  `pg_current_wal_lsn()` and uses a standby only once its `pg_last_wal_replay_lsn()` has
+  reached it; until then the read runs on the primary (`pinned: "after-write"`). The rule
+  covers one client object.
+- **Other writes: the `lag` bound.** A standby is read from while it has replayed the
+  position the primary had `lag` ago (`5s` when the block gives none; a `reader` takes the
+  smallest `lag` of the block). The primary's position is sampled, and a standby asked, at
+  most once a second, so a read may be up to one second staler than the bound. A standby
+  behind its bound is skipped (`pinned: "lag"`) until it catches up.
+- **Failures.** With no usable standby a read runs on the primary. A read a standby fails
+  (it cancelled the query to replay, or is gone) is retried once on the primary, which is
+  safe because nothing was written.
+- Standbys take turns. In TypeScript all statements of one read run on one standby.
+- For a datasource without a routed standby the generated client is byte for byte what it
+  was, and no statement it sends differs.
+
+Not in routing: read-only transactions (`db.read(…)`, `as(…, { read: true })`), so an
+application that runs every request inside `as` reads from the primary; skipping the
+position check when the schema's `synchronous` line already guarantees it; carrying a
+position between processes (`db.position()`, `db.after(token)`); the trace hook's `target`
+and `pinned` (the client's `routed` says where the last read went); in the Go client,
+relation loads, traversals, `Search` and `Nearest`, which stay on the primary. The Go
+client takes any statement sent to the primary as a possible write, so a read that stayed
+there costs the next routable read one position check. Failover is not handled: after a
+promotion the recovery check at connect fails and says so.
+
+Not built: `subscription` and mirrored models; `ALTER SYSTEM
 RESET` of a parameter the schema dropped; `system` inside a `standby`; refusing a push whose
 later step depends on a value that still waits for a restart. Two schema files that set
 `system` on one server see each other's values as drift.
@@ -811,7 +869,13 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   from a schema with a `cluster` block reads the role, the position, a declared parameter
   and a missing standby as drift (`clients/typescript/test/cluster.test.ts`); the Studio's
   Cluster panel was opened on the same servers and showed the standby, its slot and the
-  two drift lines. Not run: `db.Cluster` of the Go client against a server (its statement
+  two drift lines; with replay paused on the standby, a read after a write returns the write
+  from the primary and, once replay resumes, reads and a read-only function return to the
+  standby, in the TypeScript client (`test/route.test.ts`, which also proves over stand-in
+  connections that no write reaches a standby) and in the Go client
+  (`clients/go/routed`); a primary handed over as a standby is refused. Not run: a `reader`
+  endpoint, two standbys on a server, a standby over its `lag`, a standby that cancels a
+  query; `db.Cluster` of the Go client against a server (its statement
   and its fields are held to the Rust definition by a unit test); a standby over its `lag`, a
   synchronous standby, a parameter that waits for a restart, `allow_alter_system` off, a
   role with a per-parameter `ALTER SYSTEM` grant, any managed host.

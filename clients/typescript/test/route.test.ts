@@ -1,0 +1,218 @@
+// Read routing: with standbys, reads outside a transaction go to one of them and everything
+// else stays on the primary; a client never reads from a standby anything older than its
+// own last write. First over stand-in connections, which prove where each statement went;
+// then over a real primary and its standby (UDB_PG_URL, UDB_PG_REPLICA_URL and the built
+// `udb`), with replay paused so the standby is behind for certain.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Orm, UnifiedDbError } from "../runtime/orm.ts";
+import type { Executor } from "../runtime/orm.ts";
+import { adapter } from "./adapter.ts";
+
+const SCHEMA = JSON.stringify({
+  version: 1,
+  enums: [],
+  models: [
+    {
+      name: "Note",
+      table: "Note",
+      namespace: "public",
+      storage: "Durable",
+      was: null,
+      fields: [
+        { name: "id", kind: { Scalar: { column: "id", ty: "Int", nullable: false, default: null, was: null } } },
+        { name: "body", kind: { Scalar: { column: "body", ty: "Text", nullable: false, default: null, was: null } } },
+      ],
+      primary_key: ["id"],
+      unique: [],
+      indexes: [],
+      json_indexes: [],
+      search: [],
+      edge: null,
+    },
+  ],
+});
+
+/** A connection that records what it is asked. `position` is its log position; `fail` makes its reads fail. */
+class Server implements Executor {
+  log: string[] = [];
+  position = "0/10";
+  fail = false;
+  async execute(_transaction: unknown, operation: any): Promise<any> {
+    const sql: string | undefined = operation?.Sql?.query;
+    this.log.push(sql ?? operation);
+    if (operation === "Begin") return { Transaction: 1 };
+    if (operation === "Rollback") return "Ok";
+    if (operation === "Commit") return { Receipt: {} };
+    const one = (text: string) => ({ Rows: { columns: ["?"], rows: [[{ Text: text }]], affected: 0 } });
+    if (sql === "SELECT pg_current_wal_lsn()::text") return one(this.position);
+    if (sql?.startsWith("SELECT (pg_last_wal_replay_lsn() >=")) {
+      // Positions here are `0/<hex>`: compared as numbers.
+      const at = (lsn: string) => parseInt(lsn.split("/")[1], 16);
+      return one(String(at(this.position) >= at(operation.Sql.params[0].Text)));
+    }
+    if (this.fail && sql?.startsWith("SELECT")) throw new UnifiedDbError("Conflict", "canceling statement due to conflict with recovery");
+    return { Rows: { columns: [], rows: [], affected: 1 } };
+  }
+  /** The statements that were not about positions or transactions. */
+  work(): string[] {
+    return this.log.filter((entry) => !["Begin", "Commit", "Rollback"].includes(entry) && !entry.includes("wal_"));
+  }
+}
+
+test("reads go to a standby and writes never do; after a write a standby is read only once it shows it", async () => {
+  const [primary, eu] = [new Server(), new Server()];
+  const orm = new Orm(primary, SCHEMA);
+  orm.route([{ name: "eu", client: eu, lagMs: 5000 }]);
+  const note = "Note";
+
+  await orm.findMany(note, {});
+  assert.deepEqual(orm.routed, { target: "standby", standby: "eu" });
+  assert.equal(eu.work().length, 1);
+  assert.match(eu.work()[0], /^SELECT /);
+  assert.deepEqual(primary.work(), []);
+
+  // A write runs on the primary and moves it on; the standby has not replayed it yet.
+  primary.position = "0/20";
+  await orm.executeRaw(`INSERT INTO "Note" VALUES (1, 'a')`);
+  assert.equal(primary.work().length, 1);
+  assert.match(primary.work()[0], /^INSERT /);
+  await orm.findMany(note, {});
+  assert.deepEqual(orm.routed, { target: "primary", pinned: "after-write" });
+  assert.equal(eu.work().length, 1, "the standby was not read from while behind the write");
+  // Still behind on the next read; once it has replayed the write it is read from again.
+  await orm.count(note, {});
+  assert.equal(orm.routed.target, "primary");
+  eu.position = "0/20";
+  await orm.findMany(note, {});
+  assert.deepEqual(orm.routed, { target: "standby", standby: "eu" });
+
+  // Inside a transaction every statement is the primary's, reads included.
+  const before = eu.log.length;
+  await orm.transaction(async (tx) => {
+    await tx.findMany(note, {});
+    await tx.executeRaw(`INSERT INTO "Note" VALUES (2, 'b')`);
+  });
+  assert.equal(eu.log.length, before);
+  // Raw statements are the primary's too: the client cannot see into SQL text.
+  await orm.queryRaw("SELECT 1");
+  await orm.executeRaw("UPDATE x SET y = 1");
+  assert.equal(eu.log.length, before);
+  // A query known to only read may go to the standby, once it has caught up with the writes above.
+  eu.position = primary.position;
+  await orm.readRaw('SELECT "public"."total"()');
+  assert.equal(orm.routed.target, "standby");
+
+  // No statement that writes ever reached the standby.
+  assert.ok(eu.work().every((sql) => /^SELECT /.test(sql)), JSON.stringify(eu.work()));
+});
+
+test("a standby that fails a read is retried once on the primary; one behind its bound is skipped", async () => {
+  const [primary, eu, us] = [new Server(), new Server(), new Server()];
+  const orm = new Orm(primary, SCHEMA);
+  orm.route([
+    { name: "eu", client: eu, lagMs: 5000 },
+    { name: "us", client: us, lagMs: 5000 },
+  ]);
+  const note = "Note";
+  // Standbys take turns.
+  await orm.findMany(note, {});
+  await orm.findMany(note, {});
+  assert.deepEqual([eu.work().length, us.work().length], [1, 1]);
+
+  eu.fail = true;
+  await orm.findMany(note, {});
+  assert.deepEqual(orm.routed, { target: "primary", pinned: "standby-error" });
+  assert.equal(primary.work().length, 1);
+  eu.fail = false;
+
+  // After a write, `us` has replayed it and `eu` has not: reads go to `us` only.
+  primary.position = "0/30";
+  await orm.executeRaw(`INSERT INTO "Note" VALUES (3, 'c')`);
+  us.position = "0/30";
+  for (let i = 0; i < 3; i++) {
+    await orm.findMany(note, {});
+    assert.deepEqual(orm.routed, { target: "standby", standby: "us" });
+  }
+  // With no standby a client is what it was: every statement on its one connection.
+  const alone = new Orm(new Server(), SCHEMA);
+  await alone.findMany(note, {});
+  assert.deepEqual(alone.routed, { target: "primary", pinned: "no-standbys" });
+});
+
+const [primaryUrl, replicaUrl] = [process.env.UDB_PG_URL, process.env.UDB_PG_REPLICA_URL];
+const udb = process.env.UDB_BIN ?? fileURLToPath(new URL("../../../target/debug/udb", import.meta.url));
+const skip = !primaryUrl || !replicaUrl ? "set UDB_PG_URL and UDB_PG_REPLICA_URL" : !existsSync(udb) ? "build udb: cargo build -p udb" : false;
+
+test("over a primary and its standby: a read after a write returns the write while the standby is behind", { skip }, async () => {
+  const name = `udb_route_${process.pid}`;
+  const admin = await adapter(primaryUrl!);
+  const standbyAdmin = await adapter(replicaUrl!);
+  const at = (url: string) => {
+    const out = new URL(url);
+    out.pathname = `/${name}`;
+    return out.href;
+  };
+  const dir = mkdtempSync(join(tmpdir(), "udb-route-"));
+  try {
+    await admin.query(`CREATE DATABASE ${name}`, []);
+    const standby = String((await admin.query("SELECT application_name FROM pg_stat_replication WHERE state = 'streaming' LIMIT 1", [])).rows[0][0]);
+    const file = join(dir, "schema.udb");
+    writeFileSync(
+      file,
+      `datasource main {\n  provider "postgresql"\n  url      env("T_PRIMARY")\n\n  cluster {\n    standby ${standby} {\n      lag "5s"\n      url env("T_STANDBY")\n    }\n  }\n}\n\nmodel Note {\n  id   Int  @id\n  body Text\n}\n\nfunction notes(): Int {\n  return count(Note)\n}\n\ngenerator typescript {\n  output "client"\n}\n`,
+    );
+    const env = { ...process.env, T_PRIMARY: at(primaryUrl!), T_STANDBY: at(replicaUrl!) };
+    execFileSync(udb, ["push", file], { env, stdio: "pipe" });
+    execFileSync(udb, ["generate", file], { env, stdio: "pipe" });
+    const generated = await import(pathToFileURL(join(dir, "client", "unified_db.ts")).href);
+    // The standby must have the database before a client connects to it there.
+    const caughtUp = async () => {
+      const lsn = (await admin.query("SELECT pg_current_wal_lsn()::text", [])).rows[0][0];
+      for (let i = 0; i < 100; i++) {
+        if ((await standbyAdmin.query("SELECT (pg_last_wal_replay_lsn() >= $1::pg_lsn)::text", [lsn])).rows[0][0] === "true") return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error("the standby did not catch up");
+    };
+    await caughtUp();
+
+    // An address that is not a standby is refused before any call.
+    await assert.rejects(generated.createClient(adapter(at(primaryUrl!)), { standbys: { [standby]: adapter(at(primaryUrl!)) } }), /is not a standby/);
+
+    const db = await generated.createClient(adapter(at(primaryUrl!)), { standbys: { [standby]: adapter(at(replicaUrl!)) } });
+    try {
+      assert.deepEqual(await db.note.findMany(), []);
+      assert.deepEqual(db.orm.routed, { target: "standby", standby });
+
+      // Replay stops on the standby: whatever is written now, it cannot show.
+      await standbyAdmin.query("SELECT pg_wal_replay_pause()", []);
+      await db.note.create({ data: { id: 1, body: "written" } });
+      assert.deepEqual(await db.note.findMany(), [{ id: 1n, body: "written" }]);
+      assert.deepEqual(db.orm.routed, { target: "primary", pinned: "after-write" });
+      assert.equal(await generated.notes(db), 1n);
+      assert.equal(db.orm.routed.target, "primary");
+
+      // Once it has replayed the write, reads return to it, and a function that only reads with them.
+      await standbyAdmin.query("SELECT pg_wal_replay_resume()", []);
+      await caughtUp();
+      assert.deepEqual(await db.note.findMany(), [{ id: 1n, body: "written" }]);
+      assert.deepEqual(db.orm.routed, { target: "standby", standby });
+      assert.equal(await generated.notes(db), 1n);
+      assert.deepEqual(db.orm.routed, { target: "standby", standby });
+    } finally {
+      await standbyAdmin.query("SELECT pg_wal_replay_resume()", []).catch(() => {});
+      db.close();
+    }
+  } finally {
+    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`, []).catch(() => {});
+    await admin.close();
+    await standbyAdmin.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -501,9 +501,61 @@ ORDER BY 1 DESC, ${this.columns(model, model.primary_key).join(", ")} LIMIT $2`;
 export async function connect(
   adapter: Adapter,
   schema: Schema | string,
-  options: { tenant?: string; strictShards?: boolean } = {},
+  options: {
+    tenant?: string;
+    strictShards?: boolean;
+    /** A connection to each standby the schema's `cluster` block lets clients read from, by its name. */
+    standbys?: Record<string, Adapter | Promise<Adapter> | undefined>;
+    /** A connection to the block's `reader` endpoint. */
+    reader?: Adapter | Promise<Adapter>;
+  } = {},
 ): Promise<Orm> {
-  const orm = new Orm(await PostgresExecutor.connect(adapter, schema, options), schema);
+  const primary = await PostgresExecutor.connect(adapter, schema, options);
+  const orm = new Orm(primary, schema);
   orm.strictShards = options.strictShards ?? false;
+  const cluster = orm.schema.datasource?.cluster;
+  const declared = (cluster?.standbys ?? []).filter((s) => s.routed);
+  const given = Object.entries(options.standbys ?? {}).filter(([, value]) => value !== undefined);
+  if (given.length === 0 && options.reader === undefined) return orm;
+  // The smallest bound of the block, or five seconds: what a reader endpoint is held to.
+  const bounds = (cluster?.standbys ?? []).flatMap((s) => (s.lag_ms === undefined ? [] : [s.lag_ms]));
+  const loosest = bounds.length > 0 ? Math.min(...bounds) : 5000;
+  const wanted: { name: string; lagMs: number; adapter: Adapter | Promise<Adapter> }[] = [];
+  for (const [name, value] of given) {
+    const found = declared.find((s) => s.name === name);
+    if (!found) throw invalid(`standbys: the schema's cluster block has no standby \`${name}\` with a url`);
+    wanted.push({ name, lagMs: found.lag_ms ?? 5000, adapter: value! });
+  }
+  if (options.reader !== undefined) {
+    if (!cluster?.reader) throw invalid("reader: the schema's cluster block has no `reader`");
+    wanted.push({ name: "reader", lagMs: loosest, adapter: options.reader });
+  }
+  const opened: { name: string; client: PostgresExecutor; lagMs: number }[] = [];
+  try {
+    // A miswired address is refused here, before any call: the primary is not in recovery
+    // and every standby is.
+    const recovering = async (executor: PostgresExecutor) => {
+      const output = await executor.execute(null, { Sql: { query: "SELECT pg_is_in_recovery()::text", params: [] } });
+      return (output.Rows.rows[0]?.[0] as { Text?: string })?.Text === "true";
+    };
+    if (await recovering(primary)) throw invalid("the first adapter is a standby: it must be the primary");
+    for (const { name, lagMs, adapter } of wanted) {
+      const client = await PostgresExecutor.connect(await adapter, schema, options);
+      opened.push({ name, client, lagMs });
+      if (!(await recovering(client))) throw invalid(`\`${name}\` is not a standby: it is not in recovery`);
+    }
+  } catch (error) {
+    for (const { client } of opened) client.close();
+    primary.close();
+    throw error;
+  }
+  orm.route(opened);
+  // Closing the client closes the standbys' connections with the primary's.
+  const close = primary.close.bind(primary);
+  primary.close = () => {
+    for (const { client } of opened) client.close();
+    close();
+  };
   return orm;
 }
+

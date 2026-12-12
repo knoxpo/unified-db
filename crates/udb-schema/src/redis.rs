@@ -205,7 +205,7 @@ pub(crate) fn check_model(schema: &Schema, source: &str, m: &Model) -> Result<()
 /// Built-ins a redis routine may call: the ones whose meaning does not depend on the server.
 pub const BUILTINS: [&str; 6] = ["now", "coalesce", "length", "abs", "concat", "epochSeconds"];
 
-fn each_expr<'a>(e: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn each_expr<'a>(e: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
     visit(e);
     match e {
         Expr::Not(inner) | Expr::Neg(inner) => each_expr(inner, visit),
@@ -224,7 +224,7 @@ fn each_expr<'a>(e: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
 }
 
 /// Every expression a statement holds itself, not those of the statements inside it.
-fn exprs(s: &Stmt) -> Vec<&Expr> {
+pub(crate) fn exprs(s: &Stmt) -> Vec<&Expr> {
     match s {
         Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::SetNew { value, .. } => {
             vec![value]
@@ -247,7 +247,7 @@ fn exprs(s: &Stmt) -> Vec<&Expr> {
         Stmt::Raise(_) | Stmt::AfterCommit(_) => Vec::new(),
     }
 }
-fn blocks(s: &Stmt) -> Vec<&Vec<Stmt>> {
+pub(crate) fn blocks(s: &Stmt) -> Vec<&Vec<Stmt>> {
     match s {
         Stmt::If {
             then, otherwise, ..

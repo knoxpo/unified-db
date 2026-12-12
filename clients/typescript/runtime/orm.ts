@@ -68,6 +68,8 @@ interface ModelDef {
   name: string;
   table: string;
   namespace: string;
+  /** `MemoryOnly`: an unlogged table, which a standby does not have. */
+  storage?: "Durable" | "MemoryOnly";
   fields: { name: string; kind: { Scalar?: ScalarDef; Relation?: RelationDef } }[];
   primary_key: string[];
   unique: string[][];
@@ -92,7 +94,11 @@ export interface Schema {
   /** `auth from Model`: the role and values are read from the row whose key a client passes. */
   identity?: { model: string; key: string; role?: string; values: [string, string][] };
   /** `rules` says who enforces access rules: the database (the default), the client, or both. */
-  datasource?: { rules?: "database" | "client" | "both" };
+  datasource?: {
+    rules?: "database" | "client" | "both";
+    /** The `cluster` block: standbys a client may read from have `routed`; `reader` is a read endpoint. */
+    cluster?: { standbys?: { name: string; lag_ms?: number; routed?: boolean }[]; reader?: boolean };
+  };
   /** With client-checked rules: per model, per role, the SQL conditions `as` applies. */
   client_rules?: Record<string, Record<string, ClientRules>>;
 }
@@ -248,8 +254,35 @@ const SHAPE = ["select", "include"];
  * Operations on one instance run one at a time. Inside `transaction`, use the instance the
  * callback receives; the outer one waits for the transaction to end.
  */
+/** A standby this client may read from. */
+interface Standby {
+  name: string;
+  client: Executor;
+  /** How far behind the primary a read from it may be, in milliseconds. */
+  lagMs: number;
+  /** Until when its last check holds; it is asked again after that. */
+  freshUntil: number;
+  /** The primary's position after this client's last write: nothing older is read from it. */
+  mustSee?: string;
+}
+/** Why a read that could have gone to a standby went where it did, for `routed`. */
+export type Route = { target: "primary" | "standby"; standby?: string; pinned?: "after-write" | "lag" | "standby-error" | "no-standbys" };
+
+/** A standby's refusal that the primary would not make: it is behind, cancelled the query, or is gone. */
+const RETRY_ON_PRIMARY = new Set(["Conflict", "Transport", "Busy", "Unavailable"]);
+
 export class Orm {
-  readonly client: Executor;
+  /** The primary. A read that goes to a standby runs with this set to the standby's connection. */
+  client: Executor;
+  private standbys: Standby[] = [];
+  private turn = 0;
+  /** A write committed on this client that no standby has been checked against yet. */
+  private written = false;
+  /** The primary's position, sampled at most once a second: what a standby is measured against. */
+  private samples: { at: number; lsn: string }[] = [];
+  /** Where the last read that could be routed went, and why; for tests and tracing. */
+  routed: Route = { target: "primary", pinned: "no-standbys" };
+
   readonly schema: Schema;
   private readonly models = new Map<string, Info>();
   /** Fixed for the lifetime of an instance handed to a `transaction` callback. */
@@ -326,7 +359,78 @@ export class Orm {
 
   // ---- transactions ----
 
+  /**
+   * Gives this client standbys to read from: reads outside a transaction, and functions
+   * proven read-only, go to one of them in turn; everything else stays on the primary.
+   * `lagMs` bounds how far behind a standby may be when it is read from.
+   */
+  route(standbys: { name: string; client: Executor; lagMs: number }[]): void {
+    this.standbys = standbys.map((s) => ({ ...s, freshUntil: 0 }));
+    this.routed = { target: "primary", pinned: standbys.length === 0 ? "no-standbys" : undefined };
+  }
+  private async position(client: Executor, sql: string, params: Value[] = []): Promise<string> {
+    const output = await client.execute(null, { Sql: { query: sql, params } });
+    return String(decode(output?.Rows?.rows?.[0]?.[0] ?? "Null"));
+  }
+  /**
+   * The standby the next read may use, or none: then it runs on the primary.
+   *
+   * A client never reads from a standby anything older than its own last committed write:
+   * after a write the primary's position is taken, and a standby is used only once it has
+   * replayed up to it. Otherwise a standby must have replayed the position the primary had
+   * `lagMs` ago; that is asked at most once a second per standby, so a read may be up to
+   * one second staler than the bound.
+   */
+  private async standby(): Promise<Standby | undefined> {
+    if (this.standbys.length === 0) return undefined;
+    const now = Date.now();
+    if (this.written) {
+      // What this client wrote: every standby must show it before it is read from again.
+      const lsn = await this.position(this.client, "SELECT pg_current_wal_lsn()::text");
+      this.samples.push({ at: now, lsn });
+      for (const s of this.standbys) s.mustSee = lsn;
+      this.written = false;
+    }
+    let pinned: Route["pinned"] = "lag";
+    for (let i = 0; i < this.standbys.length; i++) {
+      const s = this.standbys[(this.turn + i) % this.standbys.length];
+      if (s.mustSee === undefined && s.freshUntil > now) {
+        this.turn = (this.turn + i + 1) % this.standbys.length;
+        return s;
+      }
+      try {
+        let bound = s.mustSee;
+        if (bound === undefined) {
+          if ((this.samples.at(-1)?.at ?? 0) <= now - 1000) {
+            this.samples.push({ at: now, lsn: await this.position(this.client, "SELECT pg_current_wal_lsn()::text") });
+            // Keep what the longest bound needs, and one sample older than that.
+            const oldest = now - Math.max(...this.standbys.map((each) => each.lagMs)) - 2000;
+            while (this.samples.length > 1 && this.samples[1].at < oldest) this.samples.shift();
+          }
+          // The newest position at least `lagMs` old; before one exists, an older-than-needed
+          // bound would be unsafe, so the oldest known position stands in: it is stricter.
+          const old = this.samples.filter((sample) => sample.at <= now - s.lagMs).at(-1);
+          bound = (old ?? this.samples[0]).lsn;
+        }
+        const reached = await this.position(s.client, "SELECT (pg_last_wal_replay_lsn() >= $1::pg_lsn)::text", [{ Text: bound }]);
+        if (reached === "true") {
+          s.mustSee = undefined;
+          s.freshUntil = now + 1000;
+          this.turn = (this.turn + i + 1) % this.standbys.length;
+          return s;
+        }
+        if (s.mustSee !== undefined) pinned = "after-write";
+      } catch {
+        pinned = "standby-error";
+      }
+      s.freshUntil = 0;
+    }
+    this.routed = { target: "primary", pinned };
+    return undefined;
+  }
+
   private exclusive<T>(work: () => Promise<T>): Promise<T> {
+
     const run = this.queue.then(work);
     this.queue = run.catch(() => {});
     return run;
@@ -339,7 +443,10 @@ export class Orm {
     this.tx = begun.Transaction;
     try {
       const result = await work();
-      if (commit) await this.commit();
+      if (commit) {
+        await this.commit();
+        this.written = this.standbys.length > 0;
+      }
       return result;
     } finally {
       if (this.tx !== null) {
@@ -525,9 +632,38 @@ export class Orm {
   private write<T>(work: () => Promise<T>): Promise<T> {
     return this.exclusive(() => this.atomic(true, work));
   }
+  /**
+   * Runs a read where it may be served: outside a transaction and `as`, with standbys, on
+   * one of them, with every statement of the read on that one connection; otherwise on the
+   * primary. A `MemoryOnly` model is read on the primary: a standby does not have its
+   * table. A standby that fails the read (it cancelled the query to replay, or is gone) is
+   * retried once on the primary, which is safe because nothing was written.
+   */
+  private reading<T>(model: string | undefined, work: () => Promise<T>): Promise<T> {
+    return this.exclusive(async () => {
+      const stored = model === undefined || this.models.get(model)?.def.storage !== "MemoryOnly";
+      const standby = stored && this.tx === null && this.checking === null ? await this.standby() : undefined;
+      if (!standby) return work();
+      const primary = this.client;
+      this.client = standby.client;
+      try {
+        const result = await work();
+        this.routed = { target: "standby", standby: standby.name };
+        return result;
+      } catch (error) {
+        if (!RETRY_ON_PRIMARY.has((error as UnifiedDbError)?.code)) throw error;
+        standby.freshUntil = 0;
+        this.client = primary;
+        this.routed = { target: "primary", pinned: "standby-error" };
+        return await work();
+      } finally {
+        this.client = primary;
+      }
+    });
+  }
   /** Reads against one snapshot; the transaction is discarded. */
   private read<T>(work: () => Promise<T>): Promise<T> {
-    return this.exclusive(() => this.atomic(false, work));
+    return this.reading(undefined, () => this.atomic(false, work));
   }
 
   private async run(query: string, params: Value[]): Promise<{ columns: string[]; rows: Value[][]; affected: number }> {
@@ -549,6 +685,17 @@ export class Orm {
     const text = rows[0]?.[0];
     if (typeof text !== "string") throw new UnifiedDbError("Protocol", "the cluster status statement returned no document");
     return JSON.parse(text) as ClusterStatus;
+  }
+  /**
+   * Runs a query that only reads, such as a function of the schema proven to write nothing:
+   * like a model read, it may run on a standby.
+   */
+  readRaw(sql: string, params: Value[] = []): Promise<{ columns: string[]; rows: unknown[][] }> {
+    this.unchecked("readRaw");
+    return this.read(async () => {
+      const { columns, rows } = await this.run(sql, params);
+      return { columns, rows: rows.map((row) => row.map(decode)) };
+    });
   }
   /** Runs a data-changing statement in a transaction and returns the affected row count. */
 
@@ -1087,7 +1234,7 @@ export class Orm {
 
   /** Options: `where`, `orderBy`, `take`, `skip`, `cursor`, `select`, `include`. */
   findMany(model: string, args?: unknown): Promise<any[]> {
-    return this.exclusive(async () => {
+    return this.reading(model, async () => {
       const info = this.info(model);
       const a = options(args, FIND, model);
       const query = this.query(info, { ...a, where: this.scopeWhere(info, a.where) }, FIND);
@@ -1099,7 +1246,7 @@ export class Orm {
   }
   /** `where` names the primary key or a declared unique set. */
   findUnique(model: string, args: unknown): Promise<any | null> {
-    return this.exclusive(async () => {
+    return this.reading(model, async () => {
       const info = this.info(model);
       const a = options(args, ["where", ...SHAPE], model);
       const found = await this.unique(info, this.key(info, this.scopeRecord(info, a.where)), this.shape(info, a));
@@ -1116,7 +1263,7 @@ export class Orm {
   }
   /** Aggregates per distinct combination of the `by` fields, ordered by those fields. */
   groupBy(model: string, args: unknown): Promise<(AggregateResult & { by: Rec })[]> {
-    return this.exclusive(async () => {
+    return this.reading(model, async () => {
       const info = this.info(model);
       const a = options(args, ["by", "where", "count", ...AGGREGATES], model);
       const by: string[] = a.by ?? [];
@@ -1417,7 +1564,7 @@ export class Orm {
    */
   traverse(edgeModel: string, start: unknown[], args: { hops: number; inbound?: boolean }): Promise<any[]> {
     this.unchecked("traverse");
-    return this.exclusive(async () => {
+    return this.reading(edgeModel, async () => {
       const info = this.info(edgeModel);
       const edge = info.def.edge;
       if (!edge) throw invalid(`\`${edgeModel}\` is not an edge model`);
@@ -1460,7 +1607,7 @@ export class Orm {
   /** Full-text matches of `text` in a `@@search` index, best first, with their scores. */
   search(model: string, index: string, text: string, limit: number): Promise<{ record: any; score: number }[]> {
     this.unchecked("search");
-    return this.exclusive(async () => {
+    return this.reading(model, async () => {
       const info = this.info(model);
       if (!info.def.search.some((s) => s.name === index)) throw invalid(`\`${model}\` has no search index \`${index}\``);
       const operation = { Search: { table: canonical(info), index, query: text, limit: count(limit, "limit") } };
@@ -1479,7 +1626,7 @@ export class Orm {
     vector: number[],
     args: { limit: number; metric?: "cosine" | "l2" | "ip"; where?: unknown },
   ): Promise<{ record: any; distance: number }[]> {
-    return this.exclusive(async () => {
+    return this.reading(model, async () => {
       const info = this.info(model);
       const ty = scalar(info, field).ty;
       if (typeof ty !== "object" || !("Vector" in ty)) throw invalid(`\`${model}.${field}\` is not a Vector field`);
