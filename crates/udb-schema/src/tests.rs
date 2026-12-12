@@ -1752,7 +1752,7 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
         ),
         (
             with("  host \"x\""),
-            "a datasource takes provider, version, url and rules, not `host`",
+            "a datasource takes provider, version, url, rules and cluster, not `host`",
         ),
         (
             with("  version \"17\"\n  version \"19\""),
@@ -3018,4 +3018,241 @@ fn the_embedded_model_carries_its_version() {
         error.contains("schema model version 99; this udb reads version 1"),
         "{error}"
     );
+}
+
+mod cluster {
+    use super::*;
+
+    const MODELS: &str = "\nmodel Order in main {\n  id Int @id\n}\n\nmodel Line in main {\n  id Int @id\n  orderId Int\n}\n\nmodel Scratch in main {\n  id Int @id\n\n  @@storage(MemoryOnly)\n}\n";
+
+    fn source(block: &str) -> String {
+        format!(
+            "datasource main {{\n  provider \"postgresql\"\n  version \"17\"\n  url env(\"DATABASE_URL\")\n\n  cluster {{\n{block}\n  }}\n}}\n{MODELS}"
+        )
+    }
+
+    /// The block is read into the model, printed back as it is read, and embedded without
+    /// the names of the variables that hold addresses.
+    #[test]
+    fn a_cluster_block_is_declared_printed_and_embedded_without_addresses() {
+        let block = "    system {\n      wal_level \"logical\"\n      max_wal_senders \"10\"\n    }\n    database {\n      synchronous_commit \"remote_apply\"\n    }\n    synchronous \"any 1 (eu, us)\"\n    standby eu {\n      slot \"eu\"\n      lag \"5s\"\n      url env(\"DATABASE_EU_URL\")\n    }\n    standby us {\n      slot \"us\"\n      lag \"250ms\"\n    }\n    standby dr {\n      lag \"5min\"\n    }\n    reader env(\"DATABASE_READER_URL\")\n    publication orders_feed {\n      tables Order, Line\n    }\n    manage \"verify\"";
+        let text = source(block);
+        let schema = parse(&text).unwrap();
+        let cluster = schema.datasources[0].cluster.as_ref().unwrap();
+        assert_eq!(
+            cluster.system[0],
+            ("wal_level".to_string(), "logical".to_string())
+        );
+        assert_eq!(cluster.database.len(), 1);
+        let sync = cluster.synchronous.as_ref().unwrap();
+        assert_eq!(
+            (sync.quorum, sync.count, sync.text().as_str()),
+            (true, 1, "any 1 (eu, us)")
+        );
+        let standbys: Vec<_> = (cluster.standbys.iter())
+            .map(|s| (s.name.as_str(), s.slot.as_deref(), s.lag_ms, s.routed))
+            .collect();
+        assert_eq!(
+            standbys,
+            [
+                ("eu", Some("eu"), Some(5_000), true),
+                ("us", Some("us"), Some(250), false),
+                ("dr", None, Some(300_000), false)
+            ]
+        );
+        assert!(cluster.reader && cluster.verify_only);
+        assert_eq!(cluster.publications[0].tables, ["Order", "Line"]);
+        // Printing is canonical, and the printed text is the source's own block.
+        let printed = print(&schema);
+        assert_eq!(parse(&printed).unwrap(), schema);
+        assert!(
+            printed.contains(&format!("\n  cluster {{\n{block}\n  }}\n}}")),
+            "{printed}"
+        );
+        // A client gets what should exist, never where it is.
+        let json = serde_json::to_string(&schema).unwrap();
+        assert!(
+            json.contains(
+                "\"standbys\":[{\"name\":\"eu\",\"slot\":\"eu\",\"lag_ms\":5000,\"routed\":true}"
+            ),
+            "{json}"
+        );
+        assert!(
+            !json.contains("DATABASE_")
+                && !json.contains("url_env")
+                && !json.contains("reader_env"),
+            "{json}"
+        );
+        // Without the block nothing is added to the model.
+        let plain = parse(&format!(
+            "datasource main {{\n  provider \"postgresql\"\n}}\n{MODELS}"
+        ))
+        .unwrap();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("cluster"));
+        // Formatting keeps the block.
+        assert_eq!(parse(&crate::format(&text).unwrap()).unwrap(), schema);
+    }
+
+    /// What is wrong whatever the server is refused where it is written.
+    #[test]
+    fn a_cluster_mistake_is_an_error_at_its_place() {
+        // (the block, the message, the line within the block)
+        let cases = [
+            ("", "an empty `cluster` declares nothing; leave it out", 0),
+            ("    system {\n    }", "`system` sets nothing", 1),
+            (
+                "    system {\n      wal_level \"a\"\n      wal_level \"b\"\n    }",
+                "`wal_level` is set twice",
+                3,
+            ),
+            (
+                "    system {\n      synchronous_standby_names \"eu\"\n    }",
+                "`synchronous_standby_names` comes from the `synchronous` line; set that",
+                2,
+            ),
+            (
+                "    system {\n      primary_conninfo \"x\"\n    }",
+                "`primary_conninfo` holds a connection string, which a schema file never does",
+                2,
+            ),
+            (
+                "    database {\n      archive_command \"scp %p postgres://u:p@h/x\"\n    }",
+                "`archive_command` holds a connection string, which a schema file never does",
+                2,
+            ),
+            (
+                "    system {\n      Wal \"a\"\n    }",
+                "`Wal` is not a parameter name",
+                2,
+            ),
+            (
+                "    synchronous \"any 1 (eu)\"",
+                "`synchronous` names `eu`, which is not a standby declared here",
+                1,
+            ),
+            (
+                "    standby eu {\n    }\n    synchronous \"any 2 (eu)\"",
+                "`synchronous` asks for 2 of 1 standbys",
+                3,
+            ),
+            (
+                "    synchronous \"most (eu)\"",
+                "write `synchronous \"any 1 (eu, us)\"` or `\"first 1 (eu, us)\"`",
+                1,
+            ),
+            (
+                "    standby eu {\n    }\n    standby eu {\n    }",
+                "standby `eu` is declared twice",
+                3,
+            ),
+            (
+                "    standby EU {\n    }",
+                "`EU`: a standby is named by its application_name, in lowercase letters, digits and `_`",
+                1,
+            ),
+            (
+                "    standby eu {\n      lag \"soon\"\n    }",
+                "lag `soon`: write a duration such as \"5s\", \"250ms\" or \"5min\"",
+                2,
+            ),
+            (
+                "    standby eu {\n      slot \"my slot\"\n    }",
+                "slot `my slot`: use lowercase letters, digits and `_`",
+                2,
+            ),
+            (
+                "    standby eu {\n      url \"postgres://h\"\n    }",
+                "write `url env(\"NAME\")`: the URL is read from that environment variable",
+                2,
+            ),
+            (
+                "    standby eu {\n      host \"h\"\n    }",
+                "a standby takes slot, lag and url, not `host`",
+                2,
+            ),
+            (
+                "    standby eu {\n      slot \"a\"\n    }\n    standby us {\n      slot \"a\"\n    }",
+                "slot `a` is given to two standbys",
+                0,
+            ),
+            (
+                "    reader \"postgres://h\"",
+                "write `reader env(\"NAME\")`: the URL is read from that environment variable",
+                1,
+            ),
+            (
+                "    manage \"never\"",
+                "manage `never`: use \"auto\" or \"verify\"",
+                1,
+            ),
+            (
+                "    manage \"auto\"\n    manage \"verify\"",
+                "`manage` is set twice",
+                2,
+            ),
+            (
+                "    replicas \"3\"",
+                "a cluster takes system, database, synchronous, standby, reader, publication and manage, not `replicas`",
+                1,
+            ),
+            (
+                "    subscription feed {\n    }",
+                "`subscription` is not supported yet: logical replication is declared on the publishing side only",
+                1,
+            ),
+            (
+                "    publication feed {\n      tables Order, Order\n    }",
+                "`Order` is listed twice",
+                2,
+            ),
+            (
+                "    publication feed {\n      tables Order\n    }\n    publication feed {\n      tables Line\n    }",
+                "publication `feed` is declared twice",
+                4,
+            ),
+        ];
+        for (block, message, line) in cases {
+            let error = parse(&source(block)).unwrap_err();
+            assert_eq!(error.message, message, "{block}");
+            assert_eq!(error.line, 6 + line, "{block}");
+        }
+        // With every model known: a publication names publishable models of its datasource.
+        let whole = [
+            (
+                "tables Missing",
+                "publication `feed`: `Missing` is not a model of datasource `main`",
+            ),
+            (
+                "tables Scratch",
+                "publication `feed`: `Scratch` is MemoryOnly, and an unlogged table is not published",
+            ),
+        ];
+        for (tables, message) in whole {
+            let error = parse(&source(&format!(
+                "    publication feed {{\n      {tables}\n    }}"
+            )))
+            .unwrap_err();
+            assert_eq!(
+                (error.message.as_str(), error.line),
+                (message, 1),
+                "{tables}"
+            );
+        }
+        let redis = parse("datasource cache {\n  provider \"redis\"\n  cluster {\n    reader env(\"R\")\n  }\n}\n").unwrap_err();
+        assert_eq!(
+            (redis.message.as_str(), redis.line),
+            (
+                "a redis datasource takes no `cluster`: it declares PostgreSQL's replication",
+                3
+            )
+        );
+        assert_eq!(
+            crate::cluster::duration_text(crate::cluster::duration_ms("90s").unwrap()),
+            "90s"
+        );
+        assert_eq!(
+            crate::cluster::duration_text(crate::cluster::duration_ms("120s").unwrap()),
+            "2min"
+        );
+    }
 }

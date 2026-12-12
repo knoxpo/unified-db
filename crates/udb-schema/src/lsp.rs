@@ -149,7 +149,12 @@ fn checked(source: &str, parse: &dyn Fn(&str) -> Result<crate::Schema>) -> Resul
     if parse(&formatted).ok().as_ref() == Some(&schema) {
         return Ok(formatted);
     }
-    Ok(laid_out(source, false))
+    // Only spacing may change: a layout that would change the schema is not written.
+    let plain = laid_out(source, false);
+    match parse(&plain).ok().as_ref() == Some(&schema) {
+        true => Ok(plain),
+        false => Ok(source.to_string()),
+    }
 }
 
 /// A routine with each line indented two spaces per open brace and its tokens spaced the
@@ -280,14 +285,31 @@ fn laid_out(source: &str, routines: bool) -> String {
             i += 1;
             continue;
         }
+        // A datasource with a `cluster` block has blocks inside blocks, as a routine has,
+        // and is laid out the same way.
+        let clustered = depth == 0 && token.text == "datasource" && {
+            let mut inner = 0usize;
+            let mut found = false;
+            for t in &tokens[i..] {
+                match t.text {
+                    "{" => inner += 1,
+                    "}" if inner <= 1 => break,
+                    "}" => inner -= 1,
+                    "cluster" if inner == 1 => found = true,
+                    _ => {}
+                }
+            }
+            found
+        };
         // A routine starts at its attribute when it has one: `@action` before `fn`.
-        let routine = depth == 0
-            && (token.text == "@"
-                || (token.kind == Kind::Ident
-                    && matches!(
-                        token.text,
-                        "fn" | "function" | "procedure" | "trigger" | "action" | "policy"
-                    )));
+        let routine = clustered
+            || depth == 0
+                && (token.text == "@"
+                    || (token.kind == Kind::Ident
+                        && matches!(
+                            token.text,
+                            "fn" | "function" | "procedure" | "trigger" | "action" | "policy"
+                        )));
         if routine {
             let start = offset(token);
             while i < tokens.len() && tokens[i].text != "{" {

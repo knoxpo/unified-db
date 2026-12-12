@@ -6,6 +6,7 @@
 //! PostgreSQL cannot honor exactly are rejected, never approximated.
 pub mod access;
 pub mod advise;
+pub mod cluster;
 pub mod diff;
 pub mod go;
 pub mod introspect;

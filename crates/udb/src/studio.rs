@@ -1384,9 +1384,13 @@ impl Session {
     fn stats(&mut self, request: &Value) -> Result<Value> {
         let source = self.source(request)?;
         let (name, redis) = (source.name.clone(), source.redis);
+        let source_part = source.part.clone();
         let sample = match redis {
             true => stats::Sample::Redis(self.redis(&name, stats::redis)?),
-            false => stats::Sample::Postgresql(Box::new(stats::postgres(self.postgres(&name)?)?)),
+            false => stats::Sample::Postgresql(Box::new({
+                let declared = crate::cluster::declared_of(&source_part)?;
+                stats::postgres(self.postgres(&name)?, declared.as_ref())?
+            })),
         };
         Ok(json!({"kind": "Stats", "stats": sample}))
     }

@@ -1053,7 +1053,7 @@ fn stats_measure_plain_tables_and_the_server() {
     assert!(note.bytes > 0, "a plain table has a size");
     assert_eq!((note.inserts, note.updates, note.deletes), (40, 0, 0));
 
-    let sample = udb::stats::postgres(&mut client).unwrap();
+    let sample = udb::stats::postgres(&mut client, None).unwrap();
     assert!(sample.database.starts_with("udb_test_stats_"));
     assert!(sample.database_bytes > 0 && sample.uptime_seconds >= 0);
     let c = &sample.connections;

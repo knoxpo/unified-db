@@ -48,6 +48,10 @@ pub struct PgSample {
     /// Standbys streaming from this server. Empty on a standby and for a role that may not
     /// read `pg_stat_replication`.
     pub replicas: Vec<Replica>,
+    /// The server's replication and how it differs from the schema's `cluster` block.
+    /// Absent when nothing was declared and the server replicates nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<crate::cluster::Status>,
     pub tables: Vec<TableSample>,
     /// The statements that took the most total time, when the `pg_stat_statements`
     /// extension is installed in this database; `None` when it is not.
@@ -85,7 +89,7 @@ pub struct Statement {
 }
 
 /// Reads one sample from the database the client is connected to.
-pub fn postgres(client: &mut Client) -> Result<PgSample> {
+pub fn postgres(client: &mut Client, declared: Option<&serde_json::Value>) -> Result<PgSample> {
     let row = sql(client.query_one(
         "SELECT current_setting('server_version'), \
            extract(epoch FROM now() - pg_postmaster_start_time())::int8, \
@@ -148,6 +152,10 @@ pub fn postgres(client: &mut Client) -> Result<PgSample> {
             state: row.get(1),
             lag_bytes: row.get(2),
         });
+    }
+    let cluster = crate::cluster::read(client, declared)?;
+    if declared.is_some() || crate::cluster::any(&cluster) {
+        sample.cluster = Some(cluster);
     }
     let live = introspect::state(client)?;
     sample.tables = crate::advise::stats(client, &live)?
@@ -366,6 +374,9 @@ pub fn text(sample: &Sample) -> String {
             for r in &s.replicas {
                 let lag = r.lag_bytes.map_or("unknown".into(), bytes);
                 line("replica", format!("{} {} (lag {lag})", r.name, r.state));
+            }
+            for (label, text) in s.cluster.iter().flat_map(crate::cluster::lines) {
+                line(&label, text);
             }
             let mut tables: Vec<&TableSample> = s.tables.iter().collect();
             tables.sort_by_key(|t| std::cmp::Reverse(t.stats.bytes));

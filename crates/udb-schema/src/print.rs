@@ -119,6 +119,9 @@ pub fn print(schema: &Schema) -> String {
         if d.rules != RulesAt::Database {
             let _ = writeln!(out, "  rules {}", quote(d.rules.name()));
         }
+        if let Some(cluster) = &d.cluster {
+            out.push_str(&crate::cluster::text(cluster));
+        }
         out.push_str("}\n\n");
     }
     for e in &schema.enums {

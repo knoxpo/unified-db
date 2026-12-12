@@ -249,6 +249,9 @@ pub struct Datasource {
     /// Where access rules are enforced.
     #[serde(default)]
     pub rules: RulesAt,
+    /// `cluster { … }`: what the server's replication should be. PostgreSQL only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<crate::cluster::Cluster>,
 }
 fn not_one(sources: &[Datasource]) -> bool {
     sources.len() != 1

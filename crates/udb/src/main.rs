@@ -18,6 +18,17 @@ const TENANT_ALL: &str =
 
 /// The `udb` command line: help pages, completions and the unknown-command hint all come
 /// from this table.
+/// What `udb cluster` does.
+const CLUSTER: &[Command] = &[Command::new(
+    "check",
+    "[FILE]",
+    "Compare each server's replication with the schema's cluster block",
+)
+.notes(&[
+    "Only reads. Prints the reading with every difference and exits 1 when a declared standby,",
+    "slot, parameter or publication is not as the schema says. For deploy pipelines and alerts.",
+])];
+
 /// What `udb migrate` does.
 const MIGRATE: &[Command] = &[
     Command::new(
@@ -124,6 +135,10 @@ static APP: App = App {
                 "Also drop what the database has and FILE does not",
             ),
             (
+                "--no-cluster",
+                "Skip the datasource's cluster block: no check, no setting, no slot",
+            ),
+            (
                 "--tenant NAME",
                 "Cover one tenant as well as the shared tables",
             ),
@@ -159,6 +174,13 @@ static APP: App = App {
             ),
         ])
         .notes(&["Safe to run from cron.", TENANT_ONE, TENANT_ALL]),
+        Command::new(
+            "cluster",
+            "check [FILE]",
+            "Check each server's replication against the schema's cluster block",
+        )
+        .subcommands(CLUSTER)
+        .examples(&["udb cluster check schema.udb"]),
         Command::new(
             "migrate",
             "dev|deploy|status|resolve|reset [FILE]",
@@ -506,11 +528,161 @@ fn place_owned(
 /// Plans and applies, in one transaction, each target in turn: the shared tables (`None`) or a
 /// tenant. Each plan is made against the database as the earlier ones left it, so shared
 /// changes run once. The whole run is recorded, with the schema file, in the migration history.
+/// The ledger: one row per push, and one per cluster step made outside a push's transaction.
+fn ledger(client: &mut impl postgres::GenericClient, sql: &str, source: &str) -> Result<()> {
+    client.batch_execute(&format!(
+        "CREATE TABLE IF NOT EXISTS public.{LEDGER} (id bigserial PRIMARY KEY, \
+         applied_at timestamptz NOT NULL DEFAULT now(), sql text NOT NULL, schema text NOT NULL)"
+    ))?;
+    client.execute(
+        &format!("INSERT INTO public.{LEDGER} (sql, schema) VALUES ($1, $2)"),
+        &[&sql, &source],
+    )?;
+    Ok(())
+}
+
+/// Each declared standby that has a `url` is asked whether it is that standby: in recovery,
+/// and streaming through the slot the schema gives it. Gives what does not hold; a variable
+/// that is not set is a note, since the primary has been asked about that standby already.
+fn standby_checks(schema: &udb_schema::Schema, notes: &mut Vec<String>) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let cluster = schema.datasource().and_then(|d| d.cluster.as_ref());
+    for standby in cluster.iter().flat_map(|c| &c.standbys) {
+        let Some(var) = &standby.url_env else {
+            continue;
+        };
+        let Ok(url) = std::env::var(var) else {
+            notes.push(format!(
+                "{var} is not set: standby {} was checked from the primary only",
+                standby.name
+            ));
+            continue;
+        };
+        let read = postgres::Client::connect(&url, postgres::NoTls)
+            .map_err(|e| e.to_string())
+            .and_then(|mut client| udb::cluster::read(&mut client, None));
+        match read {
+            // The address is never printed: the variable names it.
+            Err(_) => wrong.push(format!(
+                "standby {}: `{var}` cannot be reached",
+                standby.name
+            )),
+            Ok(status) if status.role != "standby" => wrong.push(format!(
+                "standby {}: `{var}` is not a standby",
+                standby.name
+            )),
+            Ok(status) => {
+                let through = status.receiver.and_then(|r| r.slot);
+                if standby.slot.is_some() && through != standby.slot {
+                    wrong.push(format!(
+                        "standby {}: `{var}` streams through another slot",
+                        standby.name
+                    ));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// A push's cluster work that comes before its transaction. It says which capabilities it
+/// applies and which it only verifies, refuses before any change when the server differs in
+/// a way it may not change, and runs what cannot be in a transaction (`ALTER SYSTEM`, a
+/// reload, slots), each step recorded on its own. Gives the statements that go inside the
+/// schema's transaction.
+fn cluster_steps(
+    client: &mut postgres::Client,
+    schema: &udb_schema::Schema,
+    source: &str,
+    prune: bool,
+    skip: bool,
+) -> Result<Vec<String>> {
+    let Some(source_block) = schema.datasource().filter(|d| d.cluster.is_some()) else {
+        return Ok(Vec::new());
+    };
+    let cluster = source_block.cluster.as_ref().expect("the filter saw it");
+    if skip {
+        println!(
+            "cluster {}: skipped (--no-cluster): not checked, nothing set",
+            source_block.name
+        );
+        return Ok(vec!["-- cluster: skipped (--no-cluster)".to_string()]);
+    }
+    let modes = udb::cluster::modes(client, schema, cluster)?;
+    println!("cluster {}", source_block.name);
+    for line in udb::cluster::mode_lines(cluster, &modes) {
+        println!("{line}");
+    }
+    let declared = udb::cluster::declared(schema, cluster)?;
+    let status = udb::cluster::read(client, Some(&declared))?;
+    let database: String = client
+        .query_one("SELECT current_database()::text", &[])?
+        .get(0);
+    let mut steps = udb::cluster::steps(&status, cluster, &modes, &database, &declared, prune);
+    steps
+        .refused
+        .extend(standby_checks(schema, &mut steps.notes));
+    if !steps.refused.is_empty() {
+        return Err(format!(
+            "the cluster does not match the schema, and nothing was changed:\n  {}\n--no-cluster pushes the schema without it",
+            steps.refused.join("\n  ")
+        )
+        .into());
+    }
+    // A value already in the server's file waits for its restart; it is not written again.
+    let written = udb::cluster::written(client);
+    let waiting = |step: &String| {
+        written.iter().any(|(name, value)| {
+            *step
+                == format!(
+                    "ALTER SYSTEM SET {} = {}",
+                    udb::ident(name),
+                    udb::literal(value)
+                )
+        })
+    };
+    steps.outside.retain(|step| !waiting(step));
+    if steps.outside == ["SELECT pg_reload_conf()"] {
+        steps.outside.clear();
+    }
+    for note in &steps.notes {
+        println!("note: {note}");
+    }
+    for step in &steps.outside {
+        client.batch_execute(step)?;
+        ledger(client, step, source)?;
+    }
+    if !steps.outside.is_empty() {
+        println!("cluster: applied {} steps", steps.outside.len());
+    }
+    Ok(steps.inside)
+}
+
+/// After a push: which parameters wait for a restart, which a push never makes.
+fn cluster_report(
+    client: &mut postgres::Client,
+    schema: &udb_schema::Schema,
+    skip: bool,
+) -> Result<()> {
+    let Some(declared) = udb::cluster::declared_of(schema)?.filter(|_| !skip) else {
+        return Ok(());
+    };
+    let status = udb::cluster::read(client, Some(&declared))?;
+    for setting in status.settings.iter().filter(|s| s.pending_restart) {
+        println!(
+            "restart needed: {} (set \"{}\"); udb never restarts a server",
+            setting.name, setting.set
+        );
+    }
+    Ok(())
+}
+
 fn commit(
     client: &mut postgres::Client,
     schema: &udb_schema::Schema,
     source: &str,
     targets: &[Option<String>],
+    extra: &[String],
     mut make: impl FnMut(&udb::State, &udb::State) -> Result<diff::Plan>,
 ) -> Result<()> {
     let mut transaction = client.transaction()?;
@@ -521,20 +693,22 @@ fn commit(
         introspect::apply(&mut transaction, &plan)?;
         applied.extend(plan.statements);
     }
+    // The cluster's transactional statements, after the tables a publication names exist.
+    // A line that only records what was skipped is a comment and is not run.
+    let note = extra.iter().all(|s| s.starts_with("--"));
+    for statement in extra.iter().filter(|s| !s.starts_with("--")) {
+        transaction.batch_execute(statement)?;
+    }
+    if !(applied.is_empty() && note) {
+        applied.extend(extra.iter().cloned());
+    }
     if applied.is_empty() {
         println!("already up to date");
         return Ok(());
     }
-    let count = applied.len();
+    let count = applied.iter().filter(|s| !s.starts_with("--")).count();
     let applied = applied.join(";\n");
-    transaction.batch_execute(&format!(
-        "CREATE TABLE IF NOT EXISTS public.{LEDGER} (id bigserial PRIMARY KEY, \
-         applied_at timestamptz NOT NULL DEFAULT now(), sql text NOT NULL, schema text NOT NULL)"
-    ))?;
-    transaction.execute(
-        &format!("INSERT INTO public.{LEDGER} (sql, schema) VALUES ($1, $2)"),
-        &[&applied, &source],
-    )?;
+    ledger(&mut transaction, &applied, source)?;
     transaction.commit()?;
     println!("applied {count} statements");
     Ok(())
@@ -623,7 +797,12 @@ fn run(args: &[String]) -> Result<()> {
     };
     let (only, one_url) = (only.as_deref(), url.is_some());
     let allowed: &[&str] = match words.first() {
-        Some(&"push") => &["--accept-data-loss", "--prune", "--all-tenants"],
+        Some(&"push") => &[
+            "--accept-data-loss",
+            "--prune",
+            "--all-tenants",
+            "--no-cluster",
+        ],
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
         Some(&"diff") => &["--all-tenants"],
         Some(&"migrate") => &["--create-only", "--accept-data-loss"],
@@ -677,6 +856,7 @@ fn run(args: &[String]) -> Result<()> {
         ["migrate", action] => {
             matches!(*action, "dev" | "deploy" | "status" | "resolve" | "reset")
         }
+        ["cluster", "check"] => true,
         _ => false,
     };
     if unnamed {
@@ -955,8 +1135,11 @@ fn run(args: &[String]) -> Result<()> {
                     true => udb::redis::Redis::connect(&url_for(part)?)
                         .and_then(|mut redis| udb::stats::redis(&mut redis))
                         .map(udb::stats::Sample::Redis),
-                    false => udb::stats::postgres(&mut connect(part)?)
-                        .map(|s| udb::stats::Sample::Postgresql(Box::new(s))),
+                    false => {
+                        let declared = udb::cluster::declared_of(part.unwrap_or(&schema))?;
+                        udb::stats::postgres(&mut connect(part)?, declared.as_ref())
+                            .map(|s| udb::stats::Sample::Postgresql(Box::new(s)))
+                    }
                 }
                 .map_err(|e| format!("datasource {name}: {e}"))?;
                 readings.push((name, sample));
@@ -1006,21 +1189,61 @@ fn run(args: &[String]) -> Result<()> {
                 flags.contains(&"--prune"),
                 flags.contains(&"--accept-data-loss"),
             );
+            let skip = flags.contains(&"--no-cluster");
             for schema in &parts {
                 heading(&parts, schema);
                 let mut client = connect(Some(schema))?;
                 let targets = targets(&mut client)?;
-                commit(&mut client, schema, &source, &targets, |wanted, live| {
-                    let plan = diff::plan(wanted, live, prune)?;
-                    if !plan.destructive.is_empty() && !accept {
-                        return Err(format!(
-                            "this push can lose data; pass --accept-data-loss to run it:\n  {}",
-                            plan.destructive.join("\n  ")
-                        )
-                        .into());
-                    }
-                    Ok(plan)
-                })?;
+                // The cluster is verified before anything changes, and what cannot run in
+                // a transaction runs before the schema's.
+                let inside = cluster_steps(&mut client, schema, &source, prune, skip)?;
+                commit(
+                    &mut client,
+                    schema,
+                    &source,
+                    &targets,
+                    &inside,
+                    |wanted, live| {
+                        let plan = diff::plan(wanted, live, prune)?;
+                        if !plan.destructive.is_empty() && !accept {
+                            return Err(format!(
+                                "this push can lose data; pass --accept-data-loss to run it:\n  {}",
+                                plan.destructive.join("\n  ")
+                            )
+                            .into());
+                        }
+                        Ok(plan)
+                    },
+                )?;
+                cluster_report(&mut client, schema, skip)?;
+            }
+        }
+        ["cluster", "check", file] => {
+            let (_, parts) = load_parts(file, only, one_url)?;
+            let mut differs = Vec::new();
+            for schema in &parts {
+                let Some(declared) = udb::cluster::declared_of(schema)? else {
+                    continue;
+                };
+                heading(&parts, schema);
+                let mut client = connect(Some(schema))?;
+                let status = udb::cluster::read(&mut client, Some(&declared))?;
+                for (label, text) in udb::cluster::lines(&status) {
+                    println!("{label:<18} {text}");
+                }
+                let mut found: Vec<String> = (status.drift.iter())
+                    .filter(|d| !matches!(d.kind.as_str(), "extra" | "restart"))
+                    .map(|d| format!("{}: {}", d.what, d.problem))
+                    .collect();
+                found.extend(standby_checks(schema, &mut Vec::new()));
+                differs.extend(found);
+            }
+            if !differs.is_empty() {
+                return Err(format!(
+                    "the cluster does not match the schema:\n  {}",
+                    differs.join("\n  ")
+                )
+                .into());
             }
         }
         ["partitions", file] => {
@@ -1030,18 +1253,25 @@ fn run(args: &[String]) -> Result<()> {
                 heading(&parts, schema);
                 let mut client = connect(Some(schema))?;
                 let targets = targets(&mut client)?;
-                commit(&mut client, schema, &source, &targets, |wanted, live| {
-                    let plan = diff::upkeep(wanted, live, drop)?;
-                    for note in &plan.notes {
-                        eprintln!("note: {note}");
-                    }
-                    if !drop {
-                        for line in &plan.destructive {
-                            eprintln!("kept until --accept-data-loss: {line}");
+                commit(
+                    &mut client,
+                    schema,
+                    &source,
+                    &targets,
+                    &[],
+                    |wanted, live| {
+                        let plan = diff::upkeep(wanted, live, drop)?;
+                        for note in &plan.notes {
+                            eprintln!("note: {note}");
                         }
-                    }
-                    Ok(plan)
-                })?;
+                        if !drop {
+                            for line in &plan.destructive {
+                                eprintln!("kept until --accept-data-loss: {line}");
+                            }
+                        }
+                        Ok(plan)
+                    },
+                )?;
             }
         }
         // Each datasource has its own files and its own history.

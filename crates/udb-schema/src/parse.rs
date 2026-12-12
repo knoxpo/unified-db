@@ -1341,7 +1341,26 @@ pub fn parse(source: &str) -> Result<Schema> {
         cache: Default::default(),
         bytes: 0,
     };
-    Ok(parse_unit(source, "", &mut imports)?.schema)
+    whole(parse_unit(source, "", &mut imports)?)
+}
+
+/// What only the root file's schema can confirm, with every model in it: a `cluster`
+/// block's publications name models of its datasource. A file of datasources alone is
+/// valid on its own and is checked where it is imported.
+fn whole(unit: Unit) -> Result<Schema> {
+    for source in &unit.schema.datasources {
+        crate::cluster::check(&unit.schema, source).or_else(|message| {
+            let declared = unit.sources.iter().find(|(name, _)| *name == source.name);
+            match declared {
+                Some((_, pos)) => at(*pos, message),
+                None => Err(SchemaError::new(format!(
+                    "datasource `{}`: {message}",
+                    source.name
+                ))),
+            }
+        })?;
+    }
+    Ok(unit.schema)
 }
 
 /// Parses the schema file at `path`, with its imports.
@@ -1379,7 +1398,7 @@ pub fn parse_at(source: &str, path: &std::path::Path) -> Result<Schema> {
         cache: Default::default(),
         bytes: 0,
     };
-    Ok(parse_unit(source, &root, &mut imports)?.schema)
+    whole(parse_unit(source, &root, &mut imports)?)
 }
 
 /// An error inside an imported file, reported at the `import` that brought it in.
@@ -1444,6 +1463,8 @@ type Pending = (Vec<(Tok, Pos)>, Vec<usize>, Pos, String);
 /// an importing file needs.
 struct Unit {
     schema: Schema,
+    /// Where the file declares each of its own datasources.
+    sources: Vec<(String, Pos)>,
     toks: Vec<(Tok, Pos)>,
     /// Token index of each of the file's own routines, by name.
     starts: std::collections::BTreeMap<String, usize>,
@@ -1463,6 +1484,8 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     let mut datasources: Vec<Datasource> = Vec::new();
     let mut positions = Vec::new();
     let mut statements: Vec<Import> = Vec::new();
+    // Where this file declares each datasource.
+    let mut sources: Vec<(String, Pos)> = Vec::new();
     let mut declared = BTreeSet::new();
     while parser.peek().is_some() {
         let pos = parser.pos();
@@ -1627,9 +1650,11 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     versions: Vec::new(),
                     url_env: None,
                     rules: RulesAt::Database,
+                    cluster: None,
                 };
                 let mut seen = BTreeSet::new();
                 let (mut versions, mut version_pos, mut rules_pos) = (Vec::new(), pos, None);
+                let mut cluster_pos = None;
                 while !parser.eat('}') {
                     let (key_pos, key) = (parser.pos(), parser.ident()?);
                     if !seen.insert(key.clone()) {
@@ -1652,6 +1677,12 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                             );
                         }
                         source.url_env = Some(var);
+                        continue;
+                    }
+                    // `cluster { … }`: the server's replication, as it should be.
+                    if key == "cluster" {
+                        cluster_pos = Some(key_pos);
+                        source.cluster = Some(crate::cluster::parse(&mut parser)?);
                         continue;
                     }
                     let Some(Tok::Str(value)) = parser.peek().cloned() else {
@@ -1697,7 +1728,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                             return at(
                                 key_pos,
                                 format!(
-                                    "a datasource takes provider, version, url and rules, not `{other}`"
+                                    "a datasource takes provider, version, url, rules and cluster, not `{other}`"
                                 ),
                             );
                         }
@@ -1724,6 +1755,17 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                         }
                     }
                 }
+                if let Some(cluster_pos) = cluster_pos
+                    && provider != Provider::Postgresql
+                {
+                    return at(
+                        cluster_pos,
+                        format!(
+                            "a {provider} datasource takes no `cluster`: it declares PostgreSQL's replication"
+                        ),
+                    );
+                }
+                sources.push((source.name.clone(), pos));
                 if let Some(rules_pos) = rules_pos
                     && !crate::caps::of(&source).rules
                 {
@@ -2210,6 +2252,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     })?;
     Ok(Unit {
         schema,
+        sources,
         toks: parser.toks,
         starts,
         origin,
