@@ -129,13 +129,31 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+/// A key prefix a model can have: an ASCII identifier, and not udb's own.
+fn plain(prefix: &str) -> bool {
+    let mut bytes = prefix.bytes();
+    prefix != "udb"
+        && prefix.len() <= 200
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// What the last push recorded; empty when nothing was pushed.
 pub fn recorded(redis: &mut Redis) -> Result<Recorded> {
     match redis.command(&["HGET", META, "models"])? {
         Reply::Nil => Ok(Recorded::new()),
         reply => {
             let text = reply.text().ok_or("Redis: udb:meta models is not text")?;
-            serde_json::from_str(text).map_err(|e| format!("Redis: udb:meta models: {e}"))
+            let found: Recorded =
+                serde_json::from_str(text).map_err(|e| format!("Redis: udb:meta models: {e}"))?;
+            // The record is the server's text. A prefix becomes a `SCAN` pattern and decides
+            // which keys a prune removes, so only what a schema could have written is taken.
+            match found.keys().find(|prefix| !plain(prefix)) {
+                Some(_) => Err("Redis: udb:meta records a key prefix that is not a model's: an ASCII identifier other than `udb`; nothing was changed".into()),
+                None => Ok(found),
+            }
         }
     }
 }
@@ -183,7 +201,12 @@ fn remove(redis: &mut Redis, prefix: &str) -> Result<u64> {
         let [next, keys] = reply.items() else {
             return Err("Redis: SCAN did not answer with a cursor and keys".into());
         };
-        let keys: Vec<&str> = keys.items().iter().filter_map(Reply::text).collect();
+        // Only keys that begin with the prefix itself, whatever the pattern matched.
+        let lead = format!("{prefix}:");
+        let keys: Vec<&str> = (keys.items().iter())
+            .filter_map(Reply::text)
+            .filter(|key| key.starts_with(&lead))
+            .collect();
         if !keys.is_empty() {
             let mut command = vec!["UNLINK"];
             command.extend(keys.iter().copied());
@@ -272,6 +295,10 @@ mod tests {
                 .any(|n| n.starts_with("model `Session` changed"))
         );
 
+        assert!(plain("session") && plain("_a1"));
+        for bad in ["*", "a*", "a:b", "udb", "", "a[b]", "a?", "a\\b", "1a"] {
+            assert!(!plain(bad), "{bad}");
+        }
         let own = part("model Own {\n  id Int @id\n  @@map(\"udb\")\n}\n");
         assert!(
             plan(&own, &Recorded::new(), false)

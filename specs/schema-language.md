@@ -891,7 +891,7 @@ datasource main {
   `synchronous_standby_names` (it comes from `synchronous`); a value that holds a connection
   string (`primary_conninfo`, anything with `://`, `host=`, `password=`); a parameter whose
   value the server runs as a shell command (a name ending in `_command`), loads as code
-  (`…_library`, `…_libraries`, `dynamic_library_path`) or reads to decide who may connect
+  (`…_library`, `…_libraries`, `dynamic_library_path`, `jit_provider`) or reads to decide who may connect
   (`hba_file`, `ident_file`); a `synchronous`
   line that names an undeclared standby or counts more than it names; a published model
   that is `MemoryOnly`, has no primary key or is not of this datasource; a standby `url` or

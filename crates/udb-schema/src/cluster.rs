@@ -181,7 +181,8 @@ fn settings(p: &mut Parser, block: &str) -> Result<Vec<(String, String)>> {
         // Nor code to load, nor the file that says who may connect.
         let loads = name.ends_with("_library")
             || name.ends_with("_libraries")
-            || name == "dynamic_library_path";
+            || name == "dynamic_library_path"
+            || name == "jit_provider";
         if loads || ["hba_file", "ident_file"].contains(&name.as_str()) {
             return at(
                 pos,

@@ -166,3 +166,54 @@ fn a_push_records_the_models_and_removes_keys_only_when_told() {
     assert!(text.contains("the server's rows are in format 2"), "{text}");
     assert_eq!(length(&mut redis), Reply::Int(2));
 }
+
+/// What `udb:meta` holds is the server's text. A recorded prefix that no model could have
+/// is refused, so a pattern in it never reaches `SCAN` and a prune removes nothing.
+#[test]
+fn a_recorded_prefix_that_is_a_pattern_removes_nothing() {
+    let Ok(url) = std::env::var("UDB_REDIS_URL") else {
+        eprintln!("UDB_REDIS_URL is not set: skipping the Redis record test");
+        return;
+    };
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let url = format!("{scheme}://{}/12", rest.split('/').next().unwrap());
+    let mut redis = Redis::connect(&url).unwrap();
+    assert_eq!(
+        redis.command(&["DBSIZE"]).unwrap(),
+        Reply::Int(0),
+        "database 12 of UDB_REDIS_URL must be empty: this test empties it"
+    );
+    redis.command(&["HSET", "other:1", "n", "1"]).unwrap();
+    redis
+        .command(&[
+            "HSET",
+            "udb:meta",
+            "format",
+            "1",
+            "models",
+            "{\"*\":{\"name\":\"X\"}}",
+        ])
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("schema.udb");
+    std::fs::write(
+        &file,
+        "datasource cache {\n  provider \"redis\"\n  url env(\"T_CACHE_URL\")\n}\n\nmodel A {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    let args = [
+        "push",
+        file.to_str().unwrap(),
+        "--prune",
+        "--accept-data-loss",
+    ];
+    let (code, text) = udb(&args, &url);
+    let left = redis.command(&["EXISTS", "other:1", "udb:meta"]).unwrap();
+    redis.command(&["FLUSHDB"]).unwrap();
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("records a key prefix that is not a model's"),
+        "{text}"
+    );
+    assert_eq!(left, Reply::Int(2));
+}
