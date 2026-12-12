@@ -74,6 +74,14 @@ procedure forget(customerId: Int) {
   delete Visit where Visit.customerId == customerId
 }
 
+// Marks the visits of one customer three rows a call: the client repeats the call until
+// they are done, so no call holds the server for longer than three rows take.
+procedure mark(customerId: Int, note: Text) {
+  for (v in Visit where Visit.customerId == customerId chunk 3) {
+    update Visit set { note: note } where Visit.id == v.id
+  }
+}
+
 // The Go client of the redis datasource, held to the same server behaviour as the
 // TypeScript one (clients/go/cache/cache_test.go).
 generator go {

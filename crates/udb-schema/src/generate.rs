@@ -829,8 +829,13 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             let values: Vec<String> = (routine.params.iter())
                 .map(|p| format!("args.{}", p.name))
                 .collect();
+            let chunk = crate::logic::chunked(routine);
             let call = format!(
-                "kv.routine(db, {}, {}, [{}])",
+                "kv.{}(db, {}, {}, [{}])",
+                match chunk {
+                    Some(_) => "chunked",
+                    None => "routine",
+                },
                 js(name)?,
                 js(&types)?,
                 values.join(", ")
@@ -842,9 +847,15 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
                 }
                 None => ("void".to_string(), format!("await {call};")),
             };
+            let how = match chunk {
+                Some(rows) => format!(
+                    "one function call on the server for every {rows} rows, repeated until they are done. Each call is alone and whole; the calls together are not"
+                ),
+                None => "one function call on the server, alone and whole".to_string(),
+            };
             let _ = writeln!(
                 w,
-                "\n/** The schema's `{name}` routine: one function call on the server, alone and whole. */\nexport async function {name}(db: UnifiedDb{}): Promise<{ty}> {{\n  {body}\n}}",
+                "\n/** The schema's `{name}` routine: {how}. */\nexport async function {name}(db: UnifiedDb{}): Promise<{ty}> {{\n  {body}\n}}",
                 p.args
             );
         }

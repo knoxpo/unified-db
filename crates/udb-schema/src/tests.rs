@@ -2000,6 +2000,87 @@ fn outbox_versions_are_picked_per_redis_datasource() {
     parse(&format!("{counted}{second}").replace("counter", "clock")).unwrap();
 }
 
+/// `chunk` takes a redis loop a number of rows a call. Both forms parse to the same loop,
+/// it prints as written, and it is refused wherever a call could not stop and go on: in
+/// PostgreSQL, beside another statement, in a function, with a `return`, or called by a
+/// routine.
+#[test]
+fn chunk_bounds_a_redis_loop_and_is_refused_elsewhere() {
+    let indexed = TWO_SOURCES.replace(
+        "  @@ttl(3600)\n",
+        "  @@ttl(3600)\n  @@index([customerId])\n",
+    );
+    let with = |routine: &str| format!("{indexed}{routine}");
+    let keyword = "procedure expire(customerId: Int) {\n  for (s in Session where Session.customerId == customerId chunk 500) {\n    delete Session where Session.token == s.token\n  }\n}\n";
+    let function = "fn expire(customerId: Int) {\n  chunk(500, findMany(Session, { customerId: customerId }), (s) => {\n    delete(Session, { token: s.token })\n  })\n}\n";
+    let schema = parse(&with(keyword)).unwrap();
+    let routine = &schema.routines[0];
+    assert_eq!(crate::logic::chunked(routine), Some(500));
+    assert_eq!(
+        parse(&with(function)).unwrap().routines[0].body,
+        routine.body
+    );
+    assert!(
+        print(&schema).contains("chunk 500) {"),
+        "{}",
+        print(&schema)
+    );
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    // A loop without it is as before.
+    let plain = parse(&with(&keyword.replace(" chunk 500", ""))).unwrap();
+    assert_eq!(crate::logic::chunked(&plain.routines[0]), None);
+
+    let whole = "a loop with `chunk` is the whole body of a procedure";
+    let cases = [
+        (
+            with(&keyword.replace("chunk 500", "chunk 0")),
+            "`chunk` takes how many rows a call handles",
+        ),
+        (
+            with(&keyword.replace("chunk 500", "chunk many")),
+            "`chunk` takes how many rows a call handles",
+        ),
+        (
+            with(&function.replace("chunk(500, ", "chunk(")),
+            "`chunk` takes how many rows a call handles first",
+        ),
+        (
+            with(
+                "procedure paid(customerId: Int) {\n  for (o in Order where Order.customerId == customerId chunk 10) {\n    delete Order where Order.id == o.id\n  }\n}\n",
+            ),
+            "routine `paid`: `chunk` is for a loop over the rows of a redis model",
+        ),
+        (
+            with(&keyword.replace(
+                "procedure expire(customerId: Int) {\n",
+                "procedure expire(customerId: Int) {\n  delete Session where Session.token == \"x\"\n",
+            )),
+            whole,
+        ),
+        (
+            with(
+                "function expired(customerId: Int): Int {\n  for (s in Session where Session.customerId == customerId chunk 5) {\n    delete Session where Session.token == s.token\n  }\n  return 1\n}\n",
+            ),
+            whole,
+        ),
+        (
+            with(&keyword.replace(
+                "    delete Session where Session.token == s.token\n",
+                "    if (s.token == \"\") {\n      return\n    }\n",
+            )),
+            "a loop with `chunk` takes no `return`",
+        ),
+        (
+            with(&format!("{keyword}procedure sweep() {{\n  expire(1)\n}}\n")),
+            "routine `sweep`: `expire` runs in chunks that a client repeats",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
+    }
+}
+
 /// `@@paging` picks how a redis model's queries are paged: by a cursor, by an offset with a
 /// cap, or both. It prints as written, is embedded for the clients, and is refused where it
 /// cannot be honoured.

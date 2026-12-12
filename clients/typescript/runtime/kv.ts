@@ -84,6 +84,26 @@ export async function routine(
   return reply === null || reply === undefined ? null : decode(parse(String(reply)) as Value);
 }
 
+/**
+ * A procedure whose loop has `chunk`: each call handles one chunk of rows and answers where
+ * it stopped, and the call is repeated from there until the rows are done. Each call runs
+ * alone on the server; the calls together do not, so another client's writes may fall
+ * between two of them, and a failure leaves the chunks before it made.
+ */
+export async function chunked(
+  db: { redis: RedisAdapter; lib: string },
+  name: string,
+  types: Type[],
+  values: unknown[],
+): Promise<void> {
+  const args = types.map((ty, i) => stringify(encode(ty, values[i], `${name}: argument ${i + 1}`)));
+  let cursor = "";
+  do {
+    const reply = await call(db.redis, db.lib, `fn_${name}`, [random(), ...args, cursor]);
+    cursor = reply === null || reply === undefined ? "" : String(reply);
+  } while (cursor !== "");
+}
+
 /** Conditions on one field of a query. */
 export interface Ops<T> {
   equals?: T;

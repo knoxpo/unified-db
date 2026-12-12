@@ -1,4 +1,4 @@
-// udb:owned c4f0c111aa9ddd51 — written by `udb generate`; this file is yours to edit.
+// udb:owned 4659d1fe7f2670f7 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime of a generated Go client for a redis datasource. A row is one hash; its unique
 // values, indexes, defaults and relations are kept by the function library udb push loads
@@ -436,6 +436,21 @@ func (s *Store[R, I, K]) Expire(ctx context.Context, key K, seconds int64) (bool
 	}
 	reply, err := s.run(ctx, "expire", shape, s.key(key))
 	return reply == int64(1), err
+}
+
+// chunked runs a procedure whose loop has `chunk`: each call handles one chunk of rows and
+// answers where it stopped, and the call is repeated from there until the rows are done.
+// Each call runs alone on the server; the calls together do not, so another client's writes
+// may fall between two of them, and a failure leaves the chunks before it made.
+func chunked(ctx context.Context, redis Redis, lib, name string, args ...string) error {
+	cursor := ""
+	for {
+		next, err := routine(ctx, redis, lib, name, append(append([]string{}, args...), cursor)...)
+		if err != nil || next == "" {
+			return err
+		}
+		cursor = next
+	}
 }
 
 // routine runs a function or procedure of the library and gives its result as stored text,

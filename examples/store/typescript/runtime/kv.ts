@@ -1,4 +1,4 @@
-// udb:owned bf53bf8755c86d1e — written by `udb generate`; this file is yours to edit.
+// udb:owned 007599925a007914 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runtime for a `redis` datasource. Each row of a model is one hash at `table:key`; its
 // unique values, indexes, defaults and relations are kept by the function library that
@@ -84,6 +84,26 @@ export async function routine(
   const args = types.map((ty, i) => stringify(encode(ty, values[i], `${name}: argument ${i + 1}`)));
   const reply = await call(db.redis, db.lib, `fn_${name}`, [random(), ...args]);
   return reply === null || reply === undefined ? null : decode(parse(String(reply)) as Value);
+}
+
+/**
+ * A procedure whose loop has `chunk`: each call handles one chunk of rows and answers where
+ * it stopped, and the call is repeated from there until the rows are done. Each call runs
+ * alone on the server; the calls together do not, so another client's writes may fall
+ * between two of them, and a failure leaves the chunks before it made.
+ */
+export async function chunked(
+  db: { redis: RedisAdapter; lib: string },
+  name: string,
+  types: Type[],
+  values: unknown[],
+): Promise<void> {
+  const args = types.map((ty, i) => stringify(encode(ty, values[i], `${name}: argument ${i + 1}`)));
+  let cursor = "";
+  do {
+    const reply = await call(db.redis, db.lib, `fn_${name}`, [random(), ...args, cursor]);
+    cursor = reply === null || reply === undefined ? "" : String(reply);
+  } while (cursor !== "");
 }
 
 /** Conditions on one field of a query. */

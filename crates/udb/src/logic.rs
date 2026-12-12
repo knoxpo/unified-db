@@ -516,11 +516,15 @@ impl<'a> Compiler<'a> {
                     }
                     let _ = writeln!(out, "{pad}END IF;");
                 }
+                Stmt::For { chunk: Some(_), .. } => {
+                    return Err("`chunk` is not supported in PostgreSQL".into());
+                }
                 Stmt::For {
                     row,
                     model,
                     filter,
                     body,
+                    chunk: None,
                 } => {
                     let model = self.model(model)?;
                     let (from, order) = (qualified(&table(model)?), self.order(model)?);

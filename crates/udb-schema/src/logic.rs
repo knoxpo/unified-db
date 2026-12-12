@@ -94,6 +94,10 @@ pub enum Stmt {
         model: String,
         filter: Option<Expr>,
         body: Vec<Stmt>,
+        /// `chunk n`: each call handles at most `n` rows and the client repeats it. Redis
+        /// only, and then the loop is its procedure's whole body.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk: Option<u64>,
     },
     /// `for (i in from..to)`: `i` takes each Int from `from` up to, not including, `to`.
     Range {
@@ -376,7 +380,7 @@ struct Rows {
     loops: usize,
 }
 /// Function forms that are statements, and those that give a value to `let` or `return`.
-const FORMS: [&str; 10] = [
+const FORMS: [&str; 11] = [
     "raise",
     "insert",
     "update",
@@ -384,6 +388,7 @@ const FORMS: [&str; 10] = [
     "delete",
     "each",
     "batch",
+    "chunk",
     "afterCommit",
     "findOne",
     "findMany",
@@ -1583,6 +1588,35 @@ impl<'a> Checker<'a> {
                     model: model.name.clone(),
                     filter,
                     body,
+                    chunk: None,
+                }
+            }
+            // `chunk(500, rows, (row) => { … })`: `each`, at most that many rows a call.
+            "chunk" => {
+                let rows_pos = self.p.pos();
+                let rows = match self.p.peek() {
+                    Some(Tok::Num(n)) => n.parse::<u64>().ok().filter(|n| *n > 0),
+                    _ => None,
+                };
+                let Some(rows) = rows else {
+                    return at(
+                        rows_pos,
+                        "`chunk` takes how many rows a call handles first: `chunk(500, rows, (row) => { … })`, a whole number, 1 or more",
+                    );
+                };
+                self.p.i += 1;
+                self.p.expect(',')?;
+                let (model, filter) = self.many()?;
+                self.p.expect(',')?;
+                let (row, row_pos) = self.lambda()?;
+                self.declare(&row, Ty::Row(model.name.clone()), row_pos, false)?;
+                let body = self.loop_body()?;
+                Stmt::For {
+                    row,
+                    model: model.name.clone(),
+                    filter,
+                    body,
+                    chunk: Some(rows),
                 }
             }
             "batch" => {
@@ -1788,7 +1822,7 @@ impl<'a> Checker<'a> {
     fn one_statement(&mut self) -> Result<Stmt> {
         let pos = self.p.pos();
         let word = self.p.ident()?;
-        let form = FORMS[..8].contains(&word.as_str()) && self.p.peek() == Some(&Tok::Sym('('));
+        let form = FORMS[..9].contains(&word.as_str()) && self.p.peek() == Some(&Tok::Sym('('));
         if form {
             return self.form(&word, pos);
         }
@@ -1900,6 +1934,26 @@ impl<'a> Checker<'a> {
                     true => Some(self.filter(model)?),
                     false => None,
                 };
+                // `chunk n`: at most n rows a call. Which datasource takes it is checked with
+                // the routine, once its models are placed.
+                let chunk = match self.eat_word("chunk") {
+                    true => {
+                        let pos = self.p.pos();
+                        let rows = match self.p.peek() {
+                            Some(Tok::Num(n)) => n.parse::<u64>().ok().filter(|n| *n > 0),
+                            _ => None,
+                        };
+                        let Some(rows) = rows else {
+                            return at(
+                                pos,
+                                "`chunk` takes how many rows a call handles: a whole number, 1 or more",
+                            );
+                        };
+                        self.p.i += 1;
+                        Some(rows)
+                    }
+                    false => None,
+                };
                 self.p.expect(')')?;
                 self.declare(&row, Ty::Row(model.name.clone()), row_pos, false)?;
                 let body = self.loop_body()?;
@@ -1908,6 +1962,7 @@ impl<'a> Checker<'a> {
                     model: model.name.clone(),
                     filter,
                     body,
+                    chunk,
                 })
             }
             "return" => {
@@ -2829,8 +2884,10 @@ fn body_text(out: &mut String, body: &[Stmt], depth: usize) {
                 model,
                 filter,
                 body,
+                chunk,
             } => {
-                let _ = writeln!(out, "{pad}for ({row} in {}) {{", over(model, filter));
+                let chunk = chunk.map_or(String::new(), |n| format!(" chunk {n}"));
+                let _ = writeln!(out, "{pad}for ({row} in {}{chunk}) {{", over(model, filter));
                 body_text(out, body, depth + 1);
                 let _ = writeln!(out, "{pad}}}");
             }
@@ -3025,6 +3082,22 @@ pub fn action_host<'a>(schema: &'a Schema, routine: &Routine) -> Option<&'a str>
         _ => None,
     };
     named.or(only).map(|d| d.name.as_str())
+}
+
+/// How many rows a call of `routine` handles, when its body is one loop with `chunk`: the
+/// procedure a client repeats until the rows are done.
+pub fn chunked(routine: &Routine) -> Option<u64> {
+    match routine.body.as_slice() {
+        [Stmt::For { chunk, .. }] => *chunk,
+        _ => None,
+    }
+}
+/// Whether a loop with `chunk` is anywhere in `body`.
+pub fn has_chunk(body: &[Stmt]) -> bool {
+    body.iter().any(|s| {
+        matches!(s, Stmt::For { chunk: Some(_), .. })
+            || crate::redis::blocks(s).into_iter().any(|b| has_chunk(b))
+    })
 }
 
 /// The routines `routine` calls by name, built-ins aside.

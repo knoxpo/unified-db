@@ -391,7 +391,7 @@
           "include": "#string"
         },
         {
-          "match": "\\b(let|if|else|for|in|return|raise|insert|update|delete|set|where|before|after|on|when)\\b",
+          "match": "\\b(let|if|else|for|in|return|raise|insert|update|delete|set|where|chunk|before|after|on|when)\\b",
           "name": "keyword.control.udb"
         },
         {
@@ -407,7 +407,7 @@
           "name": "variable.language.udb"
         },
         {
-          "match": "\\b(now|coalesce|length|lower|upper|abs|round|concat|substring|padStart|toHex|hex|byteAt|randomBytes|epochSeconds|count|exists|sum|min|max|avg|one|findOne|findMany|each|batch|afterCommit)(?=\\s*\\()",
+          "match": "\\b(now|coalesce|length|lower|upper|abs|round|concat|substring|padStart|toHex|hex|byteAt|randomBytes|epochSeconds|count|exists|sum|min|max|avg|one|findOne|findMany|each|batch|chunk|afterCommit)(?=\\s*\\()",
           "name": "support.function.builtin.udb"
         },
         {

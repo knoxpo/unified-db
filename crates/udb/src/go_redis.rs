@@ -167,8 +167,13 @@ fn routines(schema: &Schema, w: &mut String) -> Result<()> {
             let _ = write!(params, ", {} {go}", p.name);
             args.push(format!(", {enc}({})", p.name));
         }
+        let chunk = udb_schema::logic::chunked(r);
         let call = format!(
-            "routine(ctx, d.redis, lib, {}{})",
+            "{}(ctx, d.redis, lib, {}{})",
+            match chunk {
+                Some(_) => "chunked",
+                None => "routine",
+            },
             quoted(&r.name)?,
             args.concat()
         );
@@ -181,6 +186,12 @@ fn routines(schema: &Schema, w: &mut String) -> Result<()> {
                     r.name
                 )
             }
+            None if chunk.is_some() => writeln!(
+                w,
+                "// {method} is the schema's `{}` procedure: one call on the server for every {} rows,\n// repeated until they are done. Each call is alone and whole; the calls together are not.\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\n\treturn {call}\n}}\n",
+                r.name,
+                chunk.unwrap_or_default()
+            ),
             None => writeln!(
                 w,
                 "// {method} is the schema's `{}` procedure: one call on the server, alone and whole.\nfunc (d *DB) {method}(ctx context.Context{params}) error {{\n\t_, err := {call}\n\treturn err\n}}\n",

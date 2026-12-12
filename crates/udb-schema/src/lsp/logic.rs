@@ -198,11 +198,11 @@ fn lambda_model<'a>(before: &[Token<'a>], rows: &[(&'a str, &'a str)]) -> Option
     let args = &before[open + 1..];
     let first = match callee {
         // After the datasource.
-        "batch" => args.iter().position(|t| t.text == ",").map(|at| at + 1)?,
+        "batch" | "chunk" => args.iter().position(|t| t.text == ",").map(|at| at + 1)?,
         _ => 0,
     };
     let subject = args.get(first)?;
-    if !matches!(callee, "each" | "batch") {
+    if !matches!(callee, "each" | "batch" | "chunk") {
         return Some(subject.text);
     }
     match subject.text {
@@ -212,7 +212,11 @@ fn lambda_model<'a>(before: &[Token<'a>], rows: &[(&'a str, &'a str)]) -> Option
 }
 
 /// Keywords, built-ins and generator settings, with what they mean.
-const WORDS: [(&str, &str); 59] = [
+const WORDS: [(&str, &str); 60] = [
+    (
+        "chunk",
+        "`chunk(500, rows, (row) => { … })`, or `for (row in Model where condition chunk 500) { … }`: a loop over the rows of a redis model taken that many rows a call, in the order of the index that answers it. It is the whole body of a procedure: each call runs alone on the server and answers where it stopped, and the generated client calls again from there until the rows are done. Not atomic across calls. Refused in PostgreSQL, where `batch` makes a loop set-based.",
+    ),
     (
         "fn",
         "`fn name(param: Type, …)[: Type] { … }` declares a routine. One that returns a value is a function and one that does not is a procedure; both are callable from other routines and from the clients. An attribute before it says what else runs it: `@procedure`, `@trigger(before|after, [insert, update, delete], on: Model[, when: condition])` with the parameters `new: Model?` and `old: Model?`, or `@action` / `@action(in: datasource)` for one a client runs. Runs on PostgreSQL.",
@@ -450,7 +454,11 @@ const STATEMENTS: [&str; 8] = [
     "let", "if", "for", "return", "raise", "insert", "update", "delete",
 ];
 /// The function forms, each with the snippet that writes it.
-const FORMS: [(&str, &str); 10] = [
+const FORMS: [(&str, &str); 11] = [
+    (
+        "chunk",
+        "chunk(${1:500}, ${2:rows}, (${3:row}) => {\n  $0\n})",
+    ),
     ("findOne", "findOne(${1:Model}, { ${2:id}: $3 })"),
     ("findMany", "findMany(${1:Model}, { ${2:field}: $3 })"),
     ("insert", "insert(${1:Model}, { ${2:field}: $3 })"),
@@ -505,7 +513,11 @@ fn word(text: &str) -> Option<&'static str> {
 }
 
 /// A line of code using each word, shown under its documentation.
-const EXAMPLES: [(&str, &str); 41] = [
+const EXAMPLES: [(&str, &str); 42] = [
+    (
+        "chunk",
+        "chunk(500, findMany(Session, { tier: \"trial\" }), (s) => {\n  delete(Session, { token: s.token })\n})",
+    ),
     (
         "fn",
         "fn orderTotal(orderId: Int): Int {\n  return coalesce(sum(OrderItem, { orderId: orderId }, (item) => item.qty * item.unitPrice), 0)\n}",

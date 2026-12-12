@@ -477,5 +477,26 @@ pub(crate) fn check_routine(
         }
         Ok(())
     }
+    // A loop with `chunk` handles some rows a call and hands back where it stopped, so it is
+    // all its procedure does: anything beside it would run again with every chunk.
+    if crate::logic::has_chunk(&r.body) {
+        let alone = matches!(r.kind, RoutineKind::Procedure) && crate::logic::chunked(r).is_some();
+        let returns = |body: &[Stmt]| -> bool {
+            fn any(body: &[Stmt]) -> bool {
+                (body.iter())
+                    .any(|s| matches!(s, Stmt::Return(_)) || blocks(s).into_iter().any(|b| any(b)))
+            }
+            any(body)
+        };
+        if !alone {
+            return Err("a loop with `chunk` is the whole body of a procedure: each call handles one chunk and the client repeats it, so a statement beside it would run with every chunk".into());
+        }
+        if returns(&r.body) {
+            return Err(
+                "a loop with `chunk` takes no `return`: the call hands back where the loop stopped"
+                    .into(),
+            );
+        }
+    }
     walk(schema, source, &r.body, all, &mut false)
 }

@@ -381,3 +381,51 @@ action signOut(token: Text) in store {
     (identifier)
     (block
       (return_statement))))
+
+================================================================================
+A loop taken a chunk a call
+================================================================================
+
+procedure mark(customerId: Int) {
+  for (v in Visit where Visit.customerId == customerId chunk 500) {
+    update Visit set { seen: true } where Visit.id == v.id
+  }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (procedure_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type
+          (identifier))))
+    (block
+      (for_statement
+        (identifier)
+        (identifier)
+        (where_clause
+          (binary_expression
+            (member_expression
+              (identifier)
+              (identifier))
+            (identifier)))
+        (chunk_clause
+          (number))
+        (block
+          (update_statement
+            (identifier)
+            (record
+              (record_field
+                (identifier)
+                (boolean)))
+            (where_clause
+              (binary_expression
+                (member_expression
+                  (identifier)
+                  (identifier))
+                (member_expression
+                  (identifier)
+                  (identifier))))))))))

@@ -303,6 +303,20 @@ impl Walk<'_> {
                 Stmt::SetNew { field, .. } => format!("new.{field} = …"),
                 Stmt::If { .. } => "if (…)".into(),
                 Stmt::For {
+                    row,
+                    model,
+                    filter,
+                    chunk: Some(rows),
+                    ..
+                } => {
+                    self.read(model, filter.as_ref(), &mut how);
+                    how.push(format!(
+                        "at most {rows} rows a call, in the order of the index; the call answers where it stopped and the client calls again from there"
+                    ));
+                    how.push("not atomic across calls: another client's writes may fall between two chunks, and a failure leaves the chunks before it made".into());
+                    format!("for ({row} in {model}{} chunk {rows})", of(filter))
+                }
+                Stmt::For {
                     row, model, filter, ..
                 } => {
                     self.read(model, filter.as_ref(), &mut how);
@@ -452,11 +466,18 @@ fn explain_one(schema: &Schema, part: &Schema, routine: &Routine) -> Result<Expl
                 kind,
                 format!("{kind} {name}({})", params.join(", ")),
                 format!(
-                    "FCALL {}_fn_{name} 0 <16 random bytes> {}",
+                    "FCALL {}_fn_{name} 0 <16 random bytes> {}{}",
                     redis_fn::name(datasource),
-                    values.join(" ")
+                    values.join(" "),
+                    match udb_schema::logic::chunked(routine) {
+                        Some(_) => " <where the call before stopped>",
+                        None => "",
+                    }
                 ),
-                "1 round trip; the function runs alone on the server, so nothing reads a part of it; a failure after a write undoes nothing".to_string(),
+                match udb_schema::logic::chunked(routine) {
+                    Some(rows) => format!("1 round trip for every {rows} rows; each call runs alone on the server, the calls together do not"),
+                    None => "1 round trip; the function runs alone on the server, so nothing reads a part of it; a failure after a write undoes nothing".to_string(),
+                },
                 redis_fn::routine(part, routine)?,
             )
         }
@@ -548,7 +569,7 @@ pub fn explain(schema: &Schema, name: Option<&str>) -> Result<Vec<Explained>> {
 mod tests {
     use super::*;
 
-    const SCHEMA: &str = "datasource main {\n  provider \"postgresql\"\n  url env(\"MAIN\")\n}\n\ndatasource cache {\n  provider \"redis\"\n  outbox \"counter\"\n  url env(\"CACHE\")\n}\n\nmodel Customer in main {\n  id Int @id\n  name Text\n}\n\nmodel Order in main {\n  id Int @id\n  customerId Int\n  total Int\n}\n\nmodel Team in cache {\n  id Int @id\n}\n\nmodel Visit in cache {\n  id Int @id\n  token Text @unique\n  customerId Int\n  at Int\n  tier Text\n  teamId Int?\n  team Team? @relation(fields: [teamId], references: [id], onDelete: Cascade)\n\n  @@index([customerId, at])\n  @@index([teamId])\n  @@ttl(60)\n}\n\nfunction recent(customerId: Int, since: Int): Int {\n  return count(Visit where Visit.customerId == customerId && Visit.at >= since && Visit.tier != \"bot\")\n}\n\nprocedure forget(customerId: Int) {\n  delete Visit where Visit.customerId == customerId\n}\n\nprocedure rename(token: Text, tier: Text) {\n  update Visit set { tier: tier } where Visit.token == token\n}\n\nprocedure disband(id: Int) {\n  delete Team where Team.id == id\n}\n\nfunction spent(customerId: Int): Int {\n  let total = 0\n  for (o in Order where Order.customerId == customerId) {\n    total = total + o.total\n  }\n  return total\n}\n\naction see(id: Int) {\n  let c = one(Customer where Customer.id == id)\n  if (c == null) {\n    raise \"no such customer\"\n  }\n  set Visit { id: c.id, token: c.name, customerId: c.id, at: 1, tier: \"web\" }\n}\n";
+    const SCHEMA: &str = "datasource main {\n  provider \"postgresql\"\n  url env(\"MAIN\")\n}\n\ndatasource cache {\n  provider \"redis\"\n  outbox \"counter\"\n  url env(\"CACHE\")\n}\n\nmodel Customer in main {\n  id Int @id\n  name Text\n}\n\nmodel Order in main {\n  id Int @id\n  customerId Int\n  total Int\n}\n\nmodel Team in cache {\n  id Int @id\n}\n\nmodel Visit in cache {\n  id Int @id\n  token Text @unique\n  customerId Int\n  at Int\n  tier Text\n  teamId Int?\n  team Team? @relation(fields: [teamId], references: [id], onDelete: Cascade)\n\n  @@index([customerId, at])\n  @@index([teamId])\n  @@ttl(60)\n}\n\nfunction recent(customerId: Int, since: Int): Int {\n  return count(Visit where Visit.customerId == customerId && Visit.at >= since && Visit.tier != \"bot\")\n}\n\nprocedure forget(customerId: Int) {\n  delete Visit where Visit.customerId == customerId\n}\n\nprocedure rename(token: Text, tier: Text) {\n  update Visit set { tier: tier } where Visit.token == token\n}\n\nprocedure disband(id: Int) {\n  delete Team where Team.id == id\n}\n\nprocedure sweep(customerId: Int) {\n  for (v in Visit where Visit.customerId == customerId chunk 100) {\n    delete Visit where Visit.id == v.id\n  }\n}\n\nfunction spent(customerId: Int): Int {\n  let total = 0\n  for (o in Order where Order.customerId == customerId) {\n    total = total + o.total\n  }\n  return total\n}\n\naction see(id: Int) {\n  let c = one(Customer where Customer.id == id)\n  if (c == null) {\n    raise \"no such customer\"\n  }\n  set Visit { id: c.id, token: c.name, customerId: c.id, at: 1, tier: \"web\" }\n}\n";
 
     fn one(name: &str) -> Explained {
         let schema = udb_schema::parse(SCHEMA).unwrap();
@@ -598,6 +619,32 @@ mod tests {
         let rename = how(&one("rename"));
         assert!(rename.contains("by the unique value (token): HGET Visit@unique:token, O(1); then HGETALL Visit:<key>"), "{rename}");
         assert!(rename.contains("per row: HGET ×1 (each unique value must be free), O(1); EXISTS ×1 (each parent row), O(1); HDEL ×1, O(1); ZREM ×2, O(log N); DEL and HSET Visit:<key>, O(fields); EXPIRE; HSET ×1 (unique values), O(1); ZADD ×2 (index entries), O(log N)"), "{rename}");
+
+        // A loop with `chunk` is a call per chunk, and says the calls together are not whole.
+        let sweep = one("sweep");
+        assert!(
+            sweep
+                .call
+                .ends_with("<customerId> <where the call before stopped>"),
+            "{}",
+            sweep.call
+        );
+        assert!(
+            sweep.cost.starts_with("1 round trip for every 100 rows"),
+            "{}",
+            sweep.cost
+        );
+        assert_eq!(
+            sweep.steps[0].statement,
+            "for (v in Visit where … chunk 100)"
+        );
+        assert!(how(&sweep).contains("not atomic across calls"));
+        assert!(
+            sweep.emitted.contains("{take = 100, after = cursor, })")
+                && sweep.emitted.contains("F[\"sweep\"], true)"),
+            "{}",
+            sweep.emitted
+        );
 
         // The rows a relation removes with a row are part of what its delete costs.
         let disband = how(&one("disband"));
@@ -656,7 +703,7 @@ mod tests {
         // Every routine, and a name the schema does not have.
         let schema = udb_schema::parse(SCHEMA).unwrap();
         let all = explain(&schema, None).unwrap();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 7);
         assert!(
             all.iter()
                 .all(|e| e.json()["emitted"].as_str().is_some_and(|t| !t.is_empty()))

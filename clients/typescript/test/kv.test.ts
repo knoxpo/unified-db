@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { RedisAdapter } from "../runtime/kv.ts";
-import { createClient, forget, visits } from "./kv/unified_db_cache.ts";
+import { createClient, forget, mark, visits } from "./kv/unified_db_cache.ts";
 import { createClient as createBoth } from "./kv/unified_db.ts";
 import { resp } from "./resp.ts";
 
@@ -56,6 +56,27 @@ test("every call is one FCALL: the model, the shape of the call, then each value
   ]);
   assert.deepEqual([sent[6][1], sent[6][4]], ["udb_cache_fn_visits", '{"Int":7}']);
   assert.match(redis.log[6][3], /^[0-9a-f]{32}$/);
+});
+
+test("a procedure whose loop has chunk is called again from where each call stopped, until none is answered", async () => {
+  const log: string[][] = [];
+  const stops = ["0a", "0b", null];
+  const redis: RedisAdapter = {
+    async command(args) {
+      log.push(args);
+      return stops.shift() ?? null;
+    },
+    async multi() {
+      throw new Error("the client sends no MULTI");
+    },
+    close() {},
+  };
+  await mark(await createClient(redis), { customerId: 7, note: "seen" });
+  assert.deepEqual(log.map((args) => [args[1], ...args.slice(4)]), [
+    ["udb_cache_fn_mark", '{"Int":7}', '{"Text":"seen"}', ""],
+    ["udb_cache_fn_mark", '{"Int":7}', '{"Text":"seen"}', "0a"],
+    ["udb_cache_fn_mark", '{"Int":7}', '{"Text":"seen"}', "0b"],
+  ]);
 });
 
 test("what the library would refuse for its type is refused before anything is sent", async () => {
@@ -201,6 +222,26 @@ test("over a Redis server: rows, unique values, indexes, defaults, relations and
     await assert.rejects(db.member.findPage({ where: { userId: "c" }, take: 1 }), { code: "Invalid", message: /Member has no @@paging\(cursor\)/ });
     await assert.rejects(redis.command(["FCALL", "udb_cache_find", "0", "Member", '{"w":[["userId","=="]],"take":1,"skip":1}', '{"Text":"c"}']), /UDB:Invalid Member has no @@paging\(offset\)/);
     await assert.rejects(redis.command(["FCALL", "udb_cache_find", "0", "Member", '{"w":[["userId","=="]],"take":1,"page":true}', '{"Text":"c"}', ""]), /UDB:Invalid Member has no @@paging\(cursor\)/);
+    // A loop with `chunk 3`: the sixty rows are done three a call, twenty calls, each alone
+    // on the server; a row written between two calls, behind where they have reached, is
+    // done too. Nothing else is touched.
+    const calls: string[][] = [];
+    const counted = await createClient({
+      ...redis,
+      async command(args) {
+        calls.push(args);
+        if (calls.length === 2) await db.visit.create({ token: "late", customerId: 100, at: 1000n });
+        return redis.command(args);
+      },
+    });
+    await mark(counted, { customerId: 100, note: "seen" });
+    assert.deepEqual([...new Set(calls.map((args) => args[1]))], ["udb_cache_fn_mark"]);
+    assert.equal(calls.length, 21);
+    assert.equal(calls[0].at(-1), "");
+    assert.ok(calls.slice(1).every((args) => /^([0-9a-f]{2})+$/.test(args.at(-1)!)));
+    const marked = await db.visit.findMany({ where: { customerId: 100 } });
+    assert.deepEqual([marked.length, marked.every((v) => v.note === "seen")], [61, true]);
+    assert.ok((await db.visit.findMany({ where: { customerId: 7 } })).every((v) => v.note === null));
     await forget(db, { customerId: 100 });
 
     // An update moves the row's index entries and unique value with it.

@@ -378,11 +378,16 @@ impl Compiler<'_> {
                     }
                     out.push_str("end\n");
                 }
+                // Compiled by `routine`: it is the whole body, as the schema's check says.
+                Stmt::For { chunk: Some(_), .. } => {
+                    return Err("a loop with `chunk` is the whole body of a procedure".into());
+                }
                 Stmt::For {
                     row,
                     model,
                     filter,
                     body,
+                    chunk: None,
                 } => {
                     let rows = self.scan(model, filter.as_ref(), depth + 1, "")?;
                     let _ = writeln!(
@@ -473,13 +478,44 @@ impl Compiler<'_> {
                 ));
             }
         };
-        let params: Vec<String> = r.params.iter().map(|p| format!("v_{}", p.name)).collect();
+        let mut params: Vec<String> = r.params.iter().map(|p| format!("v_{}", p.name)).collect();
         let types: Vec<String> = r.params.iter().map(|p| tag(&p.ty).0.to_string()).collect();
         let mut body = String::new();
-        self.block(&r.body, 0, &mut body)
-            .map_err(|e| format!("routine `{}`: {e}", r.name))?;
+        let context = |e: String| format!("routine `{}`: {e}", r.name);
+        // A loop with `chunk`: one call reads at most that many rows along the index, from
+        // where the call before stopped, runs the body on each, and hands back where it
+        // stopped, or nothing at the end. The rows are read before the body runs, so what
+        // the body writes does not move the place.
+        let chunked = match r.body.as_slice() {
+            [
+                Stmt::For {
+                    row,
+                    model,
+                    filter,
+                    body: inner,
+                    chunk: Some(rows),
+                },
+            ] => {
+                let take = format!("take = {rows}, after = cursor, ");
+                let scan = self
+                    .scan(model, filter.as_ref(), 1, &take)
+                    .map_err(context)?;
+                let _ = writeln!(
+                    body,
+                    "local hits, last = {scan}\nfor _, hit in ipairs(hits) do\nlocal v_{row} = hit[2]"
+                );
+                self.block(inner, 1, &mut body).map_err(context)?;
+                body.push_str("end\ndo return last end\n");
+                params.push("cursor".into());
+                ", true"
+            }
+            _ => {
+                self.block(&r.body, 0, &mut body).map_err(context)?;
+                ""
+            }
+        };
         Ok(format!(
-            "F[{name}] = function({})\n{body}end\nroutine({name}, {}, {returns}, F[{name}])\n",
+            "F[{name}] = function({})\n{body}end\nroutine({name}, {}, {returns}, F[{name}]{chunked})\n",
             params.join(", "),
             list(&types),
             name = text(&r.name),

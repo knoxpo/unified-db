@@ -5,7 +5,7 @@
 (import_declaration name: (identifier) @type)
 
 [
-  "let" "if" "else" "for" "in" "return" "raise" "insert" "update" "delete" "set" "where"
+  "let" "if" "else" "for" "in" "return" "raise" "insert" "update" "delete" "set" "where" "chunk"
   "before" "after" "on" "when"
 ] @keyword
 
@@ -78,7 +78,7 @@
     "now" "coalesce" "length" "lower" "upper" "abs" "round" "concat"
     "substring" "padStart" "toHex" "hex" "byteAt" "randomBytes" "epochSeconds"
     "count" "exists" "sum" "min" "max" "avg" "one"
-    "findOne" "findMany" "insert" "update" "delete" "set" "each" "batch" "afterCommit" "raise"))
+    "findOne" "findMany" "insert" "update" "delete" "set" "each" "batch" "chunk" "afterCommit" "raise"))
 ; A model named as an argument: `findOne(Order, …)`.
 ((call_expression "(" (identifier) @type)
   (#match? @type "^[A-Z]"))

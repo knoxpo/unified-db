@@ -202,10 +202,15 @@ export default grammar({
         "(",
         field("row", $.identifier),
         "in",
-        choice(seq(field("model", $.identifier), optional($.where_clause)), field("range", $.range)),
+        choice(
+          // `chunk 500`: a redis loop taken that many rows a call.
+          seq(field("model", $.identifier), optional($.where_clause), optional($.chunk_clause)),
+          field("range", $.range),
+        ),
         ")",
         field("body", $.block),
       ),
+    chunk_clause: ($) => seq("chunk", field("rows", $.number)),
     // `0..n`: from `from` up to, not including, `to`.
     range: ($) => seq(field("from", $._expression), "..", field("to", $._expression)),
     // A bare `return` is followed by `;` or the closing brace.

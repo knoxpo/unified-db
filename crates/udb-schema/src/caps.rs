@@ -195,6 +195,33 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
         }
     }
     for routine in &schema.routines {
+        // `chunk` is the library's: a loop there can stop and be taken up again by the next
+        // call. Anywhere else it is refused, not run as a plain loop.
+        if crate::logic::has_chunk(&routine.body) {
+            let redis = !matches!(routine.kind, crate::logic::RoutineKind::Action { .. })
+                && (crate::logic::models(routine).iter())
+                    .filter_map(|name| schema.model(name))
+                    .all(|m| {
+                        (schema.datasource_of(m)).is_some_and(|d| d.provider == Provider::Redis)
+                    });
+            if !redis {
+                return Err(SchemaError::new(format!(
+                    "routine `{}`: `chunk` is for a loop over the rows of a redis model; in PostgreSQL a loop runs inside one transaction, and `batch` makes it set-based",
+                    routine.name
+                )));
+            }
+        }
+        // Whatever the caller is, and whether or not it names a model itself.
+        for name in crate::logic::calls(routine) {
+            let chunked =
+                |r: &&crate::logic::Routine| r.name == name && crate::logic::chunked(r).is_some();
+            if schema.routines.iter().any(|r| chunked(&r)) {
+                return Err(SchemaError::new(format!(
+                    "routine `{}`: `{name}` runs in chunks that a client repeats; a routine that called it would run the first chunk only",
+                    routine.name
+                )));
+            }
+        }
         // An action is placed by the checker, at the word that names each model.
         if matches!(routine.kind, crate::logic::RoutineKind::Action { .. }) {
             continue;

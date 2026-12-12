@@ -770,8 +770,10 @@ local function agg(kind, hits, value)
   return out
 end
 -- A compiled routine as a function of the library: its arguments are the random bytes and
--- then each parameter's value; its result is a value, or nothing.
-local function routine(name, types, result, body)
+-- then each parameter's value; its result is a value, or nothing. A chunked one (a loop
+-- with `chunk`) takes one more, where the call before it stopped, and answers where this
+-- one did, or nothing at the end: the client calls it again until then.
+local function routine(name, types, result, body, chunked)
   redis.register_function('__LIB___fn_' .. name, function(_, args)
     if redis.call('HEXISTS', META, 'building') == 1 then
       fail('Busy', 'udb push is rebuilding the indexes of this datasource')
@@ -783,6 +785,12 @@ local function routine(name, types, result, body)
       local got = tag(text)
       if got ~= nil and got ~= t then fail('Invalid', name .. ': argument ' .. i .. ' is ' .. got .. ', not ' .. t) end
       values[i] = dec(text)
+    end
+    if chunked then
+      local from = args[#types + 2]
+      if from ~= nil and from ~= '' then values[#types + 1] = unhex({ name = name }, from) end
+      local stopped = body(unpack(values, 1, #types + 1))
+      return stopped and tohex(stopped) or false
     end
     local out = body(unpack(values, 1, #types))
     if result and out ~= nil then return encv(result, out) end

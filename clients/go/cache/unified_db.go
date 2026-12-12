@@ -329,3 +329,9 @@ func (d *DB) Forget(ctx context.Context, customerId int64) error {
 	_, err := routine(ctx, d.redis, lib, "forget", encInt(customerId))
 	return err
 }
+
+// Mark is the schema's `mark` procedure: one call on the server for every 3 rows,
+// repeated until they are done. Each call is alone and whole; the calls together are not.
+func (d *DB) Mark(ctx context.Context, customerId int64, note string) error {
+	return chunked(ctx, d.redis, lib, "mark", encInt(customerId), encText[string](note))
+}

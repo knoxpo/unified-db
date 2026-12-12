@@ -183,3 +183,8 @@ export async function visits(db: UnifiedDb, args: { customerId: rt.IntInput }): 
 export async function forget(db: UnifiedDb, args: { customerId: rt.IntInput }): Promise<void> {
   await kv.routine(db, "forget", ["Int"], [args.customerId]);
 }
+
+/** The schema's `mark` routine: one function call on the server for every 3 rows, repeated until they are done. Each call is alone and whole; the calls together are not. */
+export async function mark(db: UnifiedDb, args: { customerId: rt.IntInput; note: string }): Promise<void> {
+  await kv.chunked(db, "mark", ["Int","Text"], [args.customerId, args.note]);
+}

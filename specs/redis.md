@@ -199,12 +199,43 @@ procedure forget(customerId: Int) {
 }
 ```
 
-- Statements: `let`, assignment, `if`, `for` over rows (in key order) and over a range,
+- Statements: `let`, assignment, `if`, `for` over rows (in key order; with `chunk`, below)
+  and over a range,
   `return`, `raise`, `insert`, `update … where`, `delete … where`, calls of procedures.
   Expressions: literals, variables, row and model fields, arithmetic, comparisons,
   `&& || !`, declared functions, `count`, `exists`, `sum`, `min`, `max`, and the built-ins
   `now`, `coalesce`, `length`, `abs`, `concat`, `epochSeconds`. The function forms (`fn`,
   `findOne`, `update(Model, rows, …)`) compile to the same thing.
+- **A loop taken a chunk a call.** A `for` over rows reads every matching row and runs its
+  body on each inside the one call, and nothing else runs on the server meanwhile. `chunk`
+  bounds that:
+
+  ```
+  procedure expire(customerId: Int) {
+    for (s in Session where Session.customerId == customerId chunk 500) {
+      delete Session where Session.token == s.token
+    }
+  }
+  ```
+
+  or, in the function forms, `chunk(500, findMany(Session, { customerId: customerId }), (s) => { … })`.
+  Each call reads at most 500 rows along the index that answers the loop, from where the
+  call before stopped, runs the body on each, and answers where it stopped, or nothing at
+  the end. The generated clients call again until then: `await expire(db, { customerId: 7 })`
+  and `db.Expire(ctx, 7)` return when the rows are done.
+  - **Each call is whole; the calls together are not.** Another client's writes may fall
+    between two chunks, and a call that fails leaves the chunks before it made. A row
+    written behind where the loop has reached is done; one written before it is not.
+  - The rows come in the order of the index, not of the key as in a plain `for`. A row the
+    body moves forward in that index (by changing an indexed field to a later value) is met
+    again.
+  - The rows of a chunk are read before its body runs, so what the body writes does not
+    move the place the next call starts from.
+  - The loop is the whole body of a procedure: a statement beside it would run with every
+    chunk. Refused where the schema is read: a statement beside it, a `chunk` in a function,
+    a `return` inside it, a routine that calls the procedure (it would run the first chunk
+    only), and `chunk` in PostgreSQL.
+  - A loop without `chunk` is still accepted, unbounded; `udb explain` marks it.
 - **Queries.** Each `where` is split when the schema is read: `Model.field == value` and
   ranges are what an index can answer, the rest is checked on each row. One that no key or
   index answers is an error naming the field:
@@ -403,7 +434,7 @@ Source: `crates/udb/src/go_redis.rs`, `crates/udb/src/runtime_kv.go`.
 
 - Reading redis from an action. An action writing a redis model with a key of several
   fields.
-- A bound or `chunk` on a routine's loop over rows, and `setMany`/`getMany`/`deleteMany`.
+- Refusing a routine's loop over rows that has no `chunk`, and `setMany`/`getMany`/`deleteMany`.
   Aggregates other than `count` in the client.
 - A `where` and `skip` typed per model in TypeScript: `skip` and `findPage` are on every
   store, and refused at run time for a model that did not pick them.
@@ -453,6 +484,11 @@ both clients: an action that raises queues nothing; queued writes wait in Postgr
 Redis cannot be reached and are made by the next drain; a write the library refuses stays
 queued with its reason and does not hold back the write behind it; an older write does not
 undo a newer one, nor bring back a deleted row; the same write twice changes nothing.
+
+Run on 2026-12-13 against `redis:8` in Docker, in the key-value tests of both clients: a
+procedure whose loop has `chunk 3` does sixty-one rows in twenty-one calls, each from where
+the one before stopped; a row written between two calls, behind where they have reached, is
+done too; another customer's rows are not touched.
 
 Run on 2026-12-13 against `postgres:17` and `redis:8` in Docker.
 `cargo test -p udb --test outbox`: with `outbox "counter"` the versions of three writes are

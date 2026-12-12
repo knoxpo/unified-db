@@ -591,6 +591,22 @@
     }
   },
   {
+    "type": "chunk_clause",
+    "named": true,
+    "fields": {
+      "rows": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "number",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "datasource_declaration",
     "named": true,
     "fields": {
@@ -859,9 +875,13 @@
       }
     },
     "children": {
-      "multiple": false,
+      "multiple": true,
       "required": false,
       "types": [
+        {
+          "type": "chunk_clause",
+          "named": true
+        },
         {
           "type": "where_clause",
           "named": true
@@ -2605,6 +2625,10 @@
   },
   {
     "type": "check",
+    "named": false
+  },
+  {
+    "type": "chunk",
     "named": false
   },
   {

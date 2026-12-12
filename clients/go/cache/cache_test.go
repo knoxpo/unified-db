@@ -288,6 +288,18 @@ func TestRowsUniqueValuesIndexesDefaultsRelationsAndRoutinesHoldTogether(t *test
 	if count, err := db.Visits(ctx, 7); err != nil || count == nil || *count != 2 {
 		t.Fatalf("visits: %v %v", count, err)
 	}
+	// A loop with `chunk`: the client repeats the call until the rows are done.
+	fatal("mark", db.Mark(ctx, 7, "seen"))
+	noted, err := db.Visit.Find(ctx, Query{Where: []Cond{f.CustomerId.Eq(7)}})
+	fatal("the marked rows", err)
+	for _, v := range noted {
+		if v.Note == nil || *v.Note != "seen" {
+			t.Fatalf("mark left %+v", v)
+		}
+	}
+	if len(noted) == 0 {
+		t.Fatal("mark had no rows to do")
+	}
 	fatal("forget", db.Forget(ctx, 7))
 	if count, err := db.Visits(ctx, 7); err != nil || *count != 0 {
 		t.Fatalf("visits after forget: %v %v", count, err)

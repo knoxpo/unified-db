@@ -759,6 +759,7 @@ fn routines_and_generators_get_hover_completion_definition_and_outline() {
             "findMany",
             "each",
             "batch",
+            "chunk",
             "afterCommit",
             "count",
             "coalesce",

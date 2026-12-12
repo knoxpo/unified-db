@@ -413,7 +413,7 @@ trigger auditStock after update on Product when (old.stock != new.stock) {
 | Part | Forms |
 | --- | --- |
 | Declarations | `function name(p: Type, …): Type { … }`, `procedure name(p: Type, …) { … }`, `trigger name before \| after insert, update, delete on Model [when (cond)] { … }` |
-| Statements | `let x = e`, `let x: Type = e`, `let r = one(Model where c)`, `x = e`, `new.field = e`, `if (c) { } else if (c) { } else { }`, `for (r in Model where c) { }`, `for (i in a..b) { }` (Int from `a` up to, not including, `b`), `return e`, `return`, `raise "message"`, `insert Model { f: e, … }`, `update Model set { f: e, … } where c`, `delete Model where c`, `procedure(args)` |
+| Statements | `let x = e`, `let x: Type = e`, `let r = one(Model where c)`, `x = e`, `new.field = e`, `if (c) { } else if (c) { } else { }`, `for (r in Model where c) { }`, `for (r in Model where c chunk n) { }` (redis only: at most `n` rows a call), `for (i in a..b) { }` (Int from `a` up to, not including, `b`), `return e`, `return`, `raise "message"`, `insert Model { f: e, … }`, `update Model set { f: e, … } where c`, `delete Model where c`, `procedure(args)` |
 | Expressions | literals, `null`, `true`, `false`, variables, `new.f`, `old.f`, `r.f`, `Model.f`, `+ - * / %`, `== != < <= > >=`, `&& \|\| !`, parentheses, calls to declared functions, `now()`, `coalesce(…)`, `length`, `lower`, `upper`, `abs`, `round`, `concat`, `substring(t, start, length)` (start counted from 0), `padStart(t, width, fill)`, `toHex(int)`, `hex(bytes)`, `byteAt(bytes, i)`, `randomBytes(n)`, `epochSeconds()`, `count(Model where c)`, `exists(Model where c)`, `sum \| min \| max \| avg(expr where c)` |
 | Types | `Bool`, `Int`, `Float`, `Decimal(p, s)`, `Text`, `Varchar(n)`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval`, `Json`, `Bytes`, and the schema's enums |
 
@@ -493,6 +493,12 @@ fn signIn(customerId: Int, token: Text): Customer {
   what the one before wrote. `let rows = findMany(…)` is not held: the rows are read where
   `each`, `batch` or `return` uses the variable, so a write, a call or a loop between the two
   is refused. Write `findMany(…)` at the use instead.
+- **`chunk(n, rows, (row) => { … })`** is `each` taken at most `n` rows a call, for a loop
+  over the rows of a redis model; the keyword form is
+  `for (row in Model where condition chunk n) { … }`. It is the whole body of a procedure,
+  and the generated client repeats the call until the rows are done
+  ([redis.md](redis.md), Routines). In PostgreSQL it is refused: a loop there runs inside
+  one transaction, and `batch` is what makes it set-based.
 - **`afterCommit(() => …)`** holds the `set` and `delete` of redis models an action makes,
   one or a block of them. Their values are taken in the transaction and the writes are made
   after it commits. In a `fn`, a redis write outside `afterCommit` is an error; nothing else
