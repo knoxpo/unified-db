@@ -1,4 +1,4 @@
-// udb:owned 12934b83ad74e1ae — written by `udb generate`; this file is yours to edit.
+// udb:owned 895364f1eb415a17 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
@@ -590,7 +590,7 @@ export class Orm {
         for (const cells of rows) {
           const [id, v, op] = cells.map(decode) as string[];
           after = [BigInt(v), id];
-          const write = JSON.parse(op) as { source: string; model: string; f?: string[]; set?: string[]; del?: string[] };
+          const write = JSON.parse(op) as { source: string; model: string; k?: string; f?: string[]; set?: string[]; del?: string[] };
           const shape = write.set ? { op: "set", v, f: write.f } : { op: "delete", v };
           try {
             await redis.command(["FCALL", `udb_${write.source}_apply`, "0", write.model, JSON.stringify(shape), ...(write.set ?? write.del ?? [])]);
@@ -601,7 +601,13 @@ export class Orm {
             stuck ??= reason;
             continue;
           }
-          await this.run(`DELETE FROM ${outbox} WHERE "id" = $1::uuid`, [text(id)]);
+          // Made: it goes, and with it the older writes of the same redis row that are still
+          // queued. The library would refuse them as older; left to wait, one could outlive
+          // the version a delete leaves behind and bring the row back.
+          await this.run(
+            `DELETE FROM ${outbox} WHERE "id" = $1::uuid OR ("v" < $2 AND "op"->>'source' = $3 AND "op"->>'model' = $4 AND "op"->>'k' = $5)`,
+            [text(id), { Int: BigInt(v) }, text(write.source), text(write.model), write.k === undefined ? "Null" : text(write.k)],
+          );
           made += 1;
         }
         return rows.length;

@@ -583,8 +583,13 @@ impl<'a> Compiler<'a> {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let names: Vec<String> = columns.iter().map(|(f, _)| literal(f)).collect();
+                    // `k` names the redis row, so a drain can tell the writes of one row.
+                    let key = (columns.iter())
+                        .position(|(f, _)| model.primary_key[0] == *f)
+                        .ok_or("a redis model has a key")?;
                     let what = format!(
-                        "'f', jsonb_build_array({}), 'set', jsonb_build_array({})",
+                        "'k', {}, 'f', jsonb_build_array({}), 'set', jsonb_build_array({})",
+                        tagged[key],
                         names.join(", "),
                         tagged.join(", ")
                     );
@@ -599,10 +604,8 @@ impl<'a> Compiler<'a> {
                     let scalar = (model.scalar(key)).ok_or("a redis model has a key")?;
                     let value = [(key.clone(), (**right).clone())];
                     self.raw(out, &pad, model, &[(key.as_str(), scalar)], &value)?;
-                    let what = format!(
-                        "'del', jsonb_build_array({})",
-                        tagged(&scalar.ty, "_udb_raw[1]")?
-                    );
+                    let key = tagged(&scalar.ty, "_udb_raw[1]")?;
+                    let what = format!("'k', {key}, 'del', jsonb_build_array({key})");
                     let _ = writeln!(out, "{}", Self::enqueue(&pad, model, &what)?);
                 }
                 Stmt::Return(None) => {

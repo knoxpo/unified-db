@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 UDB=${UDB:-../../target/debug/udb}
 [ -x "$UDB" ] || (cd ../.. && cargo build -q -p udb)
 
-# Each postgresql datasource reads its own URL variable; nothing is pushed to Redis.
+# Each datasource reads its own URL variable; the redis one is given its function library.
 "$UDB" push schema.udb
 "$UDB" generate schema.udb
 [ -d typescript/node_modules/redis ] || (cd typescript && npm install --silent)

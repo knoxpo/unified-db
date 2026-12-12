@@ -636,6 +636,9 @@ How it runs:
   time are ordered by that clock, not by which committed first. A row written directly by
   the key-value client keeps the version it had. After a failover to a server whose clock is
   behind, writes are refused as older until it catches up.
+- A write that is made takes the older writes of the same redis row out of the outbox:
+  they could never be made, and one left waiting past the week a delete is remembered
+  would bring the row back.
 - One drain runs at a time for a database (an advisory lock). Another waits for it, up to
   five seconds, so an action's writes are made by the time its call returns, by its own
   drain or the one before it; past that the caller is told they are still queued.

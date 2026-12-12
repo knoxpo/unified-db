@@ -1396,7 +1396,7 @@ fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
         signed,
         json(
             r#"{"result": ["1", "Ann \"A\" é", "gold", "1969-12-31 23:59:59.5+00"],
-                "ops": [{"source": "cache", "model": "Session", "f": ["token", "customerId", "tier", "note", "seen", "ref", "ok", "score"], "set": [
+                "ops": [{"source": "cache", "model": "Session", "k": "{\"Text\":\"tok\"}", "f": ["token", "customerId", "tier", "note", "seen", "ref", "ok", "score"], "set": [
                   "{\"Text\":\"tok\"}", "{\"Int\":1}", "{\"Text\":\"gold\"}",
                   "{\"Text\":\"Ann \\\"A\\\" é\"}", "{\"Timestamp\":-500000}",
                   "{\"Uuid\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}",
@@ -1408,8 +1408,8 @@ fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
     assert_eq!(
         swept,
         json(
-            r#"{"ops": [{"source": "cache", "model": "Session", "del": ["{\"Text\":\"s:Ann \\\"A\\\" é\"}"]},
-                        {"source": "cache", "model": "Session", "f": ["token", "customerId", "tier", "note", "seen", "ref", "ok", "score"], "set": [
+            r#"{"ops": [{"source": "cache", "model": "Session", "k": "{\"Text\":\"s:Ann \\\"A\\\" é\"}", "del": ["{\"Text\":\"s:Ann \\\"A\\\" é\"}"]},
+                        {"source": "cache", "model": "Session", "k": "{\"Text\":\"s:Bo\"}", "f": ["token", "customerId", "tier", "note", "seen", "ref", "ok", "score"], "set": [
                           "{\"Text\":\"s:Bo\"}", "{\"Int\":2}", "{\"Text\":\"standard\"}",
                           "\"Null\"", "\"Null\"", "\"Null\"", "{\"Bool\":false}", "{\"Float\":0}"]}]}"#
         )
@@ -1417,7 +1417,7 @@ fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
     assert_eq!(
         call("\"signOut\"('tok')").unwrap(),
         json(
-            r#"{"ops": [{"source": "cache", "model": "Session", "del": ["{\"Text\":\"tok\"}"]}]}"#
+            r#"{"ops": [{"source": "cache", "model": "Session", "k": "{\"Text\":\"tok\"}", "del": ["{\"Text\":\"tok\"}"]}]}"#
         )
     );
 
@@ -1601,13 +1601,13 @@ fn function_forms_push_and_run_as_written() {
         call("watch(1, 'tok')"),
         json(
             r#"{"result": ["1", "6", "4"],
-                "ops": [{"source": "cache", "model": "Session", "f": ["token", "productId"], "set": ["{\"Text\":\"tok\"}", "{\"Int\":1}"]}]}"#
+                "ops": [{"source": "cache", "model": "Session", "k": "{\"Text\":\"tok\"}", "f": ["token", "productId"], "set": ["{\"Text\":\"tok\"}", "{\"Int\":1}"]}]}"#
         )
     );
     assert_eq!(
         call("forget('tok')"),
         json(
-            r#"{"ops": [{"source": "cache", "model": "Session", "del": ["{\"Text\":\"tok\"}"]}]}"#
+            r#"{"ops": [{"source": "cache", "model": "Session", "k": "{\"Text\":\"tok\"}", "del": ["{\"Text\":\"tok\"}"]}]}"#
         )
     );
     assert_eq!(

@@ -132,9 +132,13 @@ pub fn drain(client: &mut Client, apply: &mut Apply) -> Result<(u64, u64, Option
                 first.get_or_insert(error);
                 continue;
             }
+            // Made: it goes, and with it the older writes of the same redis row that are
+            // still queued. The library would refuse them as older; left to wait, one could
+            // outlive the version a delete leaves behind and bring the row back.
+            let key = (op["model"].as_str(), op["k"].as_str());
             tx.execute(
-                sql("DELETE FROM OUTBOX WHERE id::text = $1").as_str(),
-                &[&id],
+                sql("DELETE FROM OUTBOX WHERE id::text = $1 OR (v < $2 AND op->>'source' = $3 AND op->>'model' = $4 AND op->>'k' = $5)").as_str(),
+                &[&id, &version, &source, &key.0, &key.1],
             )
             .map_err(|e| e.to_string())?;
             made += 1;

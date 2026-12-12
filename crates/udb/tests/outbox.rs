@@ -130,6 +130,19 @@ fn queued_writes_wait_in_postgres_until_a_drain_makes_them() {
         "{text}"
     );
     assert!(!text.contains("://"), "no address is printed: {text}");
+
+    // A newer write of the same row, once made, takes the older one that is still queued
+    // out of the outbox: it could never be made, and must not wait to bring the row back.
+    client.batch_execute("SELECT public.forget(3)").unwrap();
+    let (code, text) = udb(&["outbox", "drain", file], &at, &cache);
+    assert_eq!(
+        code,
+        Some(1),
+        "the older set is tried once more and refused: {text}"
+    );
+    assert_eq!(queued(&mut client), 0, "{text}");
+    let (code, text) = udb(&["outbox", "drain", file], &at, &cache);
+    assert!(code == Some(0) && text.contains("made 0 writes"), "{text}");
 }
 
 /// `url` up to and including the `/` before its database name.

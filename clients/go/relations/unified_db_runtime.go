@@ -1,4 +1,4 @@
-// udb:owned 3468de69b43d05cf — written by `udb generate`; this file is yours to edit.
+// udb:owned 747570290a83bacf — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -629,6 +629,7 @@ func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 				var op struct {
 					Source string   `json:"source"`
 					Model  string   `json:"model"`
+					K      *string  `json:"k"`
 					F      []string `json:"f"`
 					Set    []string `json:"set"`
 					Del    []string `json:"del"`
@@ -655,7 +656,10 @@ func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 					}
 					continue
 				}
-				if _, err := tx.ExecContext(ctx, `DELETE FROM `+outbox+` WHERE "id" = $1::uuid`, q.id); err != nil {
+				// Made: it goes, and with it the older writes of the same redis row that are still
+				// queued. The library would refuse them as older; left to wait, one could outlive
+				// the version a delete leaves behind and bring the row back.
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+outbox+` WHERE "id" = $1::uuid OR ("v" < $2 AND "op"->>'source' = $3 AND "op"->>'model' = $4 AND "op"->>'k' = $5)`, q.id, q.v, op.Source, op.Model, op.K); err != nil {
 					return err
 				}
 				made++

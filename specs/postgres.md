@@ -576,8 +576,9 @@ Actions. An action's function returns `{"result": …}`:
   array back in a second statement of the same transaction that casts each element.
 - A redis write is a row of `public._udb_outbox` (`id uuid`, `v bigint`, `op jsonb`,
   `attempts`, `error`, `at`), inserted where the action reaches it. `op` is
-  `{"source", "model", "f": [fields], "set": […]}` with one string per column in field
-  order, each the text to store, or `{"source", "model", "del": [key]}` for a delete. `v`
+  `{"source", "model", "k": key, "f": [fields], "set": […]}` with one string per column in
+  field order, each the text to store, or `{"source", "model", "k": key, "del": [key]}` for a
+  delete; `k` names the redis row, so a drain can tell the writes of one row. `v`
   is its version: `clock_timestamp()` in microseconds times 1000, plus its place in the
   action. The table is part of the pushed state of a datasource whose actions write redis:
   `push`, `diff` and migration files create it as they do a model's table, and drop it,

@@ -1039,7 +1039,7 @@ mod tests {
         assert!(
             function
                 .create
-                .contains("INSERT INTO \"public\".\"_udb_outbox\" (\"id\", \"v\", \"op\", \"attempts\", \"at\") VALUES (gen_random_uuid(), (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000 + _udb_n, jsonb_build_object('source', 'cache', 'model', 'Counter', 'f', jsonb_build_array('id', 'hits'), 'set', jsonb_build_array("),
+                .contains("INSERT INTO \"public\".\"_udb_outbox\" (\"id\", \"v\", \"op\", \"attempts\", \"at\") VALUES (gen_random_uuid(), (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000 + _udb_n, jsonb_build_object('source', 'cache', 'model', 'Counter', 'k', "),
             "{}",
             function.create
         );
