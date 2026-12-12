@@ -731,16 +731,19 @@ fn cluster_steps(
     source: &str,
     prune: bool,
     skip: bool,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let Some(source_block) = schema.datasource().filter(|d| d.cluster.is_some()) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     if skip {
         println!(
             "cluster {}: skipped (--no-cluster): not checked, nothing set",
             source_block.name
         );
-        return Ok(vec!["-- cluster: skipped (--no-cluster)".to_string()]);
+        return Ok((
+            vec!["-- cluster: skipped (--no-cluster)".to_string()],
+            Vec::new(),
+        ));
     }
     let (modes, steps) = cluster_plan(client, schema, prune)?.expect("the schema has a cluster");
     println!("cluster {}", source_block.name);
@@ -764,7 +767,87 @@ fn cluster_steps(
     if !steps.outside.is_empty() {
         println!("cluster: applied {} steps", steps.outside.len());
     }
-    Ok(steps.inside)
+    Ok((steps.inside, steps.subscribe))
+}
+
+/// Whether a datasource's part of a schema subscribes to another's publication.
+fn subscribes(part: &udb_schema::Schema) -> bool {
+    (part.datasource().and_then(|d| d.cluster.as_ref()))
+        .is_some_and(|c| !c.subscriptions.is_empty())
+}
+
+/// The subscriptions of a datasource, once every datasource's tables and publications are
+/// there: each one in `create` is created, and one that exists is refreshed when a mirror
+/// table is not yet among the tables it receives. Neither can run in a transaction; each is
+/// recorded on its own. The publisher's address is read from the environment, sent in that
+/// one statement and recorded as the variable's name: it is never printed or stored by udb.
+/// PostgreSQL itself keeps it in the subscriber's catalog, readable by superusers.
+fn subscriptions(
+    client: &mut postgres::Client,
+    schema: &udb_schema::Schema,
+    source: &str,
+    create: &[String],
+) -> Result<()> {
+    let Some(cluster) = schema.datasource().and_then(|d| d.cluster.as_ref()) else {
+        return Ok(());
+    };
+    for subscription in &cluster.subscriptions {
+        let name = &subscription.name;
+        if create.contains(name) {
+            let var = subscription.connect_env.as_deref().unwrap_or_default();
+            let address = env::var(var).map_err(|_| {
+                format!("subscription `{name}` reads the publisher's address from {var}, which is not set")
+            })?;
+            let statement = |connection: &str| {
+                format!(
+                    "CREATE SUBSCRIPTION {} CONNECTION {connection} PUBLICATION {}",
+                    udb::ident(name),
+                    udb::ident(&subscription.publication)
+                )
+            };
+            client
+                .batch_execute(&statement(&udb::literal(&address)))
+                .map_err(|e| {
+                    // The server's words may repeat the address it was given.
+                    let text = e
+                        .as_db_error()
+                        .map_or(e.to_string(), |d| d.message().to_string());
+                    format!(
+                        "subscription `{name}` could not be created with the address in {var}: {}",
+                        udb::printable(&text.replace(&address, &format!("env({var})")))
+                    )
+                })?;
+            ledger(client, &statement(&format!("env({var})")), source)?;
+            println!("cluster: created subscription {name}");
+            continue;
+        }
+        // A mirror table the subscription does not receive yet: it was added after it.
+        let tables: Vec<String> = (schema.models.iter())
+            .filter(|m| schema.mirrors.contains(&m.name))
+            .map(|m| m.table.clone())
+            .collect();
+        let unknown: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'public' AND c.relname = ANY($1) AND c.relkind = 'r' \
+                   AND EXISTS (SELECT 1 FROM pg_subscription s WHERE s.subname = $2 \
+                               AND s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())) \
+                   AND NOT EXISTS (SELECT 1 FROM pg_subscription_rel r JOIN pg_subscription s ON s.oid = r.srsubid \
+                                   WHERE s.subname = $2 AND r.srrelid = c.oid)",
+                &[&tables, name],
+            )?
+            .get(0);
+        if unknown > 0 {
+            let statement = format!(
+                "ALTER SUBSCRIPTION {} REFRESH PUBLICATION",
+                udb::ident(name)
+            );
+            client.batch_execute(&statement)?;
+            ledger(client, &statement, source)?;
+            println!("cluster: refreshed subscription {name}");
+        }
+    }
+    Ok(())
 }
 
 /// What a push would do about the schema's `cluster` block, changing nothing: the mode of
@@ -1254,6 +1337,17 @@ fn run(args: &[String]) -> Result<()> {
                         println!("{step}; -- before the transaction, recorded on its own");
                     }
                     after = steps.inside;
+                    let block = schema.datasource().and_then(|d| d.cluster.as_ref());
+                    for subscription in block.iter().flat_map(|c| &c.subscriptions) {
+                        if steps.subscribe.contains(&subscription.name) {
+                            after.push(format!(
+                                "CREATE SUBSCRIPTION {} CONNECTION env({}) PUBLICATION {}; -- after every datasource's transaction, recorded on its own",
+                                udb::ident(&subscription.name),
+                                subscription.connect_env.as_deref().unwrap_or_default(),
+                                udb::ident(&subscription.publication)
+                            ));
+                        }
+                    }
                 }
                 let live = introspect::state(&mut client)?;
                 for target in targets(&mut client)? {
@@ -1392,13 +1486,23 @@ fn run(args: &[String]) -> Result<()> {
                 flags.contains(&"--accept-data-loss"),
             );
             let skip = flags.contains(&"--no-cluster");
-            for schema in &parts {
+            // A datasource that subscribes goes first: its mirror tables, and a column added
+            // to one, are there before the publisher sends rows of that shape. Its
+            // subscriptions are made last, once every datasource's tables and publications
+            // exist.
+            let mut order: Vec<&udb_schema::Schema> = parts.iter().collect();
+            order.sort_by_key(|part| !subscribes(part));
+            let mut later = Vec::new();
+            for schema in order {
                 heading(&parts, schema);
                 let mut client = connect(Some(schema))?;
                 let targets = targets(&mut client)?;
                 // The cluster is verified before anything changes, and what cannot run in
                 // a transaction runs before the schema's.
-                let inside = cluster_steps(&mut client, schema, &source, prune, skip)?;
+                let (inside, subscribe) = cluster_steps(&mut client, schema, &source, prune, skip)?;
+                if subscribes(schema) && !skip {
+                    later.push((schema, subscribe));
+                }
                 commit(
                     &mut client,
                     schema,
@@ -1418,6 +1522,10 @@ fn run(args: &[String]) -> Result<()> {
                     },
                 )?;
                 cluster_report(&mut client, schema, skip)?;
+            }
+            for (schema, subscribe) in later {
+                let mut client = connect(Some(schema))?;
+                subscriptions(&mut client, schema, &source, &subscribe)?;
             }
             for part in &redis {
                 let modes = (prune, accept, false);
@@ -1570,7 +1678,11 @@ fn run(args: &[String]) -> Result<()> {
             }
             let accept = flags.contains(&"--accept-data-loss");
             let mut settled = true;
-            for schema in &parts {
+            // As in a push: a datasource that subscribes first, its subscriptions last.
+            let mut order: Vec<&udb_schema::Schema> = parts.iter().collect();
+            order.sort_by_key(|part| !subscribes(part));
+            let mut later = Vec::new();
+            for schema in order {
                 heading(&parts, schema);
                 let dir = Path::new(file)
                     .parent()
@@ -1594,7 +1706,11 @@ fn run(args: &[String]) -> Result<()> {
                         // can (database parameters, publications) runs after them, since a
                         // publication names tables the files create.
                         let skip = flags.contains(&"--no-cluster");
-                        let inside = cluster_steps(&mut client, schema, &source, false, skip)?;
+                        let (inside, subscribe) =
+                            cluster_steps(&mut client, schema, &source, false, skip)?;
+                        if subscribes(schema) && !skip {
+                            later.push((schema, subscribe));
+                        }
                         let said = migrate::deploy(&mut client, &dir)?;
                         if !inside.is_empty() && !skip {
                             let mut tx = client.transaction()?;
@@ -1640,6 +1756,10 @@ fn run(args: &[String]) -> Result<()> {
                 for line in said {
                     println!("{line}");
                 }
+            }
+            for (schema, subscribe) in later {
+                let mut client = connect(Some(schema))?;
+                subscriptions(&mut client, schema, &source, &subscribe)?;
             }
             if !settled {
                 return Err("not every migration is applied and unchanged".into());

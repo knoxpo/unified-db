@@ -1,4 +1,4 @@
-// udb:owned 4751b63a31e3e1c8 — written by `udb generate`; this file is yours to edit.
+// udb:owned e927ab10d3b7bf74 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
@@ -42,6 +42,8 @@ export interface ClusterStatus {
   /** The declared parameters, with what the server holds for each. */
   settings: { scope: string; name: string; set: string; held: string | null; same: boolean; known: boolean; pending_restart: boolean; context: string | null }[];
   publications: { name: string; tables: string[]; declared: boolean; managed: boolean }[];
+  /** What this database receives by logical replication; `running` is false when its worker has stopped. */
+  subscriptions: { name: string; publications: string[]; enabled: boolean; running: boolean; declared: boolean }[];
   /** On a standby: its receiver's state and slot, and seconds since the last commit it replayed. */
   receiver: { status: string | null; slot: string | null } | null;
   replay_age_seconds: number | null;
@@ -101,6 +103,8 @@ export interface Schema {
     /** The `cluster` block: standbys a client may read from have `routed`; `reader` is a read endpoint. */
     cluster?: { standbys?: { name: string; lag_ms?: number; routed?: boolean }[]; reader?: boolean };
   };
+  /** Models another datasource publishes and this one subscribes to: read here, written there. */
+  mirrors?: string[];
   /** With client-checked rules: per model, per role, the SQL conditions `as` applies. */
   client_rules?: Record<string, Record<string, ClientRules>>;
 }
@@ -326,6 +330,15 @@ export class Orm {
     }
   }
 
+  /**
+   * Refuses a write to a mirror: it would not reach the datasource that publishes the
+   * model, and a row written here can stop replication into the table.
+   */
+  private owned(model: string): void {
+    if (this.schema.mirrors?.includes(model)) {
+      throw invalid(`\`${model}\` is a mirror of another datasource: it is read here and written where it is published`);
+    }
+  }
   private info(name: string): Info {
     const found = this.models.get(name);
     if (!found) throw invalid(`unknown model \`${name}\``);
@@ -1478,6 +1491,7 @@ export class Orm {
    * values fill fields the data leaves out.
    */
   create(model: string, args: unknown): Promise<any> {
+    this.owned(model);
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["data", ...SHAPE], model);
@@ -1487,6 +1501,7 @@ export class Orm {
   }
   /** Creates many records in one transaction and returns how many. */
   createMany(model: string, args: unknown): Promise<number> {
+    this.owned(model);
     // ponytail: one INSERT per record; batch into multi-row VALUES when bulk load matters.
     return this.write(async () => {
       const info = this.info(model);
@@ -1496,6 +1511,7 @@ export class Orm {
     });
   }
   update(model: string, args: unknown): Promise<any> {
+    this.owned(model);
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["where", "data", ...SHAPE], model);
@@ -1505,6 +1521,7 @@ export class Orm {
   }
   /** A lookup followed by a create or an update, in one transaction. */
   upsert(model: string, args: unknown): Promise<any> {
+    this.owned(model);
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["where", "create", "update", ...SHAPE], model);
@@ -1518,6 +1535,7 @@ export class Orm {
   }
   /** Deletes one record and returns it as it was. */
   delete(model: string, args: unknown): Promise<any> {
+    this.owned(model);
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["where", ...SHAPE], model);
@@ -1531,6 +1549,7 @@ export class Orm {
     });
   }
   updateMany(model: string, args: unknown): Promise<number> {
+    this.owned(model);
     return this.write(async () => {
       const info = this.info(model);
       const a = options(args, ["where", "data"], model);
@@ -1544,6 +1563,7 @@ export class Orm {
     });
   }
   deleteMany(model: string, args?: unknown): Promise<number> {
+    this.owned(model);
     return this.write(async () => {
       const info = this.info(model);
       let affected = 0;
@@ -1651,6 +1671,7 @@ export class Orm {
    * undefined, leaving sibling paths (including ones this session may not read) untouched.
    */
   patchJson(model: string, where: unknown, field: string, path: string, replacement?: unknown): Promise<void> {
+    this.owned(model);
     this.unchecked("patchJson");
     return this.write(async () => {
       const info = this.info(model);
@@ -1749,6 +1770,12 @@ export interface AggregateArgs<T extends ModelTypes> {
 }
 
 /** The typed operations of one model. Generated clients hold one per model. */
+/** A mirrored model's delegate: what reads, and nothing that writes. */
+export type Mirror<T extends ModelTypes> = Pick<
+  Delegate<T>,
+  "findMany" | "findFirst" | "findUnique" | "count" | "aggregate" | "groupBy"
+>;
+
 export class Delegate<T extends ModelTypes> {
   private readonly orm: Orm;
   private readonly model: string;

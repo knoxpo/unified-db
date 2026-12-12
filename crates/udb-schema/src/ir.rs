@@ -123,6 +123,11 @@ pub struct Schema {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub client_rules:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, ClientRules>>,
+    /// In one datasource's part (see `narrow`): the models it mirrors, which another
+    /// datasource publishes and this one subscribes to. Each is in `models` too, as the table
+    /// a push creates here; a client reads it and writes it where it is published.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<String>,
     /// With a `cluster` block: the one read-only statement that reports the cluster and its
     /// drift from the block, for the generated clients' status call. Filled by the
     /// generator, never parsed or embedded.
@@ -737,6 +742,47 @@ impl Schema {
             .map(|(model, rules)| (model.clone(), rules.clone()))
             .collect();
         if self.datasources.len() > 1 {
+            // The models this datasource subscribes to, as mirrors: plain tables that
+            // replication fills. A mirror keeps its columns, key and indexes. Its relations
+            // may point at models that are not mirrored, and its defaults, rules and
+            // triggers belong to the datasource that writes it, so they stay there.
+            let subscribed: Vec<(String, String)> = (part.datasource())
+                .and_then(|d| d.cluster.as_ref())
+                .map(|c| {
+                    (c.subscriptions.iter())
+                        .map(|s| (s.source.clone(), s.publication.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (source, publication) in subscribed {
+                let tables = (self.datasources.iter())
+                    .find(|d| d.name == source)
+                    .and_then(|d| d.cluster.as_ref())
+                    .and_then(|c| c.publications.iter().find(|p| p.name == publication))
+                    .map(|p| p.tables.clone())
+                    .unwrap_or_default();
+                for model in tables.iter().filter_map(|table| self.model(table)) {
+                    let mut mirror = model.clone();
+                    mirror.datasource = Some(name.to_string());
+                    mirror
+                        .fields
+                        .retain(|f| matches!(f.kind, FieldKind::Scalar(_)));
+                    for field in &mut mirror.fields {
+                        if let FieldKind::Scalar(scalar) = &mut field.kind {
+                            scalar.default = None;
+                            scalar.deny.clear();
+                        }
+                    }
+                    mirror.rules.clear();
+                    mirror.search.clear();
+                    mirror.vector_indexes.clear();
+                    mirror.traversals.clear();
+                    mirror.edge = None;
+                    mirror.was = None;
+                    part.mirrors.push(mirror.name.clone());
+                    part.models.push(mirror);
+                }
+            }
             // A routine over no model, such as a function a default calls, goes where it is
             // called; one nothing calls is every database's.
             let (here, anywhere) = (part.called(), self.called());

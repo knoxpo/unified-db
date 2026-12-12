@@ -216,3 +216,24 @@ test("over a primary and its standby: a read after a write returns the write whi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a mirror is read and never written: a write is refused before anything is sent", async () => {
+  const server = new Server();
+  const orm = new Orm(server, JSON.stringify({ ...JSON.parse(SCHEMA), mirrors: ["Note"] }));
+  await orm.findMany("Note", {});
+  assert.equal(await orm.count("Note", {}), 0);
+  const sent = server.log.length;
+  const writes: (() => unknown)[] = [
+    () => orm.create("Note", { data: { id: 1, body: "a" } }),
+    () => orm.createMany("Note", { data: [{ id: 1, body: "a" }] }),
+    () => orm.update("Note", { where: { id: 1 }, data: { body: "b" } }),
+    () => orm.upsert("Note", { where: { id: 1 }, create: { id: 1, body: "a" }, update: { body: "b" } }),
+    () => orm.delete("Note", { where: { id: 1 } }),
+    () => orm.updateMany("Note", { data: { body: "b" } }),
+    () => orm.deleteMany("Note", {}),
+  ];
+  for (const write of writes) {
+    assert.throws(write, { code: "Invalid", message: /`Note` is a mirror of another datasource: it is read here and written where it is published/ });
+  }
+  assert.equal(server.log.length, sent);
+});

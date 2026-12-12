@@ -211,6 +211,13 @@ export interface ClusterStatus {
     declared: boolean;
     managed: boolean;
   }[];
+  subscriptions?: {
+    name: string;
+    publications: string[];
+    enabled: boolean;
+    running: boolean;
+    declared: boolean;
+  }[];
   receiver: { status: string | null; slot: string | null } | null;
   replay_age_seconds: number | null;
   drift: { what: string; problem: string; kind: string }[];

@@ -32,6 +32,9 @@ pub struct Status {
     /// The declared parameters, with what the server holds for each.
     pub settings: Vec<Setting>,
     pub publications: Vec<Publication>,
+    /// The subscriptions of this database: what it receives by logical replication.
+    #[serde(default)]
+    pub subscriptions: Vec<Subscription>,
     /// On a standby: the state of its receiver and the slot it streams through.
     pub receiver: Option<Receiver>,
     /// On a standby: seconds since the last commit it replayed.
@@ -92,6 +95,16 @@ pub struct Publication {
     pub managed: bool,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub name: String,
+    /// The publications it subscribes to, as the server has them.
+    pub publications: Vec<String>,
+    pub enabled: bool,
+    /// Whether its apply worker is running: a conflict on the subscriber stops it.
+    pub running: bool,
+    pub declared: bool,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Receiver {
     pub status: Option<String>,
     pub slot: Option<String>,
@@ -101,8 +114,8 @@ pub struct Drift {
     /// `standby eu`, `slot old_etl`, `setting wal_level`, `publication feed`.
     pub what: String,
     pub problem: String,
-    /// `standby`, `slot`, `setting`, `parameter`, `publication`, `extra`, `restart` or
-    /// `hidden`: what kind of difference it is, which decides whether a push refuses it.
+    /// `standby`, `slot`, `setting`, `parameter`, `publication`, `subscription`,
+    /// `subscription-missing`, `worker`, `extra`, `restart` or `hidden`: what kind of difference it is, which decides whether a push refuses it.
     pub kind: String,
 }
 
@@ -128,7 +141,11 @@ pub fn declared(schema: &Schema, cluster: &Cluster) -> Result<Value> {
             json!({"name": s.name, "slot": s.slot, "lag_ms": s.lag_ms, "routed": s.routed, "synchronous": sync})
         })
         .collect();
+    let subscriptions: Vec<Value> = (cluster.subscriptions.iter())
+        .map(|s| json!({"name": s.name, "publication": s.publication}))
+        .collect();
     Ok(json!({
+        "subscriptions": subscriptions,
         "system": cluster.system,
         "database": cluster.database,
         "synchronous": cluster.synchronous.as_ref().map(|s| s.text()),
@@ -195,6 +212,10 @@ pub AS (SELECT p.pubname::text AS name,
     coalesce(obj_description(p.oid, 'pg_publication') = {managed}, FALSE) AS managed
   FROM pg_publication p),
 dp AS (SELECT x->>'name' AS name, x->'tables' AS tables FROM d, jsonb_array_elements(coalesce(d.c->'publications', '[]'::jsonb)) x),
+sub AS (SELECT s.subname::text AS name, s.subenabled AS enabled, to_jsonb(s.subpublications) AS publications,
+    EXISTS (SELECT 1 FROM pg_stat_subscription a WHERE a.subid = s.oid AND a.pid IS NOT NULL) AS running
+  FROM pg_subscription s WHERE s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())),
+dsub AS (SELECT x->>'name' AS name, x->>'publication' AS publication FROM d, jsonb_array_elements(coalesce(d.c->'subscriptions', '[]'::jsonb)) x),
 drift AS (
   SELECT 0 AS ord, 'cluster' AS what, 'the role may not read replication statistics (grant it pg_monitor), so standbys cannot be checked' AS problem, 'hidden' AS kind
     FROM me WHERE NOT visible AND EXISTS (SELECT 1 FROM ds)
@@ -226,7 +247,14 @@ drift AS (
   UNION ALL SELECT 7, 'publication ' || dp.name, 'publishes ' || pub.tables::text || '; the schema lists ' || dp.tables::text, 'publication'
     FROM dp JOIN pub ON pub.name = dp.name WHERE pub.tables <> dp.tables
   UNION ALL SELECT 8, 'publication ' || pub.name, 'made by udb and not in the schema', 'extra' FROM pub
-    WHERE pub.managed AND NOT EXISTS (SELECT 1 FROM dp WHERE dp.name = pub.name) AND EXISTS (SELECT 1 FROM d WHERE d.c <> '{{}}'::jsonb))
+    WHERE pub.managed AND NOT EXISTS (SELECT 1 FROM dp WHERE dp.name = pub.name) AND EXISTS (SELECT 1 FROM d WHERE d.c <> '{{}}'::jsonb)
+  UNION ALL SELECT 9, 'subscription ' || dsub.name, 'does not exist', 'subscription-missing' FROM dsub
+    WHERE NOT EXISTS (SELECT 1 FROM sub WHERE sub.name = dsub.name)
+  UNION ALL SELECT 9, 'subscription ' || dsub.name, 'subscribes to ' || sub.publications::text || '; the schema names ' || dsub.publication, 'subscription'
+    FROM dsub JOIN sub ON sub.name = dsub.name WHERE sub.publications <> jsonb_build_array(dsub.publication)
+  UNION ALL SELECT 9, 'subscription ' || dsub.name, 'is disabled', 'subscription' FROM dsub JOIN sub ON sub.name = dsub.name WHERE NOT sub.enabled
+  UNION ALL SELECT 9, 'subscription ' || dsub.name, 'its worker is not running', 'worker' FROM dsub JOIN sub ON sub.name = dsub.name
+    WHERE sub.enabled AND NOT sub.running)
 SELECT jsonb_build_object(
   'role', CASE WHEN me.standby THEN 'standby' ELSE 'primary' END,
   'position', CASE WHEN me.standby THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END,
@@ -245,6 +273,8 @@ SELECT jsonb_build_object(
       'same', st.same, 'known', st.known, 'pending_restart', st.pending_restart, 'context', st.context) ORDER BY st.scope DESC, st.name) FROM st), '[]'::jsonb),
   'publications', coalesce((SELECT jsonb_agg(jsonb_build_object('name', pub.name, 'tables', pub.tables, 'managed', pub.managed,
       'declared', EXISTS (SELECT 1 FROM dp WHERE dp.name = pub.name)) ORDER BY pub.name) FROM pub), '[]'::jsonb),
+  'subscriptions', coalesce((SELECT jsonb_agg(jsonb_build_object('name', sub.name, 'publications', sub.publications, 'enabled', sub.enabled,
+      'running', sub.running, 'declared', EXISTS (SELECT 1 FROM dsub WHERE dsub.name = sub.name)) ORDER BY sub.name) FROM sub), '[]'::jsonb),
   'receiver', (SELECT jsonb_build_object('status', v.status, 'slot', v.slot_name) FROM pg_stat_wal_receiver v LIMIT 1),
   'replay_age_seconds', CASE WHEN me.standby THEN extract(epoch FROM now() - pg_last_xact_replay_timestamp())::float8 END,
   'drift', coalesce((SELECT jsonb_agg(jsonb_build_object('what', what, 'problem', problem, 'kind', kind) ORDER BY ord, what, problem) FROM drift), '[]'::jsonb)
@@ -269,6 +299,7 @@ pub fn any(status: &Status) -> bool {
         || !status.slots.is_empty()
         || !status.settings.is_empty()
         || !status.publications.is_empty()
+        || !status.subscriptions.is_empty()
 }
 
 fn seconds(value: Option<f64>) -> String {
@@ -357,6 +388,18 @@ pub fn lines(status: &Status) -> Vec<(String, String)> {
             format!("{}{drift}", clean(&p.tables.join(", "))),
         ));
     }
+    for s in &status.subscriptions {
+        let state = match (s.enabled, s.running) {
+            (false, _) => "disabled",
+            (true, true) => "receiving",
+            (true, false) => "its worker is not running",
+        };
+        let drift = noted(&format!("subscription {}", s.name));
+        out.push((
+            format!("subscription {}", clean(&s.name)),
+            format!("{} ({state}){drift}", clean(&s.publications.join(", "))),
+        ));
+    }
     out
 }
 
@@ -368,6 +411,8 @@ pub struct Modes {
     pub database: bool,
     pub slots: bool,
     pub publications: bool,
+    /// Whether the role may create a subscription here.
+    pub subscriptions: bool,
     /// Why what is verified is not applied, one line per capability.
     pub reasons: Vec<(String, String)>,
 }
@@ -383,7 +428,7 @@ pub fn modes(client: &mut impl GenericClient, schema: &Schema, cluster: &Cluster
         .get(0);
     let who = format!("role \"{role}\"");
     if cluster.verify_only {
-        let all = ["system", "database", "slot", "publication"];
+        let all = ["system", "database", "slot", "publication", "subscription"];
         modes.reasons = (all.iter())
             .map(|c| {
                 (
@@ -400,7 +445,9 @@ pub fn modes(client: &mut impl GenericClient, schema: &Schema, cluster: &Cluster
                coalesce(current_setting('allow_alter_system', TRUE), 'on') <> 'off', \
                (SELECT datdba = r.oid FROM pg_database WHERE datname = current_database()), \
                has_database_privilege(current_database(), 'CREATE'), \
-               (SELECT count(*) FROM pg_replication_slots) < current_setting('max_replication_slots')::int8 \
+               (SELECT count(*) FROM pg_replication_slots) < current_setting('max_replication_slots')::int8, \
+               coalesce((SELECT bool_or(pg_has_role(current_user, g.oid, 'MEMBER')) FROM pg_roles g \
+                         WHERE g.rolname = 'pg_create_subscription'), FALSE) \
              FROM pg_roles r WHERE r.rolname = current_user",
             &[],
         )
@@ -420,6 +467,15 @@ pub fn modes(client: &mut impl GenericClient, schema: &Schema, cluster: &Cluster
         row.get(4),
         row.get(5),
     );
+    // A subscription: a superuser, or a member of pg_create_subscription with CREATE here.
+    let subscriber: bool = row.get(6);
+    modes.subscriptions = superuser || (subscriber && create);
+    if !modes.subscriptions && !cluster.subscriptions.is_empty() {
+        modes.reasons.push((
+            "subscription".into(),
+            format!("{who} is not superuser, nor a member of pg_create_subscription with CREATE on the database"),
+        ));
+    }
     // `system`: per parameter, as PostgreSQL grants it.
     let mut names: Vec<&str> = cluster
         .system
@@ -544,6 +600,13 @@ pub fn mode_lines(cluster: &Cluster, modes: &Modes) -> Vec<String> {
             reason("publication")
         ));
     }
+    if !cluster.subscriptions.is_empty() {
+        out.push(format!(
+            "  subscription  {}{}",
+            word(modes.subscriptions),
+            reason("subscription")
+        ));
+    }
     let standbys: Vec<&str> = cluster.standbys.iter().map(|s| s.name.as_str()).collect();
     if !standbys.is_empty() {
         out.push(format!(
@@ -567,6 +630,9 @@ pub struct Steps {
     pub inside: Vec<String>,
     /// Left as they are and reported: what is live and not in the schema, restarts due.
     pub notes: Vec<String>,
+    /// The declared subscriptions to create, by name: after every datasource's schema
+    /// transaction, since each needs its tables here and its publication there.
+    pub subscribe: Vec<String>,
 }
 
 /// Decides, for each difference of a reading, between applying, refusing and reporting.
@@ -586,7 +652,15 @@ pub fn steps(
     for drift in &status.drift {
         let name = drift.what.split_once(' ').map_or("", |(_, name)| name);
         match drift.kind.as_str() {
-            "standby" | "hidden" | "parameter" => steps.refused.push(line(drift)),
+            "standby" | "hidden" | "parameter" | "subscription" => steps.refused.push(line(drift)),
+            "subscription-missing" if modes.subscriptions => steps.subscribe.push(name.to_string()),
+            "subscription-missing" => steps.refused.push(format!(
+                "{}; create it on this server, on publication `{}`",
+                line(drift),
+                (cluster.subscriptions.iter())
+                    .find(|s| s.name == name)
+                    .map_or("", |s| s.publication.as_str())
+            )),
             "slot" => {
                 let slot = (cluster.standbys.iter())
                     .find(|s| s.name == name)
@@ -768,6 +842,7 @@ mod tests {
             slots: vec![Slot::default()],
             settings: vec![Setting::default()],
             publications: vec![Publication::default()],
+            subscriptions: vec![Subscription::default()],
             receiver: Some(Receiver::default()),
             drift: vec![Drift::default()],
             ..Status::default()
@@ -795,5 +870,43 @@ mod tests {
             assert!(go.contains(&format!("`json:\"{key}\"`")), "Go: {key}");
             assert!(ts.contains(&format!("{key}: ")), "TypeScript: {key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    /// The client of a subscribing datasource reads a mirror and has nothing that writes it;
+    /// the publishing datasource's client is what it was.
+    #[test]
+    fn generated_clients_give_a_mirror_only_what_reads() {
+        let schema = udb_schema::parse(
+            "datasource main {\n  provider \"postgresql\"\n  url env(\"A\")\n\n  cluster {\n    publication feed {\n      tables Customer\n    }\n  }\n}\n\ndatasource reports {\n  provider \"postgresql\"\n  url env(\"B\")\n\n  cluster {\n    subscription feed {\n      from main.feed\n      connect env(\"A_FROM_B\")\n    }\n  }\n}\n\nmodel Customer in main {\n  id Int @id\n  name Text\n}\n\nmodel Report in reports {\n  id Int @id\n}\n",
+        )
+        .unwrap();
+        let (main, reports) = (schema.narrow("main"), schema.narrow("reports"));
+        let ts = udb_schema::generate::typescript(&reports).unwrap();
+        assert!(
+            ts.contains("  readonly customer: rt.Mirror<CustomerTypes>;"),
+            "{ts}"
+        );
+        assert!(ts.contains("  readonly report: rt.Delegate<ReportTypes>;"));
+        let go = crate::go::generate(&reports, "reports")
+            .unwrap()
+            .remove(0)
+            .1;
+        assert!(go.contains("model: \"Customer\", mirror: true},"), "{go}");
+        assert!(go.contains("model: \"Report\"},"));
+        // Where it is published it is written as any model.
+        let ts = udb_schema::generate::typescript(&main).unwrap();
+        assert!(
+            ts.contains("  readonly customer: rt.Delegate<CustomerTypes>;")
+                && !ts.contains("rt.Mirror")
+        );
+        let go = crate::go::generate(&main, "main").unwrap().remove(0).1;
+        assert!(!go.contains("mirror: true"));
+        // The table a push creates for the mirror has its columns and key, and nothing else.
+        let state = crate::desired(&reports).unwrap();
+        let tables: Vec<&str> = state.tables.keys().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(tables, ["Customer", "Report"]);
     }
 }

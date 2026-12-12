@@ -801,12 +801,17 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         let _ = writeln!(fields, "\t{name} Table[{name}, {name}Create]");
         let _ = writeln!(
             tables,
-            "\t\t{name}: Table[{name}, {name}Create]{{q: q, name: {}, columns: []string{{{}}}, key: []string{{{}}}, dests: dests{name}, insert: insert{name}, search: map[string]searchIndex{{{}}}, model: {}}},",
+            "\t\t{name}: Table[{name}, {name}Create]{{q: q, name: {}, columns: []string{{{}}}, key: []string{{{}}}, dests: dests{name}, insert: insert{name}, search: map[string]searchIndex{{{}}}, model: {}{}}},",
             quoted(&table_ref(m))?,
             columns.join(", "),
             key.join(", "),
             search.trim_end_matches(", "),
-            quoted(&m.name)?
+            quoted(&m.name)?,
+            // A mirror is read here and written where it is published.
+            match schema.mirrors.contains(&m.name) {
+                true => ", mirror: true",
+                false => "",
+            }
         );
         // One method per traversal field: `following Customer[] @edge(Follows.followee)` on
         // Customer is ReachCustomerFollowing.

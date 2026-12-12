@@ -1,4 +1,4 @@
-// udb:owned 93fdbac20823162d — written by `udb generate`; this file is yours to edit.
+// udb:owned d7d2795fa6490ba8 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -784,6 +784,15 @@ type ClusterStatus struct {
 		Declared bool     `json:"declared"`
 		Managed  bool     `json:"managed"`
 	} `json:"publications"`
+	// Subscriptions are what this database receives by logical replication; Running is false
+	// when a subscription's worker has stopped.
+	Subscriptions []struct {
+		Name         string   `json:"name"`
+		Publications []string `json:"publications"`
+		Enabled      bool     `json:"enabled"`
+		Running      bool     `json:"running"`
+		Declared     bool     `json:"declared"`
+	} `json:"subscriptions"`
 	// On a standby: its receiver's state and slot, and seconds since the last commit it replayed.
 	Receiver *struct {
 		Status *string `json:"status"`
@@ -1220,6 +1229,9 @@ type searchIndex struct {
 // Table reads and writes one model's rows. C is the model's create input.
 type Table[M any, C any] struct {
 	q Querier
+	// mirror says the table is a mirror: another datasource publishes it and replication
+	// fills it here, so this client only reads it.
+	mirror bool
 	// route, when the client has standbys, sends this table's reads to one of them.
 	route   *router
 	name    string
@@ -1290,6 +1302,10 @@ func queryAll[M any](ctx context.Context, q Querier, dests func(*M) []any, lead 
 
 // Create inserts one row and returns it as stored, with the database's defaults filled in.
 func (t Table[M, C]) Create(ctx context.Context, input C) (M, error) {
+	if t.mirror {
+		var none M
+		return none, t.readOnly()
+	}
 	columns, values := t.insert(input)
 	if t.scope != nil {
 		found := false
@@ -1389,6 +1405,12 @@ func (t Table[M, C]) FindMany(ctx context.Context, query Query) ([]M, error) {
 	return rows, err
 }
 
+// readOnly is the refusal of a write to a mirror: a write here would not reach the
+// datasource that publishes the table, and could stop replication into it.
+func (t Table[M, C]) readOnly() error {
+	return fmt.Errorf("%s is a mirror of another datasource: it is read here and written where it is published", t.model)
+}
+
 // reads runs a read of this table where it may be served: on a standby when the client has
 // any and is not inside a transaction or As, else on its own connection.
 func (t Table[M, C]) reads(ctx context.Context, read func(q Querier) error) error {
@@ -1441,6 +1463,9 @@ var errNoCondition = errors.New("a condition is required; use All() to mean ever
 
 // Update changes the matching rows and returns them as stored.
 func (t Table[M, C]) Update(ctx context.Context, where Cond, set ...Assign) ([]M, error) {
+	if t.mirror {
+		return nil, t.readOnly()
+	}
 	if where.sql == "" {
 		return nil, errNoCondition
 	}
@@ -1507,6 +1532,9 @@ func (t Table[M, C]) rows(where Cond) (Cond, error) {
 
 // Delete removes the matching rows and returns how many there were.
 func (t Table[M, C]) Delete(ctx context.Context, where Cond) (int64, error) {
+	if t.mirror {
+		return 0, t.readOnly()
+	}
 	if where.sql == "" {
 		return 0, errNoCondition
 	}

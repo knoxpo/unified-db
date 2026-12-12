@@ -912,8 +912,19 @@ datasource main {
       url  env("DATABASE_EU_URL")        // optional: the standby is asked as well
     }
     standby us { slot "us" }
-    reader env("DATABASE_READER_URL")    // declared and embedded; nothing reads through it yet
+    reader env("DATABASE_READER_URL")    // a read endpoint: clients may read through it
     publication orders_feed { tables Order, OrderLine }
+  }
+}
+
+datasource reports {
+  provider "postgresql"
+  url      env("REPORTS_URL")
+  cluster {
+    subscription orders_feed {
+      from    main.orders_feed             // a publication another datasource of this file declares
+      connect env("MAIN_REPLICATION_URL")  // how the reports server reaches main
+    }
   }
 }
 ```
@@ -928,10 +939,20 @@ datasource main {
   (`hba_file`, `ident_file`); a `synchronous`
   line that names an undeclared standby or counts more than it names; a published model
   that is `MemoryOnly`, has no primary key or is not of this datasource; a standby `url` or
-  `reader` beside a `@@shard` model; `cluster` on a `redis` datasource; `subscription`
-  (not built).
+  `reader` beside a `@@shard` model; `cluster` on a `redis` datasource.
+- **`subscription`** goes in the datasource that receives the rows. The models its
+  publication lists become **mirrors** in that datasource: tables a push creates there with
+  the same columns, primary key and indexes, which replication fills. A mirror has none of
+  the model's relations, defaults, access rules, search or vector indexes, and no routine
+  or trigger of the publishing datasource runs there. The generated client of the
+  subscribing datasource reads a mirror and has nothing that writes it. Refused: a
+  publication the named datasource does not declare; a subscription from its own
+  datasource; one without `from` or `connect env("NAME")`; a published model that is
+  `@@partition`, `@@shard` or in a `@@namespace`; a mirror whose table name a model of the
+  subscribing datasource already has.
 - The schema model clients embed carries a standby as its name, slot, lag and whether it
-  has a `url`; never a variable name.
+  has a `url`, and a subscription as its name, datasource and publication; never a variable
+  name. A subscribing datasource's model lists its `mirrors`.
 
 What `udb push`, `udb cluster check` and `udb stats` do with it: [postgres.md](postgres.md),
 Cluster.

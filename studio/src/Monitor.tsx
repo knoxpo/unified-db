@@ -222,6 +222,38 @@ function Cluster({ status }: { status: ClusterStatus }) {
           </tbody>
         </table>
       )}
+      {(status.subscriptions ?? []).length > 0 && (
+        <table className="plain-table">
+          <thead>
+            <tr>
+              <th>Subscription</th>
+              <th>Publications</th>
+              <th>State</th>
+              <th>Schema</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(status.subscriptions ?? []).map((s) => (
+              <tr key={s.name}>
+                <td>{s.name}</td>
+                <td>{s.publications.join(", ")}</td>
+                <td>
+                  {!s.enabled
+                    ? "disabled"
+                    : s.running
+                      ? "receiving"
+                      : "its worker is not running"}
+                </td>
+                <td>
+                  {s.declared
+                    ? verdict(status, `subscription ${s.name}`)
+                    : "not in the schema"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       {status.drift.length > 0 && (
         <ul className="drift">
           {status.drift.map((d, i) => (

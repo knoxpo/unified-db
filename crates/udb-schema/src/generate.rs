@@ -854,8 +854,15 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
         w,
         "/** The generated client: one delegate per model over a shared connection. */\nexport class UnifiedDb {{\n  readonly orm: rt.Orm;"
     );
-    for (_, ty, delegate) in &models {
-        let _ = writeln!(w, "  readonly {delegate}: rt.Delegate<{ty}Types>;");
+    for (m, ty, delegate) in &models {
+        // A mirror is read here and written where it is published.
+        let _ = match schema.mirrors.contains(&m.name) {
+            true => writeln!(
+                w,
+                "  /** A mirror: another datasource publishes it and replication fills it here. Read only. */\n  readonly {delegate}: rt.Mirror<{ty}Types>;"
+            ),
+            false => writeln!(w, "  readonly {delegate}: rt.Delegate<{ty}Types>;"),
+        };
     }
     if let Some(sql) = &schema.cluster_status_sql {
         let _ = writeln!(

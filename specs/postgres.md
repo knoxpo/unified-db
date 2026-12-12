@@ -287,7 +287,46 @@ client takes any statement sent to the primary as a possible write, so a read th
 there costs the next routable read one position check. Failover is not handled: after a
 promotion the recovery check at connect fails and says so.
 
-Not built: `subscription` and mirrored models; `ALTER SYSTEM
+**Logical replication: `subscription` and mirrors.** A `publication` in one datasource and
+a `subscription` to it in another make the published models tables of both: where they are
+published they are written; in the subscribing datasource they are **mirrors**, filled by
+replication.
+
+- **Push order.** A datasource that subscribes is pushed first, whatever the file's order:
+  its mirror tables, and a column added to one, are there before the publisher sends rows
+  of that shape. Then the others, with their publications. The subscriptions are made
+  last, once every datasource's transaction has committed.
+- **The mirror table** has the model's columns, primary key and indexes, without column
+  defaults, foreign keys, triggers or policies. It is part of the subscribing datasource's
+  pushed state: `diff`, `push` and migration files create and change it as any table.
+- **Creating the subscription** cannot run in a transaction and starts a copy of the
+  tables: `CREATE SUBSCRIPTION name CONNECTION '…' PUBLICATION pub`, one recorded step. The
+  connection string is read from the variable `connect env("NAME")` names, sent in that one
+  statement, and recorded in `_udb_migrations` as `CONNECTION env(NAME)`. udb never prints
+  or stores it; an error from the server has it replaced by the variable's name.
+  PostgreSQL itself keeps it in the subscriber's `pg_subscription`, readable by superusers.
+- **A table added later.** When a mirror table is not among the tables the subscription
+  receives (a model was added to the publication), the push runs
+  `ALTER SUBSCRIPTION name REFRESH PUBLICATION`, recorded.
+- **Modes.** A subscription is applied by a superuser, or by a member of
+  `pg_create_subscription` with `CREATE` on the database; otherwise, and under
+  `manage "verify"`, it is verified: a missing one refuses the push before anything is
+  changed, naming the publication to subscribe to. In either mode a subscription that is
+  disabled, or on another publication than the schema names, refuses the push.
+- **Status.** The reading lists the database's subscriptions with whether each is enabled
+  and its worker running. `udb cluster check` exits 1 for a missing, disabled or stopped
+  one. A stopped worker does not refuse a push: the push may be what repairs it.
+- **Limits, shown rather than hidden.** A subscriber accepts writes: udb's clients refuse
+  them on a mirror, SQL from elsewhere does not, and a conflicting row stops the apply
+  worker (the status says `its worker is not running`). Removals are not reordered: a
+  column dropped from a mirrored model is dropped on the subscriber first, and replication
+  into that table stops with an error until the publisher has dropped it too, moments
+  later in the same push. A mirror keeps no relation, so the subscribing client has no
+  include across mirrors. A subscription is not removed by `--prune`; drop it by hand. A
+  logical subscriber is not routed to. `udb.outbox` is never published: a publication lists
+  models, and the outbox is not one.
+
+Not built: `ALTER SYSTEM
 RESET` of a parameter the schema dropped; `system` inside a `standby`; refusing a push whose
 later step depends on a value that still waits for a restart. Two schema files that set
 `system` on one server see each other's values as drift.
@@ -873,7 +912,15 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   from the primary and, once replay resumes, reads and a read-only function return to the
   standby, in the TypeScript client (`test/route.test.ts`, which also proves over stand-in
   connections that no write reaches a standby) and in the Go client
-  (`clients/go/routed`); a primary handed over as a standby is refused. Not run: a `reader`
+  (`clients/go/routed`); a primary handed over as a standby is refused; on two servers
+  (`UDB_PG_SUBSCRIBER_URL`, `UDB_PG_PUBLISHER_FROM_SUBSCRIBER`, `cargo test -p udb --test
+  subscription`) a push creates the mirror tables without defaults or foreign keys, then the
+  publication, then the subscription, rows written on the publisher arrive, the address is
+  recorded as `env(NAME)`, the same push again does nothing, a model added to the
+  publication and a column added to a mirror arrive after a refresh, and a role that may not
+  create a subscription, or `manage "verify"`, refuses a missing one having changed
+  nothing. Not run: a disabled subscription, a stopped apply worker, a member of
+  `pg_create_subscription` that is not superuser, a dropped mirrored column, a `reader`
   endpoint, two standbys on a server, a standby over its `lag`, a standby that cancels a
   query; `db.Cluster` of the Go client against a server (its statement
   and its fields are held to the Rust definition by a unit test); a standby over its `lag`, a

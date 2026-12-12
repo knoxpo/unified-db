@@ -180,6 +180,10 @@ impl Parser {
     pub(crate) fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.i).map(|t| &t.0)
     }
+    /// Takes the next token, whatever it is.
+    pub(crate) fn skip(&mut self) {
+        self.i += 1;
+    }
     pub(crate) fn eat(&mut self, c: char) -> bool {
         let hit = self.peek() == Some(&Tok::Sym(c));
         self.i += usize::from(hit);

@@ -25,8 +25,14 @@ cargo test --workspace
 
 Tests that need a server are skipped unless its variable is set: `UDB_PG_URL` (PostgreSQL
 17+; each test makes and drops its own database), `UDB_PGVECTOR_URL`, `UDB_CITUS_URL`,
-`UDB_REDIS_URL`, and `UDB_PG_REPLICA_URL` (a standby streaming from `UDB_PG_URL`, which must
-then be a superuser on a throwaway primary: those tests change server parameters and slots).
+`UDB_REDIS_URL` (Redis 7+; the tests use its databases 7 to 13, which must be empty, and load
+function libraries into the server), `UDB_PG_REPLICA_URL` (a standby streaming from
+`UDB_PG_URL`, which must then be a superuser on a throwaway primary: those tests change
+server parameters and slots), and for logical replication `UDB_PG_SUBSCRIBER_URL` (a second
+server) with `UDB_PG_PUBLISHER_FROM_SUBSCRIBER` (the address of `UDB_PG_URL` as that second
+server reaches it; `UDB_PG_URL` must run with `wal_level = logical`). Tests that push a
+redis datasource share the server's function libraries: run the Rust, TypeScript and Go
+suites one after another against one Redis, not at once.
 
 ## Commands
 

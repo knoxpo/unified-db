@@ -33,9 +33,25 @@ pub struct Cluster {
     pub reader_env: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publications: Vec<Publication>,
+    /// `subscription name { from source.publication  connect env("NAME") }`: this datasource
+    /// receives the rows of a publication another datasource of the schema declares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<Subscription>,
     /// `manage "verify"`: compare and report, change nothing on the server.
     #[serde(default)]
     pub verify_only: bool,
+}
+/// The receiving side of logical replication. The published models become mirrors in this
+/// datasource: tables a push creates here, which replication fills and clients only read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub name: String,
+    /// The datasource that publishes, and its publication.
+    pub source: String,
+    pub publication: String,
+    /// The variable holding the address this server reaches the publisher at. Tooling only.
+    #[serde(default, skip_serializing)]
+    pub connect_env: Option<String>,
 }
 
 /// `first N (a, b)`, in priority order, or `any N (a, b)`, a quorum.
@@ -249,7 +265,7 @@ pub(crate) fn parse(p: &mut Parser) -> Result<Cluster> {
     let mut synchronous_at = start;
     while !p.eat('}') {
         let (pos, key) = (p.pos(), p.ident()?);
-        let once = !matches!(key.as_str(), "standby" | "publication");
+        let once = !matches!(key.as_str(), "standby" | "publication" | "subscription");
         if once && seen.contains(&key) {
             return at(pos, format!("`{key}` is set twice"));
         }
@@ -367,16 +383,67 @@ pub(crate) fn parse(p: &mut Parser) -> Result<Cluster> {
                 cluster.publications.push(Publication { name, tables });
             }
             "subscription" => {
-                return at(
-                    pos,
-                    "`subscription` is not supported yet: logical replication is declared on the publishing side only",
-                );
+                let (name_pos, name) = (p.pos(), p.ident()?);
+                if !plain(&name) {
+                    return at(
+                        name_pos,
+                        format!("subscription `{name}`: use lowercase letters, digits and `_`"),
+                    );
+                }
+                if cluster.subscriptions.iter().any(|held| held.name == name) {
+                    return at(name_pos, format!("subscription `{name}` is declared twice"));
+                }
+                let mut subscription = Subscription {
+                    name,
+                    source: String::new(),
+                    publication: String::new(),
+                    connect_env: None,
+                };
+                p.expect('{')?;
+                let mut set: Vec<String> = Vec::new();
+                while !p.eat('}') {
+                    let (key_pos, key) = (p.pos(), p.ident()?);
+                    if set.contains(&key) {
+                        return at(key_pos, format!("`{key}` is set twice"));
+                    }
+                    set.push(key.clone());
+                    match key.as_str() {
+                        "from" => {
+                            subscription.source = p.ident()?;
+                            if p.peek() != Some(&crate::parse::Tok::Op(".")) {
+                                return at(key_pos, "`from` takes `datasource.publication`");
+                            }
+                            p.skip();
+                            subscription.publication = p.ident()?;
+                        }
+                        "connect" => {
+                            subscription.connect_env = Some(env(p, "connect", key_pos)?);
+                        }
+                        other => {
+                            return at(
+                                key_pos,
+                                format!("a subscription takes from and connect, not `{other}`"),
+                            );
+                        }
+                    }
+                }
+                if subscription.source.is_empty() || subscription.connect_env.is_none() {
+                    return at(
+                        name_pos,
+                        format!(
+                            "subscription `{}` needs `from datasource.publication` and `connect env(\"NAME\")`",
+                            subscription.name
+                        ),
+                    );
+                }
+                cluster.subscriptions.push(subscription);
             }
+
             other => {
                 return at(
                     pos,
                     format!(
-                        "a cluster takes system, database, synchronous, standby, reader, publication and manage, not `{other}`"
+                        "a cluster takes system, database, synchronous, standby, reader, publication, subscription and manage, not `{other}`"
                     ),
                 );
             }
@@ -443,6 +510,48 @@ pub(crate) fn check(schema: &Schema, source: &Datasource) -> std::result::Result
             }
         }
     }
+    for subscription in &cluster.subscriptions {
+        let what = format!("subscription `{}`", subscription.name);
+        if subscription.source == source.name {
+            return Err(format!(
+                "{what} is from its own datasource `{}`",
+                source.name
+            ));
+        }
+        let published = (schema.datasources.iter())
+            .find(|d| d.name == subscription.source)
+            .and_then(|d| d.cluster.as_ref())
+            .and_then(|c| (c.publications.iter()).find(|p| p.name == subscription.publication));
+        let Some(published) = published else {
+            return Err(format!(
+                "{what}: datasource `{}` declares no publication `{}`",
+                subscription.source, subscription.publication
+            ));
+        };
+        for table in &published.tables {
+            let Some(model) = schema.model(table) else {
+                continue;
+            };
+            // A mirror is a plain table that replication fills.
+            let unsupported = [
+                (model.partition.is_some(), "@@partition"),
+                (model.shard.is_some(), "@@shard"),
+                (model.namespace != "public", "@@namespace"),
+            ];
+            if let Some((_, what_not)) = unsupported.iter().find(|(used, _)| *used) {
+                return Err(format!(
+                    "{what}: `{table}` is {what_not}, which a mirror does not carry yet"
+                ));
+            }
+            // Two models of one table name in this datasource cannot both exist.
+            if (schema.models.iter().filter(held)).any(|m| m.table == model.table) {
+                return Err(format!(
+                    "{what}: `{table}` would be mirrored into table `{}`, which a model of datasource `{}` already has",
+                    model.table, source.name
+                ));
+            }
+        }
+    }
     let routed = cluster.reader || cluster.standbys.iter().any(|s| s.routed);
     if let Some(model) = schema
         .models
@@ -500,6 +609,17 @@ pub(crate) fn text(cluster: &Cluster) -> String {
             publication.name,
             publication.tables.join(", ")
         );
+    }
+    for subscription in &cluster.subscriptions {
+        let _ = writeln!(
+            out,
+            "    subscription {} {{\n      from {}.{}",
+            subscription.name, subscription.source, subscription.publication
+        );
+        if let Some(var) = &subscription.connect_env {
+            let _ = writeln!(out, "      connect env({})", quote(var));
+        }
+        out.push_str("    }\n");
     }
     if cluster.verify_only {
         out.push_str("    manage \"verify\"\n");

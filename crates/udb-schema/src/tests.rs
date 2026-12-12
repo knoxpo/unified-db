@@ -3239,12 +3239,12 @@ mod cluster {
             ),
             (
                 "    replicas \"3\"",
-                "a cluster takes system, database, synchronous, standby, reader, publication and manage, not `replicas`",
+                "a cluster takes system, database, synchronous, standby, reader, publication, subscription and manage, not `replicas`",
                 1,
             ),
             (
                 "    subscription feed {\n    }",
-                "`subscription` is not supported yet: logical replication is declared on the publishing side only",
+                "subscription `feed` needs `from datasource.publication` and `connect env(\"NAME\")`",
                 1,
             ),
             (
@@ -3342,5 +3342,69 @@ fn a_function_is_read_only_only_when_nothing_it_reaches_writes() {
     assert!(reads("total") && reads("twice"));
     for writes in ["bump", "viaBump", "clear", "viaClear", "hits"] {
         assert!(!reads(writes), "{writes}");
+    }
+}
+
+const SUBSCRIBED: &str = "datasource main {\n  provider \"postgresql\"\n  url env(\"A\")\n\n  cluster {\n    publication feed {\n      tables Customer, Order\n    }\n  }\n}\n\ndatasource reports {\n  provider \"postgresql\"\n  url env(\"B\")\n\n  cluster {\n    subscription feed {\n      from main.feed\n      connect env(\"A_FROM_B\")\n    }\n  }\n}\n\nmodel Customer in main {\n  id Int @id\n  name Text @default(\"x\")\n  orders Order[]\n}\n\nmodel Order in main {\n  id Int @id\n  customerId Int\n  customer Customer @relation(fields: [customerId], references: [id])\n\n  @@index([customerId])\n}\n\nmodel Audit in main {\n  id Int @id\n}\n\nmodel Report in reports {\n  id Int @id\n}\n\nfunction orders(): Int {\n  return count(Order)\n}\n";
+
+/// A subscription makes the published models mirrors in the subscribing datasource: its
+/// part holds them as plain tables, with their columns, key and indexes and without their
+/// relations and defaults, and holds none of the publisher's routines. Printing keeps the
+/// block; no variable name is embedded.
+#[test]
+fn a_subscription_mirrors_the_published_models_into_its_datasource() {
+    let schema = parse(SUBSCRIBED).unwrap();
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    let reports = schema.narrow("reports");
+    let names: Vec<&str> = reports.models.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Report", "Customer", "Order"]);
+    assert_eq!(reports.mirrors, ["Customer", "Order"]);
+    reports.validate().unwrap();
+    let order = reports.model("Order").unwrap();
+    assert_eq!(order.relations().count(), 0);
+    assert_eq!((order.primary_key.len(), order.indexes.len()), (1, 1));
+    let customer = reports.model("Customer").unwrap();
+    assert!(customer.scalars().all(|(_, s)| s.default.is_none()));
+    assert!(
+        reports.routines.is_empty(),
+        "a routine runs where its models are written"
+    );
+    // The publisher's part is what it was: it mirrors nothing.
+    let main = schema.narrow("main");
+    assert!(main.mirrors.is_empty() && main.model("Order").unwrap().relations().count() == 1);
+    let embedded = serde_json::to_string(&reports).unwrap();
+    assert!(embedded.contains("\"mirrors\":[\"Customer\",\"Order\"]"));
+    assert!(!embedded.contains("A_FROM_B") && !embedded.contains("connect_env"));
+
+    let cases = [
+        (
+            SUBSCRIBED.replace("from main.feed", "from main.other"),
+            "subscription `feed`: datasource `main` declares no publication `other`",
+        ),
+        (
+            SUBSCRIBED.replace("from main.feed", "from feed"),
+            "`from` takes `datasource.publication`",
+        ),
+        (
+            SUBSCRIBED.replace("      connect env(\"A_FROM_B\")\n", ""),
+            "subscription `feed` needs `from datasource.publication` and `connect env(\"NAME\")`",
+        ),
+        (
+            SUBSCRIBED.replace("connect env(\"A_FROM_B\")", "connect \"postgres://h/db\""),
+            "env(",
+        ),
+        (
+            // Two tables of one name in one database.
+            SUBSCRIBED.replace("model Report in reports", "model Order2 in reports {\n  id Int @id\n\n  @@map(\"Order\")\n}\n\nmodel Report in reports"),
+            "subscription `feed`: `Order` would be mirrored into table `Order`, which a model of datasource `reports` already has",
+        ),
+        (
+            SUBSCRIBED.replace("  cluster {\n    subscription feed {\n      from main.feed", "  cluster {\n    subscription feed {\n      from reports.feed"),
+            "subscription `feed` is from its own datasource `reports`",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
     }
 }
