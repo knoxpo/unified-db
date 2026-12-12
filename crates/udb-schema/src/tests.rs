@@ -1959,8 +1959,10 @@ fn a_model_uses_only_what_its_datasource_supports() {
         format!("model `Session`: {what} is not supported on datasource `cache` (redis)")
     };
     let cases = [
-        (session("  @@index([customerId])"), on_cache("@@index")),
-        (session("  @@unique([customerId, tier])"), on_cache("@unique")),
+        (
+            session("  @@index([score])").replace("  tier Tier\n", "  tier Tier\n  score Float\n"),
+            "model `Session`: `score` is in @@index; on datasource `cache` (redis) that takes Bool, Int, Text, Varchar, Uuid, Timestamp, Date, Time or an enum".to_string(),
+        ),
         (session("  @@check(\"token IS NOT NULL\")"), on_cache("@@check")),
         (session("  @@tenant"), on_cache("@@tenant")),
         (
@@ -1971,9 +1973,16 @@ fn a_model_uses_only_what_its_datasource_supports() {
         ),
         (session("  @@storage(MemoryOnly)"), on_cache("@@storage(MemoryOnly)")),
         (session("  @@namespace(\"web\")"), on_cache("@@namespace")),
-        (session("  @@id([token, customerId])").replace("token Text @id", "token Text"), on_cache("a primary key of several fields")),
-        (field("  seen Timestamp @default(now())"), on_cache("@default")),
         (field("  embedding Vector(3)"), on_cache("a Vector or File column")),
+        (
+            // A row with @@ttl vanishes without its onDelete running, so nothing points at one.
+            format!("{TWO_SOURCES}model Visit in cache {{\n  id Int @id\n  token Text\n  session Session @relation(fields: [token], references: [token])\n\n  @@index([token])\n}}\n"),
+            "model `Visit`: relation `session` is to `Session`, which has @@ttl".to_string(),
+        ),
+        (
+            format!("{TWO_SOURCES}model Team in cache {{\n  id Int @id\n}}\nmodel Member in cache {{\n  id Int @id\n  teamId Int\n  team Team @relation(fields: [teamId], references: [id])\n}}\n"),
+            "model `Member`: relation `team` needs `@@index([teamId])` on datasource `cache` (redis)".to_string(),
+        ),
         (
             TWO_SOURCES.replace("model Order in main {\n  id Int @id\n", "model Order in main {\n  id Int @id\n\n  @@ttl(60)\n"),
             "model `Order`: @@ttl is not supported on datasource `main` (postgresql)".to_string(),
@@ -1988,7 +1997,21 @@ fn a_model_uses_only_what_its_datasource_supports() {
         ),
         (
             format!("{TWO_SOURCES}trigger stamp before insert on Session {{\n  new.customerId = 1\n}}\n"),
-            "routine `stamp`: functions, procedures and triggers are not supported on datasource `cache` (redis)".to_string(),
+            "routine `stamp`: a trigger is not supported on datasource `cache` (redis)".to_string(),
+        ),
+        (
+            // A query is answered by the key or an index, never by walking every row.
+            format!("{TWO_SOURCES}function gold(): Int {{\n  return count(Session where Session.tier == \"gold\")\n}}\n"),
+            "routine `gold`: `Session.tier` has no index on datasource `cache` (redis); add `@@index([tier])` or query by `token`".to_string(),
+        ),
+        (
+            // Redis does not undo a write, so nothing may fail after one.
+            format!("{TWO_SOURCES}procedure drop(token: Text) {{\n  delete Session where Session.token == token\n  raise \"gone\"\n}}\n"),
+            "routine `drop`: this `raise` can fail after a write was made".to_string(),
+        ),
+        (
+            format!("{TWO_SOURCES}function half(x: Float): Int {{\n  return count(Session where Session.token == \"a\")\n}}\n"),
+            "routine `half`: parameter `x` is Float; a routine on datasource `cache` (redis) computes with".to_string(),
         ),
         (
             format!("{TWO_SOURCES}function both(): Int {{\n  return count(Order) + count(Session)\n}}\n"),
@@ -1998,6 +2021,19 @@ fn a_model_uses_only_what_its_datasource_supports() {
     for (text, expected) in cases {
         let error = parse(&text).unwrap_err();
         assert!(error.message.contains(&expected), "{expected}: {error}");
+    }
+    // What the function library keeps for a redis model parses: unique values, indexes, a
+    // key of several fields, defaults, and a routine that checks before it writes.
+    for text in [
+        session("  @@index([customerId])"),
+        session("  @@unique([customerId, tier])"),
+        session("  @@id([token, customerId])").replace("token Text @id", "token Text"),
+        field("  seen Timestamp @default(now())"),
+        format!(
+            "{TWO_SOURCES}procedure drop(token: Text) {{\n  if (token == \"\") {{\n    raise \"no token\"\n  }}\n  delete Session where Session.token == token\n}}\n"
+        ),
+    ] {
+        parse(&text).unwrap();
     }
 }
 

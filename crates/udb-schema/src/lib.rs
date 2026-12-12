@@ -13,6 +13,7 @@ mod model;
 pub mod owned;
 mod parse;
 mod print;
+pub mod redis;
 
 pub use ir::*;
 pub use lsp::{format, format_at};

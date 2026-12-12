@@ -85,7 +85,7 @@ fn a_push_records_the_models_and_removes_keys_only_when_told() {
     let file = file.to_str().unwrap();
     let write = |version: u32, models: &str| {
         let text = format!(
-            "datasource cache {{\n  provider \"redis\"\n  version \"{version}\"\n  url env(\"T_CACHE_URL\")\n}}\n\n{models}"
+            "datasource cache13 {{\n  provider \"redis\"\n  version \"{version}\"\n  url env(\"T_CACHE_URL\")\n}}\n\n{models}"
         );
         std::fs::write(file, text).unwrap();
     };
@@ -105,7 +105,7 @@ fn a_push_records_the_models_and_removes_keys_only_when_told() {
 
     let (code, text) = udb(&["push", file], &url);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("applied 1 steps"), "{text}");
+    assert!(text.contains("applied 2 steps"), "{text}");
     let format = redis.command(&["HGET", "udb:meta", "format"]).unwrap();
     assert_eq!(format.text(), Some("1"));
     assert_eq!(length(&mut redis), Reply::Int(1));
@@ -142,7 +142,8 @@ fn a_push_records_the_models_and_removes_keys_only_when_told() {
     assert!(text.contains("removed 2 keys"), "{text}");
     // The other model's row and what udb records are not touched by the removal.
     assert_eq!(kept(&mut redis), Reply::Int(1));
-    assert_eq!(length(&mut redis), Reply::Int(2));
+    // Three entries: the first push, the library without `Counter`, and the removal.
+    assert_eq!(length(&mut redis), Reply::Int(3));
     let last = redis.command(&["LINDEX", "udb:history", "-1"]).unwrap();
     let last = last.text().unwrap();
     assert!(last.contains("remove keys Counter:*") && last.contains("model Session"));
@@ -154,7 +155,7 @@ fn a_push_records_the_models_and_removes_keys_only_when_told() {
     assert_eq!(code, Some(1), "{text}");
     assert!(
         text.contains(&format!(
-            "the server is Redis {major}; the schema's datasource `cache` is for version"
+            "the server is Redis {major}; the schema's datasource `cache13` is for version"
         )),
         "{text}"
     );
@@ -164,7 +165,7 @@ fn a_push_records_the_models_and_removes_keys_only_when_told() {
     let (code, text) = udb(&["push", file], &url);
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("the server's rows are in format 2"), "{text}");
-    assert_eq!(length(&mut redis), Reply::Int(2));
+    assert_eq!(length(&mut redis), Reply::Int(3));
 }
 
 /// What `udb:meta` holds is the server's text. A recorded prefix that no model could have
@@ -198,7 +199,7 @@ fn a_recorded_prefix_that_is_a_pattern_removes_nothing() {
     let file = dir.path().join("schema.udb");
     std::fs::write(
         &file,
-        "datasource cache {\n  provider \"redis\"\n  url env(\"T_CACHE_URL\")\n}\n\nmodel A {\n  id Int @id\n}\n",
+        "datasource cache12 {\n  provider \"redis\"\n  url env(\"T_CACHE_URL\")\n}\n\nmodel A {\n  id Int @id\n}\n",
     )
     .unwrap();
     let args = [
@@ -216,4 +217,137 @@ fn a_recorded_prefix_that_is_a_pattern_removes_nothing() {
         "{text}"
     );
     assert_eq!(left, Reply::Int(2));
+}
+
+/// A push loads the datasource's function library, and what it changes about a model that
+/// already has rows is carried to them: a new unique value or index is built from the rows,
+/// `@@was` and `@was` rename keys and fields, and nothing reads a half-built index. It runs
+/// in database 11 of the server, which must be empty, and empties it again.
+#[test]
+fn a_push_loads_the_library_and_carries_indexes_and_renames_to_the_rows() {
+    let Ok(url) = std::env::var("UDB_REDIS_URL") else {
+        eprintln!("UDB_REDIS_URL is not set: skipping the Redis library test");
+        return;
+    };
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let url = format!("{scheme}://{}/11", rest.split('/').next().unwrap());
+    let mut redis = Redis::connect(&url).unwrap();
+    assert_eq!(
+        redis.command(&["DBSIZE"]).unwrap(),
+        Reply::Int(0),
+        "database 11 of UDB_REDIS_URL must be empty: this test empties it"
+    );
+    struct Empty(String);
+    impl Drop for Empty {
+        fn drop(&mut self) {
+            if let Ok(mut redis) = Redis::connect(&self.0) {
+                let _ = redis.command(&["FLUSHDB"]);
+            }
+        }
+    }
+    let _empty = Empty(url.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schema.udb");
+    let file = path.to_str().unwrap();
+    let push = |model: &str| {
+        let text = format!(
+            "datasource cache11 {{\n  provider \"redis\"\n  url env(\"T_CACHE_URL\")\n}}\n\n{model}"
+        );
+        std::fs::write(file, text).unwrap();
+        udb(&["push", file], &url)
+    };
+    let call = |redis: &mut Redis, op: &str, args: &[&str]| {
+        let name = format!("udb_cache11_{op}");
+        let mut command = vec!["FCALL", name.as_str(), "0", "Item"];
+        command.extend(args);
+        redis.command(&command)
+    };
+    let (code, text) =
+        push("model Item {\n  id Int @id\n  sku Text\n  owner Int\n\n  @@map(\"item\")\n}\n");
+    assert_eq!(code, Some(0), "{text}");
+    let row = |id: &str, sku: &str| {
+        let (id, sku) = (
+            format!("{{\"Int\":{id}}}"),
+            format!("{{\"Text\":\"{sku}\"}}"),
+        );
+        vec![
+            "{\"f\":[\"id\",\"sku\",\"owner\"]}".to_string(),
+            id,
+            sku,
+            "{\"Int\":1}".to_string(),
+        ]
+    };
+    for (id, sku) in [("1", "a"), ("2", "b")] {
+        let args = row(id, sku);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        call(&mut redis, "set", &args).unwrap();
+    }
+    let by = |field: &str| format!("{{\"w\":[[\"{field}\",\"==\"]]}}");
+    // No index orders `owner` yet: the query is refused, not answered by walking the rows.
+    let refused = call(&mut redis, "find", &[&by("owner"), "{\"Int\":1}"]).unwrap_err();
+    assert!(
+        refused.contains("UDB:Invalid Item: no key, unique value or index"),
+        "{refused}"
+    );
+
+    // A unique value and an index added to a model with rows are built from them.
+    let indexed = "model Item {\n  id Int @id\n  sku Text @unique\n  owner Int\n\n  @@map(\"item\")\n  @@index([owner])\n}\n";
+    let (code, text) = push(indexed);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("applied 3 steps"), "{text}");
+    let found = call(&mut redis, "find", &[&by("owner"), "{\"Int\":1}"]).unwrap();
+    assert_eq!(found.items().len(), 2);
+    let args = row("3", "a");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let taken = call(&mut redis, "create", &args).unwrap_err();
+    assert!(taken.contains("UDB:Conflict Item: sku is taken"), "{taken}");
+    let (code, text) = push(indexed);
+    assert!(
+        code == Some(0) && text.contains("already up to date"),
+        "{text}"
+    );
+
+    // `@@was` moves the rows to the new prefix and `@was` renames the field in each.
+    let renamed = "model Item {\n  id Int @id\n  sku Text @unique\n  holder Int @was(\"owner\")\n\n  @@map(\"thing\")\n  @@was(\"item\")\n  @@index([holder])\n}\n";
+    let (code, text) = push(renamed);
+    assert_eq!(code, Some(0), "{text}");
+    let found = call(&mut redis, "find", &[&by("holder"), "{\"Int\":1}"]).unwrap();
+    assert_eq!(found.items().len(), 2);
+    assert_eq!(
+        redis.command(&["EXISTS", "thing:1", "thing:2"]).unwrap(),
+        Reply::Int(2)
+    );
+    let old = redis.command(&["KEYS", "item*"]).unwrap();
+    assert!(old.items().is_empty(), "{old:?}");
+    assert_eq!(
+        redis.command(&["HEXISTS", "thing:1", "owner"]).unwrap(),
+        Reply::Int(0)
+    );
+    let history = redis
+        .command(&["LRANGE", "udb:history", "-1", "-1"])
+        .unwrap();
+    let last = history.items()[0].text().unwrap();
+    assert!(
+        last.contains("rename keys item:* to thing:*")
+            && last.contains("rename field Item.owner to holder")
+            && last.contains("rebuild the unique values and indexes of Item"),
+        "{last}"
+    );
+
+    // A unique value two rows share cannot be built. Until a push completes, the library
+    // answers nothing rather than read an index that is half there.
+    let (code, text) = push(&renamed.replace("holder Int @was(\"owner\")", "holder Int @unique"));
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("UDB:Conflict Item: holder is taken"),
+        "{text}"
+    );
+    let busy = call(&mut redis, "get", &["{}", "{\"Int\":1}"]).unwrap_err();
+    assert!(busy.contains("UDB:Busy"), "{busy}");
+    // The file as it was pushes again and rebuilds what the stopped push took down.
+    let (code, text) = push(renamed);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("applied"), "{text}");
+    let found = call(&mut redis, "find", &[&by("holder"), "{\"Int\":1}"]).unwrap();
+    assert_eq!(found.items().len(), 2);
 }

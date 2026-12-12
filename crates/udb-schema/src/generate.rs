@@ -565,10 +565,48 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
                 "}}\n/** A whole row: writing one replaces the row with its key. */\nexport interface {ty}Create {{"
             );
             for (name, s) in &scalars {
-                let optional = if s.nullable { "?" } else { "" };
+                let optional = match s.nullable || s.default.is_some() {
+                    true => "?",
+                    false => "",
+                };
                 let _ = writeln!(w, "  {name}{optional}: {};", ts_field(s, true));
             }
-            let _ = writeln!(w, "}}\n");
+            // What a query may name: the fields a key, a unique value or an index orders.
+            let _ = writeln!(
+                w,
+                "}}\n/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */\nexport interface {ty}Where {{"
+            );
+            for (name, s) in scalars.iter().filter(|(_, s)| crate::redis::keyable(&s.ty)) {
+                let value = ts_field(s, true);
+                let _ = writeln!(w, "  {name}?: {value} | kv.Ops<{value}>;");
+            }
+            let _ = writeln!(
+                w,
+                "}}\n/** The fields to change; the key stays. */\nexport interface {ty}Update {{"
+            );
+            for (name, s) in
+                (scalars.iter()).filter(|(name, _)| !m.primary_key.iter().any(|k| k == name))
+            {
+                let _ = writeln!(w, "  {name}?: {};", ts_field(s, true));
+            }
+            let mut sets = vec![m.primary_key.clone()];
+            sets.extend(crate::redis::uniques(m));
+            let unique: Vec<String> = (sets.iter())
+                .map(|set| {
+                    let fields: Vec<String> = (set.iter())
+                        .filter_map(|f| {
+                            m.scalar(f)
+                                .map(|s| format!("{f}: {}", ts_type(&s.ty, true)))
+                        })
+                        .collect();
+                    format!("{{ {} }}", fields.join("; "))
+                })
+                .collect();
+            let _ = writeln!(
+                w,
+                "}}\n/** What names one row: its key, or a unique value. */\nexport type {ty}Unique = {};\n",
+                unique.join(" | ")
+            );
             continue;
         }
         let relations: Vec<(&str, &Relation, String)> = m
@@ -723,14 +761,29 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
     if kv {
         let _ = writeln!(
             w,
-            "/** The generated client: one store per model over a shared Redis connection. A row is found by its key; no call spans two rows. */\nexport class UnifiedDb {{\n  readonly redis: kv.RedisAdapter;"
+            "/** The generated client: one store per model over a shared Redis connection. Every call is one function of the library `udb push` loaded. */\nexport class UnifiedDb {{\n  readonly redis: kv.RedisAdapter;\n  /** The function library of this datasource. */\n  readonly lib = {};",
+            js(&format!(
+                "udb_{}",
+                schema.datasource().map_or("", |d| d.name.as_str())
+            ))?
         );
         for (m, ty, delegate) in &models {
-            let key = m.primary_key.first().and_then(|k| m.scalar(k));
-            let key = key.map_or("never".into(), |s| ts_field(s, true));
+            // A key of one field is its value; of several, an object of them.
+            let parts: Vec<String> = (m.primary_key.iter())
+                .filter_map(|k| m.scalar(k).map(|s| (k, ts_type(&s.ty, true))))
+                .map(|(k, ty)| match m.primary_key.len() {
+                    1 => ty,
+                    _ => format!("{k}: {ty}"),
+                })
+                .collect();
+            let key = match parts.len() {
+                0 => "never".to_string(),
+                1 => parts[0].clone(),
+                _ => format!("{{ {} }}", parts.join("; ")),
+            };
             let _ = writeln!(
                 w,
-                "  readonly {delegate}: kv.Store<{ty}, {ty}Create, {key}>;"
+                "  readonly {delegate}: kv.Store<{ty}, {ty}Create, {key}, {ty}Where, {ty}Unique, {ty}Update>;"
             );
         }
         let _ = writeln!(
@@ -750,6 +803,38 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
              /**\n * A client over Redis through an adapter from ./adapters, such as\n * `await createClient(nodeRedis(client))`.\n */\n\
              export async function createClient(adapter: kv.RedisAdapter | Promise<kv.RedisAdapter>): Promise<UnifiedDb> {{\n  return new UnifiedDb(await adapter);\n}}"
         );
+        // A function or procedure over redis models is one function of the library.
+        for routine in &schema.routines {
+            let returns = match &routine.kind {
+                crate::logic::RoutineKind::Function { returns } => Some(returns),
+                crate::logic::RoutineKind::Procedure => None,
+                _ => continue,
+            };
+            let p = ts_params(routine)?;
+            let name = &routine.name;
+            let types: Vec<&Type> = routine.params.iter().map(|p| &p.ty).collect();
+            let values: Vec<String> = (routine.params.iter())
+                .map(|p| format!("args.{}", p.name))
+                .collect();
+            let call = format!(
+                "kv.routine(db, {}, {}, [{}])",
+                js(name)?,
+                js(&types)?,
+                values.join(", ")
+            );
+            let (ty, body) = match returns {
+                Some(returns) => {
+                    let ty = format!("{} | null", ts_type(returns, false));
+                    (ty.clone(), format!("return (await {call}) as {ty};"))
+                }
+                None => ("void".to_string(), format!("await {call};")),
+            };
+            let _ = writeln!(
+                w,
+                "\n/** The schema's `{name}` routine: one function call on the server, alone and whole. */\nexport async function {name}(db: UnifiedDb{}): Promise<{ty}> {{\n  {body}\n}}",
+                p.args
+            );
+        }
         return Ok(out);
     }
     let _ = writeln!(

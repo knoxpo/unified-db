@@ -1343,23 +1343,20 @@ fn roles_auth_and_rules_complete_hover_jump_and_format() {
 /// datasource cannot do is flagged at the model.
 #[test]
 fn a_model_is_placed_in_a_datasource_and_checked_against_it() {
-    let source = "datasource main {\n  provider \"postgresql\"\n}\ndatasource cache {\n  provider \"redis\"\n}\nmodel A in main {\n  id Int @id\n}\nmodel S in cache {\n  id Int @id\n  @@index([id])\n}\n";
+    let source = "datasource main {\n  provider \"postgresql\"\n}\ndatasource cache {\n  provider \"redis\"\n}\nmodel A in main {\n  id Int @id\n}\nmodel S in cache {\n  id Int @id\n  @@tenant\n}\n";
     assert_eq!(
         labels(&source.replace("model S in cache", "model S in |")),
         ["main", "cache"]
     );
-    has(
-        &labels(&source.replace("  @@index([id])", "  @@|")),
-        &["ttl"],
-    );
+    has(&labels(&source.replace("  @@tenant", "  @@|")), &["ttl"]);
     let found = diagnostics(source, None);
     assert_eq!(
         found[0]["message"],
-        "model `S`: @@index is not supported on datasource `cache` (redis)"
+        "model `S`: @@tenant is not supported on datasource `cache` (redis)"
     );
     assert_eq!(found[0]["range"]["start"]["line"], 9);
     assert_eq!(
-        diagnostics(&source.replace("  @@index([id])", "  @@ttl(30)"), None),
+        diagnostics(&source.replace("  @@tenant", "  @@ttl(30)"), None),
         json!([])
     );
 }

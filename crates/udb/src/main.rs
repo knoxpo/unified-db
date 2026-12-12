@@ -484,7 +484,11 @@ fn push_redis(
     let mut redis = udb::redis::Redis::connect(url)?;
     udb::redis_push::check(&mut redis, part)?;
     let recorded = udb::redis_push::recorded(&mut redis)?;
-    let plan = udb::redis_push::plan(part, &recorded, prune)?;
+    let lib = udb::redis_fn::name(name);
+    let loaded = udb::redis_push::loaded(&mut redis, &lib)?;
+    let interrupted = redis.command(&["HEXISTS", udb::redis_push::META, "building"])?
+        == udb::redis::Reply::Int(1);
+    let plan = udb::redis_push::plan(part, &recorded, loaded.as_deref(), interrupted, prune)?;
     for note in &plan.notes {
         eprintln!("note: {note}");
     }
@@ -513,7 +517,7 @@ fn push_redis(
         println!("already up to date");
         return Ok(());
     }
-    let removed = udb::redis_push::apply(&mut redis, &plan, source)?;
+    let removed = udb::redis_push::apply(&mut redis, &plan, &lib, source)?;
     println!("applied {} steps, removed {removed} keys", steps.len());
     Ok(())
 }

@@ -1,7 +1,8 @@
 # Redis datasource
 
-A `datasource` with `provider "redis"` holds models as keys in a Redis server. It is a
-key-value store here and nothing more: a row is found by its primary key, alone. The schema
+A `datasource` with `provider "redis"` holds models as keys in a Redis server. A row is one
+hash; its unique values, indexes, defaults and relations are kept by a function library
+that `udb push` loads into the server, so they change together with the row. The schema
 language is in [schema-language.md](schema-language.md); a schema may place some models in
 PostgreSQL and others in Redis (Several datasources).
 
@@ -13,14 +14,27 @@ datasource cache {
 }
 
 model Session in cache {
-  token      Text       @id
+  id         Uuid       @id @default(uuid())
+  token      Text       @unique
   customerId Int
-  tier       Tier
+  tier       Tier       @default("basic")
+  createdAt  Timestamp  @default(now())
   tags       Text[]
   seenAt     Timestamp?
 
   @@map("session")
+  @@index([customerId, createdAt])
   @@ttl(3600)
+}
+
+model Member in cache {
+  teamId Int
+  userId Text
+  role   Text
+  team   Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@id([teamId, userId])
+  @@index([teamId])
 }
 ```
 
@@ -29,44 +43,145 @@ model Session in cache {
 | Taken | Meaning |
 | --- | --- |
 | columns of `Bool`, `Int`, `Float`, `Decimal`, `Text`, `Varchar`, `Bytes`, `Uuid`, `Timestamp`, `Date`, `Time`, `Interval`, `Json`, an enum, and lists of these | stored exactly; nullable with `?` |
-| one `@id` column | the key |
+| `@id`, `@@id([a, b])` | the key, of one field or several |
+| `@unique`, `@@unique([a, b])`, `@@index([a], unique: true)` | no two rows hold the same values; a row with a null among them is not counted |
+| `@@index([a, b])` | answers equality on its leading fields and a range on the next, in its order |
+| `@default(literal)`, `@default(now())`, `@default(uuid())` | filled in the server when a write leaves the field out. `now()` is the server's clock; a `uuid()` is made from 16 random bytes the client sends with the call, since Lua has no secure randomness |
+| a relation to a model of the same datasource | the row it points at must exist; `onDelete` is `Restrict`, `Cascade` or `SetNull`, run when that row is deleted |
 | `@map`, `@@map("name")` | `@@map` is the key prefix (default: the model's name). It is an ASCII identifier, so it has no `:`, and two models of a datasource cannot share one: a key of one model is never another's |
+| `@was("old")`, `@@was("old")` | a push renames the field in every row, or moves the rows to the new prefix (see Push) |
 | `@@ttl(seconds)` | the row is removed that many whole seconds after it was last written |
+| `function`, `procedure` over the datasource's models | compiled into the library; one call each (see Routines) |
+
+A key field, and a field of `@unique` or `@@index`, is `Bool`, `Int`, `Text`, `Varchar`,
+`Uuid`, `Timestamp`, `Date`, `Time` or an enum: the types whose values order as bytes.
 
 Everything else is refused when the schema is read, by name, such as
-`model `Session`: @@index is not supported on datasource `cache` (redis)`:
+`model `Session`: @@check is not supported on datasource `cache` (redis)`:
 
-- relations, `@edge` and traversals; `@unique`, `@@unique`, `@@index`, `@@jsonIndex`,
-  `@@vectorIndex`, `@@search`;
+- `@edge` and traversals; `@@jsonIndex`, `@@vectorIndex`, `@@search`;
 - `@@partition`, `@@tenant`, `@@shard`, `@@namespace`, `@@storage(MemoryOnly)`, `@@check`;
 - `@@allow`, `policy` blocks, `@deny`, and `rules` on the datasource: Redis has no row
   security, and a client-only check would be the only one;
-- `@default`: nothing fills a column in; a client writes every column;
-- `@was` and `@@was`: there is no migration to carry a rename;
-- a primary key of several fields; `Vector` and `File` columns; columns of a declared
-  `type`, whose shape a database checks and Redis does not;
-- functions, procedures and triggers over a redis model.
+- `@default(name())`, a function of the schema, and a default on a list;
+- a key, unique or index field of another type (`Float`, `Decimal`, `Json`, `Bytes`,
+  `Interval`, a list);
+- a relation that references anything but the other model's primary key; a relation to a
+  model with `@@ttl`, whose rows vanish without their `onDelete` running; a relation without
+  an `@@index` (or `@@unique`) that starts with its fields, by which the rows of one parent
+  are found: `relation `team` needs `@@index([teamId])``;
+- `Vector` and `File` columns; columns of a declared `type`, whose shape a database checks
+  and Redis does not;
+- triggers: a write by any other Redis client would bypass them.
 
 ## Storage
 
 - One hash per row at `<prefix>:<key>`: `session:abc`, `Counter:42`. A text, integer or
-  UUID key is written as itself.
+  UUID key is written as itself. A key of several fields is its parts joined by `:`, each
+  with `%` and `:` escaped: `Member:1:a%3Ab`.
 - Each column is one field of the hash, named as the schema names the field. Its value is
   the client runtime's tagged value in JSON text: `{"Int":7}`,
   `{"Text":"gold"}`, `"Null"`. An `Int` beyond 2^53 and a `Timestamp` in microseconds read
-  back exactly.
-- A write is `MULTI`, `DEL`, `HSET` of every column, `EXPIRE` when the model has `@@ttl`,
-  `EXEC`: a reader sees the old row or the new one, never a mix, and a row never outlives its
-  time because a write was cut short.
+  back exactly: the library never turns one into a Lua number on its way to a key or an
+  index. This is row format `1`; there is no other.
+- A unique set is the hash `<prefix>@unique:<fields>`, from the values to the row's key. An
+  index is the sorted set `<prefix>@index:<fields>`, every score 0, each member the values
+  in an encoding that orders as they do (null first) followed by the row's key. Field names
+  are joined by `,`: `session@index:customerId,createdAt`. A helper key has `@` after the
+  prefix, so it is never a row's.
+- **Expiry.** Redis removes an expired row and tells nobody; its index and unique entries
+  stay. Every read checks the row an entry names: an entry whose row is gone, or has other
+  values now, gives nothing and is removed, and a unique value held only by such an entry is
+  free. Results are exact; dead entries linger until a read or a write touches them.
 - Whether keys survive a restart is the server's persistence setting, not the schema's.
-- `udb validate` checks the models; `udb push` and `udb diff` record them (see Push);
-  `partitions` and `advise` have nothing to do for a redis datasource.
+- `udb validate` checks the models; `udb push` and `udb diff` load the library and record
+  the models (see Push); `partitions` and `advise` have nothing to do for a redis datasource.
 - `udb stats` and `udb studio` connect to a redis datasource through its `url env("NAME")`:
   `stats` reads the server's `INFO`, and the Studio browses the hashes under each model's
   prefix and runs one command at a time (see Statistics and Studio in
-  [postgres.md](postgres.md)). No other `udb` command connects to Redis.
+  [postgres.md](postgres.md)).
 - `udb stats` and the Studio do not check `version` against the server; `udb push` and
   `udb diff` do.
+
+## The function library
+
+`udb push` compiles the datasource's models and routines into one Lua library,
+`udb_<datasource>`, and loads it with `FUNCTION LOAD REPLACE`. A client holds no storage
+logic: every operation is one `FCALL` (`udb_cache_set`, `udb_cache_find`,
+`udb_cache_fn_<routine>`, …), which Redis runs alone, so a row, its unique values and its
+index entries change together and no reader sees a part.
+
+- The library checks what it is sent: a field the model lacks, a value of another type, a
+  value that is not one of an enum's, a null for a required field, a taken unique value
+  (`Conflict`), a missing parent row (`Constraint`). A refusal is an error
+  `UDB:<Code> <message>` and nothing is written. Everything that can refuse a write is
+  checked before its first command.
+- A server without `FUNCTION` (Redis before 7, some compatible servers) is refused by name
+  at push. A Redis Cluster is refused: a function may touch keys of one slot only.
+- **Functions are the server's, not a database's.** Two schemas with a datasource of one
+  name, pushed to two databases of one server, share one library and the second push
+  replaces the first's. Give each its own datasource name.
+
+Source: `crates/udb/src/redis_fn.rs` (the layout of each model, the routine compiler) and
+`crates/udb/src/redis_fn.lua` (what they run on).
+
+## Queries
+
+A query on a redis model is answered from its key, a unique value or an index, never by
+walking every row. In this order:
+
+| Conditions | How |
+| --- | --- |
+| equality on every field of the key | the row |
+| equality on every field of a unique set | the set, then the row |
+| equality on the leading fields of an `@@index`, a range (`<`, `<=`, `>`, `>=`) on the next | that range of the index, in its order or reversed |
+| any condition on an index's first field | the range of that index |
+| no condition at all, on a model with an `@@index` | the whole of its first index |
+| anything else | refused: `no key, unique value or index answers this query` |
+
+Every condition is checked again on each row found, so a condition no index orders (a
+*residual*) narrows the rows an index gave. Conditions compare `Bool`, `Int`, `Text`,
+`Varchar`, `Uuid`, `Timestamp`, `Date`, `Time` and enum fields. Order is the index's;
+`take` stops after that many rows. The whole range is read in one call: a query that
+matches very many rows blocks the server while it runs.
+
+## Routines
+
+A `function` or `procedure` whose models are all in one redis datasource is compiled to a
+function of the library and runs there in one call, alone: `FCALL udb_cache_fn_visits`.
+
+```
+function visits(customerId: Int): Int {
+  return count(Visit where Visit.customerId == customerId)
+}
+
+procedure forget(customerId: Int) {
+  delete Visit where Visit.customerId == customerId
+}
+```
+
+- Statements: `let`, assignment, `if`, `for` over rows (in key order) and over a range,
+  `return`, `raise`, `insert`, `update … where`, `delete … where`, calls of procedures.
+  Expressions: literals, variables, row and model fields, arithmetic, comparisons,
+  `&& || !`, declared functions, `count`, `exists`, `sum`, `min`, `max`, and the built-ins
+  `now`, `coalesce`, `length`, `abs`, `concat`, `epochSeconds`. The function forms (`fn`,
+  `findOne`, `update(Model, rows, …)`) compile to the same thing.
+- **Queries.** Each `where` is split when the schema is read: `Model.field == value` and
+  ranges are what an index can answer, the rest is checked on each row. One that no key or
+  index answers is an error naming the field:
+  `` `Session.tier` has no index on datasource `cache` (redis); add `@@index([tier])` or query by `token` ``.
+- **Values** are `Bool`, `Int`, `Text`, `Varchar`, `Uuid`, `Timestamp` and enums. Integer
+  arithmetic is exact or an error: Lua numbers are doubles, so an operand or result outside
+  ±2^53 fails the call with `integer out of exact range`. `/` and `%` are PostgreSQL's
+  integer division and remainder. A comparison or sum with null is null, as in SQL.
+- **Nothing may fail after a write.** Redis does not undo the earlier writes of a call, so a
+  `raise`, or a call of a routine that can raise, that is reachable after an `insert`,
+  `update` or `delete` is refused where the schema is read: move the checks first. What the
+  schema cannot see is said here: a later write of the same call that the library refuses
+  (a taken unique value, a missing parent) leaves the earlier ones made.
+- Refused by name: triggers, `Float`, `Decimal` and the other types, `avg`, the other
+  built-ins (`round`, `lower`, `upper`, `substring`, `padStart`, `toHex`, `hex`, `byteAt`,
+  `randomBytes`), whose result would depend on the server.
 
 ## Push
 
@@ -76,80 +191,119 @@ and no `--datasource` the URL names the PostgreSQL database, so a redis datasour
 is skipped, and said.
 
 1. The server is checked before anything: its major version is one the datasource lists
-   (7 or later when it lists none); it is not a Redis Cluster; and the rows it holds are in
-   the format this udb writes (`udb:meta` `format`, absent on a server never pushed to).
-   Each refusal names what was found.
+   (7 or later when it lists none); it is not a Redis Cluster; it has `FUNCTION`; and the
+   rows it holds are in the format this udb writes (`udb:meta` `format`, absent on a server
+   never pushed to). Each refusal names what was found.
 2. The file is compared with the hash `udb:meta`, which holds the row format (`1`) and each
-   model as it was last pushed, by key prefix.
-3. A model the file no longer has keeps its keys and its place in the record, with a note.
-   `--prune` removes its keys (`SCAN` and `UNLINK` under `prefix:`), and since that loses
-   data it also needs `--accept-data-loss`. Nothing else is removed: not another model's
-   keys, not a key outside every prefix.
+   model as it was last pushed, by key prefix, and with the library the server holds.
+3. The steps, in this order, each safe to run again:
+   - **load the function library**, when its text differs from the server's;
+   - **rename keys** for `@@was("old")`: every `old:<key>` becomes `new:<key>`, and the old
+     prefix's unique sets and indexes are removed;
+   - **rename field** for `@was("old")`, in every row of the model;
+   - **rebuild the unique values and indexes** of a model whose recorded shape differs from
+     the file's and that has, or had, any: they are removed and written again from the rows.
+     Two rows that share a value a new `@unique` forbids stop the push with `Conflict`;
+   - **remove keys** of a model the file no longer has, only with `--prune`, and since that
+     loses data only with `--accept-data-loss` too: `SCAN` and `UNLINK` under `prefix:` and
+     `prefix@`. Without `--prune` the model keeps its keys and its place in the record, with
+     a note. Nothing else is removed: not another model's keys, not a key outside every
+     prefix.
 4. The record and one entry of the list `udb:history` (server time, the steps, the schema
    file's text) are written in one `MULTI`.
 
 `udb diff FILE` prints the steps and writes nothing. Pushing the same file again plans
-nothing and records nothing. A push is not one transaction here: removing keys walks the
-keyspace. Each step is safe to run again and the record is written last, so a push that
-stops early leaves the old record and the next push plans the same steps.
+nothing and records nothing. A push is not one transaction here: a rename or a rebuild walks
+the keyspace. While one rebuilds, `udb:meta` holds `building` and every function of the
+library answers `Busy`, so nothing reads an index that is half there. The record is written
+last, and clears `building`; a push that stops early leaves the old record, and the next
+push plans the same steps and rebuilds every index.
 
-A changed model (a new column, another type, another `@@ttl`) is recorded and reported;
-rows already written keep the shape they were written with. No model may use the key prefix
-`udb`.
+A changed column (another type, a new column without a default) is recorded and reported;
+rows already written keep the values they were written with. No model may use the key
+prefix `udb`.
 
 Source: `crates/udb/src/redis_push.rs`.
 
 ## TypeScript client
 
-`udb generate` writes a key-value client for a redis datasource, with `runtime/kv.ts` and
+`udb generate` writes a client for a redis datasource, with `runtime/kv.ts` and
 `adapters/node-redis.ts` (yours to edit, like the other runtime files).
 
 ```ts
 import { createClient as redis } from "redis";
 import { nodeRedis } from "./adapters/node-redis.ts";
-import { createClient } from "./unified_db.ts";
+import { createClient, visits } from "./unified_db.ts";
 
 const db = await createClient(nodeRedis(await redis({ url }).connect()));
-await db.session.set({ token: "abc", customerId: 7, tier: "gold", tags: [] });
-const session = await db.session.get("abc"); // the row, or null
-await db.session.expire("abc", 600); // or null: keep it for good
-await db.session.ttl("abc"); // seconds left; null: stays; undefined: no row
-await db.session.delete("abc"); // false when there was none
+const made = await db.session.create({ token: "abc", customerId: 7, tags: [] }); // defaults filled in Redis
+await db.session.findUnique({ token: "abc" }); // by the key or a unique value; or null
+await db.session.findMany({ where: { customerId: 7, createdAt: { gte: since } }, take: 20, desc: true });
+await db.session.count({ where: { customerId: 7 } });
+await db.session.update(made.id, { seenAt: new Date() }); // the row, or null
+await db.session.set({ ...made, tier: "gold" }); // the whole row, replacing any with its key
+await db.session.get(made.id); // the row, or null
+await db.member.get({ teamId: 1, userId: "u1" }); // a key of several fields is an object
+await db.session.expire(made.id, 600); // or null: keep it for good
+await db.session.ttl(made.id); // seconds left; null: stays; undefined: no row
+await db.session.delete(made.id); // false when there was none
+await visits(db, { customerId: 7 }); // a routine: one call
 ```
 
-- `set` writes the whole row, replacing any row with its key, and starts `@@ttl` anew. A
-  nullable column left out is null.
-- Before anything is sent the client refuses a missing or mistyped column, a value that is
-  not one of an enum's, and a field the model does not have, as `Invalid`.
-- No call reads or writes more than one row; there is no query by anything but the key.
+- Every call is one `FCALL`: the model, the shape of the call as JSON, then each value as
+  it is stored. `set` and `create` write the whole row and start `@@ttl` anew; a field left
+  out takes its default, or null. `create` refuses a key that exists (`Conflict`); `update`
+  changes the fields given and never the key.
+- A condition is a value (equality) or `{ equals, not, lt, lte, gt, gte }`. The `where` type
+  lists the fields that can be compared; whether a key or an index answers a query is
+  decided by the server, which refuses one that none does (`Invalid`).
+- Before anything is sent the client refuses a missing required column without a default, a
+  mistyped value, a value that is not one of an enum's, and a field the model does not
+  have, as `Invalid`. The library refuses the same, and what only it can know, with its
+  code: `Conflict`, `Constraint`, `Invalid`, `Busy`, `Range`, `Raised`.
+- A server the schema was never pushed to has no library: `Configuration`, with `run udb push`.
 - An adapter is three functions (`command`, `multi`, `close`); `nodeRedis` takes a connected
   node-redis client.
 
 ## Not built
 
-- A Go client for a redis datasource. The Go PostgreSQL client makes the redis writes of
-  an action ([schema-language.md](schema-language.md), Actions) over a `Redis` the program
-  supplies; it has no model API for redis.
-- Reading redis from an action, and writing columns of types other than those listed under
-  Actions.
-- Secondary indexes, scans, counters, lists, sets, streams and publish/subscribe.
-- Defaults, relations and references checked across datasources.
+- A Go client for a redis datasource.
+- Reading redis from an action.
+- Paging: a cursor on `findMany`, a bound or `chunk` on a routine's loop over rows, and
+  `setMany`/`getMany`/`deleteMany`. Aggregates other than `count` in the client.
+- A `where` type that admits only the queries an index answers: the server refuses the
+  others at run time.
+- `udb explain` for a routine's commands.
+- Counters, lists, sets, streams and publish/subscribe.
+- Relations and references checked across datasources.
 - Checking the server's persistence setting.
-- Waiting on where Redis will run in production (whether it has `FUNCTION`): the function
-  library and everything that needs several keys to change together, which is `@unique`,
-  `@@index`, composite keys, `@default`, queries, routines, relations, `@was` and `@@was`,
-  the outbox with its per-row version, and a Go model API.
-- Waiting on whether rows in the present format exist anywhere outside this repository:
-  row format 2 (plain text per field) and `udb push --reencode`. The generated clients do
-  not read `udb:meta` yet, so a client is not refused by a server in another format.
+- Changing a column's type in rows already written.
+- A check, in the generated clients, that the library the server holds is the one their
+  schema was pushed with. The clients do not read `udb:meta`.
 
 ## Evidence
 
-Run on 2026-12-12 against `redis:8` in Docker: `UDB_REDIS_URL=... cargo test -p udb --test
-redis`. `udb diff` prints the steps and writes nothing; a push records the models and plans
-nothing the second time; a dropped model's keys stay without `--prune`, stay when
-`--prune` comes without `--accept-data-loss`, and go with both, leaving the other model's
-row; a server of an unlisted major version and a server whose `udb:meta` says another row
-format are refused before anything is written. Not run: Redis 7, Valkey, a Redis Cluster
-(its refusal is read from `INFO` and was not exercised), TLS, a schema with a postgresql
-and a redis datasource pushed together with `--url`.
+Run on 2026-12-12 against `redis:8` in Docker.
+
+`UDB_REDIS_URL=... cargo test -p udb --test redis`: `udb diff` prints the steps and writes
+nothing; a push loads the library, records the models and plans nothing the second time; a
+dropped model's keys stay without `--prune`, stay when `--prune` comes without
+`--accept-data-loss`, and go with both, leaving the other model's row; a server of an
+unlisted major version and a server whose `udb:meta` says another row format are refused
+before anything is written; a `@unique` and an `@@index` added to a model with rows are
+built from them; `@@was` moves the rows and `@was` renames the field in each; a `@unique`
+two rows share stops the push, every call answers `Busy` until a push completes, and the
+next push rebuilds the indexes.
+
+`UDB_REDIS_URL=... npm test` in `clients/typescript` (`test/kv.test.ts`): every type reads
+back exactly; defaults are filled in the server; a taken unique value is refused and leaves
+nothing behind; an index answers equality, ranges, order, `take` and a residual condition; a
+query no index answers is refused; an update moves the row's index entries and unique
+value; a row that expires leaves no ghost in an index and frees its unique value; a key of
+several fields; a relation refuses a missing parent and its `Cascade` removes the children;
+a function and a procedure run in the server.
+
+Not run: Redis 7, Valkey, a Redis Cluster and a server without `FUNCTION` (their refusals
+are read from `INFO` and the `FUNCTION LIST` reply and were not exercised), TLS, a schema
+with a postgresql and a redis datasource pushed together with `--url`, `Restrict` and
+`SetNull` on a live server, an index range of more than a few rows.

@@ -348,8 +348,8 @@ switches have no syntax.
 
 - **Defaults.** On PostgreSQL `@default` is a column `DEFAULT`, so a row gets it whoever
   inserts it. The TypeScript client also fills `uuid()`, `now()` and literal defaults
-  itself on create; a function default is left to the database. A redis model takes no
-  `@default`.
+  itself on create; a function default is left to the database. On Redis the function
+  library fills `uuid()`, `now()` and literal defaults ([redis.md](redis.md)).
 - **A type change is a cast.** A changed field type is sent as `ALTER COLUMN … TYPE … USING
   column::type` and needs `--accept-data-loss`, widening changes included. PostgreSQL
   converts the stored values, and the push fails if one cannot be cast.
@@ -384,7 +384,9 @@ Functions, procedures and triggers are written in the schema file in a small typ
 with braces. It is not SQL: names are the file's model and field names, values are checked
 against the schema, and every mistake is a parse error with a line and column, so the editor
 shows it through the language server. `udb push` compiles routines to PL/pgSQL
-([postgres.md](postgres.md)).
+([postgres.md](postgres.md)); a function or procedure over the models of a redis datasource
+is compiled into that datasource's function library instead, with the limits
+[redis.md](redis.md) lists (Routines).
 
 ```
 function orderTotal(orderId: Int): Int {
@@ -945,7 +947,7 @@ source` says which one holds a model.
   writes to a redis one, which its client makes after the commit and outside it.
 - A model may use only what its datasource supports. One table says what each provider
   takes, so the parser, the language server and every command refuse the same thing in the
-  same words: `model `Session`: @@index is not supported on datasource `cache` (redis)`.
+  same words: `model `Session`: @@check is not supported on datasource `cache` (redis)`.
   `@@ttl` is refused on PostgreSQL; a redis model takes what [redis.md](redis.md) lists.
 - Two tables of one name are allowed when they are in different datasources.
 - Imports: importing a model written `in source` brings that datasource along, and a
@@ -962,7 +964,8 @@ A schema with several datasources: `udb validate`, `diff`, `push`, `partitions` 
 cover each `postgresql` datasource in turn, each with its own connection, transaction and
 migration history, printing `-- datasource NAME` before each. `--datasource NAME` picks one;
 `--url` needs it. A push that fails at a later datasource leaves the earlier ones applied.
-`udb validate` also checks the redis models; nothing is ever pushed to Redis. `udb stats`
+`udb validate` also checks the redis models; `udb push` loads their function library and
+records them ([redis.md](redis.md), Push). `udb stats`
 and `udb studio` read every datasource, redis ones included.
 
 ```sh

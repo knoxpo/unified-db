@@ -59,26 +59,26 @@ const POSTGRESQL: Caps = Caps {
     ttl: false,
 };
 
-// ponytail: Redis is a key-value store here, one hash per row found by its key. Secondary
-// indexes, relations and defaults need work in the clients; add a flag when one is built.
+// A row is one hash; unique values, indexes, defaults and relations are kept by the function
+// library `udb push` loads (`crate::redis` says what each may hold).
 const REDIS: Caps = Caps {
-    relations: false,
-    unique: false,
-    indexes: false,
+    relations: true,
+    unique: true,
+    indexes: true,
     search: false,
     partition: false,
     tenant: false,
     shard: false,
     rules: false,
     checks: false,
-    routines: false,
-    defaults: false,
-    renames: false,
+    routines: true,
+    defaults: true,
+    renames: true,
     namespaces: false,
     memory_only: false,
     special_types: false,
     composites: false,
-    composite_key: false,
+    composite_key: true,
     ttl: true,
 };
 
@@ -173,6 +173,9 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
                 source.name, source.provider
             )));
         }
+        if source.provider == Provider::Redis {
+            crate::redis::check_model(schema, &source.name, m).map_err(at)?;
+        }
         for name in crate::deps::model(m).names {
             let other = schema.model(&name).and_then(|o| schema.datasource_of(o));
             if let Some(other) = other
@@ -211,6 +214,18 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
                         "functions, procedures and triggers are not supported on datasource `{}` ({})",
                         source.name, source.provider
                     )));
+                }
+                if let Some(source) = source.filter(|d| d.provider == Provider::Redis) {
+                    let all: Vec<&crate::logic::Routine> = (schema.routines.iter())
+                        .filter(|r| {
+                            !matches!(r.kind, crate::logic::RoutineKind::Action { .. })
+                                && (crate::logic::models(r).iter())
+                                    .filter_map(|m| schema.model(m))
+                                    .filter_map(|m| schema.datasource_of(m))
+                                    .all(|d| d.name == source.name)
+                        })
+                        .collect();
+                    crate::redis::check_routine(schema, &source.name, routine, &all).map_err(at)?;
                 }
             }
             _ => {}

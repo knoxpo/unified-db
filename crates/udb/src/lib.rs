@@ -13,6 +13,7 @@ pub mod introspect;
 pub mod logic;
 pub mod migrate;
 pub mod redis;
+pub mod redis_fn;
 pub mod redis_push;
 pub mod stats;
 pub mod studio;

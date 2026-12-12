@@ -10,8 +10,9 @@
 //! `MULTI`, so a push that stops early leaves the old record and the next push plans the
 //! same steps.
 //!
-//! Not here, because each waits on a decision (design decisions 10 and 44): row format 2
-//! and re-encoding, the function library, indexes, renames.
+//! A push also loads the datasource's function library (`redis_fn`), carries `@@was` and
+//! `@was` renames, and rebuilds the unique values and index entries of a model whose shape
+//! changed. While it rebuilds, `udb:meta` holds `building` and the library answers no call.
 use crate::Result;
 use crate::redis::{Redis, Reply};
 use serde_json::{Map, Value, json};
@@ -29,6 +30,14 @@ pub type Recorded = BTreeMap<String, Value>;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
+    /// The library text to load, when the server's differs.
+    pub library: Option<String>,
+    /// `@@was`: key prefixes renamed, old to new.
+    pub renames: Vec<(String, String)>,
+    /// `@was`: fields renamed, as model, key prefix, old name, new name.
+    pub refields: Vec<(String, String, String, String)>,
+    /// Models whose unique values and index entries are rebuilt, as name and key prefix.
+    pub reindex: Vec<(String, String)>,
     /// Key prefixes whose keys are removed: models the file no longer has, with `--prune`.
     pub remove: Vec<String>,
     /// What `remove` loses, one line per model; a push needs `--accept-data-loss` for them.
@@ -43,9 +52,20 @@ pub struct Plan {
 impl Plan {
     /// The steps as lines, for `udb diff` and the history entry.
     pub fn steps(&self) -> Vec<String> {
-        let mut out: Vec<String> = (self.remove.iter())
-            .map(|prefix| format!("remove keys {prefix}:*"))
-            .collect();
+        let mut out = Vec::new();
+        if self.library.is_some() {
+            out.push("load the function library".to_string());
+        }
+        for (old, new) in &self.renames {
+            out.push(format!("rename keys {old}:* to {new}:*"));
+        }
+        for (model, _, old, new) in &self.refields {
+            out.push(format!("rename field {model}.{old} to {new}"));
+        }
+        for (model, _) in &self.reindex {
+            out.push(format!("rebuild the unique values and indexes of {model}"));
+        }
+        out.extend((self.remove.iter()).map(|prefix| format!("remove keys {prefix}:*")));
         if self.changed {
             out.push(format!(
                 "record {} models in {META}, format {FORMAT}",
@@ -160,10 +180,53 @@ pub fn recorded(redis: &mut Redis) -> Result<Recorded> {
 
 /// Compares the part with the record. A model the file no longer has keeps its keys and its
 /// place in the record until `prune`.
-pub fn plan(part: &Schema, recorded: &Recorded, prune: bool) -> Result<Plan> {
+pub fn plan(
+    part: &Schema,
+    recorded: &Recorded,
+    loaded: Option<&str>,
+    interrupted: bool,
+    prune: bool,
+) -> Result<Plan> {
     let wanted = models(part)?;
     let mut plan = Plan::default();
+    let library = crate::redis_fn::library(part)?;
+    if loaded != Some(library.as_str()) {
+        plan.library = Some(library);
+    }
     let name = |model: &Value| model["name"].as_str().unwrap_or("?").to_string();
+    let has = |model: &Value, field: &str| {
+        (model["fields"].as_array().into_iter().flatten()).any(|f| f["name"] == field)
+    };
+    let indexed = |model: &Value| {
+        ["unique", "indexes"]
+            .iter()
+            .any(|key| model[key].as_array().is_some_and(|sets| !sets.is_empty()))
+    };
+    for m in &part.models {
+        // `@@was("old")`: the rows under the old prefix are this model's.
+        let old = (m.was.as_ref()).filter(|old| {
+            recorded.contains_key(*old) && !recorded.contains_key(&m.table) && plain(old)
+        });
+        if let Some(old) = old {
+            plan.renames.push((old.clone(), m.table.clone()));
+        }
+        let before = recorded.get(old.unwrap_or(&m.table));
+        for (field, s) in m.scalars() {
+            let renamed = (s.was.as_ref())
+                .filter(|was| before.is_some_and(|before| has(before, was) && !has(before, field)));
+            if let Some(was) = renamed {
+                let (model, prefix) = (m.name.clone(), m.table.clone());
+                plan.refields
+                    .push((model, prefix, was.clone(), field.to_string()));
+            }
+        }
+        let now = &wanted[&m.table];
+        // A push that stopped while rebuilding left `building` set: every index is rebuilt.
+        let changed = before != Some(now) && (indexed(now) || before.is_some_and(indexed));
+        if changed || (interrupted && indexed(now)) {
+            plan.reindex.push((m.name.clone(), m.table.clone()));
+        }
+    }
     for (prefix, model) in recorded {
         match wanted.get(prefix) {
             Some(now) if now == model => {}
@@ -171,6 +234,7 @@ pub fn plan(part: &Schema, recorded: &Recorded, prune: bool) -> Result<Plan> {
                 "model `{}` changed: rows already written keep the shape they were written with",
                 name(now)
             )),
+            None if plan.renames.iter().any(|(old, _)| old == prefix) => {}
             None if prune => {
                 plan.remove.push(prefix.clone());
                 plan.destructive.push(format!(
@@ -192,43 +256,126 @@ pub fn plan(part: &Schema, recorded: &Recorded, prune: bool) -> Result<Plan> {
     Ok(plan)
 }
 
-/// Removes every key under `prefix:`, in chunks. Safe to run again: it removes what is left.
-fn remove(redis: &mut Redis, prefix: &str) -> Result<u64> {
-    let pattern = format!("{prefix}:*");
-    let (mut cursor, mut removed) = ("0".to_string(), 0);
+/// Hands every key that begins with `lead` to `each`, in chunks. The keys are a snapshot of
+/// each chunk, so `each` may remove or rename them.
+fn each_key(
+    redis: &mut Redis,
+    lead: &str,
+    mut each: impl FnMut(&mut Redis, &[String]) -> Result<()>,
+) -> Result<()> {
+    let pattern = format!("{lead}*");
+    let mut cursor = "0".to_string();
     loop {
         let reply = redis.command(&["SCAN", &cursor, "MATCH", &pattern, "COUNT", "500"])?;
         let [next, keys] = reply.items() else {
             return Err("Redis: SCAN did not answer with a cursor and keys".into());
         };
-        // Only keys that begin with the prefix itself, whatever the pattern matched.
-        let lead = format!("{prefix}:");
-        let keys: Vec<&str> = (keys.items().iter())
+        // Only keys that begin with the lead itself, whatever the pattern matched.
+        let keys: Vec<String> = (keys.items().iter())
             .filter_map(Reply::text)
-            .filter(|key| key.starts_with(&lead))
+            .filter(|key| key.starts_with(lead))
+            .map(str::to_string)
             .collect();
         if !keys.is_empty() {
-            let mut command = vec!["UNLINK"];
-            command.extend(keys.iter().copied());
-            if let Reply::Int(count) = redis.command(&command)? {
-                removed += count as u64;
-            }
+            each(redis, &keys)?;
         }
         cursor = next.text().unwrap_or("0").to_string();
         if cursor == "0" {
-            return Ok(removed);
+            return Ok(());
         }
     }
 }
 
-/// Runs the plan: the removals, then the record and its history entry in one `MULTI`.
-/// `source` is the schema file's text. Gives the number of keys removed.
-pub fn apply(redis: &mut Redis, plan: &Plan, source: &str) -> Result<u64> {
+/// Removes every key that begins with `lead`. Safe to run again: it removes what is left.
+fn remove(redis: &mut Redis, lead: &str) -> Result<u64> {
+    let mut removed = 0;
+    each_key(redis, lead, |redis, keys| {
+        let mut command = vec!["UNLINK"];
+        command.extend(keys.iter().map(String::as_str));
+        if let Reply::Int(count) = redis.command(&command)? {
+            removed += count as u64;
+        }
+        Ok(())
+    })?;
+    Ok(removed)
+}
+
+/// Calls a maintenance function of the library with the keys of every row of `prefix`.
+fn each_row(
+    redis: &mut Redis,
+    function: &str,
+    model: &str,
+    prefix: &str,
+    shape: &str,
+) -> Result<()> {
+    let lead = format!("{prefix}:");
+    each_key(redis, &lead, |redis, keys| {
+        let mut command = vec!["FCALL", function, "0", model, shape];
+        command.extend(keys.iter().map(|key| &key[lead.len()..]));
+        redis.command(&command).map(|_| ())
+    })
+}
+
+/// The text of the library `name` as the server holds it. A server without functions is
+/// refused by name: nothing falls back to commands sent one by one.
+pub fn loaded(redis: &mut Redis, name: &str) -> Result<Option<String>> {
+    let reply = redis
+        .command(&["FUNCTION", "LIST", "LIBRARYNAME", name, "WITHCODE"])
+        .map_err(|e| {
+            format!("the server has no Redis Functions ({e}); a redis datasource needs Redis 7 or later, or Valkey, with FUNCTION")
+        })?;
+    for library in reply.items() {
+        let field = |name: &str| {
+            (library.items().chunks(2))
+                .find(|pair| pair[0].text() == Some(name))
+                .and_then(|pair| pair.get(1))
+                .and_then(Reply::text)
+        };
+        if field("library_name") == Some(name) {
+            return Ok(field("library_code").map(str::to_string));
+        }
+    }
+    Ok(None)
+}
+
+/// Runs the plan: the library, the renames, the rebuilt indexes and the removals, then the
+/// record and its history entry in one `MULTI`. `source` is the schema file's text. Gives
+/// the number of keys removed.
+pub fn apply(redis: &mut Redis, plan: &Plan, lib: &str, source: &str) -> Result<u64> {
+    let rebuilds =
+        !(plan.renames.is_empty() && plan.refields.is_empty() && plan.reindex.is_empty());
+    if rebuilds {
+        redis.command(&["HSET", META, "building", "1"])?;
+    }
+    if let Some(library) = &plan.library {
+        redis.command(&["FUNCTION", "LOAD", "REPLACE", library])?;
+    }
+    for (old, new) in &plan.renames {
+        let lead = format!("{old}:");
+        each_key(redis, &lead, |redis, keys| {
+            for key in keys {
+                let to = format!("{new}:{}", &key[lead.len()..]);
+                redis.command(&["RENAME", key, &to])?;
+            }
+            Ok(())
+        })?;
+        remove(redis, &format!("{old}@"))?;
+    }
+    for (model, prefix, from, to) in &plan.refields {
+        let shape = json!({"from": from, "to": to}).to_string();
+        each_row(redis, &format!("{lib}_refield"), model, prefix, &shape)?;
+    }
+    for (model, prefix) in &plan.reindex {
+        remove(redis, &format!("{prefix}@unique:"))?;
+        remove(redis, &format!("{prefix}@index:"))?;
+        each_row(redis, &format!("{lib}_reindex"), model, prefix, "{}")?;
+    }
     let mut removed = 0;
     for prefix in &plan.remove {
-        removed += remove(redis, prefix)?;
+        removed += remove(redis, &format!("{prefix}:"))?;
+        removed += remove(redis, &format!("{prefix}@"))?;
     }
-    if !plan.changed && plan.remove.is_empty() {
+    if plan.steps().is_empty() {
         return Ok(removed);
     }
     let record: Map<String, Value> = plan.record.clone().into_iter().collect();
@@ -238,6 +385,7 @@ pub fn apply(redis: &mut Redis, plan: &Plan, source: &str) -> Result<u64> {
     let entry = json!({"at": seconds, "steps": plan.steps(), "schema": source}).to_string();
     redis.command(&["MULTI"])?;
     redis.command(&["HSET", META, "format", FORMAT, "models", &models])?;
+    redis.command(&["HDEL", META, "building"])?;
     redis.command(&["RPUSH", HISTORY, &entry])?;
     redis.command(&["EXEC"])?;
     Ok(removed)
@@ -259,16 +407,18 @@ mod tests {
     #[test]
     fn a_plan_records_what_changed_and_removes_only_with_prune() {
         let both = part(&format!("{SESSION}{COUNTER}"));
-        let first = plan(&both, &Recorded::new(), false).unwrap();
+        let lib = |part: &Schema| crate::redis_fn::library(part).unwrap();
+        let (both_lib, one_lib) = (lib(&both), lib(&part(SESSION)));
+        let first = plan(&both, &Recorded::new(), Some(&both_lib), false, false).unwrap();
         assert!(first.changed && first.remove.is_empty() && first.notes.is_empty());
         assert_eq!(first.steps(), ["record 2 models in udb:meta, format 1"]);
         // The same file again plans nothing.
-        let again = plan(&both, &first.record, true).unwrap();
+        let again = plan(&both, &first.record, Some(&both_lib), false, true).unwrap();
         assert_eq!((again.changed, again.steps().len()), (false, 0));
 
         // A model the file drops keeps its keys and its record until --prune.
         let one = part(SESSION);
-        let kept = plan(&one, &first.record, false).unwrap();
+        let kept = plan(&one, &first.record, Some(&one_lib), false, false).unwrap();
         assert!(kept.remove.is_empty() && kept.destructive.is_empty() && !kept.changed);
         assert_eq!(
             kept.notes,
@@ -276,7 +426,7 @@ mod tests {
                 "model `Counter` is not in the schema; its keys `Counter:*` are kept (remove them with --prune)"
             ]
         );
-        let pruned = plan(&one, &first.record, true).unwrap();
+        let pruned = plan(&one, &first.record, Some(&one_lib), false, true).unwrap();
         assert_eq!(pruned.remove, ["Counter"]);
         assert_eq!(
             pruned.destructive,
@@ -286,7 +436,7 @@ mod tests {
 
         // A changed model is said, not converted: nothing rewrites rows yet.
         let wider = part(&SESSION.replace("n Int", "n Int\n  m Int?"));
-        let changed = plan(&wider, &first.record, false).unwrap();
+        let changed = plan(&wider, &first.record, None, false, false).unwrap();
         assert!(changed.changed);
         assert!(
             changed
@@ -301,7 +451,7 @@ mod tests {
         }
         let own = part("model Own {\n  id Int @id\n  @@map(\"udb\")\n}\n");
         assert!(
-            plan(&own, &Recorded::new(), false)
+            plan(&own, &Recorded::new(), None, false, false)
                 .unwrap_err()
                 .contains("the key prefix `udb` holds what udb records")
         );

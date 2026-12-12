@@ -35,3 +35,40 @@ model Counter in cache {
   id   Int @id
   hits Int
 }
+
+// Found by more than the key: a unique token, and the visits of one customer in time order.
+model Visit in cache {
+  id         Uuid      @id @default(uuid())
+  token      Text      @unique
+  customerId Int
+  tier       Tier      @default("standard")
+  at         Timestamp @default(now())
+  note       Text?
+
+  @@index([customerId, at])
+}
+
+model Team in cache {
+  id   Int  @id
+  name Text
+}
+
+// A key of two fields; a member goes when its team does.
+model Member in cache {
+  teamId Int
+  userId Text
+  role   Text
+  team   Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@id([teamId, userId])
+  @@index([teamId])
+  @@index([userId])
+}
+
+function visits(customerId: Int): Int {
+  return count(Visit where Visit.customerId == customerId)
+}
+
+procedure forget(customerId: Int) {
+  delete Visit where Visit.customerId == customerId
+}

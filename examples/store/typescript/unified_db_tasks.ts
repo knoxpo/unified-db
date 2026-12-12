@@ -26,6 +26,24 @@ export interface TaskCreate {
   attempts: rt.IntInput;
   runAt?: rt.TimestampInput | null;
 }
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface TaskWhere {
+  id?: string | kv.Ops<string>;
+  kind?: TaskKind | kv.Ops<TaskKind>;
+  status?: TaskStatus | kv.Ops<TaskStatus>;
+  attempts?: rt.IntInput | kv.Ops<rt.IntInput>;
+  runAt?: rt.TimestampInput | null | kv.Ops<rt.TimestampInput | null>;
+}
+/** The fields to change; the key stays. */
+export interface TaskUpdate {
+  kind?: TaskKind;
+  status?: TaskStatus;
+  payload?: rt.Json;
+  attempts?: rt.IntInput;
+  runAt?: rt.TimestampInput | null;
+}
+/** What names one row: its key, or a unique value. */
+export type TaskUnique = { id: string };
 
 export interface SessionCache {
   token: string;
@@ -36,6 +54,17 @@ export interface SessionCacheCreate {
   token: string;
   customerId: rt.IntInput;
 }
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface SessionCacheWhere {
+  token?: string | kv.Ops<string>;
+  customerId?: rt.IntInput | kv.Ops<rt.IntInput>;
+}
+/** The fields to change; the key stays. */
+export interface SessionCacheUpdate {
+  customerId?: rt.IntInput;
+}
+/** What names one row: its key, or a unique value. */
+export type SessionCacheUnique = { token: string };
 
 export interface ProductCache {
   productId: bigint;
@@ -50,6 +79,20 @@ export interface ProductCacheCreate {
   price: rt.IntInput;
   tags: string[];
 }
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface ProductCacheWhere {
+  productId?: rt.IntInput | kv.Ops<rt.IntInput>;
+  name?: string | kv.Ops<string>;
+  price?: rt.IntInput | kv.Ops<rt.IntInput>;
+}
+/** The fields to change; the key stays. */
+export interface ProductCacheUpdate {
+  name?: string;
+  price?: rt.IntInput;
+  tags?: string[];
+}
+/** What names one row: its key, or a unique value. */
+export type ProductCacheUnique = { productId: rt.IntInput };
 
 export interface RateLimit {
   client: string;
@@ -60,14 +103,27 @@ export interface RateLimitCreate {
   client: string;
   hits: rt.IntInput;
 }
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface RateLimitWhere {
+  client?: string | kv.Ops<string>;
+  hits?: rt.IntInput | kv.Ops<rt.IntInput>;
+}
+/** The fields to change; the key stays. */
+export interface RateLimitUpdate {
+  hits?: rt.IntInput;
+}
+/** What names one row: its key, or a unique value. */
+export type RateLimitUnique = { client: string };
 
-/** The generated client: one store per model over a shared Redis connection. A row is found by its key; no call spans two rows. */
+/** The generated client: one store per model over a shared Redis connection. Every call is one function of the library `udb push` loaded. */
 export class UnifiedDb {
   readonly redis: kv.RedisAdapter;
-  readonly task: kv.Store<Task, TaskCreate, string>;
-  readonly sessionCache: kv.Store<SessionCache, SessionCacheCreate, string>;
-  readonly productCache: kv.Store<ProductCache, ProductCacheCreate, rt.IntInput>;
-  readonly rateLimit: kv.Store<RateLimit, RateLimitCreate, string>;
+  /** The function library of this datasource. */
+  readonly lib = "udb_tasks";
+  readonly task: kv.Store<Task, TaskCreate, string, TaskWhere, TaskUnique, TaskUpdate>;
+  readonly sessionCache: kv.Store<SessionCache, SessionCacheCreate, string, SessionCacheWhere, SessionCacheUnique, SessionCacheUpdate>;
+  readonly productCache: kv.Store<ProductCache, ProductCacheCreate, rt.IntInput, ProductCacheWhere, ProductCacheUnique, ProductCacheUpdate>;
+  readonly rateLimit: kv.Store<RateLimit, RateLimitCreate, string, RateLimitWhere, RateLimitUnique, RateLimitUpdate>;
   constructor(redis: kv.RedisAdapter) {
     this.redis = redis;
     const schema = kv.schema(SCHEMA);

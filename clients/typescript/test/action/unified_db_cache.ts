@@ -28,11 +28,35 @@ export interface SessionCreate {
   ok: boolean;
   score: number;
 }
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface SessionWhere {
+  token?: string | kv.Ops<string>;
+  customerId?: rt.IntInput | kv.Ops<rt.IntInput>;
+  tier?: Tier | kv.Ops<Tier>;
+  note?: string | null | kv.Ops<string | null>;
+  seenAt?: rt.TimestampInput | null | kv.Ops<rt.TimestampInput | null>;
+  ref?: string | null | kv.Ops<string | null>;
+  ok?: boolean | kv.Ops<boolean>;
+}
+/** The fields to change; the key stays. */
+export interface SessionUpdate {
+  customerId?: rt.IntInput;
+  tier?: Tier;
+  note?: string | null;
+  seenAt?: rt.TimestampInput | null;
+  ref?: string | null;
+  ok?: boolean;
+  score?: number;
+}
+/** What names one row: its key, or a unique value. */
+export type SessionUnique = { token: string };
 
-/** The generated client: one store per model over a shared Redis connection. A row is found by its key; no call spans two rows. */
+/** The generated client: one store per model over a shared Redis connection. Every call is one function of the library `udb push` loaded. */
 export class UnifiedDb {
   readonly redis: kv.RedisAdapter;
-  readonly session: kv.Store<Session, SessionCreate, string>;
+  /** The function library of this datasource. */
+  readonly lib = "udb_cache";
+  readonly session: kv.Store<Session, SessionCreate, string, SessionWhere, SessionUnique, SessionUpdate>;
   constructor(redis: kv.RedisAdapter) {
     this.redis = redis;
     const schema = kv.schema(SCHEMA);

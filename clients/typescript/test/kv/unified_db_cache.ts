@@ -3,7 +3,7 @@ import type * as rt from "../../runtime/values.ts";
 import * as kv from "../../runtime/kv.ts";
 
 /** The schema model this client was generated from. */
-export const SCHEMA = "{\"version\":1,\"enums\":[{\"name\":\"Tier\",\"values\":[\"standard\",\"gold\"]}],\"types\":[],\"models\":[{\"name\":\"Session\",\"ttl\":60,\"table\":\"session\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"token\",\"kind\":{\"Scalar\":{\"column\":\"token\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customerId\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"tier\",\"kind\":{\"Scalar\":{\"column\":\"tier\",\"ty\":{\"Enum\":\"Tier\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"tags\",\"kind\":{\"Scalar\":{\"column\":\"tags\",\"ty\":{\"Array\":\"Text\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"seenAt\",\"kind\":{\"Scalar\":{\"column\":\"seenAt\",\"ty\":\"Timestamp\",\"nullable\":true,\"default\":null,\"was\":null}}}],\"primary_key\":[\"token\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Counter\",\"table\":\"Counter\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"hits\",\"kind\":{\"Scalar\":{\"column\":\"hits\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null}],\"datasource\":{\"name\":\"cache\",\"provider\":\"redis\",\"rules\":\"database\"}}";
+export const SCHEMA = "{\"version\":1,\"enums\":[{\"name\":\"Tier\",\"values\":[\"standard\",\"gold\"]}],\"types\":[],\"models\":[{\"name\":\"Session\",\"ttl\":60,\"table\":\"session\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"token\",\"kind\":{\"Scalar\":{\"column\":\"token\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customerId\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"tier\",\"kind\":{\"Scalar\":{\"column\":\"tier\",\"ty\":{\"Enum\":\"Tier\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"tags\",\"kind\":{\"Scalar\":{\"column\":\"tags\",\"ty\":{\"Array\":\"Text\"},\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"seenAt\",\"kind\":{\"Scalar\":{\"column\":\"seenAt\",\"ty\":\"Timestamp\",\"nullable\":true,\"default\":null,\"was\":null}}}],\"primary_key\":[\"token\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Counter\",\"table\":\"Counter\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"hits\",\"kind\":{\"Scalar\":{\"column\":\"hits\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Visit\",\"table\":\"Visit\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Uuid\",\"nullable\":false,\"default\":\"Uuid\",\"was\":null}}},{\"name\":\"token\",\"kind\":{\"Scalar\":{\"column\":\"token\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"customerId\",\"kind\":{\"Scalar\":{\"column\":\"customerId\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"tier\",\"kind\":{\"Scalar\":{\"column\":\"tier\",\"ty\":{\"Enum\":\"Tier\"},\"nullable\":false,\"default\":{\"Literal\":{\"Text\":\"standard\"}},\"was\":null}}},{\"name\":\"at\",\"kind\":{\"Scalar\":{\"column\":\"at\",\"ty\":\"Timestamp\",\"nullable\":false,\"default\":\"Now\",\"was\":null}}},{\"name\":\"note\",\"kind\":{\"Scalar\":{\"column\":\"note\",\"ty\":\"Text\",\"nullable\":true,\"default\":null,\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[[\"token\"]],\"indexes\":[{\"name\":\"Visit_customerId_at_idx\",\"fields\":[\"customerId\",\"at\"],\"unique\":false}],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Team\",\"table\":\"Team\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"id\",\"kind\":{\"Scalar\":{\"column\":\"id\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"name\",\"kind\":{\"Scalar\":{\"column\":\"name\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}}],\"primary_key\":[\"id\"],\"unique\":[],\"indexes\":[],\"json_indexes\":[],\"search\":[],\"edge\":null},{\"name\":\"Member\",\"table\":\"Member\",\"namespace\":\"public\",\"storage\":\"Durable\",\"was\":null,\"fields\":[{\"name\":\"teamId\",\"kind\":{\"Scalar\":{\"column\":\"teamId\",\"ty\":\"Int\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"userId\",\"kind\":{\"Scalar\":{\"column\":\"userId\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"role\",\"kind\":{\"Scalar\":{\"column\":\"role\",\"ty\":\"Text\",\"nullable\":false,\"default\":null,\"was\":null}}},{\"name\":\"team\",\"kind\":{\"Relation\":{\"model\":\"Team\",\"arity\":\"One\",\"name\":null,\"fields\":[\"teamId\"],\"references\":[\"id\"],\"on_delete\":\"Cascade\"}}}],\"primary_key\":[\"teamId\",\"userId\"],\"unique\":[],\"indexes\":[{\"name\":\"Member_teamId_idx\",\"fields\":[\"teamId\"],\"unique\":false},{\"name\":\"Member_userId_idx\",\"fields\":[\"userId\"],\"unique\":false}],\"json_indexes\":[],\"search\":[],\"edge\":null}],\"datasource\":{\"name\":\"cache\",\"provider\":\"redis\",\"rules\":\"database\"}}";
 
 export type Tier = "standard" | "gold";
 
@@ -22,6 +22,22 @@ export interface SessionCreate {
   tags: string[];
   seenAt?: rt.TimestampInput | null;
 }
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface SessionWhere {
+  token?: string | kv.Ops<string>;
+  customerId?: rt.IntInput | kv.Ops<rt.IntInput>;
+  tier?: Tier | kv.Ops<Tier>;
+  seenAt?: rt.TimestampInput | null | kv.Ops<rt.TimestampInput | null>;
+}
+/** The fields to change; the key stays. */
+export interface SessionUpdate {
+  customerId?: rt.IntInput;
+  tier?: Tier;
+  tags?: string[];
+  seenAt?: rt.TimestampInput | null;
+}
+/** What names one row: its key, or a unique value. */
+export type SessionUnique = { token: string };
 
 export interface Counter {
   id: bigint;
@@ -32,17 +48,118 @@ export interface CounterCreate {
   id: rt.IntInput;
   hits: rt.IntInput;
 }
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface CounterWhere {
+  id?: rt.IntInput | kv.Ops<rt.IntInput>;
+  hits?: rt.IntInput | kv.Ops<rt.IntInput>;
+}
+/** The fields to change; the key stays. */
+export interface CounterUpdate {
+  hits?: rt.IntInput;
+}
+/** What names one row: its key, or a unique value. */
+export type CounterUnique = { id: rt.IntInput };
 
-/** The generated client: one store per model over a shared Redis connection. A row is found by its key; no call spans two rows. */
+export interface Visit {
+  id: string;
+  token: string;
+  customerId: bigint;
+  tier: Tier;
+  at: bigint;
+  note: string | null;
+}
+/** A whole row: writing one replaces the row with its key. */
+export interface VisitCreate {
+  id?: string;
+  token: string;
+  customerId: rt.IntInput;
+  tier?: Tier;
+  at?: rt.TimestampInput;
+  note?: string | null;
+}
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface VisitWhere {
+  id?: string | kv.Ops<string>;
+  token?: string | kv.Ops<string>;
+  customerId?: rt.IntInput | kv.Ops<rt.IntInput>;
+  tier?: Tier | kv.Ops<Tier>;
+  at?: rt.TimestampInput | kv.Ops<rt.TimestampInput>;
+  note?: string | null | kv.Ops<string | null>;
+}
+/** The fields to change; the key stays. */
+export interface VisitUpdate {
+  token?: string;
+  customerId?: rt.IntInput;
+  tier?: Tier;
+  at?: rt.TimestampInput;
+  note?: string | null;
+}
+/** What names one row: its key, or a unique value. */
+export type VisitUnique = { id: string } | { token: string };
+
+export interface Team {
+  id: bigint;
+  name: string;
+}
+/** A whole row: writing one replaces the row with its key. */
+export interface TeamCreate {
+  id: rt.IntInput;
+  name: string;
+}
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface TeamWhere {
+  id?: rt.IntInput | kv.Ops<rt.IntInput>;
+  name?: string | kv.Ops<string>;
+}
+/** The fields to change; the key stays. */
+export interface TeamUpdate {
+  name?: string;
+}
+/** What names one row: its key, or a unique value. */
+export type TeamUnique = { id: rt.IntInput };
+
+export interface Member {
+  teamId: bigint;
+  userId: string;
+  role: string;
+}
+/** A whole row: writing one replaces the row with its key. */
+export interface MemberCreate {
+  teamId: rt.IntInput;
+  userId: string;
+  role: string;
+}
+/** Conditions on fields a key or an index orders; the server refuses a query none of them answers. */
+export interface MemberWhere {
+  teamId?: rt.IntInput | kv.Ops<rt.IntInput>;
+  userId?: string | kv.Ops<string>;
+  role?: string | kv.Ops<string>;
+}
+/** The fields to change; the key stays. */
+export interface MemberUpdate {
+  role?: string;
+}
+/** What names one row: its key, or a unique value. */
+export type MemberUnique = { teamId: rt.IntInput; userId: string };
+
+/** The generated client: one store per model over a shared Redis connection. Every call is one function of the library `udb push` loaded. */
 export class UnifiedDb {
   readonly redis: kv.RedisAdapter;
-  readonly session: kv.Store<Session, SessionCreate, string>;
-  readonly counter: kv.Store<Counter, CounterCreate, rt.IntInput>;
+  /** The function library of this datasource. */
+  readonly lib = "udb_cache";
+  readonly session: kv.Store<Session, SessionCreate, string, SessionWhere, SessionUnique, SessionUpdate>;
+  readonly counter: kv.Store<Counter, CounterCreate, rt.IntInput, CounterWhere, CounterUnique, CounterUpdate>;
+  readonly visit: kv.Store<Visit, VisitCreate, string, VisitWhere, VisitUnique, VisitUpdate>;
+  readonly team: kv.Store<Team, TeamCreate, rt.IntInput, TeamWhere, TeamUnique, TeamUpdate>;
+  readonly member: kv.Store<Member, MemberCreate, { teamId: rt.IntInput; userId: string }, MemberWhere, MemberUnique, MemberUpdate>;
   constructor(redis: kv.RedisAdapter) {
     this.redis = redis;
     const schema = kv.schema(SCHEMA);
     this.session = new kv.Store(redis, schema, "Session");
     this.counter = new kv.Store(redis, schema, "Counter");
+    this.visit = new kv.Store(redis, schema, "Visit");
+    this.team = new kv.Store(redis, schema, "Team");
+    this.member = new kv.Store(redis, schema, "Member");
   }
   close(): void {
     this.redis.close();
@@ -55,4 +172,14 @@ export class UnifiedDb {
  */
 export async function createClient(adapter: kv.RedisAdapter | Promise<kv.RedisAdapter>): Promise<UnifiedDb> {
   return new UnifiedDb(await adapter);
+}
+
+/** The schema's `visits` routine: one function call on the server, alone and whole. */
+export async function visits(db: UnifiedDb, args: { customerId: rt.IntInput }): Promise<bigint | null> {
+  return (await kv.routine(db, "visits", ["Int"], [args.customerId])) as bigint | null;
+}
+
+/** The schema's `forget` routine: one function call on the server, alone and whole. */
+export async function forget(db: UnifiedDb, args: { customerId: rt.IntInput }): Promise<void> {
+  await kv.routine(db, "forget", ["Int"], [args.customerId]);
 }
