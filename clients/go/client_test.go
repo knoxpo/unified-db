@@ -122,6 +122,28 @@ func TestGeneratedClientOnPostgres(t *testing.T) {
 	if every, err := db.Post.Count(ctx, All()); err != nil || every != 4 {
 		t.Fatalf("after as: %d %v", every, err)
 	}
+	// The same in a transaction that only reads: the rows are the reader's, and a write is
+	// refused for the transaction it is in.
+	seen = nil
+	err = db.AsRead(ctx, Auth{Role: RoleReader, UserId: bob.Id}, func(tx *DB) error {
+		mine, err := tx.Post.FindMany(ctx, Query{OrderBy: []OrderBy{PostCols.Id.Asc()}})
+		if err != nil {
+			return err
+		}
+		seen = titles(mine)
+		_, err = tx.Post.Update(ctx, All(), PostCols.Views.Set(1))
+		return err
+	})
+	if SQLState(err) != "25006" || !reflect.DeepEqual(seen, []string{"Vector search basics", "No embedding"}) {
+		t.Fatalf("as reader, reading only: %v %v", seen, err)
+	}
+	err = db.Read(ctx, func(tx *DB) error {
+		_, err := tx.Post.Update(ctx, All(), PostCols.Views.Set(1))
+		return err
+	})
+	if SQLState(err) != "25006" {
+		t.Fatalf("a write in Read: %v", err)
+	}
 	if err := db.As(ctx, Auth{Role: "postgres"}, func(*DB) error { return nil }); err == nil || !strings.Contains(err.Error(), "not a role of the schema") {
 		t.Fatalf("undeclared role: %v", err)
 	}

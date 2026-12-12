@@ -526,6 +526,7 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
         "orm",
         "redis",
         "transaction",
+        "read",
         "close",
         "connect",
         "constructor",
@@ -938,7 +939,7 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             None => "a role of the schema and its `auth` values".to_string(),
         };
         (
-            "  /** Runs `work` in one transaction as the role `auth` names, with the `auth` values set for that transaction only: the database's rules for the role decide what `tx` sees and changes. */\n  as<T>(auth: Auth, work: (tx: UnifiedDb) => Promise<T>): Promise<T> {\n    return this.orm.as(auth, (orm) => work(new UnifiedDb(orm)));\n  }\n".to_string(),
+            "  /** Runs `work` in one transaction as the role `auth` names, with the `auth` values set for that transaction only: the database's rules for the role decide what `tx` sees and changes. With `{ read: true }` the transaction only reads, as `read` runs one. */\n  as<T>(auth: Auth, work: (tx: UnifiedDb) => Promise<T>, options: { read?: boolean } = {}): Promise<T> {\n    return this.orm.as(auth, (orm) => work(new UnifiedDb(orm)), options);\n  }\n".to_string(),
             format!("\n\n/** Who a request runs as: {who}. */\nexport type Auth = {{ {} }};", fields.join("; ")),
         )
     };
@@ -999,6 +1000,8 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
         "  }}\n\
          \x20 /** Runs `work` in one transaction: committed if it resolves, rolled back if it throws. Use `tx`, not the outer client, inside. */\n\
          \x20 transaction<T>(work: (tx: UnifiedDb) => Promise<T>): Promise<T> {{\n    return this.orm.transaction((orm) => work(new UnifiedDb(orm)));\n  }}\n\
+         \x20 /** Runs `work` in one transaction that only reads, against one snapshot: on a standby when the client has one to use, else on the primary. `tx` refuses every write, procedure and action before anything is sent. */\n\
+         \x20 read<T>(work: (tx: UnifiedDb) => Promise<T>): Promise<T> {{\n    return this.orm.read((orm) => work(new UnifiedDb(orm)));\n  }}\n\
          {as_method}{shard_method}\
          \x20 close(): void {{\n    (this.orm.client as {{ close?(): void }}).close?.();\n  }}\n}}\n\n\
          /**\n * A client over PostgreSQL through an adapter from ./adapters, such as\n * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.\n */\n\

@@ -1,4 +1,4 @@
-// udb:owned bf33acd12841fd8d — written by `udb generate`; this file is yours to edit.
+// udb:owned 2d0d755a01550f6b — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -57,6 +57,22 @@ func inTx(ctx context.Context, q Querier, fn func(Querier) error) error {
 	return err
 }
 
+// inReadTx runs fn in a transaction that only reads, at REPEATABLE READ: one snapshot, and
+// the server refuses any write in it (SQLSTATE 25006), so a write fails and is made
+// nowhere. It is rolled back at the end: there is nothing to commit.
+func inReadTx(ctx context.Context, q Querier, fn func(Querier) error) error {
+	b, ok := q.(beginner)
+	if !ok {
+		return errors.New("Read runs its own transaction: call it on a client over a *sql.DB or *sql.Conn, not inside Tx")
+	}
+	tx, err := b.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(tx)
+}
+
 // InTenant runs fn in a transaction in which the tables of @@tenant models are that tenant's
 // (schema t_<tenant>); shared tables are unchanged. The search path is set for that
 // transaction only, so a pooled connection goes back to the pool without it. It fails when
@@ -89,46 +105,75 @@ func InTenant(ctx context.Context, q Querier, tenant string, fn func(*DB) error)
 // changes. resolve says which role and settings; it runs first, in the same transaction and as
 // the program's own login, so it may read the row a user's role comes from. It needs a *sql.DB
 // or *sql.Conn: inside an open transaction the role would outlast fn.
-func asRole(ctx context.Context, q Querier, at string, roles []string, resolve func(*DB) (string, [][2]string, error), fn func(*DB) error) error {
+//
+// With read set, the transaction only reads and runs on read, a standby or the primary.
+// When lookup says resolve reads a row, it does so on q, the primary, first and in a
+// transaction of its own: on a standby a role just taken away would go on applying for as
+// long as the standby is behind.
+func asRole(ctx context.Context, q, read Querier, lookup bool, at string, roles []string, resolve func(*DB) (string, [][2]string, error), fn func(*DB) error) error {
 	if _, ok := q.(beginner); !ok {
 		return errors.New("As runs its own transaction: call it on a client over a *sql.DB or *sql.Conn, not inside Tx")
 	}
-	return inTx(ctx, q, func(tx Querier) error {
-		role, settings, err := resolve(New(tx))
-		if err != nil {
+	if read == nil {
+		return inTx(ctx, q, func(tx Querier) error {
+			role, settings, err := resolve(New(tx))
+			if err != nil {
+				return err
+			}
+			return enterRole(ctx, tx, at, roles, role, settings, fn)
+		})
+	}
+	var role string
+	var settings [][2]string
+	var err error
+	if lookup {
+		err = inReadTx(ctx, q, func(tx Querier) error {
+			role, settings, err = resolve(New(tx))
+			return err
+		})
+	} else {
+		role, settings, err = resolve(nil)
+	}
+	if err != nil {
+		return err
+	}
+	return inReadTx(ctx, read, func(tx Querier) error {
+		return enterRole(ctx, tx, at, roles, role, settings, fn)
+	})
+}
+
+// enterRole switches tx to role with its settings and runs fn on it.
+func enterRole(ctx context.Context, tx Querier, at string, roles []string, role string, settings [][2]string, fn func(*DB) error) error {
+	known := false
+	for _, r := range roles {
+		known = known || r == role
+	}
+	if !known {
+		return fmt.Errorf("%q is not a role of the schema", role)
+	}
+	// at is the schema's `rules`: "client" makes no database roles, so the client alone
+	// applies the role's rules; "both" switches role and checks too.
+	if at != "client" {
+		if err := exec(ctx, tx, `SET LOCAL ROLE "`+strings.ReplaceAll(role, `"`, `""`)+`"`); err != nil {
 			return err
 		}
-		known := false
-		for _, r := range roles {
-			known = known || r == role
+	}
+	// Every setting in one statement: one round trip, however many there are.
+	if len(settings) > 0 {
+		calls, args := make([]string, len(settings)), make([]any, 0, 2*len(settings))
+		for i, s := range settings {
+			calls[i] = fmt.Sprintf("set_config($%d, $%d, true)", 2*i+1, 2*i+2)
+			args = append(args, s[0], s[1])
 		}
-		if !known {
-			return fmt.Errorf("%q is not a role of the schema", role)
+		if err := exec(ctx, tx, "SELECT "+strings.Join(calls, ", "), args...); err != nil {
+			return err
 		}
-		// at is the schema's `rules`: "client" makes no database roles, so the client alone
-		// applies the role's rules; "both" switches role and checks too.
-		if at != "client" {
-			if err := exec(ctx, tx, `SET LOCAL ROLE "`+strings.ReplaceAll(role, `"`, `""`)+`"`); err != nil {
-				return err
-			}
-		}
-		// Every setting in one statement: one round trip, however many there are.
-		if len(settings) > 0 {
-			calls, args := make([]string, len(settings)), make([]any, 0, 2*len(settings))
-			for i, s := range settings {
-				calls[i] = fmt.Sprintf("set_config($%d, $%d, true)", 2*i+1, 2*i+2)
-				args = append(args, s[0], s[1])
-			}
-			if err := exec(ctx, tx, "SELECT "+strings.Join(calls, ", "), args...); err != nil {
-				return err
-			}
-		}
-		db := New(tx)
-		if at != "database" {
-			db = db.checkedAs(role)
-		}
-		return fn(db)
-	})
+	}
+	db := New(tx)
+	if at != "database" {
+		db = db.checkedAs(role)
+	}
+	return fn(db)
 }
 
 // authText is an auth value in the text form PostgreSQL reads it back from a setting.
@@ -712,6 +757,15 @@ func (r *router) pick(ctx context.Context) *standbyConn {
 	}
 	r.last = Route{Target: "primary", Pinned: pinned}
 	return nil
+}
+
+// reader gives the connection a transaction that only reads runs on: a standby the next
+// read may use, else the primary itself, not marked as written to.
+func (r *router) reader(ctx context.Context) Querier {
+	if s := r.pick(ctx); s != nil {
+		return s.q
+	}
+	return r.primary
 }
 
 // read runs a read on a standby when one may serve it, else on the primary. A standby that

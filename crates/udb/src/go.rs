@@ -625,8 +625,16 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
     };
     let _ = writeln!(
         methods,
-        "// As runs fn in one transaction as the role auth names, with auth's values set for that\n// transaction only: the database's rules for the role decide what fn's client sees and\n// changes. Call it on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\treturn asRole(ctx, d.q, {at}, []string{{{}}}, func(tx *DB) (string, [][2]string, error) {{\n{resolve}\t}}, fn)\n}}\n",
-        roles.join(", ")
+        "// As runs fn in one transaction as the role auth names, with auth's values set for that\n// transaction only: the database's rules for the role decide what fn's client sees and\n// changes. Call it on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\treturn asRole(ctx, d.q, nil, false, {at}, []string{{{roles}}}, d.who(ctx, auth), fn)\n}}\n\n\
+         // AsRead is As in a transaction that only reads, as Read runs one: on a standby when the\n// client has one to use, and the server refuses any write in it.{first}\nfunc (d *DB) AsRead(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\tprimary, read := d.readers(ctx)\n\treturn asRole(ctx, primary, read, {lookup}, {at}, []string{{{roles}}}, d.who(ctx, auth), fn)\n}}\n\n\
+         // who says which role and settings a request runs as.\nfunc (d *DB) who(ctx context.Context, auth Auth) func(tx *DB) (string, [][2]string, error) {{\n\treturn func(tx *DB) (string, [][2]string, error) {{\n{resolve}\t}}\n}}\n",
+        roles = roles.join(", "),
+        lookup = identity.is_some(),
+        first = match identity {
+            Some(_) =>
+                " The row the request runs\n// as is read on the primary first: on a standby a role just taken away would still apply.",
+            None => "",
+        },
     );
     Ok(())
 }
@@ -953,6 +961,15 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         "// New returns a client on a *sql.DB, a *sql.Conn or a *sql.Tx from any PostgreSQL driver.\nfunc New(q Querier) *DB {{\n\treturn &DB{{\n\t\tq: q,\n{tables}\t}}\n}}\n"
     );
     w += "// Tx runs work in one transaction: committed if it returns nil, rolled back otherwise.\n// Use tx, not the outer client, inside. Inside As with client-checked rules, tx applies\n// the same role's rules.\nfunc (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {\n\treturn inTx(ctx, d.q, func(tx Querier) error {\n\t\tinner := New(tx)\n\t\tif d.role != \"\" {\n\t\t\tinner.checkedAs(d.role)\n\t\t}\n\t\treturn work(inner)\n\t})\n}\n";
+    // A transaction that only reads: on a standby when the schema routes reads to one.
+    let routed = (schema.datasource()).is_some_and(udb_schema::cluster::routed);
+    w += "\n// Read runs work in one transaction that only reads, against one snapshot: on a standby\n// when the client has one to use (after Route), else on the primary. The server refuses any\n// write in it (SQLSTATE 25006), so a write fails and is made nowhere. Call it on a client\n// over a *sql.DB or *sql.Conn.\nfunc (d *DB) Read(ctx context.Context, work func(tx *DB) error) error {\n\t_, read := d.readers(ctx)\n\treturn inReadTx(ctx, read, func(tx Querier) error {\n\t\tinner := New(tx)\n\t\tif d.role != \"\" {\n\t\t\tinner.checkedAs(d.role)\n\t\t}\n\t\treturn work(inner)\n\t})\n}\n\n// readers gives the primary, and the connection a transaction that only reads runs on.\nfunc (d *DB) readers(ctx context.Context) (primary, read Querier) {\n";
+    w += match routed {
+        true => {
+            "\tif d.route == nil {\n\t\treturn d.q, d.q\n\t}\n\treturn d.route.primary, d.route.reader(ctx)\n}\n"
+        }
+        false => "\treturn d.q, d.q\n}\n",
+    };
     // Shard, when a model is spread over Citus nodes by a key: every such table gets key = value.
     let mut sharded = String::new();
     for m in &schema.models {
@@ -1290,7 +1307,10 @@ mod tests {
             "role := string(row.Kind)",
             "settings = append(settings, [2]string{\"udb.userid\", authText(row.Id)})",
             "if row.OrgId != nil {\n\t\t\tsettings = append(settings, [2]string{\"udb.orgid\", authText(*row.OrgId)})",
-            "return asRole(ctx, d.q, \"database\", []string{\"member\", \"owner\"},",
+            "return asRole(ctx, d.q, nil, false, \"database\", []string{\"member\", \"owner\"}, d.who(ctx, auth), fn)",
+            // The same in a transaction that only reads: the row is looked up on the primary.
+            "primary, read := d.readers(ctx)\n\treturn asRole(ctx, primary, read, true, \"database\", []string{\"member\", \"owner\"}, d.who(ctx, auth), fn)",
+            "func (d *DB) Read(ctx context.Context, work func(tx *DB) error) error {\n\t_, read := d.readers(ctx)\n\treturn inReadTx(ctx, read, func(tx Querier) error {",
             "var clientRules = map[string]tableRules{}",
         ] {
             assert!(models.contains(expected), "{expected}\n{models}");
@@ -1304,7 +1324,7 @@ mod tests {
         schema.client_rules = crate::access::client_rules(&schema).unwrap();
         let models = &generate(&schema, "blog").unwrap()[0].1;
         for expected in [
-            "return asRole(ctx, d.q, \"client\", []string{\"member\", \"owner\"},",
+            "return asRole(ctx, d.q, nil, false, \"client\", []string{\"member\", \"owner\"},",
             "\t\"User\": {name: \"\\\"public\\\".\\\"User\\\"\", base: \"\\\"User\\\"\", columns: []string{\"\\\"id\\\"\", \"\\\"orgId\\\"\", \"\\\"kind\\\"\"}, roles: map[string]ruleSet{",
             "\t\t\"owner\": {read: \"\", create: \"\", update: \"\", updateCheck: \"\", delete: \"\", denyRead: []string{}, denyUpdate: []string{}},",
             "model: \"User\"}",

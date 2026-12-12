@@ -1123,6 +1123,7 @@ const authors = await db.user.findMany({
   include: { posts: { orderBy: { id: "desc" }, take: 10 } },
   take: 20,
 });
+await db.read(async (tx) => tx.post.findMany()); // one snapshot, read only; on a standby when the client has one
 await db.transaction(async (tx) => {
   await tx.post.update({ where: { id: 1 }, data: { title: "Hi" } });
   await tx.user.delete({ where: { email: "old@example.com" } });

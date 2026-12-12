@@ -112,6 +112,90 @@ test("reads go to a standby and writes never do; after a write a standby is read
   assert.ok(eu.work().every((sql) => /^SELECT /.test(sql)), JSON.stringify(eu.work()));
 });
 
+test("a transaction that only reads runs on a standby, under READ ONLY, and refuses a write before it is sent", async () => {
+  const [primary, eu] = [new Server(), new Server()];
+  const orm = new Orm(primary, SCHEMA);
+  orm.route([{ name: "eu", client: eu, lagMs: 5000 }]);
+
+  const rows = await orm.read(async (tx) => {
+    await tx.findMany("Note", {});
+    await tx.count("Note", {});
+    // What would write is refused here, with nothing sent to either server.
+    for (const write of [
+      () => tx.create("Note", { data: { id: 1, body: "a" } }),
+      () => tx.deleteMany("Note", {}),
+      () => tx.executeRaw("CALL public.settle(1)"),
+      () => tx.transaction((inner) => inner.updateMany("Note", { data: { body: "b" } })),
+    ]) {
+      await assert.rejects(write(), { code: "Invalid", message: /this transaction only reads/ });
+    }
+    return "done";
+  });
+  assert.equal(rows, "done");
+  assert.deepEqual(orm.routed, { target: "standby", standby: "eu" });
+  // One transaction on the standby: begun, made read-only first, its two reads, and discarded.
+  const sent = eu.log.filter((entry) => !entry.includes("wal_"));
+  assert.deepEqual([sent[0], sent[1], sent.at(-1), sent.length], ["Begin", "SET TRANSACTION READ ONLY", "Rollback", 5]);
+  assert.ok(sent.slice(2, 4).every((sql) => /^SELECT /.test(sql)), JSON.stringify(sent));
+  assert.deepEqual(primary.work(), []);
+
+  // After a write of this client, the standby is used only once it shows that write.
+  primary.position = "0/20";
+  await orm.executeRaw(`INSERT INTO "Note" VALUES (1, 'a')`);
+  const before = eu.log.length;
+  await orm.read((tx) => tx.findMany("Note", {}));
+  assert.deepEqual(orm.routed, { target: "primary", pinned: "after-write" });
+  assert.equal(eu.log.filter((entry) => !entry.includes("wal_")).length, before - eu.log.slice(0, before).filter((entry) => entry.includes("wal_")).length);
+  assert.deepEqual(primary.log.slice(-4, -2).concat(primary.log.at(-1)!), ["Begin", "SET TRANSACTION READ ONLY", "Rollback"]);
+  eu.position = "0/20";
+  await orm.read((tx) => tx.findMany("Note", {}));
+  assert.deepEqual(orm.routed, { target: "standby", standby: "eu" });
+
+  // A standby that fails part-way is not tried again on the primary: the work would run twice.
+  eu.fail = true;
+  let runs = 0;
+  await assert.rejects(orm.read((tx) => (runs++, tx.findMany("Note", {}))), { code: "Conflict" });
+  assert.equal(runs, 1);
+  eu.fail = false;
+
+  // Without a standby the transaction is the primary's, and still only reads.
+  const alone = new Server();
+  const plain = new Orm(alone, SCHEMA);
+  await plain.read(async (tx) => {
+    await tx.findMany("Note", {});
+    await assert.rejects(tx.create("Note", { data: { id: 2, body: "b" } }), /this transaction only reads/);
+  });
+  assert.deepEqual([alone.log[0], alone.log[1], alone.log.at(-1), alone.log.length], ["Begin", "SET TRANSACTION READ ONLY", "Rollback", 4]);
+});
+
+test("as with read: true runs as the role on a standby; the row a request runs as is read on the primary", async () => {
+  const withRoles = { ...JSON.parse(SCHEMA), roles: [{ name: "reader", inherits: [] }], auth: [{ name: "userId", ty: "Int", nullable: false }] };
+  const [primary, eu] = [new Server(), new Server()];
+  const orm = new Orm(primary, withRoles);
+  orm.route([{ name: "eu", client: eu, lagMs: 5000 }]);
+  await orm.as({ role: "reader", userId: 7 }, (tx) => tx.findMany("Note", {}), { read: true });
+  assert.deepEqual(eu.work().slice(0, 3), ["SET TRANSACTION READ ONLY", 'SET LOCAL ROLE "reader"', "SELECT set_config($1, $2, true)"]);
+  assert.match(eu.work()[3], /^SELECT /);
+  assert.deepEqual(primary.work(), []);
+  await assert.rejects(
+    orm.as({ role: "reader", userId: 7 }, (tx) => tx.create("Note", { data: { id: 1, body: "a" } }), { read: true }),
+    /this transaction only reads/,
+  );
+  // Without the option it is the primary's transaction, as before.
+  await orm.as({ role: "reader", userId: 7 }, (tx) => tx.findMany("Note", {}));
+  assert.equal(primary.work()[0], 'SET LOCAL ROLE "reader"');
+
+  // `auth from Model`: the row is read on the primary, in a transaction of its own, before
+  // the standby is used. With no such row nothing reaches the standby.
+  const identity = { ...withRoles, auth: [], identity: { model: "Note", key: "userId", role: null, values: [["userId", "id"]] } };
+  const [main, replica] = [new Server(), new Server()];
+  const known = new Orm(main, identity);
+  known.route([{ name: "eu", client: replica, lagMs: 5000 }]);
+  await assert.rejects(known.as({ role: "reader", userId: 7 }, (tx) => tx.findMany("Note", {}), { read: true }), /no `Note` has id 7/);
+  assert.match(main.work()[0], /^SELECT .* FROM "Note" AS t0 WHERE \(t0."id" = \$1\)/);
+  assert.deepEqual([main.work().length, replica.log], [1, []]);
+});
+
 test("a standby that fails a read is retried once on the primary; one behind its bound is skipped", async () => {
   const [primary, eu, us] = [new Server(), new Server(), new Server()];
   const orm = new Orm(primary, SCHEMA);
@@ -205,6 +289,26 @@ test("over a primary and its standby: a read after a write returns the write whi
       assert.deepEqual(db.orm.routed, { target: "standby", standby });
       assert.equal(await generated.notes(db), 1n);
       assert.deepEqual(db.orm.routed, { target: "standby", standby });
+
+      // A transaction that only reads: its statements see one snapshot, on the standby.
+      const inRecovery = async (tx: typeof db) => (await tx.orm.queryRaw("SELECT pg_is_in_recovery()::text, current_setting('transaction_read_only')")).rows[0];
+      const read = await db.read(async (tx: typeof db) => {
+        await assert.rejects(tx.note.create({ data: { id: 2, body: "refused" } }), /this transaction only reads/);
+        return [await tx.note.findMany(), await tx.note.count(), await inRecovery(tx)];
+      });
+      assert.deepEqual(read, [[{ id: 1n, body: "written" }], 1, ["true", "on"]]);
+      assert.deepEqual(db.orm.routed, { target: "standby", standby });
+      // While the standby is behind this client's write, the transaction is the primary's,
+      // and the server refuses a write the client cannot see: nothing is written anywhere.
+      await standbyAdmin.query("SELECT pg_wal_replay_pause()", []);
+      await db.note.create({ data: { id: 3, body: "second" } });
+      assert.deepEqual(await db.read(async (tx: typeof db) => [await tx.note.count(), await inRecovery(tx)]), [2, ["false", "on"]]);
+      assert.deepEqual(db.orm.routed, { target: "primary", pinned: "after-write" });
+      await assert.rejects(
+        db.read((tx: typeof db) => tx.orm.queryRaw(`INSERT INTO "Note" VALUES (4, 'raw')`)),
+        /read-only transaction/,
+      );
+      assert.equal(await db.transaction((tx: typeof db) => tx.note.count()), 2);
     } finally {
       await standbyAdmin.query("SELECT pg_wal_replay_resume()", []).catch(() => {});
       db.close();

@@ -152,4 +152,67 @@ func TestAReadAfterAWriteReturnsTheWriteWhileTheStandbyIsBehind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// A transaction that only reads. Behind this client's write the standby is not used:
+	// the transaction is the primary's, and the server refuses a write in it.
+	where := func(tx *DB) (recovering bool, readOnly string, err error) {
+		rows, err := tx.q.QueryContext(ctx, "SELECT pg_is_in_recovery(), current_setting('transaction_read_only')")
+		if err != nil {
+			return false, "", err
+		}
+		defer rows.Close()
+		rows.Next()
+		return recovering, readOnly, rows.Scan(&recovering, &readOnly)
+	}
+	if _, err := standbyAdmin.Exec("SELECT pg_wal_replay_pause()"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Note.Create(ctx, NoteCreate{Id: 3, Body: "third"}); err != nil {
+		t.Fatal(err)
+	}
+	err = db.Read(ctx, func(tx *DB) error {
+		recovering, readOnly, err := where(tx)
+		if err != nil || recovering || readOnly != "on" {
+			return fmt.Errorf("behind a write: recovering %v, read only %q: %v", recovering, readOnly, err)
+		}
+		if count, err := tx.Note.Count(ctx, Cond{}); err != nil || count != 2 {
+			return fmt.Errorf("the primary's rows: %d %v", count, err)
+		}
+		_, err = tx.Note.Create(ctx, NoteCreate{Id: 4, Body: "refused"})
+		if SQLState(err) != "25006" {
+			return fmt.Errorf("a write in a transaction that only reads: %v", err)
+		}
+		return nil
+	})
+	if err != nil || db.Routed() != (Route{Target: "primary", Pinned: "after-write"}) {
+		t.Fatalf("a read transaction behind a write: %v %+v", err, db.Routed())
+	}
+	// Once the standby shows the write, the transaction is the standby's: one snapshot there.
+	if _, err := standbyAdmin.Exec("SELECT pg_wal_replay_resume()"); err != nil {
+		t.Fatal(err)
+	}
+	caughtUp()
+	err = db.Read(ctx, func(tx *DB) error {
+		recovering, readOnly, err := where(tx)
+		if err != nil || !recovering || readOnly != "on" {
+			return fmt.Errorf("after replay: recovering %v, read only %q: %v", recovering, readOnly, err)
+		}
+		rows, err := tx.Note.FindMany(ctx, Query{})
+		if err == nil && len(rows) != 2 {
+			err = fmt.Errorf("the standby's rows: %v", rows)
+		}
+		return err
+	})
+	if err != nil || db.Routed() != (Route{Target: "standby", Standby: "replica"}) {
+		t.Fatalf("a read transaction on the standby: %v %+v", err, db.Routed())
+	}
+	// Nothing was written by either: the refused row is nowhere.
+	if count, err := db.Note.Count(ctx, NoteCols.Id.Eq(4)); err != nil || count != 0 {
+		t.Fatalf("the refused write: %d %v", count, err)
+	}
+	// Inside Tx there is no transaction of its own to make read-only.
+	err = db.Tx(ctx, func(tx *DB) error { return tx.Read(ctx, func(*DB) error { return nil }) })
+	if err == nil || !strings.Contains(err.Error(), "Read runs its own transaction") {
+		t.Fatalf("Read inside Tx: %v", err)
+	}
 }

@@ -37,6 +37,13 @@ test("as switches role and sets auth values for one transaction only", { skip: !
       assert.deepEqual(await db.as({ role, userId: 2n }, ids), [2]);
       // Unset, the value is null and the policy matches nothing.
       assert.deepEqual(await db.as({ role }, ids), []);
+      // In a transaction that only reads, the rows are the role's, and a write is refused for
+      // the transaction it is in before the role's own rules are asked.
+      assert.deepEqual(await db.as({ role, userId: 1 }, ids, { read: true }), [1, 3]);
+      await assert.rejects(
+        db.as({ role, userId: 1 }, (tx) => tx.queryRaw(`UPDATE "${table}" SET owner = 9`), { read: true }),
+        /read-only transaction/,
+      );
       // Nothing outlives the transaction: the login is itself again, the value unset.
       const after = await db.queryRaw("SELECT current_user::text = $1, current_setting('udb.userid', true)", [
         { Text: role },
@@ -118,6 +125,9 @@ test("as reads the role and values from the identity row", { skip: !url && "set 
       assert.deepEqual(await db.as({ userId: 1 }, ids), [1, 3]);
       const who = await db.as({ userId: 1 }, (tx) => tx.queryRaw("SELECT current_user::text"));
       assert.equal(who.rows[0][0], role);
+      // The same in a transaction that only reads: the row is looked up first, on its own.
+      assert.deepEqual(await db.as({ userId: 1 }, ids, { read: true }), [1, 3]);
+      await assert.rejects(db.as({ userId: 99 }, ids, { read: true }), /no `Member` has id 99/);
       // The row's role must be one of the schema's, and the row must exist.
       await assert.rejects(db.as({ userId: 2 }, ids), /`postgres` is not a role of the schema/);
       await assert.rejects(db.as({ userId: 3 }, ids), /is not a role of the schema/);

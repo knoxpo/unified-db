@@ -253,6 +253,7 @@ db.Routed()                                                // Route{Target, Stan
 | --- | --- |
 | a model read outside a transaction: TypeScript `findMany`, `findFirst`, `findUnique`, `count`, `aggregate`, `groupBy`, includes, `traverse`, `search`, `nearest`; Go `FindMany`, `FindFirst`, `Count` | a standby |
 | a `function` proven to only read (no write, no procedure, only functions that themselves only read, no `MemoryOnly` model) | a standby |
+| a transaction that only reads: TypeScript `db.read(…)` and `db.as(…, …, { read: true })`; Go `db.Read` and `db.AsRead` | a standby |
 | any other function, a `procedure`, an `action`, every write | the primary |
 | anything inside `transaction`/`Tx` or `as`/`As`; `queryRaw`, `executeRaw` | the primary |
 | a read of a `@@storage(MemoryOnly)` model | the primary: an unlogged table is not on a standby |
@@ -278,8 +279,31 @@ db.Routed()                                                // Route{Target, Stan
 - For a datasource without a routed standby the generated client is byte for byte what it
   was, and no statement it sends differs.
 
-Not in routing: read-only transactions (`db.read(…)`, `as(…, { read: true })`), so an
-application that runs every request inside `as` reads from the primary; skipping the
+**Transactions that only read.** `db.read((tx) => …)` (Go: `db.Read(ctx, func(tx *DB) error)`)
+runs its work in one `REPEATABLE READ`, `READ ONLY` transaction: one snapshot for every
+statement in it. An application that runs each request inside `as` reads from a standby
+with `db.as(auth, work, { read: true })` (Go: `db.AsRead(ctx, auth, fn)`).
+
+- **Where.** On a standby, chosen as a single read's is: never one behind this client's own
+  last write (then the primary, `pinned: "after-write"`) nor behind its `lag`. Without a
+  standby, on the primary. The client needs no cluster block for `read`: it is then a
+  read-only transaction on its one connection.
+- **Writes.** In TypeScript `tx` refuses every write, procedure and action before anything
+  is sent (`this transaction only reads`). What the client cannot see into, a raw statement
+  or a function that writes, is refused by the server, as is every write in Go: SQLSTATE
+  25006, `cannot execute … in a read-only transaction`. Either way it fails, and is made
+  nowhere.
+- **`as`.** The role and the `auth` values are set in the transaction on the standby. With
+  `auth from Model` the row a request runs as is read on the primary first, in a
+  transaction of its own: on a standby a role just taken away would go on applying for as
+  long as the standby is behind. No such row is refused before a standby is asked anything.
+- **Failures.** A standby that fails part-way is not tried again on the primary: the work
+  would run twice. The error is the caller's.
+- A `MemoryOnly` model inside one: TypeScript refuses it by name while the transaction is
+  on a standby; in Go the standby refuses the statement. Go's `Read` and `AsRead` need a
+  client over a `*sql.DB` or `*sql.Conn`, not one inside `Tx`.
+
+Not in routing: skipping the
 position check when the schema's `synchronous` line already guarantees it; carrying a
 position between processes (`db.position()`, `db.after(token)`); the trace hook's `target`
 and `pinned` (the client's `routed` says where the last read went); in the Go client,
@@ -287,6 +311,17 @@ relation loads, traversals, `Search` and `Nearest`, which stay on the primary. T
 client takes any statement sent to the primary as a possible write, so a read that stayed
 there costs the next routable read one position check. Failover is not handled: after a
 promotion the recovery check at connect fails and says so.
+
+Run on 2026-12-13 against a `postgres:17` primary and its streaming standby in Docker
+(`UDB_PG_URL`, `UDB_PG_REPLICA_URL`): `test/route.test.ts` and `go test ./routed/` (pgx and
+lib/pq). A transaction that only reads runs on the standby (`pg_is_in_recovery()` true,
+`transaction_read_only` on) and sees the rows there; with replay paused after a write of
+the same client it runs on the primary instead, still read-only; a write in it is refused
+by the TypeScript client before it is sent, and a raw one, and every one in Go, by the
+server with 25006, and the row is nowhere afterwards; `Read` inside `Tx` is refused. On one
+server: `as(…, { read: true })` and `AsRead` give the role's rows and refuse a write for
+the transaction it is in (`test/access.test.ts`; `TestGeneratedClientOnPostgres`, on
+`pgvector/pgvector:pg17`).
 
 **Logical replication: `subscription` and mirrors.** A `publication` in one datasource and
 a `subscription` to it in another make the published models tables of both: where they are
@@ -697,7 +732,8 @@ formats them when it is installed.
 - `New(q)` takes a `*sql.DB`, a `*sql.Conn` or a `*sql.Tx`. `db.Tx(ctx, func(tx *DB) error)`
   commits when the function returns nil, at `REPEATABLE READ` like the TypeScript client;
   inside a transaction already, it runs in a savepoint. `SQLState(err)` gives a database
-  error's SQLSTATE on either driver.
+  error's SQLSTATE on either driver. `db.Read(ctx, func(tx *DB) error)` runs a transaction
+  that only reads, and `db.AsRead` one as a role (see Cluster, read routing).
 - Each model has a struct, a `…Create` input and a `Table` with `Create`, `FindMany`,
   `FindFirst`, `Count`, `Update`, `Delete`, `Search` and `Nearest`. In the create input a
   defaulted or nullable column is nil-able; nil leaves the column to the database. A nullable

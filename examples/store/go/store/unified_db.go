@@ -706,6 +706,26 @@ func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
 	})
 }
 
+// Read runs work in one transaction that only reads, against one snapshot: on a standby
+// when the client has one to use (after Route), else on the primary. The server refuses any
+// write in it (SQLSTATE 25006), so a write fails and is made nowhere. Call it on a client
+// over a *sql.DB or *sql.Conn.
+func (d *DB) Read(ctx context.Context, work func(tx *DB) error) error {
+	_, read := d.readers(ctx)
+	return inReadTx(ctx, read, func(tx Querier) error {
+		inner := New(tx)
+		if d.role != "" {
+			inner.checkedAs(d.role)
+		}
+		return work(inner)
+	})
+}
+
+// readers gives the primary, and the connection a transaction that only reads runs on.
+func (d *DB) readers(ctx context.Context) (primary, read Querier) {
+	return d.q, d.q
+}
+
 // LoadCustomerOrders fills Orders with the Order records of every record, in one query.
 func (d *DB) LoadCustomerOrders(ctx context.Context, records []Customer) error {
 	return load(ctx, d.Order, records, []string{"\"customer_id\""},
@@ -1130,7 +1150,20 @@ func (d *DB) OrdersOf(ctx context.Context, customerId int64) ([]Order, error) {
 // transaction only: the database's rules for the role decide what fn's client sees and
 // changes. Call it on a client over a *sql.DB or *sql.Conn.
 func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
-	return asRole(ctx, d.q, "database", []string{"customer", "staff", "admin"}, func(tx *DB) (string, [][2]string, error) {
+	return asRole(ctx, d.q, nil, false, "database", []string{"customer", "staff", "admin"}, d.who(ctx, auth), fn)
+}
+
+// AsRead is As in a transaction that only reads, as Read runs one: on a standby when the
+// client has one to use, and the server refuses any write in it. The row the request runs
+// as is read on the primary first: on a standby a role just taken away would still apply.
+func (d *DB) AsRead(ctx context.Context, auth Auth, fn func(*DB) error) error {
+	primary, read := d.readers(ctx)
+	return asRole(ctx, primary, read, true, "database", []string{"customer", "staff", "admin"}, d.who(ctx, auth), fn)
+}
+
+// who says which role and settings a request runs as.
+func (d *DB) who(ctx context.Context, auth Auth) func(tx *DB) (string, [][2]string, error) {
+	return func(tx *DB) (string, [][2]string, error) {
 		row, err := tx.Customer.FindFirst(ctx, Query{Where: CustomerCols.Id.Eq(auth.UserId)})
 		if err != nil {
 			return "", nil, err
@@ -1142,5 +1175,5 @@ func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
 		var settings [][2]string
 		settings = append(settings, [2]string{"udb.userid", authText(row.Id)})
 		return role, settings, nil
-	}, fn)
+	}
 }

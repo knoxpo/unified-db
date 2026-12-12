@@ -76,6 +76,29 @@ func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
 	})
 }
 
+// Read runs work in one transaction that only reads, against one snapshot: on a standby
+// when the client has one to use (after Route), else on the primary. The server refuses any
+// write in it (SQLSTATE 25006), so a write fails and is made nowhere. Call it on a client
+// over a *sql.DB or *sql.Conn.
+func (d *DB) Read(ctx context.Context, work func(tx *DB) error) error {
+	_, read := d.readers(ctx)
+	return inReadTx(ctx, read, func(tx Querier) error {
+		inner := New(tx)
+		if d.role != "" {
+			inner.checkedAs(d.role)
+		}
+		return work(inner)
+	})
+}
+
+// readers gives the primary, and the connection a transaction that only reads runs on.
+func (d *DB) readers(ctx context.Context) (primary, read Querier) {
+	if d.route == nil {
+		return d.q, d.q
+	}
+	return d.route.primary, d.route.reader(ctx)
+}
+
 // Standbys are connections to the servers the schema's cluster block lets clients read
 // from, each a *sql.DB or *sql.Conn. One left nil is not read from.
 type Standbys struct {

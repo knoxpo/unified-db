@@ -114,6 +114,10 @@ export class UnifiedDb {
   transaction<T>(work: (tx: UnifiedDb) => Promise<T>): Promise<T> {
     return this.orm.transaction((orm) => work(new UnifiedDb(orm)));
   }
+  /** Runs `work` in one transaction that only reads, against one snapshot: on a standby when the client has one to use, else on the primary. `tx` refuses every write, procedure and action before anything is sent. */
+  read<T>(work: (tx: UnifiedDb) => Promise<T>): Promise<T> {
+    return this.orm.read((orm) => work(new UnifiedDb(orm)));
+  }
   close(): void {
     (this.orm.client as { close?(): void }).close?.();
   }

@@ -1833,7 +1833,7 @@ fn typescript_clients_get_as_and_an_auth_type_only_with_roles() {
     assert!(with.contains(
         "export type Auth = { role: \"customer\" | \"staff\" | \"admin\"; userId: rt.IntInput; region?: string | null };"
     ), "{with}");
-    assert!(with.contains("as<T>(auth: Auth, work: (tx: UnifiedDb) => Promise<T>): Promise<T> {"));
+    assert!(with.contains("as<T>(auth: Auth, work: (tx: UnifiedDb) => Promise<T>, options: { read?: boolean } = {}): Promise<T> {"));
     let without =
         crate::generate::typescript(&parse("model A {\n  id Int @id\n}\n").unwrap()).unwrap();
     assert!(!without.contains("as<T>") && !without.contains("type Auth"));

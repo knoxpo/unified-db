@@ -1,4 +1,4 @@
-// udb:owned e927ab10d3b7bf74 — written by `udb generate`; this file is yours to edit.
+// udb:owned 9f3c189f0530d801 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
@@ -303,6 +303,10 @@ export class Orm {
   private warned = new Set<string>();
   /** Inside `as` with client-checked rules: the role whose rules every statement applies. */
   private checking: string | null = null;
+  /** Inside `read`: this instance only reads, and refuses a write before anything is sent. */
+  private readOnly = false;
+  /** Inside `read`, when its transaction is on a standby. */
+  private onStandby = false;
   /** The Redis connection the schema's actions write to after their transaction commits. */
   redis?: RedisAdapter;
   private tx: unknown;
@@ -494,6 +498,45 @@ export class Orm {
     if (this.scoped) return work(this);
     return this.exclusive(() => this.atomic(true, () => work(this.view(this.tx, this.shardValue))));
   }
+  /**
+   * Runs `work` in one transaction that only reads, against one snapshot. With standbys it
+   * runs on one of them, chosen as a single read's is: never one that is behind this
+   * client's own last write, nor behind its `lag`; with none usable, on the primary.
+   *
+   * `tx` refuses every write, procedure and action before anything is sent, and the
+   * transaction is `READ ONLY`, so a raw statement or a function that writes is refused by
+   * the server (SQLSTATE 25006): it fails, and writes nowhere. A `MemoryOnly` model is
+   * refused while the transaction is on a standby, which does not have its table. A
+   * standby that fails part-way is not retried on the primary: `work` would run twice.
+   */
+  read<T>(work: (tx: Orm) => Promise<T>): Promise<T> {
+    const only = (tx: Orm, standby: boolean) => {
+      tx.readOnly = true;
+      tx.onStandby = standby;
+      return tx;
+    };
+    // Inside a transaction: the same transaction, through an instance that only reads.
+    if (this.scoped) return work(only(this.view(this.tx, this.shardValue), this.onStandby));
+    return this.exclusive(async () => {
+      const standby = await this.standby();
+      const primary = this.client;
+      if (standby) this.client = standby.client;
+      try {
+        return await this.atomic(false, async () => {
+          await this.run("SET TRANSACTION READ ONLY", []);
+          const result = await work(only(this.view(this.tx, this.shardValue), standby !== undefined));
+          if (standby) this.routed = { target: "standby", standby: standby.name };
+          return result;
+        });
+      } catch (error) {
+        // Asked again before it is next used: it may be gone, or replaying.
+        if (standby && RETRY_ON_PRIMARY.has((error as UnifiedDbError)?.code)) standby.freshUntil = 0;
+        throw error;
+      } finally {
+        this.client = primary;
+      }
+    });
+  }
   /** A new instance over the same connection that keeps this one's shard settings. */
   private view(transaction: unknown, shard: unknown): Orm {
     const orm = new Orm(this.client, this.schema, transaction);
@@ -502,6 +545,8 @@ export class Orm {
     orm.warned = this.warned;
     orm.checking = this.checking;
     orm.redis = this.redis;
+    orm.readOnly = this.readOnly;
+    orm.onStandby = this.onStandby;
     return orm;
   }
   /**
@@ -588,8 +633,13 @@ export class Orm {
    * it passes only the key: the role and the values are read from that row, in the same
    * transaction and before the role takes effect. No row, or a role the schema does not
    * declare, is refused.
+   *
+   * With `{ read: true }` the transaction only reads, as `read` runs one: on a standby when
+   * there is one to use, with every write refused. The row an `auth from Model` request
+   * runs as is still read on the primary, first: on a standby a role just taken away would
+   * go on applying for as long as the standby is behind.
    */
-  as<T>(auth: { role?: string; [value: string]: unknown }, work: (tx: Orm) => Promise<T>): Promise<T> {
+  as<T>(auth: { role?: string; [value: string]: unknown }, work: (tx: Orm) => Promise<T>, options: { read?: boolean } = {}): Promise<T> {
     if (this.scoped) throw invalid("call `as` on the client, not inside a transaction");
     const identity = this.schema.identity;
     const passable = identity
@@ -609,13 +659,13 @@ export class Orm {
     const declared = (role: unknown) => (this.schema.roles ?? []).some((r) => r.name === role);
     // A role the caller passes is checked before any statement; one read from a row, once read.
     if (!identity?.role && !declared(auth.role)) throw invalid(`\`${auth.role}\` is not a role of the schema`);
-    return this.transaction(async (tx) => {
+    const enter = async (tx: Orm, known?: Rec | null) => {
       let role = auth.role;
       let values: [string, unknown][] = Object.entries(auth).filter(([name]) => name !== "role");
       if (identity) {
         // Read as the program's own login, before the role switch, so the row is not filtered.
         const field = identity.values.find(([name]) => name === identity.key)![1];
-        const row = await tx.findUnique(identity.model, { where: { [field]: auth[identity.key] } });
+        const row = known !== undefined ? known : await tx.findUnique(identity.model, { where: { [field]: auth[identity.key] } });
         if (!row) throw invalid(`no \`${identity.model}\` has ${field} ${String(auth[identity.key])}`);
         if (identity.role) role = row[identity.role] ?? undefined;
         values = identity.values.map(([name, f]) => [name, row[f]]);
@@ -642,9 +692,23 @@ export class Orm {
       }
       if (at !== "database") tx.checking = role!;
       return work(tx);
+    };
+    if (!options.read) return this.transaction((tx) => enter(tx));
+    if (!identity) return this.read((tx) => enter(tx));
+    const field = identity.values.find(([name]) => name === identity.key)![1];
+    const row = this.exclusive(() =>
+      this.atomic(false, () => this.view(this.tx, this.shardValue).findUnique(identity.model, { where: { [field]: auth[identity.key] } })),
+    );
+    return row.then((known) => {
+      // No such row: refused here, before a standby is asked anything.
+      if (!known) throw invalid(`no \`${identity.model}\` has ${field} ${String(auth[identity.key])}`);
+      return this.read((tx) => enter(tx, known));
     });
   }
   private write<T>(work: () => Promise<T>): Promise<T> {
+    if (this.readOnly) {
+      return Promise.reject(invalid("this transaction only reads: a write, a procedure or an action is refused before anything is sent"));
+    }
     return this.exclusive(() => this.atomic(true, work));
   }
   /**
@@ -657,6 +721,9 @@ export class Orm {
   private reading<T>(model: string | undefined, work: () => Promise<T>): Promise<T> {
     return this.exclusive(async () => {
       const stored = model === undefined || this.models.get(model)?.def.storage !== "MemoryOnly";
+      if (!stored && this.onStandby) {
+        throw invalid(`\`${model}\` is MemoryOnly: a standby does not have its table, and this transaction is on one; read it outside \`read\``);
+      }
       const standby = stored && this.tx === null && this.checking === null ? await this.standby() : undefined;
       if (!standby) return work();
       const primary = this.client;
@@ -677,7 +744,7 @@ export class Orm {
     });
   }
   /** Reads against one snapshot; the transaction is discarded. */
-  private read<T>(work: () => Promise<T>): Promise<T> {
+  private snapshot<T>(work: () => Promise<T>): Promise<T> {
     return this.reading(undefined, () => this.atomic(false, work));
   }
 
@@ -707,7 +774,7 @@ export class Orm {
    */
   readRaw(sql: string, params: Value[] = []): Promise<{ columns: string[]; rows: unknown[][] }> {
     this.unchecked("readRaw");
-    return this.read(async () => {
+    return this.snapshot(async () => {
       const { columns, rows } = await this.run(sql, params);
       return { columns, rows: rows.map((row) => row.map(decode)) };
     });
