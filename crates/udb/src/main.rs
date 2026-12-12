@@ -278,16 +278,12 @@ static APP: App = App {
         .flags(&[
             ("--port PORT", "Studio port (default 5555; 0 chooses a free port)"),
             ("--open", "Also open the address in the browser"),
-            (
-                "--token",
-                "Print the launch secret in the address, to open it in more than one browser",
-            ),
         ])
         .examples(&["udb studio schema.udb", "udb studio schema.udb --port 0 --open"])
         .notes(&[
             "Browse tables and keys, run SQL or Redis commands, and watch each server's statistics.",
             "Each datasource reads its URL from the variable its url env(\"NAME\") names.",
-            "Serves 127.0.0.1 only, behind a token in the printed URL. Needs Bun.",
+            "Serves 127.0.0.1 only, with no sign-in: any program on this machine can use it while it runs. Needs Bun.",
         ]),
         Command::new("_studio-session", "FILE", "Answer the Studio's requests on stdin").hidden(),
         Command::new(
@@ -1040,7 +1036,7 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"migrate") => &["--create-only", "--accept-data-loss", "--no-cluster"],
         Some(&("advise" | "stats")) => &["--json"],
         // --no-open was the flag while opening was the default; it is still accepted.
-        Some(&"studio") => &["--open", "--token", "--no-open"],
+        Some(&"studio") => &["--open", "--no-open"],
         Some(&"generate") => &["--upgrade-runtime", "--yes"],
         Some(&"outbox") => &["--watch"],
         _ => &[],
@@ -1458,12 +1454,7 @@ fn run(args: &[String]) -> Result<()> {
                 Some(Ok(port)) => port,
                 Some(Err(_)) => return Err(usage("--port is a number from 0 to 65535")),
             };
-            udb::studio::launch(
-                file,
-                port,
-                flags.contains(&"--open"),
-                flags.contains(&"--token"),
-            )?;
+            udb::studio::launch(file, port, flags.contains(&"--open"))?;
         }
         ["_studio-session", file] => {
             udb::studio::serve(file, io::stdin().lock(), io::stdout().lock())?;

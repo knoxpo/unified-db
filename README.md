@@ -83,7 +83,7 @@ database connection and are not reported.
 
 ## Studio
 
-`udb studio FILE [--port PORT] [--open] [--token]` starts a local web interface ([studio/](studio/README.md),
+`udb studio FILE [--port PORT] [--open]` starts a local web interface ([studio/](studio/README.md),
 needs [Bun](https://bun.sh)) on every datasource of the schema:
 
 - tables and rows of a PostgreSQL datasource; the hashes of each model of a Redis one;
@@ -91,7 +91,7 @@ needs [Bun](https://bun.sh)) on every datasource of the schema:
 - live statistics, the same readings as `udb stats`, every two seconds;
 - an entity diagram of a PostgreSQL datasource.
 
-It serves `127.0.0.1` only, and every API call must carry a secret made for that launch. The printed address is plain: the first browser to load the page is handed the secret and keeps it, and any later one gets a locked page. `--token` prints the secret in the address instead, to open it in more than one browser. The browser opens only with `--open`. Connection URLs stay in
+It serves `127.0.0.1` only and has no sign-in. An API call must name the Studio's own host and origin, so a page of another site cannot use it; another program or user on the same machine can, with the database access the Studio holds, for as long as it runs. Stop it when done, and do not run it on a shared machine. The browser opens only with `--open`. Connection URLs stay in
 the `udb` process. A record is inserted, edited or deleted one at a time by its primary
 key; anything wider goes through the console, as written, and is not undone. A graph view
 follows foreign keys between records and shows the statements it read.

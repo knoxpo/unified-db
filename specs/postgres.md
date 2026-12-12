@@ -23,7 +23,7 @@ udb partitions FILE [--accept-data-loss]    the range partitions the date now ne
 udb tenants                the tenants: schemas t_<tenant>
 udb advise FILE [--json]   propose partitions and tenant schemas
 udb stats FILE [--json]    what each datasource's server reports about itself
-udb studio FILE [--port PORT] [--open] [--token]    the web Studio on every datasource
+udb studio FILE [--port PORT] [--open]    the web Studio on every datasource
 udb generate FILE          every client and diagram the file's generator blocks name
 udb generate FILE --out DIR [--package NAME]    one Go client, by hand
 udb diagram FILE --format mermaid|drawio --out DIR [--diagrams LIST]
@@ -337,7 +337,7 @@ Source: `crates/udb-schema/src/cluster.rs`, `crates/udb/src/cluster.rs`,
 
 ## Studio
 
-`udb studio FILE [--port PORT] [--open] [--token]` starts the web Studio (in `studio/`, needs Bun)
+`udb studio FILE [--port PORT] [--open]` starts the web Studio (in `studio/`, needs Bun)
 on every datasource of the schema. The port defaults to 5555; 0 picks a free one.
 
 - Browse tables (PostgreSQL) or the hashes under a model's key prefix (Redis).
@@ -347,14 +347,12 @@ on every datasource of the schema. The port defaults to 5555; 0 picks a free one
 - Insert, edit and delete one record. Values travel as parameters; PostgreSQL converts
   them to the column types.
 - A graph of records along foreign keys, with a preview of the statements read.
-- It serves 127.0.0.1 only. Every API call must carry a secret made for that launch, and the
-  Studio's own host and origin. The printed address is plain: the first time the page is
-  opened as a page (a top-level navigation, not an image, frame or fetch that another site
-  points at it) it is handed the secret, once, and that browser keeps it; a later load, by another browser or
-  program, gets a locked page. Whoever loads the page first holds the launch, so a locked
-  page on your own first visit means something else got there. `--token` prints the secret
-  in the address instead and hands it to no page. The browser
-  opens only with `--open`. Each datasource's URL is read
+- It serves 127.0.0.1 only and has no sign-in. Every API call must be a POST of JSON that
+  names the Studio's own host and origin: a page of another site cannot state that origin,
+  and a name rebound to this address does not have that host. Nothing stops another
+  program or user on the same machine: while the Studio runs they can read and change the
+  schema's databases through it, without knowing the connection URLs. Stop it when done,
+  and do not run it on a shared machine. The browser opens only with `--open`. Each datasource's URL is read
   from its `url env("NAME")` variable by the `udb` process and is never sent to the browser.
 
 Limits:

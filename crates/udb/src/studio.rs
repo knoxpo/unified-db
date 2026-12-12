@@ -1462,7 +1462,7 @@ fn directory() -> Result<PathBuf> {
 
 /// Starts the web interface and waits for it. The schema is read first, so a mistake in it
 /// is reported here and not in a browser.
-pub fn launch(file: &str, port: u16, open: bool, token: bool) -> Result<()> {
+pub fn launch(file: &str, port: u16, open: bool) -> Result<()> {
     Session::open(file)?;
     let directory = directory()?;
     let bun = |args: &[&str]| {
@@ -1500,9 +1500,6 @@ pub fn launch(file: &str, port: u16, open: bool, token: bool) -> Result<()> {
     ];
     if open {
         args.push("--open");
-    }
-    if token {
-        args.push("--token");
     }
     match bun(&args)?.success() {
         true => Ok(()),

@@ -1,6 +1,6 @@
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { Bridge } from "./bridge";
 
 const headers = {
@@ -32,25 +32,15 @@ const frameHeaders = {
     "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
 };
 
-function same(supplied: string, expected: string): boolean {
-  const suppliedBytes = Buffer.from(supplied);
-  const expectedBytes = Buffer.from(expected);
-  return (
-    suppliedBytes.byteLength === expectedBytes.byteLength &&
-    timingSafeEqual(suppliedBytes, expectedBytes)
-  );
-}
-/** A request from this Studio's own page: right host, no foreign origin, the launch secret. */
-export function authorized(
-  request: Request,
-  origin: string,
-  token: string,
-): boolean {
+/**
+ * A request from this Studio's own page: the right host, which a name rebound to this
+ * address does not have, and this origin, which a browser states on every POST and no
+ * other site's page can state. Nothing here stops another program on this machine.
+ */
+export function authorized(request: Request, origin: string): boolean {
   return (
     request.headers.get("host") === new URL(origin).host &&
-    (!request.headers.has("origin") ||
-      request.headers.get("origin") === origin) &&
-    same(request.headers.get("authorization") ?? "", `Bearer ${token}`)
+    request.headers.get("origin") === origin
   );
 }
 
@@ -63,7 +53,6 @@ type Started = {
     configured: boolean;
     url_env: string;
   }[];
-  token: boolean;
   color: boolean;
 };
 /** What the terminal shows once the Studio listens. Names from the schema are data. */
@@ -102,7 +91,7 @@ export function banner(started: Started): string {
     "",
     paint(
       "2",
-      `  ${started.token ? "The address holds this launch's secret: share it with nobody." : "Local only. The first browser to open the address holds this launch."} Ctrl+C stops the Studio; the databases are untouched.`,
+      `  Local only: any program on this machine can use it while it runs. Ctrl+C stops the Studio; the databases are untouched.`,
     ),
     "",
   );
@@ -114,11 +103,6 @@ export async function start(options: {
   bridge: string[];
   port: number;
   open?: boolean;
-  /**
-   * Print the launch secret in the address. Without this the address is plain and the
-   * secret goes, once, to the first browser that loads the page.
-   */
-  token?: boolean;
   /** The schema file, as the start message names it. */
   schema?: string;
 }) {
@@ -134,12 +118,6 @@ export async function start(options: {
   const assets = new Map<string, Blob>(
     build.outputs.map((asset) => [`/${basename(asset.path)}`, asset]),
   );
-  // Loopback is open to every user and program of the machine, so every launch has a
-  // secret and every API call must carry it.
-  const token = randomBytes(32).toString("hex");
-  // The plain address has no secret to give, so the first load of the page is handed it
-  // and keeps it in that browser. A later load, or another program, gets a locked page.
-  let claimable = !options.token;
   const styleNonce = randomBytes(16).toString("base64");
   const responseHeaders = {
     ...headers,
@@ -166,15 +144,8 @@ export async function start(options: {
         return reply({ error: "Invalid host" }, 403);
       if (url.pathname.startsWith("/api/")) {
         if (request.method !== "POST") return reply({ error: "Use POST" }, 405);
-        if (!authorized(request, origin, token))
-          return reply(
-            {
-              error:
-                "This session is locked. Another browser opened this launch first, or Studio restarted: start it again, or use --token for an address that carries the secret.",
-            },
-            403,
-          );
-        if (url.pathname === "/api/unlock") return reply({ ok: true });
+        if (!authorized(request, origin))
+          return reply({ error: "Not this Studio's page." }, 403);
         if (
           request.headers.get("content-type")?.split(";")[0] !==
           "application/json"
@@ -239,25 +210,10 @@ export async function start(options: {
           headers: { ...frameHeaders, "Content-Type": asset.type },
         });
       const page = asset.type.startsWith("text/html");
-      // Only a person opening the address claims the launch: a top-level navigation typed,
-      // bookmarked or reloaded. An image, frame, script or fetch that another site points
-      // here is none of those, so it cannot use the claim up.
-      const fetched = (name: string) =>
-        request.headers.get(`sec-fetch-${name}`);
-      const opened =
-        url.pathname === "/" &&
-        fetched("mode") === "navigate" &&
-        fetched("dest") === "document" &&
-        ["none", "same-origin"].includes(fetched("site") ?? "");
-      const claim =
-        page && claimable && opened
-          ? `<meta name="studio-launch" content="${token}">`
-          : "";
-      if (claim) claimable = false;
       const body = page
         ? (await asset.text()).replace(
             "</head>",
-            `${claim}<meta name="studio-style-nonce" content="${styleNonce}"><meta property="csp-nonce" nonce="${styleNonce}"></head>`,
+            `<meta name="studio-style-nonce" content="${styleNonce}"><meta property="csp-nonce" nonce="${styleNonce}"></head>`,
           )
         : asset;
       return new Response(body, {
@@ -265,7 +221,7 @@ export async function start(options: {
       });
     },
   });
-  const url = `http://127.0.0.1:${server.port}/${options.token ? `#${token}` : ""}`;
+  const url = `http://127.0.0.1:${server.port}/`;
   let sources: Started["sources"] = [];
   try {
     sources =
@@ -280,7 +236,6 @@ export async function start(options: {
       url,
       schema: options.schema,
       sources,
-      token: !!options.token,
       color: !!process.stdout.isTTY && !process.env.NO_COLOR,
     }),
   );
@@ -299,7 +254,6 @@ export async function start(options: {
   }
   return {
     server,
-    token,
     dispose: () => {
       requests.dispose();
       monitor.dispose();
@@ -316,7 +270,6 @@ if (import.meta.main) {
       bridge: { type: "string" },
       port: { type: "string", default: "5555" },
       open: { type: "boolean", default: false },
-      token: { type: "boolean", default: false },
       label: { type: "string" },
     },
     strict: true,
@@ -330,7 +283,6 @@ if (import.meta.main) {
     bridge: [resolve(values.bridge), "_studio-session", resolve(values.schema)],
     port,
     open: values.open,
-    token: values.token,
     schema: values.label ?? values.schema,
   });
 }

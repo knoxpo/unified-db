@@ -21,7 +21,7 @@ for await (const line of console) {
 );
 chmodSync(fake, 0o755);
 
-const studio = await start({ bridge: [fake], port: 0, token: true });
+const studio = await start({ bridge: [fake], port: 0 });
 afterAll(() => studio.dispose());
 const origin = `http://127.0.0.1:${studio.server.port}`;
 const post = (
@@ -33,68 +33,52 @@ const post = (
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${studio.token}`,
+      Origin: origin,
       ...headers,
     },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
 
-test("only this launch's page may ask: host, origin and token are all checked", async () => {
+test("only this Studio's page may ask: its host and its origin are both checked", async () => {
   const request = (headers: Record<string, string>) =>
     new Request(origin + "/api/request", { headers });
   const host = new URL(origin).host;
-  const bearer = `Bearer ${studio.token}`;
-  expect(
-    authorized(request({ host, authorization: bearer }), origin, studio.token),
-  ).toBe(true);
-  expect(
-    authorized(
-      request({ host, authorization: bearer, origin }),
-      origin,
-      studio.token,
-    ),
-  ).toBe(true);
-  expect(
-    authorized(
-      request({ host, authorization: bearer, origin: "http://evil.example" }),
-      origin,
-      studio.token,
-    ),
-  ).toBe(false);
-  expect(
-    authorized(
-      request({ host: "evil.example", authorization: bearer }),
-      origin,
-      studio.token,
-    ),
-  ).toBe(false);
-  expect(
-    authorized(
-      request({ host, authorization: "Bearer " + "0".repeat(64) }),
-      origin,
-      studio.token,
-    ),
-  ).toBe(false);
-  expect(authorized(request({ host }), origin, studio.token)).toBe(false);
+  expect(authorized(request({ host, origin }), origin)).toBe(true);
+  // Another site's page states its own origin; a form or image from it states none here.
+  for (const headers of [
+    { host, origin: "http://evil.example" },
+    { host, origin: "null" },
+    { host, origin: origin.replace("127.0.0.1", "localhost") },
+    { host },
+    // A name rebound to this address still sends its own name as the host.
+    { host: "evil.example", origin },
+    { host: "evil.example", origin: "http://evil.example" },
+  ] as Record<string, string>[])
+    expect(authorized(request(headers), origin)).toBe(false);
 
+  for (const headers of [{ Origin: "http://evil.example" }, { Origin: "null" }])
+    expect(
+      (await post("/api/request", { action: "sources" }, headers)).status,
+    ).toBe(403);
+  // No origin at all: not a page of this Studio.
   expect(
     (
-      await post(
-        "/api/request",
-        { action: "sources" },
-        { Authorization: "Bearer wrong" },
-      )
+      await fetch(origin + "/api/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "sources" }),
+      })
     ).status,
   ).toBe(403);
-  expect((await post("/api/unlock", {})).status).toBe(200);
+  expect((await post("/api/request", { action: "sources" })).status).toBe(200);
   expect((await fetch(origin + "/api/request")).status).toBe(405);
   const page = await fetch(origin + "/");
   expect(page.status).toBe(200);
   expect(page.headers.get("content-security-policy")).toContain(
     "default-src 'self'",
   );
-  // The token is in the printed URL only, never in a page.
-  expect(await page.text()).not.toContain(studio.token);
+  // No reply lets another origin read it.
+  expect(page.headers.has("access-control-allow-origin")).toBe(false);
 });
 
 test("requests reach the database process with a fresh id, and only known actions do", async () => {
@@ -194,7 +178,7 @@ test("only the diagram frame allows inline styles, and it can do nothing else", 
   expect(policy).toContain("default-src 'none'");
   expect(policy).toContain("script-src 'self'");
   expect(policy).toContain("frame-ancestors 'self'");
-  // No network, no eval, no inline script: a drawing cannot reach the token or the API.
+  // No network, no eval, no inline script: a drawing cannot reach the API.
   expect(policy).not.toMatch(
     /connect-src|unsafe-eval|script-src[^;]*unsafe-inline/,
   );
@@ -203,69 +187,6 @@ test("only the diagram frame allows inline styles, and it can do nothing else", 
   )!;
   expect(page).not.toContain("unsafe-inline");
   expect(page).toContain("frame-ancestors 'none'");
-});
-
-test("a plain address still needs the launch secret, which the first page load alone is handed", async () => {
-  const open = await start({ bridge: [fake], port: 0 });
-  try {
-    const here = `http://127.0.0.1:${open.server.port}`;
-    const ask = (headers: Record<string, string>) =>
-      fetch(here + "/api/request", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...headers },
-        body: JSON.stringify({ action: "sources" }),
-      }).then((response) => response.status);
-    // The right origin is not enough: any program on the machine can write that header.
-    for (const headers of [
-      {},
-      { Origin: here },
-      { Origin: here, Authorization: "Bearer " },
-      { Origin: here, Authorization: "Bearer anything" },
-    ] as Record<string, string>[])
-      expect(await ask(headers)).toBe(403);
-    const handed = (html: string) =>
-      /<meta name="studio-launch" content="([0-9a-f]{64})">/.exec(html)?.[1];
-    // An asset is not the page: it claims nothing.
-    await fetch(here + "/diagram-frame.html");
-    // Nor is a request another site can cause: an image, a frame, a fetch, a link from it.
-    const load = (site: string, mode = "navigate", dest = "document") =>
-      fetch(here + "/", {
-        headers: {
-          "Sec-Fetch-Site": site,
-          "Sec-Fetch-Mode": mode,
-          "Sec-Fetch-Dest": dest,
-        },
-      }).then((response) => response.text());
-    for (const text of [
-      await (await fetch(here + "/")).text(),
-      await load("cross-site", "no-cors", "image"),
-      await load("cross-site", "navigate", "iframe"),
-      await load("cross-site"),
-      await load("same-site"),
-      await load("none", "cors", "empty"),
-    ])
-      expect(handed(text)).toBeUndefined();
-    // A person opening the address does, once.
-    const secret = handed(await load("none"));
-    expect(secret).toBe(open.token);
-    // Whoever loads the page next, a second browser or another program, is handed nothing.
-    expect(handed(await load("none"))).toBeUndefined();
-    expect(await ask({ Origin: here, Authorization: `Bearer ${secret}` })).toBe(
-      200,
-    );
-    expect(
-      await ask({
-        Origin: "http://evil.example",
-        Authorization: `Bearer ${secret}`,
-      }),
-    ).toBe(403);
-  } finally {
-    open.dispose();
-  }
-  // With --token the secret is in the printed address and no page carries it.
-  expect(await (await fetch(origin + "/")).text()).not.toContain(
-    "studio-launch",
-  );
 });
 
 test("the start message names the address and each datasource, and prints names as data", () => {
@@ -281,7 +202,6 @@ test("the start message names the address and each datasource, and prints names 
         url_env: "TASKS_URL",
       },
     ],
-    token: false,
   };
   const text = banner({ ...started, color: false });
   expect(text).toContain("Open        http://127.0.0.1:5555/");
@@ -290,6 +210,5 @@ test("the start message names the address and each datasource, and prints names 
   // No escape sequence without colour, and none from a schema's name with it.
   expect(text).not.toContain("\x1b");
   expect(banner({ ...started, color: true })).not.toContain("\x1b[2J");
-  expect(banner({ ...started, token: true, color: false })).toContain("secret");
-  expect(text).toContain("first browser to open the address");
+  expect(text).toContain("any program on this machine can use it");
 });

@@ -69,7 +69,6 @@ import { DataTable, type DataColumn } from "./DataTable";
 import { Erd } from "./Erd";
 import { enumTables } from "./erd-layout";
 import { GraphExplorer } from "./GraphExplorer";
-import { LocalGate } from "./LocalGate";
 import { Monitor } from "./Monitor";
 import { RecordForm, type RecordField } from "./RecordForm";
 import { SchemaDiagrams } from "./SchemaDiagrams";
@@ -1528,8 +1527,4 @@ function Studio() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(
-  <LocalGate>
-    <Studio />
-  </LocalGate>,
-);
+createRoot(document.getElementById("root")!).render(<Studio />);

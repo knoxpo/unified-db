@@ -1,4 +1,3 @@
-import { studioFetch } from "./auth";
 import type { Cell, Reply } from "./types";
 
 export type Action =
@@ -34,7 +33,7 @@ export type Action =
 
 async function post(path: string, body: unknown): Promise<Reply> {
   try {
-    const response = await studioFetch(path, {
+    const response = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
