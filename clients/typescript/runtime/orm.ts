@@ -8,6 +8,45 @@ export type { RedisAdapter } from "./kv.ts";
 
 /** What an action returns: nothing, a value of a schema type, a row of a model or its rows. */
 export type ActionResult = null | { value: Type } | { row: string } | { rows: string };
+/**
+ * What a server reports of its replication, and how that differs from the schema's
+ * `cluster` block: the reading of `db.cluster.status()`, `udb stats --json` and
+ * `udb cluster check`. No address, host or connection string is in it.
+ */
+export interface ClusterStatus {
+  role: "primary" | "standby";
+  /** The write position of a primary, the replay position of a standby. */
+  position: string | null;
+  /** Whether the role may read other sessions' statistics; without that no standby is reported as missing. */
+  visible: boolean;
+  synchronous_commit: string;
+  synchronous_standby_names: string;
+  standbys: {
+    name: string;
+    state: string;
+    sync: string;
+    lag_bytes: number | null;
+    write_lag_seconds: number | null;
+    flush_lag_seconds: number | null;
+    replay_lag_seconds: number | null;
+    /** From the schema: its slot, whether it is within its `lag`, whether clients may read from it. */
+    slot: string | null;
+    within_lag: boolean | null;
+    routed: boolean;
+    declared: boolean;
+    connected: boolean;
+  }[];
+  slots: { name: string; kind: string; active: boolean; wal_status: string | null; retained_bytes: number | null; declared: boolean }[];
+  /** The declared parameters, with what the server holds for each. */
+  settings: { scope: string; name: string; set: string; held: string | null; same: boolean; known: boolean; pending_restart: boolean; context: string | null }[];
+  publications: { name: string; tables: string[]; declared: boolean; managed: boolean }[];
+  /** On a standby: its receiver's state and slot, and seconds since the last commit it replayed. */
+  receiver: { status: string | null; slot: string | null } | null;
+  replay_age_seconds: number | null;
+  /** Every difference between the schema's block and the server. */
+  drift: { what: string; problem: string; kind: string }[];
+}
+
 export * from "./values.ts";
 
 // ---- schema model (the JSON a generated client embeds as SCHEMA) ----
@@ -504,7 +543,15 @@ export class Orm {
       return { columns, rows: rows.map((row) => row.map(decode)) };
     });
   }
+  /** Runs the cluster status statement a generated client embeds and reads its one document. */
+  async clusterStatus(sql: string): Promise<ClusterStatus> {
+    const { rows } = await this.queryRaw(sql);
+    const text = rows[0]?.[0];
+    if (typeof text !== "string") throw new UnifiedDbError("Protocol", "the cluster status statement returned no document");
+    return JSON.parse(text) as ClusterStatus;
+  }
   /** Runs a data-changing statement in a transaction and returns the affected row count. */
+
   executeRaw(sql: string, params: Value[] = []): Promise<number> {
     this.unchecked("executeRaw");
     return this.write(async () => (await this.run(sql, params)).affected);

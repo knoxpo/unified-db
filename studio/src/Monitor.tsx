@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { bytes, count, duration, percent, rate, stats } from "./api";
-import type { PgSample, RedisSample, Sample, Source } from "./types";
+import { headline, lag, verdict } from "./cluster";
+import type {
+  ClusterStatus,
+  PgSample,
+  RedisSample,
+  Sample,
+  Source,
+} from "./types";
 
 /** Readings kept for the charts: five minutes at one every two seconds. */
 const HISTORY = 150;
@@ -91,6 +98,143 @@ const last = (series: (number | null)[]) => series.at(-1) ?? null;
 const perSecond = (value: number | null) =>
   value === null ? "–" : `${value.toFixed(value < 10 ? 1 : 0)}/s`;
 
+/**
+ * The server's replication beside the schema's `cluster` block: standbys with their lag and
+ * slot, slots with the write-ahead log each holds back, the declared parameters, the
+ * publications, and every difference `udb` found, marked.
+ */
+function Cluster({ status }: { status: ClusterStatus }) {
+  const none = (
+    <tr>
+      <td colSpan={6}>none</td>
+    </tr>
+  );
+  return (
+    <>
+      <h3>Cluster</h3>
+      <p className="monitor-server">{headline(status)}</p>
+      <table className="plain-table">
+        <thead>
+          <tr>
+            <th>Standby</th>
+            <th>State</th>
+            <th>Sync</th>
+            <th>Lag</th>
+            <th>Slot</th>
+            <th>Schema</th>
+          </tr>
+        </thead>
+        <tbody>
+          {status.standbys.length === 0 && none}
+          {status.standbys.map((s) => (
+            <tr key={s.name}>
+              <td>{s.name || "standby"}</td>
+              <td>{s.connected ? s.state : "not connected"}</td>
+              <td>{s.sync || "—"}</td>
+              <td>{lag(s, bytes)}</td>
+              <td>{s.slot ?? "—"}</td>
+              <td>
+                {s.declared
+                  ? `${verdict(status, `standby ${s.name}`)}${s.routed ? " · clients may read from it" : ""}`
+                  : "not in the schema"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {status.slots.length > 0 && (
+        <table className="plain-table">
+          <thead>
+            <tr>
+              <th>Slot</th>
+              <th>Kind</th>
+              <th>In use</th>
+              <th className="num">WAL held back</th>
+              <th>Schema</th>
+            </tr>
+          </thead>
+          <tbody>
+            {status.slots.map((s) => (
+              <tr key={s.name}>
+                <td>{s.name}</td>
+                <td>{s.kind}</td>
+                <td>
+                  {s.active ? "yes" : "no"}
+                  {s.wal_status ? ` (${s.wal_status})` : ""}
+                </td>
+                <td className="num">
+                  {s.retained_bytes === null ? "—" : bytes(s.retained_bytes)}
+                </td>
+                <td>{verdict(status, `slot ${s.name}`)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {status.settings.length > 0 && (
+        <table className="plain-table">
+          <thead>
+            <tr>
+              <th>Parameter</th>
+              <th>Scope</th>
+              <th>Schema sets</th>
+              <th>Server holds</th>
+              <th>Schema</th>
+            </tr>
+          </thead>
+          <tbody>
+            {status.settings.map((s) => (
+              <tr key={`${s.scope}.${s.name}`}>
+                <td>{s.name}</td>
+                <td>{s.scope}</td>
+                <td>{s.set}</td>
+                <td>{s.held ?? "—"}</td>
+                <td>
+                  {s.pending_restart
+                    ? "restart needed"
+                    : verdict(status, `setting ${s.name}`)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {status.publications.length > 0 && (
+        <table className="plain-table">
+          <thead>
+            <tr>
+              <th>Publication</th>
+              <th>Tables</th>
+              <th>Schema</th>
+            </tr>
+          </thead>
+          <tbody>
+            {status.publications.map((p) => (
+              <tr key={p.name}>
+                <td>{p.name}</td>
+                <td>{p.tables.join(", ") || "none"}</td>
+                <td>
+                  {verdict(status, `publication ${p.name}`)}
+                  {p.managed ? " · made by udb" : ""}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {status.drift.length > 0 && (
+        <ul className="drift">
+          {status.drift.map((d, i) => (
+            <li key={i}>
+              {d.what}: {d.problem}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
 function Postgres({
   sample,
   history,
@@ -165,19 +309,23 @@ function Postgres({
           }
           detail={`${sample.deadlocks} deadlocks`}
         />
-        <Tile
-          label="Replicas"
-          value={String(sample.replicas.length)}
-          detail={
-            sample.replicas
-              .map(
-                (r) =>
-                  `${r.name || "standby"} ${r.state}${r.lag_bytes === null ? "" : `, lag ${bytes(r.lag_bytes)}`}`,
-              )
-              .join(" · ") || "none streaming, or not visible to this role"
-          }
-        />
+        {/* With a cluster reading the panel below says more than this tile can. */}
+        {!sample.cluster && (
+          <Tile
+            label="Replicas"
+            value={String(sample.replicas.length)}
+            detail={
+              sample.replicas
+                .map(
+                  (r) =>
+                    `${r.name || "standby"} ${r.state}${r.lag_bytes === null ? "" : `, lag ${bytes(r.lag_bytes)}`}`,
+                )
+                .join(" · ") || "none streaming, or not visible to this role"
+            }
+          />
+        )}
       </div>
+      {sample.cluster && <Cluster status={sample.cluster} />}
       <h3>Tables</h3>
       <table className="plain-table">
         <thead>

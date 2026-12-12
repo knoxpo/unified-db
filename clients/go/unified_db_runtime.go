@@ -1,4 +1,4 @@
-// udb:owned 436b62181534a744 — written by `udb generate`; this file is yours to edit.
+// udb:owned 4acf991a5218febb — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -541,6 +541,90 @@ func queryOne[T any](ctx context.Context, q Querier, sql string, values ...any) 
 		return nil, err
 	}
 	return out, rows.Close()
+}
+
+// ClusterStatus is what a server reports of its replication, and how that differs from the
+// schema's cluster block: the reading of DB.Cluster, udb stats --json and udb cluster check.
+// No address, host or connection string is in it.
+type ClusterStatus struct {
+	// Role is "primary" or "standby"; Position the write position of a primary, the replay
+	// position of a standby.
+	Role     string  `json:"role"`
+	Position *string `json:"position"`
+	// Visible says whether the role may read other sessions' statistics. Without that no
+	// standby is reported as missing.
+	Visible                 bool   `json:"visible"`
+	SynchronousCommit       string `json:"synchronous_commit"`
+	SynchronousStandbyNames string `json:"synchronous_standby_names"`
+	Standbys                []struct {
+		Name             string   `json:"name"`
+		State            string   `json:"state"`
+		Sync             string   `json:"sync"`
+		LagBytes         *int64   `json:"lag_bytes"`
+		WriteLagSeconds  *float64 `json:"write_lag_seconds"`
+		FlushLagSeconds  *float64 `json:"flush_lag_seconds"`
+		ReplayLagSeconds *float64 `json:"replay_lag_seconds"`
+		// From the schema: its slot, whether it is within its lag, whether clients may read from it.
+		Slot      *string `json:"slot"`
+		WithinLag *bool   `json:"within_lag"`
+		Routed    bool    `json:"routed"`
+		Declared  bool    `json:"declared"`
+		Connected bool    `json:"connected"`
+	} `json:"standbys"`
+	Slots []struct {
+		Name          string  `json:"name"`
+		Kind          string  `json:"kind"`
+		Active        bool    `json:"active"`
+		WalStatus     *string `json:"wal_status"`
+		RetainedBytes *int64  `json:"retained_bytes"`
+		Declared      bool    `json:"declared"`
+	} `json:"slots"`
+	// Settings are the declared parameters, with what the server holds for each.
+	Settings []struct {
+		Scope          string  `json:"scope"`
+		Name           string  `json:"name"`
+		Set            string  `json:"set"`
+		Held           *string `json:"held"`
+		Same           bool    `json:"same"`
+		Known          bool    `json:"known"`
+		PendingRestart bool    `json:"pending_restart"`
+		Context        *string `json:"context"`
+	} `json:"settings"`
+	Publications []struct {
+		Name     string   `json:"name"`
+		Tables   []string `json:"tables"`
+		Declared bool     `json:"declared"`
+		Managed  bool     `json:"managed"`
+	} `json:"publications"`
+	// On a standby: its receiver's state and slot, and seconds since the last commit it replayed.
+	Receiver *struct {
+		Status *string `json:"status"`
+		Slot   *string `json:"slot"`
+	} `json:"receiver"`
+	ReplayAgeSeconds *float64 `json:"replay_age_seconds"`
+	// Drift is every difference between the schema's block and the server.
+	Drift []struct {
+		What    string `json:"what"`
+		Problem string `json:"problem"`
+		Kind    string `json:"kind"`
+	} `json:"drift"`
+}
+
+// clusterStatus runs the cluster status statement a generated client embeds and reads its
+// one document.
+func clusterStatus(ctx context.Context, d *DB, sql string) (*ClusterStatus, error) {
+	if d.role != "" {
+		return nil, errUnchecked
+	}
+	text, err := queryOne[string](ctx, d.q, sql)
+	if err != nil {
+		return nil, err
+	}
+	var out ClusterStatus
+	if text == nil || json.Unmarshal([]byte(*text), &out) != nil {
+		return nil, errors.New("the cluster status statement returned no document")
+	}
+	return &out, nil
 }
 
 // Redis is the connection to a redis datasource. Do runs one command, its name and then its

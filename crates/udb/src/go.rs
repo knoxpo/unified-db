@@ -844,7 +844,23 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         }
     }
     calls(schema, &mut methods)?;
+    // With a `cluster` block: the status reading, by the statement `udb stats` sends.
+    if let Some(sql) = &schema.cluster_status_sql {
+        if schema.models.iter().any(|m| exported(&m.name) == "Cluster") {
+            return Err(
+                "a model named Cluster and the client's Cluster method cannot both exist; rename the model"
+                    .into(),
+            );
+        }
+        // A JSON string is a Go string literal.
+        let literal = serde_json::to_string(sql).map_err(|e| e.to_string())?;
+        let _ = writeln!(
+            methods,
+            "// Cluster reads the cluster as the server reports it, compared with the schema's cluster\n// block: one read-only statement, the one udb stats and udb cluster check send. It runs as\n// this connection's role; without pg_monitor that role sees its own sessions only, and the\n// result says Visible false rather than report standbys as missing.\nfunc (d *DB) Cluster(ctx context.Context) (*ClusterStatus, error) {{\n\treturn clusterStatus(ctx, d, {literal})\n}}\n"
+        );
+    }
     access(schema, &mut w, &mut methods)?;
+
     let _ = writeln!(
         w,
         "// DB is the client: one Table per model.\ntype DB struct {{\n\tq Querier\n\t// role, inside As with client-checked rules, is the role whose rules apply.\n\trole string\n{fields}}}\n"

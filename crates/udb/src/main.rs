@@ -1081,11 +1081,18 @@ fn run(args: &[String]) -> Result<()> {
                     .into());
                 }
                 // A client holds the models of the datasources it names, each as its own part.
-                let parts = match diagram {
+                let mut parts = match diagram {
                     true => Vec::new(),
                     false => selected(&schema, sources.as_deref())
                         .map_err(|e| format!("{file}: generator {provider}: {e}"))?,
                 };
+                // A datasource with a cluster block gets the status call: the one statement
+                // every reader of the cluster sends, rendered here and embedded.
+                for part in &mut parts {
+                    if let Some(declared) = udb::cluster::declared_of(part)? {
+                        part.cluster_status_sql = Some(udb::cluster::status_sql(Some(&declared)));
+                    }
+                }
                 // A Go client holds one datasource: a PostgreSQL database, or a Redis server.
                 let one = || match parts.as_slice() {
                     [part] => Ok(part),

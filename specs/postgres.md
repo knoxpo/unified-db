@@ -204,8 +204,32 @@ files create, and they are not written into a migration file: `migrate dev` plan
 tables only, and a database deployed from files gets its cluster from the schema file, at
 deploy. `--no-cluster` applies the files alone. Deploy never prunes.
 
-Not built: `subscription` and mirrored models; read routing and `reader`; the status call in
-generated clients and the Studio's cluster panel; `ALTER SYSTEM
+**The status reading in clients and the Studio.** The reading is one read-only statement
+that returns one JSON document, with the declared values in it as literals, so the server
+computes the drift. `udb generate` renders it and embeds it in the client of a datasource
+that has a `cluster` block:
+
+```ts
+const c = await db.cluster.status(); // rt.ClusterStatus
+c.role; c.position; c.standbys; c.slots; c.settings; c.publications;
+c.drift; // [{ what: "standby dr", problem: "not connected", kind: "standby" }]
+```
+
+```go
+c, err := db.Cluster(ctx) // *ClusterStatus, the same fields
+```
+
+It is the document `udb stats --json` gives as `cluster`, and what `udb cluster check`
+compares. It runs on the client's connection as its role: without `pg_monitor` the result
+has `visible: false` and reports no standby as missing. A client of a datasource without
+the block has no such call, and is byte for byte what it was. A model named `Cluster` beside
+a `cluster` block is refused by the generators. The Studio's Monitor shows the same
+reading, which it gets from `udb` with the rest of the sample, as a **Cluster** panel in
+place of the Replicas tile: standbys with state, sync role, lag and slot; slots with the
+write-ahead log each holds back; the declared parameters with what the server holds and
+`restart needed`; publications; and every drift line. No address is in the reading.
+
+Not built: `subscription` and mirrored models; read routing and `reader`; `ALTER SYSTEM
 RESET` of a parameter the schema dropped; `system` inside a `standby`; refusing a push whose
 later step depends on a value that still waits for a restart. Two schema files that set
 `system` on one server see each other's values as drift.
@@ -783,7 +807,12 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   superuser; a role without `pg_monitor` is told so; `udb diff` prints the modes, the
   statements and what would refuse a push and changes nothing; `udb migrate deploy` applies
   the files, then the database setting and the publication, records them, does nothing the
-  second time, and leaves the cluster alone with `--no-cluster`. Not run: a standby over its `lag`, a
+  second time, and leaves the cluster alone with `--no-cluster`; a TypeScript client generated
+  from a schema with a `cluster` block reads the role, the position, a declared parameter
+  and a missing standby as drift (`clients/typescript/test/cluster.test.ts`); the Studio's
+  Cluster panel was opened on the same servers and showed the standby, its slot and the
+  two drift lines. Not run: `db.Cluster` of the Go client against a server (its statement
+  and its fields are held to the Rust definition by a unit test); a standby over its `lag`, a
   synchronous standby, a parameter that waits for a restart, `allow_alter_system` off, a
   role with a per-parameter `ALTER SYSTEM` grant, any managed host.
 

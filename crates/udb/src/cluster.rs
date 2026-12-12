@@ -713,3 +713,87 @@ pub fn written(client: &mut impl GenericClient) -> Vec<(String, String)> {
         .map(|row| (row.get(0), row.get(1)))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHEMA: &str = "datasource main {\n  provider \"postgresql\"\n  url env(\"MAIN_DB_URL\")\n  cluster {\n    database {\n      work_mem \"8MB\"\n    }\n    standby eu {\n      lag \"5s\"\n      url env(\"MAIN_EU_URL\")\n    }\n    publication feed {\n      tables Note\n    }\n  }\n}\n\nmodel Note {\n  id Int @id\n  body Text\n}\n";
+
+    /// A datasource with a `cluster` block gets the status call in both generated clients,
+    /// carrying the statement `udb stats` sends; one without gets nothing. The statement
+    /// holds what was declared and never where a server is.
+    #[test]
+    fn generated_clients_carry_the_status_statement_only_with_a_cluster_block() {
+        let mut schema = udb_schema::parse(SCHEMA).unwrap();
+        let plain = udb_schema::generate::typescript(&schema).unwrap();
+        let plain_go = crate::go::generate(&schema, "main").unwrap().remove(0).1;
+        assert!(!plain.contains("clusterStatus"));
+        assert!(!plain_go.contains("func (d *DB) Cluster("));
+
+        let declared = declared_of(&schema).unwrap().unwrap();
+        let sql = status_sql(Some(&declared));
+        schema.cluster_status_sql = Some(sql.clone());
+        let ts = udb_schema::generate::typescript(&schema).unwrap();
+        assert!(
+            ts.contains("readonly cluster = { status: (): Promise<rt.ClusterStatus> => this.orm.clusterStatus(\""),
+            "{ts}"
+        );
+        assert!(ts.contains(&serde_json::to_string(&sql).unwrap()));
+        let go = crate::go::generate(&schema, "main").unwrap().remove(0).1;
+        assert!(
+            go.contains("func (d *DB) Cluster(ctx context.Context) (*ClusterStatus, error) {"),
+            "{go}"
+        );
+        assert!(go.contains(&serde_json::to_string(&sql).unwrap()));
+        // Names and bounds are in the statement; variables and addresses are not.
+        assert!(sql.contains("work_mem") && sql.contains("eu") && sql.contains("feed"));
+        for text in [&sql, &ts, &go] {
+            assert!(!text.contains("MAIN_DB_URL") && !text.contains("MAIN_EU_URL"));
+            assert!(!text.contains("://"));
+        }
+        // A model whose name the status call takes is refused, not shadowed.
+        let clash = SCHEMA.replace("Note", "Cluster");
+        let mut clash = udb_schema::parse(&clash).unwrap();
+        clash.cluster_status_sql = Some(sql);
+        assert!(udb_schema::generate::typescript(&clash).is_err());
+        assert!(crate::go::generate(&clash, "main").is_err());
+    }
+
+    /// The clients' types name every field of the reading: one definition, three readers.
+    #[test]
+    fn the_clients_status_types_have_every_field_of_the_reading() {
+        let status = Status {
+            standbys: vec![Standby::default()],
+            slots: vec![Slot::default()],
+            settings: vec![Setting::default()],
+            publications: vec![Publication::default()],
+            receiver: Some(Receiver::default()),
+            drift: vec![Drift::default()],
+            ..Status::default()
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        fn walk(value: &Value, keys: &mut std::collections::BTreeSet<String>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, inner) in map {
+                        keys.insert(key.clone());
+                        walk(inner, keys);
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| walk(item, keys)),
+                _ => {}
+            }
+        }
+        walk(&serde_json::to_value(&status).unwrap(), &mut keys);
+        assert!(keys.len() > 30, "{keys:?}");
+        let go = include_str!("runtime.go");
+        let ts = include_str!("../../../clients/typescript/runtime/orm.ts");
+        let ts = &ts[ts.find("export interface ClusterStatus").unwrap()..];
+        let ts = &ts[..ts.find("\n}\n").unwrap()];
+        for key in keys {
+            assert!(go.contains(&format!("`json:\"{key}\"`")), "Go: {key}");
+            assert!(ts.contains(&format!("{key}: ")), "TypeScript: {key}");
+        }
+    }
+}

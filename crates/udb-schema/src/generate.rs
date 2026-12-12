@@ -511,19 +511,21 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
         }
         let _ = writeln!(w, "}}\n");
     }
-    let mut delegates = Names::new(
-        "schema",
-        &[
-            "orm",
-            "redis",
-            "transaction",
-            "close",
-            "connect",
-            "constructor",
-            "fn",
-            "action",
-        ],
-    );
+    let mut taken = vec![
+        "orm",
+        "redis",
+        "transaction",
+        "close",
+        "connect",
+        "constructor",
+        "fn",
+        "action",
+    ];
+    // `db.cluster.status()` exists only for a datasource that declares a cluster.
+    if schema.cluster_status_sql.is_some() {
+        taken.push("cluster");
+    }
+    let mut delegates = Names::new("schema", &taken);
     let mut models = Vec::new();
     for m in &schema.models {
         let ty = types.claim(type_ident(&m.name))?;
@@ -843,6 +845,13 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
     );
     for (_, ty, delegate) in &models {
         let _ = writeln!(w, "  readonly {delegate}: rt.Delegate<{ty}Types>;");
+    }
+    if let Some(sql) = &schema.cluster_status_sql {
+        let _ = writeln!(
+            w,
+            "  /**\n   * The cluster as the server reports it, compared with the schema's `cluster` block: one\n   * read-only statement, the one `udb stats` and `udb cluster check` send. It runs on this\n   * connection as its role; without `pg_monitor` that role sees its own sessions only, and\n   * the result says `visible: false` rather than report standbys as missing.\n   */\n  readonly cluster = {{ status: (): Promise<rt.ClusterStatus> => this.orm.clusterStatus({}) }};",
+            js(sql)?
+        );
     }
     let (call_exports, calls) = ts_calls(schema)?;
     if !calls.is_empty() {

@@ -121,6 +121,8 @@ export type PgSample = {
   deadlocks: number;
   temp_bytes: number;
   replicas: { name: string; state: string; lag_bytes: number | null }[];
+  /** With a `cluster` block in the schema, or replication on the server: the reading `udb` made. */
+  cluster?: ClusterStatus | null;
   tables: TableSample[];
   statements:
     | {
@@ -160,3 +162,56 @@ export const quoteTable = (name: string) =>
 /** A value the server cut short for display; it cannot be sent back as the value. */
 export const cut = (cell: Cell) =>
   cell !== null && /… \(\+\d+ characters\)$/.test(cell);
+
+/**
+ * What a server reports of its replication, and how that differs from the schema's
+ * `cluster` block, as `udb` read and compared it. No address is in it.
+ */
+export interface ClusterStatus {
+  role: string;
+  position: string | null;
+  visible: boolean;
+  synchronous_commit: string;
+  synchronous_standby_names: string;
+  standbys: {
+    name: string;
+    state: string;
+    sync: string;
+    lag_bytes: number | null;
+    write_lag_seconds: number | null;
+    flush_lag_seconds: number | null;
+    replay_lag_seconds: number | null;
+    slot: string | null;
+    within_lag: boolean | null;
+    routed: boolean;
+    declared: boolean;
+    connected: boolean;
+  }[];
+  slots: {
+    name: string;
+    kind: string;
+    active: boolean;
+    wal_status: string | null;
+    retained_bytes: number | null;
+    declared: boolean;
+  }[];
+  settings: {
+    scope: string;
+    name: string;
+    set: string;
+    held: string | null;
+    same: boolean;
+    known: boolean;
+    pending_restart: boolean;
+    context: string | null;
+  }[];
+  publications: {
+    name: string;
+    tables: string[];
+    declared: boolean;
+    managed: boolean;
+  }[];
+  receiver: { status: string | null; slot: string | null } | null;
+  replay_age_seconds: number | null;
+  drift: { what: string; problem: string; kind: string }[];
+}

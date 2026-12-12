@@ -123,6 +123,11 @@ pub struct Schema {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub client_rules:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, ClientRules>>,
+    /// With a `cluster` block: the one read-only statement that reports the cluster and its
+    /// drift from the block, for the generated clients' status call. Filled by the
+    /// generator, never parsed or embedded.
+    #[serde(skip)]
+    pub cluster_status_sql: Option<String>,
     /// Functions, procedures and triggers. A backend compiles them; clients do not read them.
     #[serde(default, skip_serializing)]
     pub routines: Vec<crate::logic::Routine>,

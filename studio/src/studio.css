@@ -212,3 +212,11 @@
   padding: 6px 12px;
   border-top: 1px solid var(--line);
 }
+
+/* The differences between the server and the schema's cluster block. */
+.drift {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--danger, #b3261e);
+}
