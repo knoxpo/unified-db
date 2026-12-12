@@ -303,7 +303,8 @@ replication.
   tables: `CREATE SUBSCRIPTION name CONNECTION '…' PUBLICATION pub`, one recorded step. The
   connection string is read from the variable `connect env("NAME")` names, sent in that one
   statement, and recorded in `_udb_migrations` as `CONNECTION env(NAME)`. udb never prints
-  or stores it; an error from the server has it replaced by the variable's name.
+  or stores it. A subscription that cannot be created is reported by its SQLSTATE alone: the
+  server's message can repeat the address, so it is withheld.
   PostgreSQL itself keeps it in the subscriber's `pg_subscription`, readable by superusers.
 - **A table added later.** When a mirror table is not among the tables the subscription
   receives (a model was added to the publication), the push runs

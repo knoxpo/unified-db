@@ -808,13 +808,13 @@ fn subscriptions(
             client
                 .batch_execute(&statement(&udb::literal(&address)))
                 .map_err(|e| {
-                    // The server's words may repeat the address it was given.
-                    let text = e
-                        .as_db_error()
-                        .map_or(e.to_string(), |d| d.message().to_string());
+                    // The server's words can repeat the address it was given, in whole or
+                    // in part (a host, a user, a password in a syntax error): none of them
+                    // is printed. Its error code says what kind of failure it was.
+                    let code = e.code().map_or("none", |c| c.code()).to_string();
                     format!(
-                        "subscription `{name}` could not be created with the address in {var}: {}",
-                        udb::printable(&text.replace(&address, &format!("env({var})")))
+                        "subscription `{name}` could not be created with the address in {var} (SQLSTATE {code}); the server's message is withheld because it can hold that address. Check that this server reaches the publisher there, and that publication `{}` exists",
+                        subscription.publication
                     )
                 })?;
             ledger(client, &statement(&format!("env({var})")), source)?;

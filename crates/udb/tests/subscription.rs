@@ -327,3 +327,36 @@ fn a_subscription_the_role_may_not_create_is_verified_and_refused_when_missing()
             .get::<_, bool>(0)
     );
 }
+
+/// A subscription that cannot be created says so by error code alone: the server's message
+/// can repeat the address it was given, and that address is never printed.
+#[test]
+fn a_failed_subscription_prints_no_part_of_the_address() {
+    let Some(mut p) = pair("address") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = schema(dir.path(), "Customer, Order", "", "");
+    // An address with a password, a host and a database that exist nowhere.
+    let secret = "s3cr3t-never-printed";
+    p.env[2].1 = format!("postgres://nobody:{secret}@host.invalid:5432/nowhere");
+    let (code, text) = udb(&["push", &file], &p.env);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("subscription `feed` could not be created with the address in T_MAIN_FROM_REPORTS (SQLSTATE "),
+        "{text}"
+    );
+    for part in [secret, "host.invalid", "nobody", "nowhere"] {
+        assert!(!text.contains(part), "{part} was printed: {text}");
+    }
+    // The tables are there; the next push, with the address right, makes the subscription.
+    let none: bool = p
+        .subscriber
+        .query_one(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_subscription WHERE subname = 'feed')",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(none);
+}
