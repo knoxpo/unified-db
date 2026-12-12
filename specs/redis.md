@@ -276,9 +276,46 @@ await visits(db, { customerId: 7 }); // a routine: one call
 - An adapter is three functions (`command`, `multi`, `close`); `nodeRedis` takes a connected
   node-redis client.
 
+## Go client
+
+A `generator` block with `provider "go"` (or named `go`) and `datasources "cache"` writes a
+Go client for that redis datasource: `unified_db.go`, and `unified_db_runtime.go` (yours to
+edit). It makes the same calls as the TypeScript client and stores the same text, so a row
+one writes the other reads.
+
+```go
+db := cache.New(conn) // conn is a cache.Redis: Do(ctx, args ...string) (any, error)
+
+made, err := db.Session.Create(ctx, cache.SessionInput{Token: "abc", CustomerId: 7}) // defaults filled in Redis
+row, err := db.Session.Get(ctx, made.Id)                                             // nil when there is none
+f := cache.SessionFields
+rows, err := db.Session.Find(ctx, cache.Query{Where: []cache.Cond{f.CustomerId.Eq(7), f.CreatedAt.Ge(since)}, Take: 20, Desc: true})
+n, err := db.Session.Count(ctx, f.CustomerId.Eq(7))
+row, err = db.Session.Update(ctx, made.Id, f.SeenAt.Set(time.Now()), f.Note.SetNull())
+err = db.Session.Set(ctx, cache.SessionInput{…})          // the whole row
+member, err := db.Member.Get(ctx, cache.MemberKey{TeamId: 1, UserId: "u1"})
+kept, err := db.Session.Expire(ctx, made.Id, 600)         // 0: keep it for good
+gone, err := db.Session.Delete(ctx, made.Id)
+count, err := db.Visits(ctx, 7)                           // a routine: one call
+```
+
+- `Redis` is one method the program implements over its own driver; the runtime's comment
+  shows it for go-redis. Each call is one `FCALL`.
+- A model is a row struct, an input struct (a nil field takes its default, or null), a key
+  (the field's type, or a struct for a key of several fields) and `<Model>Fields`, whose
+  members make conditions (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `IsNull`) and changes (`Set`,
+  `SetNull`) with the field's own Go type.
+- A refusal of the library is an `*Error` with its `Code`: `Conflict`, `Constraint`,
+  `Invalid`, `Busy`, `Range`, `Raised`, or `Configuration` for a server never pushed to.
+- Columns are `Bool`, `Int`, `Float`, `Text`, `Varchar`, an enum, `Uuid`, `Timestamp`,
+  `Bytes`, `Json` and lists of these. A model with a `Decimal`, `Date`, `Time` or
+  `Interval` column is refused by the generator, by name: not built yet.
+- Not in the Go client: reading the time a row has left (`ttl`).
+
+Source: `crates/udb/src/go_redis.rs`, `crates/udb/src/runtime_kv.go`.
+
 ## Not built
 
-- A Go client for a redis datasource.
 - Reading redis from an action. An action writing a redis model with a key of several
   fields.
 - Paging: a cursor on `findMany`, a bound or `chunk` on a routine's loop over rows, and
@@ -314,6 +351,15 @@ query no index answers is refused; an update moves the row's index entries and u
 value; a row that expires leaves no ghost in an index and frees its unique value; a key of
 several fields; a relation refuses a missing parent and its `Cascade` removes the children;
 a function and a procedure run in the server.
+
+`UDB_REDIS_URL=... go test ./cache/` in `clients/go`: the same behaviour through the Go
+client, and the stored text of a row is the TypeScript client's.
+
+`UDB_PG_URL=... UDB_REDIS_URL=... cargo test -p udb --test outbox`, and the action tests of
+both clients: an action that raises queues nothing; queued writes wait in PostgreSQL while
+Redis cannot be reached and are made by the next drain; a write the library refuses stays
+queued with its reason and does not hold back the write behind it; an older write does not
+undo a newer one, nor bring back a deleted row; the same write twice changes nothing.
 
 Not run: Redis 7, Valkey, a Redis Cluster and a server without `FUNCTION` (their refusals
 are read from `INFO` and the `FUNCTION LIST` reply and were not exercised), TLS, a schema

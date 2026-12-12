@@ -9,6 +9,7 @@ pub mod advise;
 pub mod cluster;
 pub mod diff;
 pub mod go;
+pub mod go_redis;
 pub mod introspect;
 pub mod logic;
 pub mod migrate;

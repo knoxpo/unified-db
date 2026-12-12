@@ -1054,19 +1054,22 @@ fn run(args: &[String]) -> Result<()> {
                     false => selected(&schema, sources.as_deref())
                         .map_err(|e| format!("{file}: generator {provider}: {e}"))?,
                 };
-                // The Go and Rust clients read one PostgreSQL database.
+                // A Go client holds one datasource: a PostgreSQL database, or a Redis server.
                 let one = || match parts.as_slice() {
-                    [part] if !is_redis(part) => Ok(part),
+                    [part] => Ok(part),
                     _ => Err(format!(
-                        "{file}: the {provider} client reads one postgresql datasource; name it with `datasources \"NAME\"`"
+                        "{file}: the {provider} client holds one datasource; name it with `datasources \"NAME\"`"
                     )),
                 };
                 let files: Vec<(String, String)> = match provider.as_str() {
-                    "go" => udb::go::generate(one()?, &package)
-                        .map_err(|e| format!("{file}: {e}"))?
-                        .into_iter()
-                        .map(|(name, content)| (name.to_string(), content))
-                        .collect(),
+                    "go" => match is_redis(one()?) {
+                        true => udb::go_redis::generate(one()?, &package),
+                        false => udb::go::generate(one()?, &package),
+                    }
+                    .map_err(|e| format!("{file}: {e}"))?
+                    .into_iter()
+                    .map(|(name, content)| (name.to_string(), content))
+                    .collect(),
                     // One client file for one datasource; for several, one each and
                     // `unified_db.ts`, which opens them together.
                     "typescript" => udb_schema::generate::typescript_files(&parts, "./runtime")
@@ -1081,7 +1084,10 @@ fn run(args: &[String]) -> Result<()> {
                 let owned_files = match provider.as_str() {
                     "go" => vec![File {
                         path: "unified_db_runtime.go".into(),
-                        body: udb::go::runtime(&package)?,
+                        body: match parts.first().is_some_and(is_redis) {
+                            true => udb::go_redis::runtime(&package)?,
+                            false => udb::go::runtime(&package)?,
+                        },
                     }],
                     "typescript" => {
                         // The default adapters are for the kinds of datasource the client has.
@@ -1406,27 +1412,24 @@ fn run(args: &[String]) -> Result<()> {
                         }
                         continue;
                     }
-                    match udb::outbox::drain(&mut client, &mut apply)? {
-                        (None, _) => println!("another drain is running"),
-                        (Some(made), None) if made > 0 || !watch => println!("made {made} writes"),
-                        (Some(_), None) => {}
-                        (Some(made), Some(error)) => {
-                            println!("made {made} writes");
-                            stuck.push(error);
-                        }
+                    let (made, failed, first) = udb::outbox::drain(&mut client, &mut apply)?;
+                    if made > 0 || failed > 0 || !watch {
+                        println!("made {made} writes");
+                    }
+                    if let Some(first) = first {
+                        stuck.push(format!(
+                            "{failed} could not be made and stay queued; the first: {first}"
+                        ));
                     }
                 }
                 if !watch || *action == "status" {
                     if let Some(error) = stuck.first() {
-                        return Err(format!(
-                            "a queued write could not be made and stays queued: {error}"
-                        )
-                        .into());
+                        return Err(format!("queued redis writes: {error}").into());
                     }
                     break;
                 }
                 for error in &stuck {
-                    eprintln!("a queued write could not be made and stays queued: {error}");
+                    eprintln!("queued redis writes: {error}");
                 }
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }

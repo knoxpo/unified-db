@@ -622,10 +622,11 @@ How it runs:
 - **The two are not one transaction, and no write is lost.** If the action raises,
   PostgreSQL commits nothing and nothing is queued. If Redis cannot be reached, or the
   library refuses a write, PostgreSQL is already committed and the write stays in the
-  outbox with its error and a count of attempts; the drain stops at it, so the writes behind
-  it keep their order, and the client's error says PostgreSQL is committed. The next drain,
-  by any client or by `udb outbox drain`, makes it. Delivery is at least once. Between the
-  commit and the write a reader sees PostgreSQL's new state and redis's old one.
+  outbox with its error and a count of attempts, and the client's error says PostgreSQL is
+  committed. The drain goes on with the writes behind it: one write that cannot be made
+  does not hold back another row's, a delete least of all. The next drain, by any client or
+  by `udb outbox drain`, tries it again. Delivery is at least once. Between the commit and
+  the write a reader sees PostgreSQL's new state and redis's old one.
 - **Order, and the version of a row.** Every queued write carries a version: the database's
   clock in microseconds when it was queued, then its place in its action. The library makes
   a write only when its version is newer than the one the redis row holds, and a `delete`
@@ -635,7 +636,11 @@ How it runs:
   time are ordered by that clock, not by which committed first. A row written directly by
   the key-value client keeps the version it had. After a failover to a server whose clock is
   behind, writes are refused as older until it catches up.
-- One drain runs at a time for a database (an advisory lock); another returns at once.
+- One drain runs at a time for a database (an advisory lock). Another waits for it, up to
+  five seconds, so an action's writes are made by the time its call returns, by its own
+  drain or the one before it; past that the caller is told they are still queued.
+- A write that depends on another row's (a child whose parent is set by the same action)
+  is refused until that one is made, and is made by the next drain.
 - What redis could not take is refused in the database, before the commit: a null key, a null
   value for a required column, a value that is not one of an enum's, a Float that is not
   finite.
@@ -682,8 +687,9 @@ Clients (`examples/store` calls one from both):
   `Promise<T | null>` for a value, `Promise<void>`. The PostgreSQL client takes the redis
   connection as `createClient(adapter, { redis })`; the `unified_db.ts` that opens every
   datasource passes the redis datasource's adapter itself. An action drains after its
-  commit; `db.orm.drain()` does it on its own and gives `{ made, stuck? }`. A write that
-  could not be made is a `UnifiedDbError` with code `Transport`.
+  commit; `db.orm.drain()` does it on its own and gives `{ made, failed, stuck? }`, `stuck`
+  the first failure. Writes that could not be made are a `UnifiedDbError` with code
+  `Transport`.
 - Go: `db.SignIn(ctx, redis, 1, "t") (*Customer, error)`, `([]Order, error)`, `(*T, error)`,
   `error`. `redis` is a `Redis`, one method (`Do(ctx, args ...string) (any, error)`) the
   program implements over its own driver; an action that writes none does not take it.
@@ -789,7 +795,8 @@ when absent.
   `createClient({ main: adapter, cache: adapter })` opens them together and returns
   `{ main, cache, close() }`. A redis datasource's client is a key-value one
   ([redis.md](redis.md)); `runtime/kv.ts` and the `node-redis` adapter are written with it.
-- A Go client reads one `postgresql` datasource; with several in the schema, name it.
+- A Go client holds one datasource; with several in the schema, name it. For a `redis` one
+  it is the client [redis.md](redis.md) describes (Go client).
 - A diagram draws the whole schema and takes no `datasources`.
 
 ```

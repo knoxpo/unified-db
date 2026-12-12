@@ -89,36 +89,34 @@ fn call(version: &str, op: &Value) -> Result<(String, Vec<String>)> {
 pub type Apply<'a> = dyn FnMut(&str, &str, &[String]) -> Result<()> + 'a;
 
 /// Makes the queued writes, oldest version first, a hundred to a transaction. `apply` runs
-/// one `FCALL` on the redis datasource named: its name, the function, the arguments. Gives
-/// how many were made, and the error of the one that stopped the drain, which is recorded
-/// with the row. Gives `None` for the count when another drain holds the lock.
-pub fn drain(client: &mut Client, apply: &mut Apply) -> Result<(Option<u64>, Option<String>)> {
+/// one `FCALL` on the redis datasource named. One drain runs at a time for a database;
+/// another waits for it, up to five seconds. A write that fails is recorded with its error
+/// and stays queued, and the drain goes on with the rest: the order between rows does not
+/// matter, since the version of a row decides. Gives how many were made, how many failed,
+/// and the first failure.
+pub fn drain(client: &mut Client, apply: &mut Apply) -> Result<(u64, u64, Option<String>)> {
     let sql = |text: &str| text.replace("OUTBOX", &format!("public.{OUTBOX}"));
-    let mut made = 0;
+    let (mut made, mut failed, mut first) = (0, 0, None);
+    // Past the rows this drain has seen, so one that failed is not tried again in this call.
+    let mut after = (i64::MIN, String::new());
     loop {
         let mut tx = client.transaction().map_err(|e| e.to_string())?;
-        let locked: bool = tx
-            .query_one(
-                "SELECT pg_try_advisory_xact_lock(hashtext('_udb_outbox'))",
-                &[],
-            )
-            .map_err(|e| e.to_string())?
-            .get(0);
-        if !locked {
-            return Ok((None, None));
-        }
+        tx.batch_execute(
+            "SET LOCAL lock_timeout = '5s'; SELECT pg_advisory_xact_lock(hashtext('_udb_outbox'))",
+        )
+        .map_err(|e| e.to_string())?;
         let rows = tx
             .query(
-                sql("SELECT id::text, v::text, op::text FROM OUTBOX ORDER BY v, id LIMIT 100")
-                    .as_str(),
-                &[],
+                sql("SELECT id::text, v, op::text FROM OUTBOX WHERE (v, id::text) > ($1, $2) ORDER BY v, id::text LIMIT 100").as_str(),
+                &[&after.0, &after.1],
             )
             .map_err(|e| e.to_string())?;
         for row in &rows {
-            let (id, version, op): (String, String, String) = (row.get(0), row.get(1), row.get(2));
+            let (id, version, op): (String, i64, String) = (row.get(0), row.get(1), row.get(2));
+            after = (version, id.clone());
             let op: Value = serde_json::from_str(&op).map_err(|e| e.to_string())?;
             let source = op["source"].as_str().unwrap_or_default().to_string();
-            let (function, args) = call(&version, &op)?;
+            let (function, args) = call(&version.to_string(), &op)?;
             if let Err(error) = apply(&source, &function, &args) {
                 // The server's words, bounded: they are stored and later printed.
                 let error: String = printable(&error).chars().take(500).collect();
@@ -130,8 +128,9 @@ pub fn drain(client: &mut Client, apply: &mut Apply) -> Result<(Option<u64>, Opt
                     &[&id, &error],
                 )
                 .map_err(|e| e.to_string())?;
-                tx.commit().map_err(|e| e.to_string())?;
-                return Ok((Some(made), Some(error)));
+                failed += 1;
+                first.get_or_insert(error);
+                continue;
             }
             tx.execute(
                 sql("DELETE FROM OUTBOX WHERE id::text = $1").as_str(),
@@ -142,7 +141,7 @@ pub fn drain(client: &mut Client, apply: &mut Apply) -> Result<(Option<u64>, Opt
         }
         tx.commit().map_err(|e| e.to_string())?;
         if rows.len() < 100 {
-            return Ok((Some(made), None));
+            return Ok((made, failed, first));
         }
     }
 }

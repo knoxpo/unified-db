@@ -188,7 +188,7 @@ func TestAFailedActionWritesNothingAndAFailedRedisWriteLeavesPostgresCommitted(t
 	if !errors.As(err, &failed) || failed.Action != "welcome" {
 		t.Fatalf("welcome: %v", err)
 	}
-	if err.Error() != "action welcome: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: connection lost" {
+	if err.Error() != "action welcome: postgres is committed and its redis writes are queued; not all could be made, and those wait for the next drain: 1 queued redis writes could not be made and stay queued; the first: connection lost" {
 		t.Fatal(err)
 	}
 	if !exists(-2) || len(redis.sent) != 1 || redis.sent[0][5] != `{"Text":"w"}` || queued(t, conn) != 1 {

@@ -93,7 +93,7 @@ fn queued_writes_wait_in_postgres_until_a_drain_makes_them() {
     let (code, text) = udb(&["outbox", "drain", file], &at, "redis://127.0.0.1:1");
     assert_eq!(code, Some(1), "{text}");
     assert!(
-        text.contains("could not be made and stays queued"),
+        text.contains("3 could not be made and stay queued"),
         "{text}"
     );
     assert_eq!(queued(&mut client), 3);
@@ -112,18 +112,21 @@ fn queued_writes_wait_in_postgres_until_a_drain_makes_them() {
     assert!(code == Some(0) && text.contains("made 0 writes"), "{text}");
 
     // A write the library refuses (another row holds the unique name) is recorded with its
-    // reason and stops the drain there; the writes behind it wait.
+    // reason and stays queued. It does not hold back the write behind it: the order
+    // between rows does not matter, so one bad write cannot block, say, a delete.
     client
         .batch_execute("SELECT public.see(3); SELECT public.see(2)")
         .unwrap();
     let (code, text) = udb(&["outbox", "drain", file], &at, &cache);
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("UDB:Conflict Seen: name is taken"), "{text}");
-    assert_eq!(queued(&mut client), 2);
+    assert!(text.contains("made 1 writes"), "{text}");
+    assert_eq!(queued(&mut client), 1);
+    assert_eq!(redis.command(&["EXISTS", "seen:2"]).unwrap(), Reply::Int(1));
     let (code, text) = udb(&["outbox", "status", file], &at, &cache);
     assert_eq!(code, Some(0), "{text}");
     assert!(
-        text.contains("2 writes wait") && text.contains("failed 1 times: Seen: "),
+        text.contains("1 writes wait") && text.contains("failed 1 times: Seen: "),
         "{text}"
     );
     assert!(!text.contains("://"), "no address is printed: {text}");

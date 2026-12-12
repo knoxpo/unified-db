@@ -72,3 +72,11 @@ function visits(customerId: Int): Int {
 procedure forget(customerId: Int) {
   delete Visit where Visit.customerId == customerId
 }
+
+// The Go client of the redis datasource, held to the same server behaviour as the
+// TypeScript one (clients/go/cache/cache_test.go).
+generator go {
+  output      "../../../go/cache"
+  package     "cache"
+  datasources "cache"
+}

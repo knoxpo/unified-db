@@ -1,4 +1,4 @@
-// udb:owned a709a27482171249 — written by `udb generate`; this file is yours to edit.
+// udb:owned 81b1cdb2f53855ae — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -572,16 +572,17 @@ type ActionError struct {
 }
 
 func (e *ActionError) Error() string {
-	return fmt.Sprintf("action %s: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: %v", e.Action, e.Err)
+	return fmt.Sprintf("action %s: postgres is committed and its redis writes are queued; not all could be made, and those wait for the next drain: %v", e.Action, e.Err)
 }
 func (e *ActionError) Unwrap() error { return e.Err }
 
 // Drain makes the redis writes that committed actions queued, in the order of their
 // versions, and removes each from the outbox once it is made. One drain runs at a time for
-// a database; another returns at once. A write that fails is recorded with its error and
-// stops the drain there: that error is returned, with the number made before it. Making a
-// write twice, or after a newer one of the same row, changes nothing: the row's version
-// decides.
+// a database; another waits for it, up to five seconds, so the writes of an action are made
+// by the time its call returns, or the caller is told. A write that fails is recorded with
+// its error and stays queued; the drain goes on with the rest, since the order between rows
+// does not matter: making a write twice, or after a newer one of the same row, changes
+// nothing, the row's version decides. The error says how many failed and gives the first.
 func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 	if _, ok := d.q.(beginner); !ok || d.role != "" {
 		return 0, errors.New("call Drain on a client over a *sql.DB or *sql.Conn, not inside Tx or As")
@@ -590,22 +591,30 @@ func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 		return 0, errors.New("draining writes redis: pass a Redis")
 	}
 	const outbox = `"public"."_udb_outbox"`
-	made := 0
+	made, failed, first := 0, 0, error(nil)
+	// Past the rows this drain has seen, so one that failed is not tried again in this call.
+	afterV, afterID := int64(-1<<63), ""
 	for {
-		rows, stuck := 0, error(nil)
+		rows := 0
 		err := inTx(ctx, d.q, func(tx Querier) error {
-			locked, err := queryOne[bool](ctx, tx, "SELECT pg_try_advisory_xact_lock(hashtext('_udb_outbox'))")
-			if err != nil || locked == nil || !*locked {
+			if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
 				return err
 			}
-			found, err := tx.QueryContext(ctx, `SELECT "id"::text, "v"::text, "op"::text FROM `+outbox+` ORDER BY "v", "id" LIMIT 100`)
+			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext('_udb_outbox'))"); err != nil {
+				return err
+			}
+			found, err := tx.QueryContext(ctx, `SELECT "id"::text, "v", "op"::text FROM `+outbox+` WHERE ("v", "id"::text) > ($1, $2) ORDER BY "v", "id"::text LIMIT 100`, afterV, afterID)
 			if err != nil {
 				return err
 			}
-			var batch [][3]string
+			type queued struct {
+				id, op string
+				v      int64
+			}
+			var batch []queued
 			for found.Next() {
-				var q [3]string
-				if err := found.Scan(&q[0], &q[1], &q[2]); err != nil {
+				var q queued
+				if err := found.Scan(&q.id, &q.v, &q.op); err != nil {
 					_ = found.Close()
 					return err
 				}
@@ -616,6 +625,7 @@ func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 			}
 			rows = len(batch)
 			for _, q := range batch {
+				afterV, afterID = q.v, q.id
 				var op struct {
 					Source string   `json:"source"`
 					Model  string   `json:"model"`
@@ -623,12 +633,13 @@ func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 					Set    []string `json:"set"`
 					Del    []string `json:"del"`
 				}
-				if err := json.Unmarshal([]byte(q[2]), &op); err != nil {
+				if err := json.Unmarshal([]byte(q.op), &op); err != nil {
 					return fmt.Errorf("the outbox holds a write this client cannot read: %w", err)
 				}
-				shape, values := map[string]any{"op": "delete", "v": q[1]}, op.Del
+				version := strconv.FormatInt(q.v, 10)
+				shape, values := map[string]any{"op": "delete", "v": version}, op.Del
 				if op.Set != nil {
-					shape, values = map[string]any{"op": "set", "v": q[1], "f": op.F}, op.Set
+					shape, values = map[string]any{"op": "set", "v": version, "f": op.F}, op.Set
 				}
 				text, err := json.Marshal(shape)
 				if err != nil {
@@ -636,11 +647,15 @@ func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 				}
 				args := append([]string{"FCALL", "udb_" + op.Source + "_apply", "0", op.Model, string(text)}, values...)
 				if _, err := redis.Do(ctx, args...); err != nil {
-					stuck, rows = err, 0
-					_, err := tx.ExecContext(ctx, `UPDATE `+outbox+` SET "attempts" = "attempts" + 1, "error" = $2 WHERE "id" = $1::uuid`, q[0], err.Error())
-					return err
+					if failed++; first == nil {
+						first = err
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE `+outbox+` SET "attempts" = "attempts" + 1, "error" = $2 WHERE "id" = $1::uuid`, q.id, err.Error()); err != nil {
+						return err
+					}
+					continue
 				}
-				if _, err := tx.ExecContext(ctx, `DELETE FROM `+outbox+` WHERE "id" = $1::uuid`, q[0]); err != nil {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+outbox+` WHERE "id" = $1::uuid`, q.id); err != nil {
 					return err
 				}
 				made++
@@ -650,10 +665,10 @@ func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
 		if err != nil {
 			return made, err
 		}
-		if stuck != nil {
-			return made, stuck
-		}
 		if rows < 100 {
+			if first != nil {
+				return made, fmt.Errorf("%d queued redis writes could not be made and stay queued; the first: %w", failed, first)
+			}
 			return made, nil
 		}
 	}

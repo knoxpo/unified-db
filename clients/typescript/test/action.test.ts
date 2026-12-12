@@ -139,15 +139,15 @@ test("an action that fails queues nothing; a redis write that fails stays queued
     // the second waits in the outbox with what went wrong. Nothing is lost.
     await assert.rejects(welcome(db.main, { token: "w", customerId: 2 }), {
       code: "Transport",
-      message: /action `welcome`: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: connection lost/,
+      message: /action `welcome`: postgres is committed and its redis writes are queued; not all could be made, and those wait for the next drain: connection lost/,
     });
     assert.notEqual(await db.main.order.findUnique({ where: { id: -2 } }), null);
     assert.deepEqual(redis.log.map((call) => call[5]), [`{"Text":"w"}`]);
     assert.deepEqual(await queued(), [[1n, "connection lost"]]);
-    assert.deepEqual(await db.main.orm.drain(), { made: 1 });
+    assert.deepEqual(await db.main.orm.drain(), { made: 1, failed: 0 });
     assert.deepEqual(redis.log.map((call) => call[5]), [`{"Text":"w"}`, `{"Text":"w-2"}`]);
     assert.deepEqual(await queued(), []);
-    assert.deepEqual(await db.main.orm.drain(), { made: 0 });
+    assert.deepEqual(await db.main.orm.drain(), { made: 0, failed: 0 });
 
     // Redis is written after the commit, so not from inside a transaction; an action that
     // only uses PostgreSQL is part of the transaction it is called in.

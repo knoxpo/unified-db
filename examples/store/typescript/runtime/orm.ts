@@ -1,4 +1,4 @@
-// udb:owned e575a0acb2fbb91d — written by `udb generate`; this file is yours to edit.
+// udb:owned 12934b83ad74e1ae — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
@@ -551,7 +551,7 @@ export class Orm {
       if (stuck !== undefined) {
         throw new UnifiedDbError(
           "Transport",
-          `action \`${name}\`: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: ${stuck}`,
+          `action \`${name}\`: postgres is committed and its redis writes are queued; not all could be made, and those wait for the next drain: ${stuck}`,
         );
       }
     }
@@ -561,40 +561,52 @@ export class Orm {
   /**
    * Makes the redis writes that committed actions queued, in the order of their versions,
    * and removes each from the outbox once it is made. One drain runs at a time for a
-   * database; another returns at once. A write that fails is recorded with its error and
-   * stops the drain there, as `stuck`; nothing is dropped. Making a write twice, or after a
-   * newer one of the same row, changes nothing: the row's version decides.
+   * database; another waits for it, up to five seconds, so the writes of an action are made
+   * by the time its call returns, or the caller is told. A write that fails is recorded
+   * with its error and stays queued; the drain goes on with the rest, since the order
+   * between rows does not matter: making a write twice, or after a newer one of the same
+   * row, changes nothing, the row's version decides. `stuck` is the first failure.
    */
-  async drain(): Promise<{ made: number; stuck?: string }> {
+  async drain(): Promise<{ made: number; failed: number; stuck?: string }> {
     if (this.scoped) throw invalid("call `drain` on the client, not inside a transaction");
     const redis = this.redis;
     if (!redis) throw new UnifiedDbError("Configuration", "draining writes redis: pass `redis` to createClient");
     const outbox = '"public"."_udb_outbox"';
     const text = (value: string): Value => ({ Text: value });
-    let made = 0;
+    let [made, failed] = [0, 0];
+    let stuck: string | undefined;
+    // Past the rows this drain has seen, so one that failed is not tried again in this call.
+    let after: [bigint, string] = [-(2n ** 63n), ""];
     for (;;) {
-      const batch = await this.write(async () => {
-        const locked = (await this.run("SELECT pg_try_advisory_xact_lock(hashtext('_udb_outbox'))", [])).rows[0][0];
-        if (decode(locked) !== true) return { rows: 0 };
-        const rows = (await this.run(`SELECT "id"::text, "v"::text, "op"::text FROM ${outbox} ORDER BY "v", "id" LIMIT 100`, [])).rows;
+      const seen = await this.write(async () => {
+        await this.run("SET LOCAL lock_timeout = '5s'", []);
+        await this.run("SELECT pg_advisory_xact_lock(hashtext('_udb_outbox'))", []);
+        const rows = (
+          await this.run(
+            `SELECT "id"::text, "v"::text, "op"::text FROM ${outbox} WHERE ("v", "id"::text) > ($1, $2) ORDER BY "v", "id"::text LIMIT 100`,
+            [{ Int: after[0] }, text(after[1])],
+          )
+        ).rows;
         for (const cells of rows) {
           const [id, v, op] = cells.map(decode) as string[];
+          after = [BigInt(v), id];
           const write = JSON.parse(op) as { source: string; model: string; f?: string[]; set?: string[]; del?: string[] };
           const shape = write.set ? { op: "set", v, f: write.f } : { op: "delete", v };
           try {
             await redis.command(["FCALL", `udb_${write.source}_apply`, "0", write.model, JSON.stringify(shape), ...(write.set ?? write.del ?? [])]);
           } catch (error) {
-            const stuck = (error as Error)?.message ?? String(error);
-            await this.run(`UPDATE ${outbox} SET "attempts" = "attempts" + 1, "error" = $2 WHERE "id" = $1::uuid`, [text(id), text(stuck)]);
-            return { rows: 0, stuck };
+            const reason = (error as Error)?.message ?? String(error);
+            await this.run(`UPDATE ${outbox} SET "attempts" = "attempts" + 1, "error" = $2 WHERE "id" = $1::uuid`, [text(id), text(reason)]);
+            failed += 1;
+            stuck ??= reason;
+            continue;
           }
           await this.run(`DELETE FROM ${outbox} WHERE "id" = $1::uuid`, [text(id)]);
           made += 1;
         }
-        return { rows: rows.length };
+        return rows.length;
       });
-      if (batch.stuck !== undefined) return { made, stuck: batch.stuck };
-      if (batch.rows < 100) return { made };
+      if (seen < 100) return stuck === undefined ? { made, failed } : { made, failed, stuck };
     }
   }
 
