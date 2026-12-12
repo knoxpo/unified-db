@@ -3632,3 +3632,61 @@ fn a_subscription_mirrors_the_published_models_into_its_datasource() {
         assert!(error.message.contains(expected), "{expected}: {error}");
     }
 }
+
+/// Every engine has a dialect of its own, and what the parser and the checks ask goes
+/// through it: its capabilities, the versions it takes, and what it refuses of a model.
+#[test]
+fn every_provider_answers_through_its_dialect() {
+    for provider in Provider::ALL {
+        let dialect = crate::dialect::of(provider);
+        assert_eq!(dialect.provider(), provider);
+        let source = format!("datasource d {{\n  provider \"{provider}\"\n}}\n");
+        let parsed = parse(&source).unwrap();
+        assert_eq!(crate::caps::of(&parsed.datasources[0]), dialect.caps());
+        // The oldest version it names is accepted, the one before it refused in its name.
+        let (floor, example, server) = dialect.versions();
+        let listing = |major: u32| source.replace("}\n", &format!("  version \"{major}\"\n}}\n"));
+        assert_eq!(
+            parse(&listing(floor)).unwrap().datasources[0].versions,
+            [floor]
+        );
+        let error = parse(&listing(floor - 1)).unwrap_err();
+        let expected =
+            format!("list {server} major versions, {floor} or later, such as \"{example}\"");
+        assert!(error.message.contains(&expected), "{error}");
+    }
+    // What only one engine has is a capability the other lacks, never a guess.
+    let (pg, redis) = (
+        crate::dialect::of(Provider::Postgresql).caps(),
+        crate::dialect::of(Provider::Redis).caps(),
+    );
+    assert_eq!(
+        [pg.cluster, pg.actions, pg.outbox, pg.chunk, pg.paging],
+        [true, true, false, false, false]
+    );
+    assert_eq!(
+        [
+            redis.cluster,
+            redis.actions,
+            redis.outbox,
+            redis.chunk,
+            redis.paging
+        ],
+        [false, false, true, true, true]
+    );
+    // A model's own check is the engine's: the same model, two answers.
+    let model = "model Doc {\n  id Int @id\n  body Json\n\n  @@jsonIndex(body, \"$.a\", type: Int, name: \"by_a\")\n}\n";
+    let on = |provider: &str| {
+        parse(&format!(
+            "datasource d {{\n  provider \"{provider}\"\n}}\n{model}"
+        ))
+    };
+    on("postgresql").unwrap();
+    let refused = on("redis").unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("@@jsonIndex is not supported on datasource `d` (redis)"),
+        "{refused}"
+    );
+}

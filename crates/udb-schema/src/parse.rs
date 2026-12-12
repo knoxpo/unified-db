@@ -1788,10 +1788,8 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     return at(pos, "a datasource needs `provider \"postgresql\"`");
                 };
                 source.provider = provider;
-                let (floor, example, server) = match provider {
-                    Provider::Redis => (7, "7, 8", "Redis"),
-                    Provider::Postgresql => (17, "17, 19", "PostgreSQL"),
-                };
+                let dialect = crate::dialect::of(provider);
+                let (floor, example, server) = dialect.versions();
                 for (major, part) in versions {
                     match major {
                         Some(major) if major >= floor => source.versions.push(major),
@@ -1806,7 +1804,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     }
                 }
                 if let Some(cluster_pos) = cluster_pos
-                    && provider != Provider::Postgresql
+                    && !dialect.caps().cluster
                 {
                     return at(
                         cluster_pos,
@@ -1816,7 +1814,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     );
                 }
                 if let Some(outbox_pos) = outbox_pos
-                    && provider != Provider::Redis
+                    && !dialect.caps().outbox
                 {
                     return at(
                         outbox_pos,

@@ -671,6 +671,9 @@ in `crates/udb/tests/cli.rs`.
 
 ## Not built
 
+- A push, a diff and the client generators behind the `Backend` and `Dialect` interfaces
+  ([schema-language.md](schema-language.md), Several datasources), and one directory per
+  engine: the PostgreSQL and Redis modules are where they were.
 - `udb pull` (database to schema file).
 - Turning an existing table into a partitioned or sharded one (a copy and swap), shard keys
   in `udb advise`, and a check for unscoped queries in the Go client.

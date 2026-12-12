@@ -2,7 +2,6 @@
 //! routine, asks only for what its datasource has. One table, so the parser, the language
 //! server and each backend refuse the same things with the same words.
 
-use crate::Provider;
 use crate::ir::{Datasource, Model, Result, Schema, SchemaError, Type};
 use crate::model::StoragePolicy;
 use std::collections::BTreeSet;
@@ -38,9 +37,17 @@ pub struct Caps {
     pub ttl: bool,
     /// `@@paging`: a cursor or an offset on a client's query.
     pub paging: bool,
+    /// A `cluster` block on the datasource: the server's replication.
+    pub cluster: bool,
+    /// `outbox` on the datasource: what versions the writes actions queue for it carry.
+    pub outbox: bool,
+    /// Actions run in it. Where they do not, an action can only queue writes for it.
+    pub actions: bool,
+    /// `chunk`: a loop over rows taken a number of rows a call.
+    pub chunk: bool,
 }
 
-const POSTGRESQL: Caps = Caps {
+pub(crate) const POSTGRESQL: Caps = Caps {
     relations: true,
     unique: true,
     indexes: true,
@@ -60,11 +67,15 @@ const POSTGRESQL: Caps = Caps {
     composite_key: true,
     ttl: false,
     paging: false,
+    cluster: true,
+    outbox: false,
+    actions: true,
+    chunk: false,
 };
 
 // A row is one hash; unique values, indexes, defaults and relations are kept by the function
 // library `udb push` loads (`crate::redis` says what each may hold).
-const REDIS: Caps = Caps {
+pub(crate) const REDIS: Caps = Caps {
     relations: true,
     unique: true,
     indexes: true,
@@ -84,14 +95,15 @@ const REDIS: Caps = Caps {
     composite_key: true,
     ttl: true,
     paging: true,
+    cluster: false,
+    outbox: true,
+    actions: false,
+    chunk: true,
 };
 
-/// What `source` supports. Every engine is named: none is what the others fall back to.
+/// What `source` supports: its engine's answer (see [`crate::dialect`]).
 pub fn of(source: &Datasource) -> Caps {
-    match source.provider {
-        Provider::Redis => REDIS,
-        Provider::Postgresql => POSTGRESQL,
-    }
+    crate::dialect::of(source.provider).caps()
 }
 
 fn holds(ty: &Type, wanted: fn(&Type) -> bool) -> bool {
@@ -179,9 +191,9 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
                 source.name, source.provider
             )));
         }
-        if source.provider == Provider::Redis {
-            crate::redis::check_model(schema, &source.name, m).map_err(at)?;
-        }
+        crate::dialect::of(source.provider)
+            .check_model(schema, &source.name, m)
+            .map_err(at)?;
         for name in crate::deps::model(m).names {
             let other = schema.model(&name).and_then(|o| schema.datasource_of(o));
             if let Some(other) = other
@@ -201,9 +213,7 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
             let redis = !matches!(routine.kind, crate::logic::RoutineKind::Action { .. })
                 && (crate::logic::models(routine).iter())
                     .filter_map(|name| schema.model(name))
-                    .all(|m| {
-                        (schema.datasource_of(m)).is_some_and(|d| d.provider == Provider::Redis)
-                    });
+                    .all(|m| schema.datasource_of(m).is_some_and(|d| of(d).chunk));
             if !redis {
                 return Err(SchemaError::new(format!(
                     "routine `{}`: `chunk` is for a loop over the rows of a redis model; in PostgreSQL a loop runs inside one transaction, and `batch` makes it set-based",
@@ -248,7 +258,7 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
                         source.name, source.provider
                     )));
                 }
-                if let Some(source) = source.filter(|d| d.provider == Provider::Redis) {
+                if let Some(source) = source {
                     let all: Vec<&crate::logic::Routine> = (schema.routines.iter())
                         .filter(|r| {
                             !matches!(r.kind, crate::logic::RoutineKind::Action { .. })
@@ -258,7 +268,9 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
                                     .all(|d| d.name == source.name)
                         })
                         .collect();
-                    crate::redis::check_routine(schema, &source.name, routine, &all).map_err(at)?;
+                    crate::dialect::of(source.provider)
+                        .check_routine(schema, &source.name, routine, &all)
+                        .map_err(at)?;
                 }
             }
             _ => {}

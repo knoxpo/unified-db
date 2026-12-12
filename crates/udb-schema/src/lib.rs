@@ -5,6 +5,7 @@ pub mod cluster;
 
 mod deps;
 pub mod diagram;
+pub mod dialect;
 pub mod generate;
 mod ir;
 pub mod logic;

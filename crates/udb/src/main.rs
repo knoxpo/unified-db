@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
+use udb::backend::Backend as _;
 use udb::{LEDGER, desired, diff, introspect, migrate};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -536,8 +537,9 @@ fn push_redis(
 ) -> Result<()> {
     let name = part.datasource().map_or("", |d| d.name.as_str());
     println!("-- datasource {name} (redis)");
-    let mut redis = udb::redis::Redis::connect(url)?;
-    udb::redis_push::check(&mut redis, part)?;
+    let mut server = udb::backend::Redis::connect(url)?;
+    server.check(part)?;
+    let mut redis = server.0;
     let recorded = udb::redis_push::recorded(&mut redis)?;
     let lib = udb::redis_fn::name(name);
     let loaded = udb::redis_push::loaded(&mut redis, &lib)?;
@@ -1031,12 +1033,11 @@ fn run(args: &[String]) -> Result<()> {
     };
     // Connects, and refuses a server older than 17 or one the schema's datasource does not list.
     let connect = |schema: Option<&udb_schema::Schema>| -> Result<postgres::Client> {
-        let mut client = introspect::connect(&url_for(schema)?)?;
-        let caps = introspect::caps(&mut client)?;
+        let mut server = udb::backend::Postgres::connect(&url_for(schema)?)?;
         if let Some(schema) = schema {
-            introspect::check_version(schema, &caps)?;
+            server.check(schema)?;
         }
-        Ok(client)
+        Ok(server.client)
     };
     let (only, one_url) = (only.as_deref(), url.is_some());
     let allowed: &[&str] = match words.first() {
@@ -1467,17 +1468,20 @@ fn run(args: &[String]) -> Result<()> {
             let mut readings = Vec::new();
             for (name, part) in &sources {
                 let part = (!schema.datasources.is_empty()).then_some(part);
-                let sample = match part.is_some_and(is_redis) {
-                    true => udb::redis::Redis::connect(&url_for(part)?)
-                        .and_then(|mut redis| udb::stats::redis(&mut redis))
-                        .map(udb::stats::Sample::Redis),
-                    false => {
-                        let declared = udb::cluster::declared_of(part.unwrap_or(&schema))?;
-                        udb::stats::postgres(&mut connect(part)?, declared.as_ref())
-                            .map(|s| udb::stats::Sample::Postgresql(Box::new(s)))
-                    }
-                }
-                .map_err(|e| format!("datasource {name}: {e}"))?;
+                // A schema without a datasource block is PostgreSQL's.
+                let provider = (part.and_then(|p| p.datasource()))
+                    .map_or(udb_schema::Provider::Postgresql, |d| d.provider);
+                let declared = part.unwrap_or(&schema);
+                let sample = (udb::backend::connect(provider, &url_for(part)?))
+                    .and_then(|mut server| {
+                        // A PostgreSQL server the datasource does not list is refused; a
+                        // Redis server is read whatever it is, as before.
+                        if provider == udb_schema::Provider::Postgresql && part.is_some() {
+                            server.check(declared)?;
+                        }
+                        server.stats(declared)
+                    })
+                    .map_err(|e| format!("datasource {name}: {e}"))?;
                 readings.push((name, sample));
             }
             match flags.contains(&"--json") {

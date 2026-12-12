@@ -2266,7 +2266,7 @@ pub(crate) fn routines(
         let named_host = |c: &mut Checker| -> Result<String> {
             let (source_pos, source) = (c.p.pos(), c.p.ident()?);
             match schema.datasources.iter().find(|d| d.name == source) {
-                Some(found) if found.provider != Provider::Redis => Ok(source),
+                Some(found) if crate::caps::of(found).actions => Ok(source),
                 Some(_) => at(
                     source_pos,
                     format!("datasource `{source}` is redis; an action runs in a postgresql one"),
@@ -2651,7 +2651,7 @@ pub(crate) fn routines(
             );
         }
         if c.action.is_some() && c.host.is_none() {
-            let mut hosts = (schema.datasources.iter()).filter(|d| d.provider != Provider::Redis);
+            let mut hosts = (schema.datasources.iter()).filter(|d| crate::caps::of(d).actions);
             let trouble = match (hosts.next(), hosts.next()) {
                 (None, _) if !schema.datasources.is_empty() => {
                     Some("needs a postgresql datasource to run in")
@@ -3063,7 +3063,7 @@ pub fn action_host<'a>(schema: &'a Schema, routine: &Routine) -> Option<&'a str>
     let RoutineKind::Action { source, .. } = &routine.kind else {
         return None;
     };
-    let hosts = |d: &&Datasource| d.provider != Provider::Redis;
+    let hosts = |d: &&Datasource| crate::caps::of(d).actions;
     if let Some(named) = schema
         .datasources
         .iter()

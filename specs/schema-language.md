@@ -1039,6 +1039,17 @@ source` says which one holds a model.
   takes, so the parser, the language server and every command refuse the same thing in the
   same words: `model `Session`: @@check is not supported on datasource `cache` (redis)`.
   `@@ttl` is refused on PostgreSQL; a redis model takes what [redis.md](redis.md) lists.
+- **One engine, two interfaces.** What the language asks of an engine goes through its
+  `Dialect` (`crates/udb-schema/src/dialect.rs`): its capabilities, the server versions it
+  takes, and what it refuses of a model and of a routine. What a command asks of a live
+  server goes through its `Backend` (`crates/udb/src/backend.rs`): whether the datasource
+  may be applied to it (`check`), and what it reports about itself (`stats`). A method is in
+  either only when both engines have it in the same shape. A push is not: PostgreSQL's is
+  one transaction over the shared tables and each tenant's, with the cluster's steps around
+  it; Redis's is steps that are each safe to run again, recorded last. Each keeps its own
+  modules, and so do the generators, which still branch on the provider. A third engine is
+  a `Provider` variant, an arm of `dialect::of` and of `backend::connect`, and what the
+  compiler then lists.
 - Two tables of one name are allowed when they are in different datasources.
 - Imports: importing a model written `in source` brings that datasource along, and a
   datasource can be named in an import. Two different datasources of one name are refused.
