@@ -75,7 +75,19 @@ field.
 
 ## Install from this checkout
 
-Put `udb` on `PATH` first (`cargo install --path crates/udb --bin udb`).
+Three scripts do everything below; run them again after pulling or changing the code:
+
+```sh
+./install.sh                       # the udb command (also the editors' language server)
+./install.sh --editors             # udb, then both extensions
+editors/zed/dev-install.sh         # Zed only; --restart quits and reopens Zed
+editors/vscode/dev-install.sh      # VS Code only; add `cursor` to install into Cursor too
+```
+
+An installed `udb` older than the checkout rejects newer syntax, and both editors report that
+as errors in valid files, because `udb lsp` is their language server.
+
+By hand: put `udb` on `PATH` first (`cargo install --locked --force --path crates/udb --bin udb`).
 
 **VS Code**
 
@@ -103,7 +115,7 @@ Then run `zed: install dev extension` and choose `editors/zed`. Zed needs Rust i
 through rustup; it adds the `wasm32-wasip2` target and downloads the WASI SDK itself.
 
 After any grammar or server change, run `editors/zed/dev-install.sh` (add `--restart` to
-quit and reopen Zed). It installs `udb`, builds the grammar from the working tree
+quit and reopen Zed). It installs `udb`, builds the launcher that starts it, builds the grammar from the working tree
 into the extension, checks its queries against it, and pins `rev` to the last commit that
 changed the grammar. Doing it by hand: commit the grammar, set `rev` to that commit, and rebuild the extension
 (Extensions page, the dev extension's Rebuild button). Zed keeps the grammar it compiled

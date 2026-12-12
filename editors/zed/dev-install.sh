@@ -1,14 +1,16 @@
 #!/bin/sh
 # Brings the Zed dev extension up to date with this checkout:
 #   1. installs the current `udb` (the language server) into ~/.cargo/bin
-#   2. builds the tree-sitter grammar from the working tree into grammars/udb.wasm, which
+#   2. builds the launcher (src/lib.rs, the code that starts `udb lsp`) into extension.wasm
+#   3. builds the tree-sitter grammar from the working tree into grammars/udb.wasm, which
 #      is what Zed loads, so uncommitted grammar changes show up too
-#   3. pins extension.toml to the last commit that changed the grammar and checks that
+#   4. pins extension.toml to the last commit that changed the grammar and checks that
 #      commit out in grammars/udb, so a later Rebuild inside Zed builds the same grammar
-#   4. with --restart, quits and reopens Zed so it loads all of it
+#   5. with --restart, quits and reopens Zed so it loads all of it
 #
 # Run from anywhere:  editors/zed/dev-install.sh [--restart]
-# Needs: Rust (cargo), the tree-sitter CLI (`cargo install tree-sitter-cli`).
+# Needs: Rust through rustup (cargo), the tree-sitter CLI (`cargo install tree-sitter-cli`).
+# The first time only, link the extension in Zed: `zed: install dev extension`, editors/zed.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -17,6 +19,13 @@ grammar="$root/editors/tree-sitter-udb"
 echo "== language server"
 cargo install -q --locked --force --path "$root/crates/udb" --bin udb
 command -v udb >/dev/null || echo "warning: ~/.cargo/bin is not on PATH; Zed will not find udb"
+
+echo "== launcher"
+# Zed compiles src/lib.rs only on its own Rebuild. Without this step it keeps the launcher
+# it built last, which starts whatever command that build named (once `unified-db`).
+rustup target add wasm32-wasip2 >/dev/null 2>&1 || true
+(cd "$here" && cargo build -q --release --locked --target wasm32-wasip2)
+cp -f "$here/target/wasm32-wasip2/release/unified_db_schema_zed.wasm" "$here/extension.wasm"
 
 echo "== grammar"
 (cd "$grammar" && tree-sitter generate >/dev/null && tree-sitter test -p . >/dev/null) ||
