@@ -628,8 +628,9 @@ How it runs:
   does not hold back another row's, a delete least of all. The next drain, by any client or
   by `udb outbox drain`, tries it again. Delivery is at least once. Between the commit and
   the write a reader sees PostgreSQL's new state and redis's old one.
-- **Order, and the version of a row.** Every queued write carries a version: the database's
-  clock in microseconds when it was queued, then its place in its action. The library makes
+- **Order, and the version of a row.** Every queued write carries a version, by default the
+  database's clock in microseconds when it was queued, then its place in its action (the
+  other kind, a counter, is below). The library makes
   a write only when its version is newer than the one the redis row holds, and a `delete`
   leaves its version behind for a week. So the outcome for a row is the same whatever order
   the writes arrive in and however often: an older `set` that arrives late neither undoes a
@@ -637,6 +638,34 @@ How it runs:
   time are ordered by that clock, not by which committed first. A row written directly by
   the key-value client keeps the version it had. After a failover to a server whose clock is
   behind, writes are refused as older until it catches up.
+- **The redis datasource picks the versions**, with `outbox`. Both kinds are built; a
+  datasource uses one.
+
+  ```
+  datasource cache {
+    provider "redis"
+    outbox   "counter"   // or "clock", the default
+  }
+  ```
+
+  | | `outbox "clock"` | `outbox "counter"` |
+  | --- | --- | --- |
+  | A version is | the PostgreSQL server's clock in microseconds, then the write's place in its action | the server's timeline (the failover epoch), then a counter kept in one row of `_udb_outbox_counter` |
+  | Two actions that write one redis row | ordered by the clock, not by which committed first | ordered as they committed: the second waits for the first |
+  | Actions that write redis | run side by side | take turns, from an action's first redis write to its commit; an action that raises takes no number |
+  | After a failover | to a server whose clock is behind, writes are refused as older until it catches up | every write of the new primary is newer than every write of the old one, whatever its counter had reached |
+  | A clock set back on the same server | the same refusal | no effect |
+  | Several PostgreSQL datasources writing one redis datasource | allowed: clocks compare, as well as clocks agree | refused where the schema is read: two counters say nothing of each other |
+
+  The epoch is PostgreSQL's timeline, which grows with every promotion of a standby and
+  every point-in-time recovery; an action reads it from the name of the write-ahead log file
+  being written. A version is `timeline × 10^15 + counter`. It is the epoch of physical
+  replication only: a database that takes over through logical replication (a subscriber)
+  has a timeline of its own, and is not covered. `outbox` on a PostgreSQL datasource is
+  refused. Changing a datasource from one kind to the other is not handled: its redis rows
+  keep the versions they have, and a clock's is always the larger number, so after
+  `clock` to `counter` the rows actions wrote before refuse every write until they are
+  deleted directly and their memory of a delete (a week) has passed.
 - A write that is made takes the older writes of the same redis row out of the outbox:
   they could never be made, and one left waiting past the week a delete is remembered
   would bring the row back.
@@ -873,6 +902,8 @@ A schema without one leaves the choice to the command run: `--url`, else `DATABA
 - `url env("NAME")` names the environment variable holding the connection URL. The URL itself
   is never written in the file, so its password stays out of version control. `--url` overrides
   it; without either, `DATABASE_URL` is read.
+- `outbox "clock"` or `outbox "counter"`, on a redis datasource: what versions the writes
+  actions queue for it carry (see Actions).
 - `rules` says where access rules are enforced:
   - `"database"` (the default): row security and privileges that `udb push` makes; `as`
     switches to the role.

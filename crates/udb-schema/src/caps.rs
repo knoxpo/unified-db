@@ -237,5 +237,26 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
             _ => {}
         }
     }
+    // A counter orders the writes of one database, so one database's actions write the
+    // datasource: two counters would give versions that say nothing about each other.
+    let counted = |d: &&Datasource| d.outbox == crate::ir::OutboxVersions::Counter;
+    for source in schema.datasources.iter().filter(counted) {
+        let hosts: BTreeSet<&str> = (schema.routines.iter())
+            .filter(|r| {
+                (crate::logic::models(r).iter())
+                    .filter_map(|m| schema.model(m))
+                    .filter_map(|m| schema.datasource_of(m))
+                    .any(|d| d.name == source.name)
+            })
+            .filter_map(|r| crate::logic::action_host(schema, r))
+            .collect();
+        let mut hosts = hosts.iter();
+        if let (Some(a), Some(b)) = (hosts.next(), hosts.next()) {
+            return Err(SchemaError::new(format!(
+                "datasource `{}`: `outbox \"counter\"` keeps one counter, in one database, and actions of `{a}` and `{b}` both write it; write it from one, or use `outbox \"clock\"`",
+                source.name
+            )));
+        }
+    }
     Ok(())
 }

@@ -140,6 +140,10 @@ pub struct Schema {
     /// live in another datasource. Never parsed or embedded.
     #[serde(skip)]
     pub action_models: Vec<Model>,
+    /// In one datasource's part (see `narrow`): the redis datasources its actions write whose
+    /// versions are a counter (`outbox "counter"`). Never parsed or embedded.
+    #[serde(skip)]
+    pub outbox_counters: Vec<String>,
     /// `role name inherits …`: who rules grant access to. Clients read the names to refuse
     /// an undeclared role before sending anything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -259,6 +263,10 @@ pub struct Datasource {
     /// Where access rules are enforced.
     #[serde(default)]
     pub rules: RulesAt,
+    /// `outbox "counter"`: what versions the writes actions queue for this datasource carry.
+    /// Redis only.
+    #[serde(default, skip_serializing_if = "OutboxVersions::is_clock")]
+    pub outbox: OutboxVersions,
     /// `cluster { … }`: what the server's replication should be. PostgreSQL only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<crate::cluster::Cluster>,
@@ -294,6 +302,33 @@ pub struct ClientRules {
     pub deny_read: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_update: Vec<String>,
+}
+/// What orders the writes actions queue for the rows of a redis datasource: the library
+/// makes a write only when its version is newer than the row's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutboxVersions {
+    /// The PostgreSQL server's clock in microseconds, then the write's place in its action.
+    /// Actions do not wait for each other; two that write one row are ordered by the clock,
+    /// and after a failover to a server whose clock is behind, writes are refused as older
+    /// until it catches up.
+    #[default]
+    Clock,
+    /// A counter kept in the database, under the server's timeline: the failover epoch. The
+    /// order is the order of the writes, whatever the clock says, and every write after a
+    /// failover is newer than every write before it. Actions that write redis take turns.
+    Counter,
+}
+impl OutboxVersions {
+    pub fn is_clock(&self) -> bool {
+        *self == OutboxVersions::Clock
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            OutboxVersions::Clock => "clock",
+            OutboxVersions::Counter => "counter",
+        }
+    }
 }
 /// Where access rules are enforced: by the database's row security, by the generated
 /// clients before they send a statement, or both.
@@ -749,6 +784,14 @@ impl Schema {
         part.action_models = (written.iter())
             .filter_map(|model| self.model(model))
             .cloned()
+            .collect();
+        part.outbox_counters = (self.datasources.iter())
+            .filter(|d| d.outbox == OutboxVersions::Counter)
+            .filter(|d| {
+                (part.action_models.iter())
+                    .any(|m| self.datasource_of(m).is_some_and(|of| of.name == d.name))
+            })
+            .map(|d| d.name.clone())
             .collect();
         if part.identity.as_ref().is_some_and(|id| !held(&id.model)) {
             part.identity = None;

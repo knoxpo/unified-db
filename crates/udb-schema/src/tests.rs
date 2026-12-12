@@ -1752,7 +1752,7 @@ fn a_datasource_names_the_database_its_versions_and_url_variable() {
         ),
         (
             with("  host \"x\""),
-            "a datasource takes provider, version, url, rules and cluster, not `host`",
+            "a datasource takes provider, version, url, rules, outbox and cluster, not `host`",
         ),
         (
             with("  version \"17\"\n  version \"19\""),
@@ -1944,6 +1944,60 @@ fn a_model_and_what_it_reaches_stay_in_one_datasource() {
     // The refusal points at the model.
     let error = parse(&TWO_SOURCES.replace("model Order in main", "model Order")).unwrap_err();
     assert_eq!(error.line, 23, "{error}");
+}
+
+/// `outbox` on a redis datasource picks what versions the writes actions queue for it
+/// carry: the clock (the default) or a counter. The datasource whose actions write it is
+/// told, and a counter is one database's.
+#[test]
+fn outbox_versions_are_picked_per_redis_datasource() {
+    let action = "action touch(token: Text) in main {\n  set Session { token: token, customerId: 1, tier: \"gold\" }\n}\n";
+    let counted = format!("{TWO_SOURCES}{action}").replace(
+        "  provider \"redis\"\n",
+        "  provider \"redis\"\n  outbox \"counter\"\n",
+    );
+    let schema = parse(&counted).unwrap();
+    let outbox = |s: &Schema| s.datasources.iter().map(|d| d.outbox).collect::<Vec<_>>();
+    assert_eq!(
+        outbox(&schema),
+        [OutboxVersions::Clock, OutboxVersions::Counter]
+    );
+    let printed = print(&schema);
+    let line = |l: &str| l.split_whitespace().eq(["outbox", "\"counter\""]);
+    assert!(printed.lines().any(line), "{printed}");
+    assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    // The part that queues the writes knows; the default says nothing anywhere.
+    assert_eq!(schema.narrow("main").outbox_counters, ["cache"]);
+    assert!(schema.narrow("cache").outbox_counters.is_empty());
+    let clock = parse(&counted.replace("counter", "clock")).unwrap();
+    assert_eq!(outbox(&clock), [OutboxVersions::Clock; 2]);
+    assert!(clock.narrow("main").outbox_counters.is_empty() && !print(&clock).contains("outbox"));
+    // A counter datasource no action writes asks nothing of the other.
+    let unwritten = parse(&counted.replace(action, "")).unwrap();
+    assert!(unwritten.narrow("main").outbox_counters.is_empty());
+
+    let second = "datasource other {\n  provider \"postgresql\"\n  url env(\"OTHER_DB\")\n}\n\nmodel Audit in other {\n  id Int @id\n}\n\naction audit(token: Text) in other {\n  set Session { token: token, customerId: 2, tier: \"gold\" }\n}\n";
+    let cases = [
+        (
+            counted.replace("\"counter\"", "\"lamport\""),
+            "outbox `lamport`: use \"clock\" or \"counter\"".to_string(),
+        ),
+        (
+            TWO_SOURCES.replace("  version \"17\"\n", "  version \"17\"\n  outbox \"counter\"\n"),
+            "a postgresql datasource takes no `outbox`".to_string(),
+        ),
+        (
+            // Two databases would keep two counters, whose numbers say nothing of each other.
+            format!("{counted}{second}"),
+            "datasource `cache`: `outbox \"counter\"` keeps one counter, in one database, and actions of `main` and `other` both write it".to_string(),
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(&expected), "{expected}: {error}");
+    }
+    // The clock needs no such thing: two databases may write one redis datasource.
+    parse(&format!("{counted}{second}").replace("counter", "clock")).unwrap();
 }
 
 /// `@@paging` picks how a redis model's queries are paged: by a cursor, by an offset with a

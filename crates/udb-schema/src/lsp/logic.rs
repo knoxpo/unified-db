@@ -815,7 +815,11 @@ pub(super) fn top_level() -> Vec<Entry> {
 }
 
 /// A datasource's settings.
-const DATASOURCE: [(&str, &str); 4] = [
+const DATASOURCE: [(&str, &str); 5] = [
+    (
+        "outbox",
+        "Datasource setting, redis only: what versions the writes actions queue for this datasource carry. `clock` (the default): the PostgreSQL server's clock; actions do not wait for each other, and after a failover to a server whose clock is behind, writes are refused as older until it catches up. `counter`: a counter kept in the database under the server's timeline; the order is the order of the writes and survives a failover, and actions that write redis take turns.",
+    ),
     (
         "provider",
         "Datasource setting: the database, `postgresql` or `redis`. A redis model is one hash per row, found by its primary key: no relations, indexes, rules or routines.",

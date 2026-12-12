@@ -715,7 +715,11 @@ Actions. An action's function returns `{"result": …}`:
   field order, each the text to store, or `{"source", "model", "k": key, "del": [key]}` for a
   delete; `k` names the redis row, so a drain can tell the writes of one row. `v`
   is its version: `clock_timestamp()` in microseconds times 1000, plus its place in the
-  action. The table is part of the pushed state of a datasource whose actions write redis:
+  action. For a redis datasource with `outbox "counter"` it is the timeline, read as
+  `('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)`, times 10^15,
+  plus the next number of the one row of `public._udb_outbox_counter` (`id`, `n`), taken by
+  an `INSERT … ON CONFLICT DO UPDATE` whose row lock is held until the action commits; that
+  table is pushed, and reserved, with the outbox. The table is part of the pushed state of a datasource whose actions write redis:
   `push`, `diff` and migration files create it as they do a model's table, and drop it,
   as a data loss, once no action writes redis. A model cannot take its name.
 - The function also pins `TimeZone`, `DateStyle`, `IntervalStyle`, `bytea_output` and

@@ -1685,11 +1685,13 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                     versions: Vec::new(),
                     url_env: None,
                     rules: RulesAt::Database,
+                    outbox: OutboxVersions::Clock,
                     cluster: None,
                 };
                 let mut seen = BTreeSet::new();
                 let (mut versions, mut version_pos, mut rules_pos) = (Vec::new(), pos, None);
                 let mut cluster_pos = None;
+                let mut outbox_pos = None;
                 while !parser.eat('}') {
                     let (key_pos, key) = (parser.pos(), parser.ident()?);
                     if !seen.insert(key.clone()) {
@@ -1759,11 +1761,24 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                                 }
                             };
                         }
+                        "outbox" => {
+                            outbox_pos = Some(key_pos);
+                            source.outbox = match value.as_str() {
+                                "clock" => OutboxVersions::Clock,
+                                "counter" => OutboxVersions::Counter,
+                                other => {
+                                    return at(
+                                        key_pos,
+                                        format!("outbox `{other}`: use \"clock\" or \"counter\""),
+                                    );
+                                }
+                            };
+                        }
                         other => {
                             return at(
                                 key_pos,
                                 format!(
-                                    "a datasource takes provider, version, url, rules and cluster, not `{other}`"
+                                    "a datasource takes provider, version, url, rules, outbox and cluster, not `{other}`"
                                 ),
                             );
                         }
@@ -1797,6 +1812,16 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                         cluster_pos,
                         format!(
                             "a {provider} datasource takes no `cluster`: it declares PostgreSQL's replication"
+                        ),
+                    );
+                }
+                if let Some(outbox_pos) = outbox_pos
+                    && provider != Provider::Redis
+                {
+                    return at(
+                        outbox_pos,
+                        format!(
+                            "a {provider} datasource takes no `outbox`: it says what versions the writes actions queue for a redis datasource carry"
                         ),
                     );
                 }

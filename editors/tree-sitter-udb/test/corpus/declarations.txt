@@ -886,3 +886,26 @@ model Visit in cache {
         (argument
           (identifier)
           (number))))))
+
+================================================================================
+A redis datasource whose queued writes are versioned by a counter
+================================================================================
+
+datasource cache {
+  provider "redis"
+  outbox   "counter"
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (datasource_declaration
+    (identifier)
+    (datasource_setting
+      (identifier)
+      (string
+        (string_content)))
+    (datasource_setting
+      (identifier)
+      (string
+        (string_content)))))

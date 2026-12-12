@@ -3,10 +3,13 @@
 // by one FCALL each. Needs UDB_PG_URL to name a server where a database may be created, and
 // the built `udb` (cargo build -p udb, or UDB_BIN) to push to it. Redis is a stand-in that
 // records what it is sent, and a real server too when UDB_REDIS_URL names one (its database
-// 9, which must be empty).
+// 9, which must be empty). With UDB_OUTBOX=counter the schema is pushed with
+// `outbox "counter"` on the redis datasource: the client is the same, and so is every result.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import type { RedisAdapter } from "../runtime/kv.ts";
@@ -38,6 +41,17 @@ function fake(failAt = 0): RedisAdapter & { log: string[][] } {
   };
 }
 
+/** The schema as it is pushed: with UDB_OUTBOX=counter, the versions of queued writes are a counter. */
+function schemaFile(): string {
+  const file = fileURLToPath(new URL("./action/shop.udb", import.meta.url));
+  if (process.env.UDB_OUTBOX !== "counter") return file;
+  const copy = join(mkdtempSync(join(tmpdir(), "udb-action-")), "shop.udb");
+  const text = readFileSync(file, "utf8").replace('provider "redis"', 'provider "redis"\n  outbox   "counter"');
+  // The copy is pushed, not generated from: its generator's output path is not its own.
+  writeFileSync(copy, text.slice(0, text.indexOf("generator go")));
+  return copy;
+}
+
 /**
  * A database of its own with the schema pushed, opened with `redis`; `done` drops it. With
  * `redisUrl` the redis datasource is pushed there too.
@@ -50,7 +64,7 @@ async function open(redis: RedisAdapter, redisUrl?: string) {
   at.pathname = `/${name}`;
   const env = { ...process.env, UDB_PG_URL: at.href, UDB_REDIS_URL: redisUrl ?? "redis://127.0.0.1:1" };
   const only = redisUrl ? [] : ["--datasource", "main"];
-  execFileSync(udb, ["push", fileURLToPath(new URL("./action/shop.udb", import.meta.url)), ...only], { env, stdio: "pipe" });
+  execFileSync(udb, ["push", schemaFile(), ...only], { env, stdio: "pipe" });
   const db = await createClient({ main: adapter(at.href), cache: redis });
   const done = async () => {
     db.close();

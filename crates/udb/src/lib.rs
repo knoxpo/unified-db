@@ -38,12 +38,20 @@ pub const HISTORY: &str = "_udb_migration_history";
 /// The table an action's redis writes wait in until they are made. Pushed with a schema
 /// whose actions write redis; reserved likewise.
 pub const OUTBOX: &str = "_udb_outbox";
+/// The counter the versions of queued writes are taken from, for a redis datasource with
+/// `outbox "counter"`: one row. Pushed with a schema whose actions write one; reserved likewise.
+pub const OUTBOX_COUNTER: &str = "_udb_outbox_counter";
 /// The outbox as a model, so a push, a diff and a migration create it as they do any table.
 /// `v` orders the writes of one redis row: only a newer one is applied.
 fn outbox() -> Result<Model> {
     let text = format!(
         "model {OUTBOX} {{\n  id Uuid @id\n  v Int\n  op Json\n  attempts Int\n  error Text?\n  at Timestamp\n\n  @@index([v])\n}}\n"
     );
+    let schema = udb_schema::parse(&text).map_err(|e| e.to_string())?;
+    Ok(schema.models[0].clone())
+}
+fn outbox_counter() -> Result<Model> {
+    let text = format!("model {OUTBOX_COUNTER} {{\n  id Int @id\n  n Int\n}}\n");
     let schema = udb_schema::parse(&text).map_err(|e| e.to_string())?;
     Ok(schema.models[0].clone())
 }
@@ -907,7 +915,7 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     for model in &placed.models {
         state.schemas.insert(model.namespace.clone());
         let name = (model.namespace.clone(), model.table.clone());
-        if name.1 == LEDGER || name.1 == HISTORY || name.1 == OUTBOX {
+        if [LEDGER, HISTORY, OUTBOX, OUTBOX_COUNTER].contains(&name.1.as_str()) {
             return Err(format!("{} is reserved for what udb records", name.1));
         }
         state.tables.insert(name, table(&placed, model)?);
@@ -917,6 +925,12 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
         let name = ("public".to_string(), OUTBOX.to_string());
         state.schemas.insert(name.0.clone());
         state.tables.insert(name, table(&placed, &outbox()?)?);
+        if !schema.outbox_counters.is_empty() {
+            let name = ("public".to_string(), OUTBOX_COUNTER.to_string());
+            state
+                .tables
+                .insert(name, table(&placed, &outbox_counter()?)?);
+        }
     }
     let vector = |c: &Column| c.ty.starts_with("vector(");
     if state.tables.values().flat_map(|t| &t.columns).any(vector) {

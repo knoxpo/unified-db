@@ -165,13 +165,33 @@ impl<'a> Compiler<'a> {
         }
     }
     /// Queues one redis write in the outbox, in the action's own transaction: it commits or
-    /// rolls back with everything else. Its version orders it among the writes of its row:
-    /// the clock, then its place in this action.
-    fn enqueue(pad: &str, model: &Model, what: &str) -> Result<String> {
+    /// rolls back with everything else. Its version orders it among the writes of its row,
+    /// as the redis datasource asks (`outbox`): the clock, then its place in this action; or
+    /// the server's timeline, then the database's counter.
+    fn enqueue(&self, pad: &str, model: &Model, what: &str) -> Result<String> {
         let source = (model.datasource.as_deref())
             .ok_or_else(|| format!("`{}` names no datasource", model.name))?;
+        // ponytail: one row holds the counter, so actions that write redis take turns from
+        // their first write to their commit. That is what makes the order the commit order;
+        // a sequence would not wait, and would not be it.
+        let (step, version) = match self.schema.outbox_counters.iter().any(|d| d == source) {
+            true => (
+                format!(
+                    "INSERT INTO \"public\".{counter} (\"id\", \"n\") VALUES (1, 1) ON CONFLICT (\"id\") DO UPDATE SET \"n\" = {counter}.\"n\" + 1 RETURNING \"n\" INTO _udb_n;",
+                    counter = ident(crate::OUTBOX_COUNTER)
+                ),
+                // The timeline is in the name of the write-ahead log file being written. It
+                // grows with every promotion, so what a new primary queues is newer than
+                // anything the old one did, whatever its counter had reached.
+                "('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::bigint * 1000000000000000 + _udb_n",
+            ),
+            false => (
+                "_udb_n := _udb_n + 1;".to_string(),
+                "(extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000 + _udb_n",
+            ),
+        };
         Ok(format!(
-            "{pad}_udb_n := _udb_n + 1;\n{pad}INSERT INTO \"public\".{} (\"id\", \"v\", \"op\", \"attempts\", \"at\") VALUES (gen_random_uuid(), (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000 + _udb_n, jsonb_build_object('source', {}, 'model', {}, {what}), 0, clock_timestamp());",
+            "{pad}{step}\n{pad}INSERT INTO \"public\".{} (\"id\", \"v\", \"op\", \"attempts\", \"at\") VALUES (gen_random_uuid(), {version}, jsonb_build_object('source', {}, 'model', {}, {what}), 0, clock_timestamp());",
             ident(crate::OUTBOX),
             literal(source),
             literal(&model.name)
@@ -593,7 +613,7 @@ impl<'a> Compiler<'a> {
                         names.join(", "),
                         tagged.join(", ")
                     );
-                    let _ = writeln!(out, "{}", Self::enqueue(&pad, model, &what)?);
+                    let _ = writeln!(out, "{}", self.enqueue(&pad, model, &what)?);
                 }
                 Stmt::Delete { model, filter } if self.queued(self.model(model)?) => {
                     let model = self.model(model)?;
@@ -606,7 +626,7 @@ impl<'a> Compiler<'a> {
                     self.raw(out, &pad, model, &[(key.as_str(), scalar)], &value)?;
                     let key = tagged(&scalar.ty, "_udb_raw[1]")?;
                     let what = format!("'k', {key}, 'del', jsonb_build_array({key})");
-                    let _ = writeln!(out, "{}", Self::enqueue(&pad, model, &what)?);
+                    let _ = writeln!(out, "{}", self.enqueue(&pad, model, &what)?);
                 }
                 Stmt::Return(None) => {
                     let end = match kind {
@@ -965,7 +985,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
             if returns.is_none() {
                 let _ = writeln!(body, "  {}", Compiler::result(None));
             }
-            declare.push_str("  _udb_n integer := 0;\n  _udb_raw text[];\n");
+            declare.push_str("  _udb_n bigint := 0;\n  _udb_raw text[];\n");
             ('f', Some("jsonb".to_string()))
         }
         RoutineKind::Trigger { .. } => {

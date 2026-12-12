@@ -67,7 +67,21 @@ func database(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	at.Path = "/" + name
-	push := osexec.Command(udb, "push", "../../typescript/test/action/shop.udb", "--datasource", "main")
+	schema := "../../typescript/test/action/shop.udb"
+	// With UDB_OUTBOX=counter the versions of queued writes are a counter: the same client,
+	// the same results.
+	if os.Getenv("UDB_OUTBOX") == "counter" {
+		text, err := os.ReadFile(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counted := strings.Replace(string(text), `provider "redis"`, "provider \"redis\"\n  outbox   \"counter\"", 1)
+		schema = t.TempDir() + "/shop.udb"
+		if err := os.WriteFile(schema, []byte(counted[:strings.Index(counted, "generator go")]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push := osexec.Command(udb, "push", schema, "--datasource", "main")
 	push.Env = append(os.Environ(), "UDB_PG_URL="+at.String(), "UDB_REDIS_URL=redis://127.0.0.1:1")
 	if out, err := push.CombinedOutput(); err != nil {
 		t.Fatalf("udb push: %v\n%s", err, out)

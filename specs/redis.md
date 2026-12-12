@@ -230,7 +230,10 @@ An action runs in PostgreSQL and queues its redis writes there
 version is newer than the one the row holds, in the hash field `@v`, or the one a deleted
 row left behind in `<prefix>@gone:<key>`, kept for seven days. A write that is not newer
 answers `0` and changes nothing, so the same write twice, or writes out of order, leave the
-same row. A direct `set` or `update` keeps the row's version; a direct `delete` removes the
+same row. What a version is made of is the datasource's choice: `outbox "clock"` (the
+default) or `outbox "counter"`, a counter under a failover epoch
+([schema-language.md](schema-language.md), Actions). The library compares whole numbers and
+does not know which it was given. A direct `set` or `update` keeps the row's version; a direct `delete` removes the
 row and leaves no version.
 
 ## Push
@@ -414,6 +417,18 @@ both clients: an action that raises queues nothing; queued writes wait in Postgr
 Redis cannot be reached and are made by the next drain; a write the library refuses stays
 queued with its reason and does not hold back the write behind it; an older write does not
 undo a newer one, nor bring back a deleted row; the same write twice changes nothing.
+
+Run on 2026-12-13 against `postgres:17` and `redis:8` in Docker.
+`cargo test -p udb --test outbox`: with `outbox "counter"` the versions of three writes are
+the timeline and then 1, 2, 3; an action that raises takes no number; a second action waits
+for the one that holds the counter (`55P03` under a lock timeout) and is numbered after it;
+a drain leaves each redis row its newest write's version; the default pushes no counter
+table. With `UDB_PG_PROMOTE_URL` naming a streaming standby of the same server: the standby
+is cut off, the primary's next two writes reach Redis, the standby is promoted with its
+counter behind, and its first write is made in Redis under the new timeline, while a late
+write of the old primary changes nothing. The action tests of both clients pass unchanged
+with the schema pushed as `outbox "counter"` (`UDB_OUTBOX=counter`): a client's drain reads
+`v` and does not know its kind.
 
 Not run: Redis 7, Valkey, a Redis Cluster and a server without `FUNCTION` (their refusals
 are read from `INFO` and the `FUNCTION LIST` reply and were not exercised), TLS, a schema

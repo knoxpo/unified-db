@@ -119,6 +119,9 @@ pub fn print(schema: &Schema) -> String {
         if d.rules != RulesAt::Database {
             let _ = writeln!(out, "  rules {}", quote(d.rules.name()));
         }
+        if !d.outbox.is_clock() {
+            let _ = writeln!(out, "  outbox {}", quote(d.outbox.name()));
+        }
         if let Some(cluster) = &d.cluster {
             out.push_str(&crate::cluster::text(cluster));
         }
