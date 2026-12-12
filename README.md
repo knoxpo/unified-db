@@ -44,6 +44,7 @@ udb push schema.udb            # make each PostgreSQL datasource match, one tran
 udb migrate dev schema.udb     # or: write the change to migrations/ as SQL, and apply it
 udb migrate deploy schema.udb  # apply the migration files a database has not seen
 udb generate schema.udb        # the clients and diagrams its generator blocks name
+udb explain schema.udb payOrder  # what a routine becomes: its call, its statements, the SQL or Lua
 udb stats schema.udb           # what each datasource's server reports about itself
 udb studio schema.udb          # browse, query and monitor every datasource in a browser
 udb --help                     # every command; udb help push for one

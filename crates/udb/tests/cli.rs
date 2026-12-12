@@ -41,6 +41,7 @@ fn root_help_lists_every_command() {
             "migrate",
             "tenants",
             "advise",
+            "explain",
             "stats",
             "studio",
             "generate",
@@ -148,4 +149,73 @@ fn a_command_without_a_file_finds_the_schema_of_the_directory_it_runs_in() {
     // A command that takes no file is not handed one.
     let (code, _) = at(&["lsp", "extra"]);
     assert_eq!(code, Some(2));
+}
+
+/// `udb explain` reads the file alone: a line per routine, one routine in full with the
+/// text push would load, the same as JSON, and exit 1 for a name the schema lacks.
+#[test]
+fn explain_shows_what_a_routine_becomes_without_a_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let schema = "datasource cache {\n  provider \"redis\"\n}\n\nmodel Visit {\n  id Int @id\n  customerId Int\n\n  @@index([customerId])\n}\n\nfunction visits(customerId: Int): Int {\n  return count(Visit where Visit.customerId == customerId)\n}\n\nprocedure forget(customerId: Int) {\n  delete Visit where Visit.customerId == customerId\n}\n";
+    std::fs::write(directory.path().join("schema.udb"), schema).unwrap();
+    let at = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_udb"))
+            .env_remove("DATABASE_URL")
+            .current_dir(directory.path())
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (code, out, _) = at(&["explain", "schema.udb"]);
+    assert_eq!(code, Some(0), "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        lines[0].starts_with("function visits(customerId: Int)    datasource cache (redis)")
+            && lines[1].contains("FCALL udb_cache_fn_forget"),
+        "{out}"
+    );
+    // A routine named without a file is looked for in the directory's schema.
+    for args in [
+        &["explain", "schema.udb", "forget"][..],
+        &["explain", "forget"],
+    ] {
+        let (code, out, said) = at(args);
+        assert_eq!(code, Some(0), "{said}");
+        for part in [
+            "procedure forget(customerId: Int)    datasource cache (redis)\n",
+            "  call  FCALL udb_cache_fn_forget 0 <16 random bytes> <customerId>\n",
+            "  delete Visit where …\n      along the index (customerId), equality on customerId: ZRANGEBYLEX Visit@index:customerId",
+            "    | F[\"forget\"] = function(v_customerId)\n",
+        ] {
+            assert!(out.contains(part), "{part}\n{out}");
+        }
+        assert!(!out.contains("visits"), "{out}");
+    }
+    let (code, out, _) = at(&["explain", "schema.udb", "visits", "--json"]);
+    assert_eq!(code, Some(0));
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let routine = &json["routines"][0];
+    assert_eq!(
+        (
+            &routine["kind"],
+            &routine["provider"],
+            &routine["steps"][0]["depth"]
+        ),
+        (&"function".into(), &"redis".into(), &0.into())
+    );
+    assert!(
+        routine["steps"][0]["how"][0] == "count(Visit where …)",
+        "{out}"
+    );
+    let (code, _, said) = at(&["explain", "schema.udb", "nope"]);
+    assert_eq!(code, Some(1));
+    assert!(said.contains("the schema has no routine `nope`"), "{said}");
+    let (code, _, said) = at(&["explain", "schema.udb", "forget", "--plan"]);
+    assert_eq!(code, Some(2), "{said}");
 }

@@ -222,6 +222,42 @@ procedure forget(customerId: Int) {
   built-ins (`round`, `lower`, `upper`, `substring`, `padStart`, `toHex`, `hex`, `byteAt`,
   `randomBytes`), whose result would depend on the server.
 
+## Explain
+
+`udb explain FILE ROUTINE` shows a redis routine as the library runs it
+([postgres.md](postgres.md), Explain, for the command). Redis has no planner to ask, so each
+query is shown with the path the library takes, chosen as the library chooses it, and the
+commands that path runs, with the complexity Redis documents for each:
+
+```
+$ udb explain cache.udb forget
+procedure forget(customerId: Int)    datasource cache (redis)
+  call  FCALL udb_cache_fn_forget 0 <16 random bytes> <customerId>
+  cost  1 round trip; the function runs alone on the server, so nothing reads a part of it; a failure after a write undoes nothing
+  delete Visit where …
+      along the index (customerId, at), equality on customerId: ZRANGEBYLEX Visit@index:customerId,at, O(log N + M) for the M entries in that range of N; then HGETALL per entry, O(fields)
+      per row: HGET and HDEL ×1 (unique values), O(1); ZREM ×1 (index entries), O(log N); DEL Visit:<key>
+  emitted
+    | F["forget"] = function(v_customerId)
+    | …
+```
+
+| Path | Commands |
+| --- | --- |
+| the key | `HGETALL prefix:<key>`, O(fields) |
+| a unique value | `HGET prefix@unique:fields`, O(1); then `HGETALL` |
+| an index | `ZRANGEBYLEX prefix@index:fields`, O(log N + M) for the M entries of the range among N; then `HGETALL` per entry |
+
+- A condition the path did not use is a **residual**: it is checked on each row read, and
+  is named.
+- A write lists what one row costs from the model's shape: a check and a write per unique
+  value, an `EXISTS` per parent, a `ZADD` or `ZREM` per index, `EXPIRE` with `@@ttl`, and
+  for a delete the models whose rows refer to it, which are found first.
+- A `for` over rows reads every matching row inside the one call and is marked
+  `unbounded`; an aggregate says that every matching row is read to answer it.
+- These are the commands and their documented bounds, not measurements: nothing is counted
+  on a server.
+
 ## Writes queued by an action
 
 An action runs in PostgreSQL and queues its redis writes there
@@ -373,7 +409,7 @@ Source: `crates/udb/src/go_redis.rs`, `crates/udb/src/runtime_kv.go`.
   store, and refused at run time for a model that did not pick them.
 - A `where` type that admits only the queries an index answers: the server refuses the
   others at run time.
-- `udb explain` for a routine's commands.
+- Counting, on the server, the commands a call ran and the rows it read.
 - Counters, lists, sets, streams and publish/subscribe.
 - Relations and references checked across datasources.
 - Checking the server's persistence setting.

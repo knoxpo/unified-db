@@ -256,6 +256,21 @@ static APP: App = App {
             "Reads the schema file and, with a URL, the database's own statistics. Only reads.",
         ]),
         Command::new(
+            "explain",
+            "[FILE] [ROUTINE] [--json]",
+            "Show what a routine becomes: its call, its statements, the text pushed",
+        )
+        .flags(&[("--json", "Print it as JSON")])
+        .notes(&[
+            "Reads the schema file alone: nothing is connected to and nothing is measured.",
+            "Without ROUTINE, one line for each function, procedure, trigger and action. With it,",
+            "how a client runs it and in how many round trips, each statement that reaches the",
+            "data, and the SQL or Lua that push loads. A redis query is shown with the key, unique",
+            "value or index the library takes and the commands that runs; a PostgreSQL statement",
+            "is planned by the server when it runs.",
+        ])
+        .examples(&["udb explain schema.udb", "udb explain schema.udb payOrder"]),
+        Command::new(
             "stats",
             "[FILE] [--json]",
             "Show what each datasource's server reports about itself",
@@ -1034,7 +1049,7 @@ fn run(args: &[String]) -> Result<()> {
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
         Some(&"diff") => &["--all-tenants", "--no-cluster"],
         Some(&"migrate") => &["--create-only", "--accept-data-loss", "--no-cluster"],
-        Some(&("advise" | "stats")) => &["--json"],
+        Some(&("advise" | "stats" | "explain")) => &["--json"],
         // --no-open was the flag while opening was the default; it is still accepted.
         Some(&"studio") => &["--open", "--no-open"],
         Some(&"generate") => &["--upgrade-runtime", "--yes"],
@@ -1077,6 +1092,7 @@ fn run(args: &[String]) -> Result<()> {
                 | "format"
                 | "diff"
                 | "advise"
+                | "explain"
                 | "stats"
                 | "studio"
                 | "push"
@@ -1364,6 +1380,38 @@ fn run(args: &[String]) -> Result<()> {
                 }
                 for statement in &after {
                     println!("{statement};");
+                }
+            }
+        }
+        ["explain", rest @ ..] if !rest.is_empty() && rest.len() <= 2 => {
+            // `udb explain payOrder` names a routine of the schema file found here.
+            let named = |word: &str| word.ends_with(".udb") || Path::new(word).is_file();
+            let held;
+            let (file, routine) = match rest {
+                [file, routine] => (*file, Some(*routine)),
+                [word] if named(word) => (*word, None),
+                [routine] => {
+                    held = default_schema(Path::new("."))?;
+                    eprintln!("schema: {held}");
+                    (held.as_str(), Some(*routine))
+                }
+                _ => unreachable!("one or two words"),
+            };
+            let (_, schema, _) = load(file, None, false)?;
+            let found =
+                udb::explain::explain(&schema, routine).map_err(|e| format!("{file}: {e}"))?;
+            if flags.contains(&"--json") {
+                let routines: Vec<_> = found.iter().map(|e| e.json()).collect();
+                println!("{}", serde_json::json!({ "routines": routines }));
+            } else if routine.is_some() {
+                for e in &found {
+                    print!("{}", e.text());
+                }
+            } else if found.is_empty() {
+                println!("{file}: no functions, procedures, triggers or actions");
+            } else {
+                for e in &found {
+                    println!("{}", e.line());
                 }
             }
         }

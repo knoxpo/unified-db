@@ -8,6 +8,7 @@ pub mod access;
 pub mod advise;
 pub mod cluster;
 pub mod diff;
+pub mod explain;
 pub mod go;
 pub mod go_redis;
 pub mod introspect;

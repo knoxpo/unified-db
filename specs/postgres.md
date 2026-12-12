@@ -22,6 +22,7 @@ udb migrate reset FILE --accept-data-loss
 udb partitions FILE [--accept-data-loss]    the range partitions the date now needs
 udb tenants                the tenants: schemas t_<tenant>
 udb advise FILE [--json]   propose partitions and tenant schemas
+udb explain FILE [ROUTINE] [--json]    what a routine becomes: its call, its statements, the text pushed
 udb stats FILE [--json]    what each datasource's server reports about itself
 udb studio FILE [--port PORT] [--open]    the web Studio on every datasource
 udb generate FILE          every client and diagram the file's generator blocks name
@@ -586,6 +587,52 @@ Not used yet: `pg_stat_statements` (which columns queries filter on) and shard k
 Evidence: `advice_follows_size_write_pattern_and_keys` in `crates/udb/src/advise.rs` and
 `advise_reads_statistics_and_reports_partition_upkeep` in `crates/udb/tests/pg.rs`, run on
 PostgreSQL 17 and 19.
+
+## Explain
+
+`udb explain FILE` prints one line for each function, procedure, trigger and action of the
+schema: its datasource, how many of its statements reach the data, how many of those are
+loops, and what a client sends to run it. `udb explain FILE ROUTINE` prints that routine in
+full; `udb explain ROUTINE` looks in the directory's schema file; `--json` prints the same
+as `{"routines": […]}`. It reads the file alone: nothing is connected to, nothing is
+measured, and a name the schema lacks exits 1.
+
+```
+$ udb explain shop.udb signIn
+action signIn(customerId: Int, token: Text, ref: Uuid)    datasource main (postgresql)
+  call  BEGIN; SELECT public."signIn"($1, $2, $3); COMMIT
+  cost  1 transaction; then the drain: 1 read of the outbox, and 1 FCALL and 1 DELETE per queued write. …
+  let c = one(Customer where …)
+      reads "action_customers" by its condition: PostgreSQL plans it when it runs
+      the first row found, or none
+  if (…)
+    raise "no such customer"
+        fails the call and rolls its transaction back
+  set Session { … }
+      queues one row of _udb_outbox in this transaction; version: the clock
+      after the commit a drain makes it: FCALL udb_cache_apply, one round trip, and one DELETE of the outbox row
+  emitted
+    | CREATE OR REPLACE FUNCTION "public"."signIn"(…) RETURNS jsonb LANGUAGE plpgsql … AS $udb$
+    | …
+```
+
+- **call** and **cost**: `SELECT` for a function, `CALL` for a procedure, the
+  `CREATE TRIGGER` for a trigger (no round trip of its own), one transaction and then the
+  drain for an action that writes redis.
+- **The statements** are the ones that read or write rows, call a routine or raise, nested
+  as the body nests them; a `let` or an `if` that reaches no data is left out. A `for` over
+  rows says `row by row: the body's statements run once per row`; a `batch` says
+  `set-based`. A `set` or `delete` of a redis model in an action says what it queues and
+  what its version is made of (`outbox`). Statements are named by their form, without a
+  file and line: the routine's parsed body keeps no positions.
+- **emitted** is the `CREATE OR REPLACE` text push runs, or the Lua of the routine in the
+  redis library. For what a redis routine shows per query, see [redis.md](redis.md), Explain.
+- A PostgreSQL read says only that the server plans it. Not built: `--plan` (the server's
+  generic plan of each statement), `--analyze`, `--deny rows` for a pipeline, the same text
+  as hover in the editor, and a comment in the emitted SQL naming its schema line.
+
+Source: `crates/udb/src/explain.rs`, with its tests; `explain_shows_what_a_routine_becomes_without_a_database`
+in `crates/udb/tests/cli.rs`.
 
 ## Not built
 

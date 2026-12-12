@@ -144,6 +144,52 @@ pub fn access(m: &Model, source: &str, conds: &[Cond]) -> Result<(), String> {
     })
 }
 
+/// How the library finds the rows of a query: by the key, by a unique value, or along an
+/// index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Path {
+    Key,
+    Unique(Vec<String>),
+    /// The index's fields, how many of them from the first are fixed by an equality, and
+    /// whether the next one is bounded by a range.
+    Index {
+        fields: Vec<String>,
+        equal: usize,
+        range: bool,
+    },
+}
+
+/// The path the library takes for `conds` on `m`, chosen as its `scan` chooses: the key
+/// when every field of it is fixed, else the first unique set that is, else the index with
+/// the longest run of equalities from its first field. None when [`access`] refuses.
+pub fn path(m: &Model, conds: &[Cond]) -> Option<Path> {
+    let eq = |f: &String| conds.iter().any(|c| c.field == f && c.op == BinaryOp::Eq);
+    if !m.primary_key.is_empty() && m.primary_key.iter().all(eq) {
+        return Some(Path::Key);
+    }
+    if let Some(set) = uniques(m).into_iter().find(|u| u.iter().all(eq)) {
+        return Some(Path::Unique(set));
+    }
+    let mut best: Option<(Vec<String>, usize)> = None;
+    for fields in indexes(m) {
+        let equal = fields.iter().take_while(|f| eq(f)).count();
+        let first = (fields.first()).is_some_and(|f| conds.iter().any(|c| c.field == f));
+        let longer = best.as_ref().is_none_or(|(_, run)| equal > *run);
+        if (equal > 0 || first || conds.is_empty()) && longer {
+            best = Some((fields, equal));
+        }
+    }
+    best.map(|(fields, equal)| {
+        let range = (fields.get(equal))
+            .is_some_and(|next| (conds.iter()).any(|c| c.field == next && c.op != BinaryOp::Eq));
+        Path::Index {
+            fields,
+            equal,
+            range,
+        }
+    })
+}
+
 /// What a redis model uses that the library cannot hold exactly, after `model `Name`: `.
 pub(crate) fn check_model(schema: &Schema, source: &str, m: &Model) -> Result<(), String> {
     let no = |what: &str| format!("{what} is not supported on datasource `{source}` (redis)");
@@ -211,7 +257,7 @@ pub(crate) fn check_model(schema: &Schema, source: &str, m: &Model) -> Result<()
 /// Built-ins a redis routine may call: the ones whose meaning does not depend on the server.
 pub const BUILTINS: [&str; 6] = ["now", "coalesce", "length", "abs", "concat", "epochSeconds"];
 
-pub(crate) fn each_expr<'a>(e: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
+pub fn each_expr<'a>(e: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
     visit(e);
     match e {
         Expr::Not(inner) | Expr::Neg(inner) => each_expr(inner, visit),
@@ -230,7 +276,7 @@ pub(crate) fn each_expr<'a>(e: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
 }
 
 /// Every expression a statement holds itself, not those of the statements inside it.
-pub(crate) fn exprs(s: &Stmt) -> Vec<&Expr> {
+pub fn exprs(s: &Stmt) -> Vec<&Expr> {
     match s {
         Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::SetNew { value, .. } => {
             vec![value]
@@ -253,7 +299,7 @@ pub(crate) fn exprs(s: &Stmt) -> Vec<&Expr> {
         Stmt::Raise(_) | Stmt::AfterCommit(_) => Vec::new(),
     }
 }
-pub(crate) fn blocks(s: &Stmt) -> Vec<&Vec<Stmt>> {
+pub fn blocks(s: &Stmt) -> Vec<&Vec<Stmt>> {
     match s {
         Stmt::If {
             then, otherwise, ..

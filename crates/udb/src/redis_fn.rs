@@ -487,6 +487,11 @@ impl Compiler<'_> {
     }
 }
 
+/// One routine of `part` as the Lua the library holds for it, for `udb explain`.
+pub fn routine(part: &Schema, routine: &Routine) -> Result<String> {
+    Compiler { schema: part }.routine(routine)
+}
+
 /// The library text for one redis datasource's part of a schema (`Schema::narrow`).
 pub fn library(part: &Schema) -> Result<String> {
     let source = part
