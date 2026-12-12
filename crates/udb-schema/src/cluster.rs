@@ -168,6 +168,16 @@ fn settings(p: &mut Parser, block: &str) -> Result<Vec<(String, String)>> {
                 format!("`{name}` holds a connection string, which a schema file never does"),
             );
         }
+        // The server runs such a value as a shell command, as its own operating-system
+        // user. A schema file declares replication; it never hands a server a command.
+        if name.ends_with("_command") {
+            return at(
+                pos,
+                format!(
+                    "`{name}` is a command the server would run; set it on the server, not in a schema file"
+                ),
+            );
+        }
         out.push((name, value));
     }
     if out.is_empty() {

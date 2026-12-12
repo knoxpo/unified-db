@@ -336,7 +336,7 @@ pub fn text(sample: &Sample) -> String {
     // Every value may come from the server, so none reaches the terminal with control
     // characters in it: an escape sequence in a statement or a name is shown, not run.
     let mut line = |name: &str, value: String| {
-        let _ = writeln!(out, "  {name:<18}{}", printable(&value));
+        let _ = writeln!(out, "  {name:<17} {}", printable(&value));
     };
     match sample {
         Sample::Postgresql(s) => {

@@ -859,6 +859,48 @@ A schema without one leaves the choice to the command run: `--url`, else `DATABA
 The schema model clients embed carries the datasource's provider, versions and `rules` and,
 with client checks, the rules compiled to SQL per model and role; never the URL variable.
 
+### Cluster
+
+A `postgresql` datasource may say what its server's replication should be. It is opt-in: a
+datasource without `cluster` parses, generates and pushes exactly as before.
+
+```
+datasource main {
+  provider "postgresql"
+  url      env("DATABASE_URL")
+  cluster {
+    manage "auto"                        // or "verify": compare only, change nothing
+    system   { wal_keep_size "1GB" }     // ALTER SYSTEM SET: the whole server
+    database { synchronous_commit "remote_apply" }   // ALTER DATABASE … SET
+    synchronous "any 1 (eu, us)"         // becomes synchronous_standby_names
+    standby eu {
+      slot "eu"                          // physical slot on the primary
+      lag  "5s"                          // how far behind it may be: ms, s, min, h
+      url  env("DATABASE_EU_URL")        // optional: the standby is asked as well
+    }
+    standby us { slot "us" }
+    reader env("DATABASE_READER_URL")    // declared and embedded; nothing reads through it yet
+    publication orders_feed { tables Order, OrderLine }
+  }
+}
+```
+
+- A standby's name is its `application_name`, which is how the primary lists it.
+- The checker keeps no table of PostgreSQL parameters; the server is asked at push. Refused
+  offline, at their place: an empty block or an empty `system`/`database`; a name set twice;
+  `synchronous_standby_names` (it comes from `synchronous`); a value that holds a connection
+  string (`primary_conninfo`, anything with `://`, `host=`, `password=`); a parameter whose
+  value the server runs as a shell command (a name ending in `_command`); a `synchronous`
+  line that names an undeclared standby or counts more than it names; a published model
+  that is `MemoryOnly`, has no primary key or is not of this datasource; a standby `url` or
+  `reader` beside a `@@shard` model; `cluster` on a `redis` datasource; `subscription`
+  (not built).
+- The schema model clients embed carries a standby as its name, slot, lag and whether it
+  has a `url`; never a variable name.
+
+What `udb push`, `udb cluster check` and `udb stats` do with it: [postgres.md](postgres.md),
+Cluster.
+
 ### Several datasources
 
 ```

@@ -25,7 +25,8 @@ cargo test --workspace
 
 Tests that need a server are skipped unless its variable is set: `UDB_PG_URL` (PostgreSQL
 17+; each test makes and drops its own database), `UDB_PGVECTOR_URL`, `UDB_CITUS_URL`,
-`UDB_REDIS_URL`.
+`UDB_REDIS_URL`, and `UDB_PG_REPLICA_URL` (a standby streaming from `UDB_PG_URL`, which must
+then be a superuser on a throwaway primary: those tests change server parameters and slots).
 
 ## Commands
 

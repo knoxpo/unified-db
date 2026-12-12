@@ -13,7 +13,8 @@ udb format FILE            standard spacing
 udb lsp                    language server
 udb info --url URL         server version; whether the vector extension is available
 udb diff FILE --url URL    print the SQL push would run
-udb push FILE --url URL [--accept-data-loss] [--prune]
+udb push FILE --url URL [--accept-data-loss] [--prune] [--no-cluster]
+udb cluster check FILE    compare each server's replication with the schema's cluster block
 udb migrate dev FILE [--name NAME] [--create-only] [--accept-data-loss]
 udb migrate deploy|status FILE
 udb migrate resolve FILE --applied NAME | --rolled-back NAME
@@ -128,6 +129,74 @@ about itself. It only reads.
 - Not reported: the host's CPU, memory and disk. A database connection cannot see them.
 
 Source: `crates/udb/src/stats.rs`.
+
+## Cluster
+
+For a datasource with a `cluster` block ([schema-language.md](schema-language.md), Cluster).
+
+**One reading.** One read-only statement returns one JSON document: role, position,
+standbys with state, sync state and lag, slots with the WAL they hold, each declared
+parameter with what the server holds, publications, and every difference from the
+declaration (`drift`). The declaration enters the statement as a quoted literal and the
+server computes the drift, so `udb stats` (its `cluster` field, also in `--json`), `udb
+cluster check` and `udb push` cannot disagree. No address is read or returned. A role without
+`pg_monitor` is told that it cannot see replication; a standby is never reported as not
+connected because the role could not look.
+
+**`udb cluster check FILE`** prints the reading and exits 1 when a declared standby, slot,
+parameter or publication is not as the schema says. It only reads. A standby with `url
+env("NAME")` whose variable is set is asked too: it must be in recovery and stream through
+its declared slot. The variable is named in a message; the address never is.
+
+**`udb push`** with a `cluster` block:
+
+1. Prints, first, the mode of each capability and why:
+
+   ```
+   cluster main
+     system        verify   role "app_owner" is not superuser and holds no ALTER SYSTEM grant on every parameter
+     database      apply
+     slot eu, us   apply
+     publication   apply
+     standby eu, us   verify (always)
+   ```
+
+   The mode is read from the catalogs at each push and nothing is tried: `system` and
+   `synchronous` apply for a superuser or a role granted `ALTER SYSTEM` on that parameter,
+   with `allow_alter_system` on; `database` for the database's owner; slots for a role with
+   `REPLICATION` while `max_replication_slots` has room; publications for a role with
+   `CREATE` on the database that owns every named table. `manage "verify"` puts all of them
+   in verify. A physical standby is always verified: no statement makes one.
+2. Refuses, before any change, a difference it may not change: a declared standby that is
+   missing, not streaming, over its `lag`, async where the schema makes it synchronous, or
+   not using its slot; a parameter the server does not have; anything that differs in
+   verify mode; a publication of that name that udb did not make. The message lists every
+   difference and ends `nothing was changed`.
+3. Runs what cannot be in a transaction, each statement recorded as its own
+   `public._udb_migrations` row: `ALTER SYSTEM SET` per changed parameter, one
+   `pg_reload_conf()`, `pg_create_physical_replication_slot`. A value already written to
+   `postgresql.auto.conf` that waits for a restart is not written again.
+4. Runs the schema's transaction, which also holds `ALTER DATABASE … SET` and the
+   publication statements, after the tables they name. A publication udb makes carries the
+   comment `udb: managed publication`; only those are changed or dropped.
+5. Prints `restart needed: NAME` for each parameter that waits for one. udb never restarts a
+   server.
+
+Pushing the same block again plans nothing and records nothing. What is live and not in the
+schema (a physical slot, a publication udb made) is a `note`; `--prune` drops the
+publication, and the slot only when nothing uses it. `--no-cluster` skips all of the above,
+says so on its first line and in the ledger row; it is for a database with no standby and
+for a schema fix while a standby is down.
+
+Not built: `subscription` and mirrored models; read routing and `reader`; the status call in
+generated clients and the Studio's cluster panel; cluster steps in `udb migrate deploy` (a
+migration file carries no cluster statement) and the mode table in `udb diff`; `ALTER SYSTEM
+RESET` of a parameter the schema dropped; `system` inside a `standby`; refusing a push whose
+later step depends on a value that still waits for a restart. Two schema files that set
+`system` on one server see each other's values as drift.
+
+Source: `crates/udb-schema/src/cluster.rs`, `crates/udb/src/cluster.rs`,
+`crates/udb/tests/cluster.rs`.
 
 ## Studio
 
@@ -680,6 +749,19 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   with `UDB_GO_DRIVER=pgx` (pgx v5.13 stdlib) and `UDB_GO_DRIVER=postgres` (lib/pq v1.12.3),
   including round trips of decimals, times of day, intervals, nested and NULL-holding arrays,
   timestamp, bytea and jsonb arrays, and declared types.
+
+- Run on 2026-12-12 against two `postgres:17` containers (17.12), a primary and a standby
+  streaming from it through a physical slot: `UDB_PG_URL=... UDB_PG_REPLICA_URL=... cargo test
+  -p udb --test cluster`. `udb cluster check` passes when the servers are as declared and
+  exits 1, having changed nothing, for a missing standby, a missing slot, a differing
+  parameter, an unknown parameter, a missing publication and a standby variable that names
+  the primary; a push with a missing standby changes nothing and `--no-cluster` passes it; a
+  superuser push applies `system`, `database`, a slot and a publication, records each step,
+  and plans nothing the second time; a database owner without grants verifies `system`,
+  is refused on a difference and applies the rest; `manage "verify"` changes nothing for a
+  superuser; a role without `pg_monitor` is told so. Not run: a standby over its `lag`, a
+  synchronous standby, a parameter that waits for a restart, `allow_alter_system` off, a
+  role with a per-parameter `ALTER SYSTEM` grant, any managed host.
 
 Also run on 2026-12-08, against `postgres:19-alpine` (19.0), `pgvector/pgvector:pg17` and
 `pgvector/pgvector:pg19` (pgvector 0.8.7):

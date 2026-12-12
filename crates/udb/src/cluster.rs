@@ -501,7 +501,7 @@ pub fn mode_lines(cluster: &Cluster, modes: &Modes) -> Vec<String> {
             .map(|(_, why)| format!("   {why}"))
             .unwrap_or_default()
     };
-    let word = |apply: bool| if apply { "apply " } else { "verify" };
+    let word = |apply: bool| if apply { "apply" } else { "verify" };
     let mut out = Vec::new();
     let system = cluster.system.len() + usize::from(cluster.synchronous.is_some());
     if system > 0 {

@@ -558,7 +558,7 @@ fn standby_checks(schema: &udb_schema::Schema, notes: &mut Vec<String>) -> Vec<S
             ));
             continue;
         };
-        let read = postgres::Client::connect(&url, postgres::NoTls)
+        let read = introspect::connect(&url)
             .map_err(|e| e.to_string())
             .and_then(|mut client| udb::cluster::read(&mut client, None));
         match read {

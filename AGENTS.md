@@ -11,8 +11,10 @@ production-ready release.
   feature. A backend never reinterprets the text.
 - Reject constructs a backend cannot honor exactly rather than approximating them, with an
   error at the schema position.
-- A push runs in one transaction per datasource and is recorded. A migration file runs in
-  one transaction with its history row. Data loss needs an explicit flag. Statements built from schema text are sent one at a time.
+- A push runs in one transaction per datasource and is recorded. What PostgreSQL cannot run
+  in a transaction (a `cluster` block's `ALTER SYSTEM`, its reload, its slots) runs before it,
+  after everything is verified, as idempotent steps that are each recorded on their own. A
+  migration file runs in one transaction with its history row. Data loss needs an explicit flag. Statements built from schema text are sent one at a time.
 - Connection URLs come from the environment and are never written to generated files,
   logs, or the Studio's browser.
 - Text a server supplies is data: quote identifiers, bound replies, and escape control
