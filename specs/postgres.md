@@ -671,7 +671,7 @@ in `crates/udb/tests/cli.rs`.
 
 ## Not built
 
-- A push, a diff and the client generators behind the `Backend` and `Dialect` interfaces
+- The client generators behind the `Dialect` interface
   ([schema-language.md](schema-language.md), Several datasources), and one directory per
   engine: the PostgreSQL and Redis modules are where they were.
 - `udb pull` (database to schema file).

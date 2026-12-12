@@ -1043,11 +1043,15 @@ source` says which one holds a model.
   `Dialect` (`crates/udb-schema/src/dialect.rs`): its capabilities, the server versions it
   takes, and what it refuses of a model and of a routine. What a command asks of a live
   server goes through its `Backend` (`crates/udb/src/backend.rs`): whether the datasource
-  may be applied to it (`check`), and what it reports about itself (`stats`). A method is in
-  either only when both engines have it in the same shape. A push is not: PostgreSQL's is
-  one transaction over the shared tables and each tenant's, with the cluster's steps around
-  it; Redis's is steps that are each safe to run again, recorded last. Each keeps its own
-  modules, and so do the generators, which still branch on the provider. A third engine is
+  may be applied to it (`check`), what it reports about itself (`stats`), what a push would
+  run (`diff`), the push (`push`), and what a push leaves until every datasource is pushed
+  (`settle`: a subscription; nothing on Redis). `udb push` and `udb diff` open each
+  datasource's server and call these without asking which engine it is. What a push is
+  differs behind them (`crates/udb/src/push.rs`): PostgreSQL's is one transaction over the
+  shared tables and each tenant's, with the cluster's steps around it; Redis's is steps
+  that are each safe to run again, recorded last. Tenants and `--no-cluster` are options a
+  redis datasource does not read. The generators still branch on the provider, and
+  `partitions`, `migrate` and `cluster check` are PostgreSQL's own. A third engine is
   a `Provider` variant, an arm of `dialect::of` and of `backend::connect`, and what the
   compiler then lists.
 - Two tables of one name are allowed when they are in different datasources.

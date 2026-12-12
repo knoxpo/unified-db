@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
 };
 use udb::backend::Backend as _;
-use udb::{LEDGER, desired, diff, introspect, migrate};
+use udb::{desired, diff, introspect, migrate};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -452,7 +452,11 @@ fn load_parts(
 
 /// Says which datasource the output that follows is for, when the schema has several parts.
 fn heading(parts: &[udb_schema::Schema], part: &udb_schema::Schema) {
-    if let (true, Some(d)) = (parts.len() > 1, part.datasource()) {
+    // A redis datasource is always named: it is pushed beside the PostgreSQL ones.
+    if is_redis(part) {
+        let name = part.datasource().map_or("", |d| d.name.as_str());
+        println!("-- datasource {name} (redis)");
+    } else if let (true, Some(d)) = (parts.len() > 1, part.datasource()) {
         println!("-- datasource {}", d.name);
     }
 }
@@ -527,71 +531,9 @@ fn redis_parts(
     Ok((parts, postgres))
 }
 
-/// `udb push` and `udb diff` for one redis datasource: check the server, compare the file
-/// with what the last push recorded, and (unless `dry`) run the steps and record them.
-fn push_redis(
-    part: &udb_schema::Schema,
-    url: &str,
-    source: &str,
-    (prune, accept, dry): (bool, bool, bool),
-) -> Result<()> {
-    let name = part.datasource().map_or("", |d| d.name.as_str());
-    println!("-- datasource {name} (redis)");
-    let mut server = udb::backend::Redis::connect(url)?;
-    server.check(part)?;
-    let mut redis = server.0;
-    let recorded = udb::redis_push::recorded(&mut redis)?;
-    let lib = udb::redis_fn::name(name);
-    let loaded = udb::redis_push::loaded(&mut redis, &lib)?;
-    let interrupted = redis.command(&["HEXISTS", udb::redis_push::META, "building"])?
-        == udb::redis::Reply::Int(1);
-    let plan = udb::redis_push::plan(part, &recorded, loaded.as_deref(), interrupted, prune)?;
-    for note in &plan.notes {
-        eprintln!("note: {note}");
-    }
-    let steps = plan.steps();
-    if dry {
-        for step in &steps {
-            println!("{step}");
-        }
-        for line in &plan.destructive {
-            eprintln!("data loss: {line}");
-        }
-        return Ok(());
-    }
-    if !plan.destructive.is_empty() && !accept {
-        return Err(format!(
-            "this push can lose data; pass --accept-data-loss to run it:
-  {}",
-            plan.destructive.join(
-                "
-  "
-            )
-        )
-        .into());
-    }
-    if steps.is_empty() {
-        println!("already up to date");
-        return Ok(());
-    }
-    let removed = udb::redis_push::apply(&mut redis, &plan, &lib, source)?;
-    println!("applied {} steps, removed {removed} keys", steps.len());
-    Ok(())
-}
-
 fn is_redis(part: &udb_schema::Schema) -> bool {
     part.datasource()
         .is_some_and(|d| d.provider == udb_schema::Provider::Redis)
-}
-
-/// Tenant schemas the database has, as tenant names.
-fn tenants(client: &mut impl postgres::GenericClient) -> Result<Vec<String>> {
-    let state = introspect::state(client)?;
-    Ok(state
-        .schemas
-        .iter()
-        .filter_map(|s| s.strip_prefix("t_").map(str::to_string))
-        .collect())
 }
 
 /// Writes generated files into `dir`. Only a file this tool wrote, which starts with the
@@ -670,292 +612,6 @@ fn place_owned(
     if edited {
         println!("rerun with --upgrade-runtime --yes to replace the edited files too");
     }
-    Ok(())
-}
-
-/// Plans and applies, in one transaction, each target in turn: the shared tables (`None`) or a
-/// tenant. Each plan is made against the database as the earlier ones left it, so shared
-/// changes run once. The whole run is recorded, with the schema file, in the migration history.
-/// The ledger: one row per push, and one per cluster step made outside a push's transaction.
-fn ledger(client: &mut impl postgres::GenericClient, sql: &str, source: &str) -> Result<()> {
-    client.batch_execute(&format!(
-        "CREATE TABLE IF NOT EXISTS public.{LEDGER} (id bigserial PRIMARY KEY, \
-         applied_at timestamptz NOT NULL DEFAULT now(), sql text NOT NULL, schema text NOT NULL)"
-    ))?;
-    client.execute(
-        &format!("INSERT INTO public.{LEDGER} (sql, schema) VALUES ($1, $2)"),
-        &[&sql, &source],
-    )?;
-    Ok(())
-}
-
-/// Each declared standby that has a `url` is asked whether it is that standby: in recovery,
-/// and streaming through the slot the schema gives it. Gives what does not hold; a variable
-/// that is not set is a note, since the primary has been asked about that standby already.
-fn standby_checks(schema: &udb_schema::Schema, notes: &mut Vec<String>) -> Vec<String> {
-    let mut wrong = Vec::new();
-    let cluster = schema.datasource().and_then(|d| d.cluster.as_ref());
-    for standby in cluster.iter().flat_map(|c| &c.standbys) {
-        let Some(var) = &standby.url_env else {
-            continue;
-        };
-        let Ok(url) = std::env::var(var) else {
-            notes.push(format!(
-                "{var} is not set: standby {} was checked from the primary only",
-                standby.name
-            ));
-            continue;
-        };
-        let read = introspect::connect(&url)
-            .map_err(|e| e.to_string())
-            .and_then(|mut client| udb::cluster::read(&mut client, None));
-        match read {
-            // The address is never printed: the variable names it.
-            Err(_) => wrong.push(format!(
-                "standby {}: `{var}` cannot be reached",
-                standby.name
-            )),
-            Ok(status) if status.role != "standby" => wrong.push(format!(
-                "standby {}: `{var}` is not a standby",
-                standby.name
-            )),
-            Ok(status) => {
-                let through = status.receiver.and_then(|r| r.slot);
-                if standby.slot.is_some() && through != standby.slot {
-                    wrong.push(format!(
-                        "standby {}: `{var}` streams through another slot",
-                        standby.name
-                    ));
-                }
-            }
-        }
-    }
-    wrong
-}
-
-/// A push's cluster work that comes before its transaction. It says which capabilities it
-/// applies and which it only verifies, refuses before any change when the server differs in
-/// a way it may not change, and runs what cannot be in a transaction (`ALTER SYSTEM`, a
-/// reload, slots), each step recorded on its own. Gives the statements that go inside the
-/// schema's transaction.
-fn cluster_steps(
-    client: &mut postgres::Client,
-    schema: &udb_schema::Schema,
-    source: &str,
-    prune: bool,
-    skip: bool,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let Some(source_block) = schema.datasource().filter(|d| d.cluster.is_some()) else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    if skip {
-        println!(
-            "cluster {}: skipped (--no-cluster): not checked, nothing set",
-            source_block.name
-        );
-        return Ok((
-            vec!["-- cluster: skipped (--no-cluster)".to_string()],
-            Vec::new(),
-        ));
-    }
-    let (modes, steps) = cluster_plan(client, schema, prune)?.expect("the schema has a cluster");
-    println!("cluster {}", source_block.name);
-    for line in modes {
-        println!("{line}");
-    }
-    if !steps.refused.is_empty() {
-        return Err(format!(
-            "the cluster does not match the schema, and nothing was changed:\n  {}\n--no-cluster pushes the schema without it",
-            steps.refused.join("\n  ")
-        )
-        .into());
-    }
-    for note in &steps.notes {
-        println!("note: {note}");
-    }
-    for step in &steps.outside {
-        client.batch_execute(step)?;
-        ledger(client, step, source)?;
-    }
-    if !steps.outside.is_empty() {
-        println!("cluster: applied {} steps", steps.outside.len());
-    }
-    Ok((steps.inside, steps.subscribe))
-}
-
-/// Whether a datasource's part of a schema subscribes to another's publication.
-fn subscribes(part: &udb_schema::Schema) -> bool {
-    (part.datasource().and_then(|d| d.cluster.as_ref()))
-        .is_some_and(|c| !c.subscriptions.is_empty())
-}
-
-/// The subscriptions of a datasource, once every datasource's tables and publications are
-/// there: each one in `create` is created, and one that exists is refreshed when a mirror
-/// table is not yet among the tables it receives. Neither can run in a transaction; each is
-/// recorded on its own. The publisher's address is read from the environment, sent in that
-/// one statement and recorded as the variable's name: it is never printed or stored by udb.
-/// PostgreSQL itself keeps it in the subscriber's catalog, readable by superusers.
-fn subscriptions(
-    client: &mut postgres::Client,
-    schema: &udb_schema::Schema,
-    source: &str,
-    create: &[String],
-) -> Result<()> {
-    let Some(cluster) = schema.datasource().and_then(|d| d.cluster.as_ref()) else {
-        return Ok(());
-    };
-    for subscription in &cluster.subscriptions {
-        let name = &subscription.name;
-        if create.contains(name) {
-            let var = subscription.connect_env.as_deref().unwrap_or_default();
-            let address = env::var(var).map_err(|_| {
-                format!("subscription `{name}` reads the publisher's address from {var}, which is not set")
-            })?;
-            let statement = |connection: &str| {
-                format!(
-                    "CREATE SUBSCRIPTION {} CONNECTION {connection} PUBLICATION {}",
-                    udb::ident(name),
-                    udb::ident(&subscription.publication)
-                )
-            };
-            client
-                .batch_execute(&statement(&udb::literal(&address)))
-                .map_err(|e| {
-                    // The server's words can repeat the address it was given, in whole or
-                    // in part (a host, a user, a password in a syntax error): none of them
-                    // is printed. Its error code says what kind of failure it was.
-                    let code = e.code().map_or("none", |c| c.code()).to_string();
-                    format!(
-                        "subscription `{name}` could not be created with the address in {var} (SQLSTATE {code}); the server's message is withheld because it can hold that address. Check that this server reaches the publisher there, and that publication `{}` exists",
-                        subscription.publication
-                    )
-                })?;
-            ledger(client, &statement(&format!("env({var})")), source)?;
-            println!("cluster: created subscription {name}");
-            continue;
-        }
-        // A mirror table the subscription does not receive yet: it was added after it.
-        let tables: Vec<String> = (schema.models.iter())
-            .filter(|m| schema.mirrors.contains(&m.name))
-            .map(|m| m.table.clone())
-            .collect();
-        let unknown: i64 = client
-            .query_one(
-                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = 'public' AND c.relname = ANY($1) AND c.relkind = 'r' \
-                   AND EXISTS (SELECT 1 FROM pg_subscription s WHERE s.subname = $2 \
-                               AND s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())) \
-                   AND NOT EXISTS (SELECT 1 FROM pg_subscription_rel r JOIN pg_subscription s ON s.oid = r.srsubid \
-                                   WHERE s.subname = $2 AND r.srrelid = c.oid)",
-                &[&tables, name],
-            )?
-            .get(0);
-        if unknown > 0 {
-            let statement = format!(
-                "ALTER SUBSCRIPTION {} REFRESH PUBLICATION",
-                udb::ident(name)
-            );
-            client.batch_execute(&statement)?;
-            ledger(client, &statement, source)?;
-            println!("cluster: refreshed subscription {name}");
-        }
-    }
-    Ok(())
-}
-
-/// What a push would do about the schema's `cluster` block, changing nothing: the mode of
-/// each capability as lines, and the steps, with what would refuse the push. `None` for a
-/// datasource without the block.
-fn cluster_plan(
-    client: &mut postgres::Client,
-    schema: &udb_schema::Schema,
-    prune: bool,
-) -> Result<Option<(Vec<String>, udb::cluster::Steps)>> {
-    let Some(cluster) = schema.datasource().and_then(|d| d.cluster.as_ref()) else {
-        return Ok(None);
-    };
-    let modes = udb::cluster::modes(client, schema, cluster)?;
-    let declared = udb::cluster::declared(schema, cluster)?;
-    let status = udb::cluster::read(client, Some(&declared))?;
-    let database: String = client
-        .query_one("SELECT current_database()::text", &[])?
-        .get(0);
-    let mut steps = udb::cluster::steps(&status, cluster, &modes, &database, &declared, prune);
-    steps
-        .refused
-        .extend(standby_checks(schema, &mut steps.notes));
-    // A value already in the server's file waits for its restart; it is not written again.
-    let written = udb::cluster::written(client);
-    let waiting = |step: &String| {
-        written.iter().any(|(name, value)| {
-            *step
-                == format!(
-                    "ALTER SYSTEM SET {} = {}",
-                    udb::ident(name),
-                    udb::literal(value)
-                )
-        })
-    };
-    steps.outside.retain(|step| !waiting(step));
-    if steps.outside == ["SELECT pg_reload_conf()"] {
-        steps.outside.clear();
-    }
-    Ok(Some((udb::cluster::mode_lines(cluster, &modes), steps)))
-}
-
-/// After a push: which parameters wait for a restart, which a push never makes.
-fn cluster_report(
-    client: &mut postgres::Client,
-    schema: &udb_schema::Schema,
-    skip: bool,
-) -> Result<()> {
-    let Some(declared) = udb::cluster::declared_of(schema)?.filter(|_| !skip) else {
-        return Ok(());
-    };
-    let status = udb::cluster::read(client, Some(&declared))?;
-    for setting in status.settings.iter().filter(|s| s.pending_restart) {
-        println!(
-            "restart needed: {} (set \"{}\"); udb never restarts a server",
-            setting.name, setting.set
-        );
-    }
-    Ok(())
-}
-
-fn commit(
-    client: &mut postgres::Client,
-    schema: &udb_schema::Schema,
-    source: &str,
-    targets: &[Option<String>],
-    extra: &[String],
-    mut make: impl FnMut(&udb::State, &udb::State) -> Result<diff::Plan>,
-) -> Result<()> {
-    let mut transaction = client.transaction()?;
-    let mut applied = Vec::new();
-    for target in targets {
-        let wanted = udb::desired_for(schema, target.as_deref())?;
-        let plan = make(&wanted, &introspect::state(&mut transaction)?)?;
-        introspect::apply(&mut transaction, &plan)?;
-        applied.extend(plan.statements);
-    }
-    // The cluster's transactional statements, after the tables a publication names exist.
-    // A line that only records what was skipped is a comment and is not run.
-    let note = extra.iter().all(|s| s.starts_with("--"));
-    for statement in extra.iter().filter(|s| !s.starts_with("--")) {
-        transaction.batch_execute(statement)?;
-    }
-    if !(applied.is_empty() && note) {
-        applied.extend(extra.iter().cloned());
-    }
-    if applied.is_empty() {
-        println!("already up to date");
-        return Ok(());
-    }
-    let count = applied.iter().filter(|s| !s.starts_with("--")).count();
-    let applied = applied.join(";\n");
-    ledger(&mut transaction, &applied, source)?;
-    transaction.commit()?;
-    println!("applied {count} statements");
     Ok(())
 }
 
@@ -1073,14 +729,19 @@ fn run(args: &[String]) -> Result<()> {
         udb::tenant_schema(tenant)?;
     }
     // Which plans a command makes: the shared tables, one tenant, or all of them.
-    let targets = |client: &mut postgres::Client| -> Result<Vec<Option<String>>> {
-        Ok(match (all, &tenant) {
-            (true, _) => std::iter::once(None)
-                .chain(tenants(client)?.into_iter().map(Some))
-                .collect(),
-            (false, Some(t)) => vec![Some(t.clone())],
-            (false, None) => vec![None],
-        })
+    let scope = match (all, &tenant) {
+        (true, _) => udb::push::Tenants::All,
+        (false, Some(t)) => udb::push::Tenants::One(t.clone()),
+        (false, None) => udb::push::Tenants::Shared,
+    };
+    let targets = |client: &mut postgres::Client| udb::push::targets(client, &scope);
+    // The server a datasource's part is pushed to, whatever its engine, once it is one the
+    // datasource may be applied to.
+    let open = |part: &udb_schema::Schema| -> Result<Box<dyn udb::backend::Backend>> {
+        let provider = (part.datasource()).map_or(udb_schema::Provider::Postgresql, |d| d.provider);
+        let mut server = udb::backend::connect(provider, &url_for(Some(part))?)?;
+        server.check(part)?;
+        Ok(server)
     };
     // A command that reads a schema finds the file itself when none is named.
     let found;
@@ -1321,67 +982,16 @@ fn run(args: &[String]) -> Result<()> {
                 true => load_parts(file, only, one_url)?.1,
                 false => Vec::new(),
             };
-            for part in &redis {
-                push_redis(part, &url_for(Some(part))?, "", (false, false, true))?;
-            }
-            for schema in &parts {
-                heading(&parts, schema);
-                let mut client = connect(Some(schema))?;
-                // The cluster: which capability a push would apply and which only verify,
-                // what would refuse it, and its steps. Nothing is changed.
-                let cluster = match flags.contains(&"--no-cluster") {
-                    true => None,
-                    false => cluster_plan(&mut client, schema, false)?,
-                };
-                let mut after = Vec::new();
-                if let Some((modes, steps)) = cluster {
-                    let name = schema.datasource().map_or("", |d| d.name.as_str());
-                    println!("-- cluster {name}");
-                    for line in modes {
-                        println!("-- {line}");
-                    }
-                    for line in &steps.refused {
-                        eprintln!("cluster: a push would be refused: {line}");
-                    }
-                    for note in &steps.notes {
-                        eprintln!("note: {note}");
-                    }
-                    for step in &steps.outside {
-                        println!("{step}; -- before the transaction, recorded on its own");
-                    }
-                    after = steps.inside;
-                    let block = schema.datasource().and_then(|d| d.cluster.as_ref());
-                    for subscription in block.iter().flat_map(|c| &c.subscriptions) {
-                        if steps.subscribe.contains(&subscription.name) {
-                            after.push(format!(
-                                "CREATE SUBSCRIPTION {} CONNECTION env({}) PUBLICATION {}; -- after every datasource's transaction, recorded on its own",
-                                udb::ident(&subscription.name),
-                                subscription.connect_env.as_deref().unwrap_or_default(),
-                                udb::ident(&subscription.publication)
-                            ));
-                        }
-                    }
-                }
-                let live = introspect::state(&mut client)?;
-                for target in targets(&mut client)? {
-                    if let Some(t) = &target {
-                        println!("-- tenant {t}");
-                    }
-                    let wanted = udb::desired_for(schema, target.as_deref())?;
-                    let plan = diff::plan(&wanted, &live, false)?;
-                    for statement in &plan.statements {
-                        println!("{statement};");
-                    }
-                    for line in plan.destructive {
-                        eprintln!("data loss: {line}");
-                    }
-                    for note in plan.notes {
-                        eprintln!("note: {note}");
-                    }
-                }
-                for statement in &after {
-                    println!("{statement};");
-                }
+            let options = udb::push::Options {
+                source: "",
+                prune: false,
+                accept_data_loss: false,
+                no_cluster: flags.contains(&"--no-cluster"),
+                tenants: &scope,
+            };
+            for part in redis.iter().chain(&parts) {
+                heading(&parts, part);
+                open(part)?.diff(part, &options)?;
             }
         }
         ["explain", rest @ ..] if !rest.is_empty() && rest.len() <= 2 => {
@@ -1512,7 +1122,7 @@ fn run(args: &[String]) -> Result<()> {
             udb::studio::serve(file, io::stdin().lock(), io::stdout().lock())?;
         }
         ["tenants"] => {
-            for tenant in tenants(&mut connect(None)?)? {
+            for tenant in udb::push::tenants(&mut connect(None)?)? {
                 println!("{tenant}");
             }
         }
@@ -1524,55 +1134,32 @@ fn run(args: &[String]) -> Result<()> {
                 true => load_parts(file, only, one_url)?,
                 false => (fs::read_to_string(file)?, Vec::new()),
             };
-            let (prune, accept) = (
-                flags.contains(&"--prune"),
-                flags.contains(&"--accept-data-loss"),
-            );
-            let skip = flags.contains(&"--no-cluster");
+            let options = udb::push::Options {
+                source: &source,
+                prune: flags.contains(&"--prune"),
+                accept_data_loss: flags.contains(&"--accept-data-loss"),
+                no_cluster: flags.contains(&"--no-cluster"),
+                tenants: &scope,
+            };
             // A datasource that subscribes goes first: its mirror tables, and a column added
             // to one, are there before the publisher sends rows of that shape. Its
             // subscriptions are made last, once every datasource's tables and publications
-            // exist.
+            // exist. The redis datasources come after the PostgreSQL ones.
             let mut order: Vec<&udb_schema::Schema> = parts.iter().collect();
-            order.sort_by_key(|part| !subscribes(part));
+            order.sort_by_key(|part| !udb::push::subscribes(part));
             let mut later = Vec::new();
-            for schema in order {
-                heading(&parts, schema);
-                let mut client = connect(Some(schema))?;
-                let targets = targets(&mut client)?;
-                // The cluster is verified before anything changes, and what cannot run in
-                // a transaction runs before the schema's.
-                let (inside, subscribe) = cluster_steps(&mut client, schema, &source, prune, skip)?;
-                if subscribes(schema) && !skip {
-                    later.push((schema, subscribe));
+            for part in order {
+                heading(&parts, part);
+                if let Some(owed) = open(part)?.push(part, &options)? {
+                    later.push((part, owed));
                 }
-                commit(
-                    &mut client,
-                    schema,
-                    &source,
-                    &targets,
-                    &inside,
-                    |wanted, live| {
-                        let plan = diff::plan(wanted, live, prune)?;
-                        if !plan.destructive.is_empty() && !accept {
-                            return Err(format!(
-                                "this push can lose data; pass --accept-data-loss to run it:\n  {}",
-                                plan.destructive.join("\n  ")
-                            )
-                            .into());
-                        }
-                        Ok(plan)
-                    },
-                )?;
-                cluster_report(&mut client, schema, skip)?;
             }
-            for (schema, subscribe) in later {
-                let mut client = connect(Some(schema))?;
-                subscriptions(&mut client, schema, &source, &subscribe)?;
+            for (part, owed) in later {
+                open(part)?.settle(part, &options, &owed)?;
             }
             for part in &redis {
-                let modes = (prune, accept, false);
-                push_redis(part, &url_for(Some(part))?, &source, modes)?;
+                heading(&parts, part);
+                open(part)?.push(part, &options)?;
             }
         }
         ["outbox", action @ ("drain" | "status"), file] => {
@@ -1668,7 +1255,7 @@ fn run(args: &[String]) -> Result<()> {
                     .filter(|d| !matches!(d.kind.as_str(), "extra" | "restart"))
                     .map(|d| format!("{}: {}", d.what, d.problem))
                     .collect();
-                found.extend(standby_checks(schema, &mut Vec::new()));
+                found.extend(udb::push::standby_checks(schema, &mut Vec::new()));
                 differs.extend(found);
             }
             if !differs.is_empty() {
@@ -1686,7 +1273,7 @@ fn run(args: &[String]) -> Result<()> {
                 heading(&parts, schema);
                 let mut client = connect(Some(schema))?;
                 let targets = targets(&mut client)?;
-                commit(
+                udb::push::commit(
                     &mut client,
                     schema,
                     &source,
@@ -1723,7 +1310,7 @@ fn run(args: &[String]) -> Result<()> {
             let mut settled = true;
             // As in a push: a datasource that subscribes first, its subscriptions last.
             let mut order: Vec<&udb_schema::Schema> = parts.iter().collect();
-            order.sort_by_key(|part| !subscribes(part));
+            order.sort_by_key(|part| !udb::push::subscribes(part));
             let mut later = Vec::new();
             for schema in order {
                 heading(&parts, schema);
@@ -1750,8 +1337,8 @@ fn run(args: &[String]) -> Result<()> {
                         // publication names tables the files create.
                         let skip = flags.contains(&"--no-cluster");
                         let (inside, subscribe) =
-                            cluster_steps(&mut client, schema, &source, false, skip)?;
-                        if subscribes(schema) && !skip {
+                            udb::push::cluster_steps(&mut client, schema, &source, false, skip)?;
+                        if udb::push::subscribes(schema) && !skip {
                             later.push((schema, subscribe));
                         }
                         let said = migrate::deploy(&mut client, &dir)?;
@@ -1760,11 +1347,11 @@ fn run(args: &[String]) -> Result<()> {
                             for statement in &inside {
                                 tx.batch_execute(statement)?;
                             }
-                            ledger(&mut tx, &inside.join(";\n"), &source)?;
+                            udb::push::ledger(&mut tx, &inside.join(";\n"), &source)?;
                             tx.commit()?;
                             println!("cluster: applied {} statements", inside.len());
                         }
-                        cluster_report(&mut client, schema, skip)?;
+                        udb::push::cluster_report(&mut client, schema, skip)?;
                         said
                     }
                     "reset" => migrate::reset(&mut client, &dir, accept)?,
@@ -1802,7 +1389,7 @@ fn run(args: &[String]) -> Result<()> {
             }
             for (schema, subscribe) in later {
                 let mut client = connect(Some(schema))?;
-                subscriptions(&mut client, schema, &source, &subscribe)?;
+                udb::push::subscriptions(&mut client, schema, &source, &subscribe)?;
             }
             if !settled {
                 return Err("not every migration is applied and unchanged".into());
