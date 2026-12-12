@@ -69,9 +69,18 @@ const MIGRATE: &[Command] = &[
     ]),
     Command::new(
         "deploy",
-        "[FILE]",
+        "[FILE] [--no-cluster]",
         "Apply the migration files not yet applied",
-    ),
+    )
+    .flags(&[(
+        "--no-cluster",
+        "Skip the datasource's cluster block: no check, no setting, no slot",
+    )])
+    .notes(&[
+        "With a cluster block in the schema, deploy does for it what push does: it verifies",
+        "the cluster and refuses on a difference before anything changes, runs what cannot be",
+        "in a transaction first, then the files, then the database settings and publications.",
+    ]),
     Command::new(
         "status",
         "[FILE]",
@@ -140,8 +149,17 @@ static APP: App = App {
                     "--all-tenants",
                     "Cover every tenant as well as the shared tables",
                 ),
+                (
+                    "--no-cluster",
+                    "Leave the datasource's cluster block out of what is printed",
+                ),
             ])
-            .notes(&[TENANT_ONE, TENANT_ALL]),
+            .notes(&[
+                TENANT_ONE,
+                TENANT_ALL,
+                "With a cluster block: which of its parts a push would apply and which only verify,",
+                "what would refuse the push, and its statements. Nothing is changed.",
+            ]),
         Command::new(
             "push",
             "[FILE] [--accept-data-loss] [--prune]",
@@ -717,7 +735,6 @@ fn cluster_steps(
     let Some(source_block) = schema.datasource().filter(|d| d.cluster.is_some()) else {
         return Ok(Vec::new());
     };
-    let cluster = source_block.cluster.as_ref().expect("the filter saw it");
     if skip {
         println!(
             "cluster {}: skipped (--no-cluster): not checked, nothing set",
@@ -725,11 +742,43 @@ fn cluster_steps(
         );
         return Ok(vec!["-- cluster: skipped (--no-cluster)".to_string()]);
     }
-    let modes = udb::cluster::modes(client, schema, cluster)?;
+    let (modes, steps) = cluster_plan(client, schema, prune)?.expect("the schema has a cluster");
     println!("cluster {}", source_block.name);
-    for line in udb::cluster::mode_lines(cluster, &modes) {
+    for line in modes {
         println!("{line}");
     }
+    if !steps.refused.is_empty() {
+        return Err(format!(
+            "the cluster does not match the schema, and nothing was changed:\n  {}\n--no-cluster pushes the schema without it",
+            steps.refused.join("\n  ")
+        )
+        .into());
+    }
+    for note in &steps.notes {
+        println!("note: {note}");
+    }
+    for step in &steps.outside {
+        client.batch_execute(step)?;
+        ledger(client, step, source)?;
+    }
+    if !steps.outside.is_empty() {
+        println!("cluster: applied {} steps", steps.outside.len());
+    }
+    Ok(steps.inside)
+}
+
+/// What a push would do about the schema's `cluster` block, changing nothing: the mode of
+/// each capability as lines, and the steps, with what would refuse the push. `None` for a
+/// datasource without the block.
+fn cluster_plan(
+    client: &mut postgres::Client,
+    schema: &udb_schema::Schema,
+    prune: bool,
+) -> Result<Option<(Vec<String>, udb::cluster::Steps)>> {
+    let Some(cluster) = schema.datasource().and_then(|d| d.cluster.as_ref()) else {
+        return Ok(None);
+    };
+    let modes = udb::cluster::modes(client, schema, cluster)?;
     let declared = udb::cluster::declared(schema, cluster)?;
     let status = udb::cluster::read(client, Some(&declared))?;
     let database: String = client
@@ -739,13 +788,6 @@ fn cluster_steps(
     steps
         .refused
         .extend(standby_checks(schema, &mut steps.notes));
-    if !steps.refused.is_empty() {
-        return Err(format!(
-            "the cluster does not match the schema, and nothing was changed:\n  {}\n--no-cluster pushes the schema without it",
-            steps.refused.join("\n  ")
-        )
-        .into());
-    }
     // A value already in the server's file waits for its restart; it is not written again.
     let written = udb::cluster::written(client);
     let waiting = |step: &String| {
@@ -762,17 +804,7 @@ fn cluster_steps(
     if steps.outside == ["SELECT pg_reload_conf()"] {
         steps.outside.clear();
     }
-    for note in &steps.notes {
-        println!("note: {note}");
-    }
-    for step in &steps.outside {
-        client.batch_execute(step)?;
-        ledger(client, step, source)?;
-    }
-    if !steps.outside.is_empty() {
-        println!("cluster: applied {} steps", steps.outside.len());
-    }
-    Ok(steps.inside)
+    Ok(Some((udb::cluster::mode_lines(cluster, &modes), steps)))
 }
 
 /// After a push: which parameters wait for a restart, which a push never makes.
@@ -921,8 +953,8 @@ fn run(args: &[String]) -> Result<()> {
             "--no-cluster",
         ],
         Some(&"partitions") => &["--accept-data-loss", "--all-tenants"],
-        Some(&"diff") => &["--all-tenants"],
-        Some(&"migrate") => &["--create-only", "--accept-data-loss"],
+        Some(&"diff") => &["--all-tenants", "--no-cluster"],
+        Some(&"migrate") => &["--create-only", "--accept-data-loss", "--no-cluster"],
         Some(&("advise" | "stats")) => &["--json"],
         // --no-open was the flag while opening was the default; it is still accepted.
         Some(&"studio") => &["--open", "--token", "--no-open"],
@@ -1192,6 +1224,30 @@ fn run(args: &[String]) -> Result<()> {
             for schema in &parts {
                 heading(&parts, schema);
                 let mut client = connect(Some(schema))?;
+                // The cluster: which capability a push would apply and which only verify,
+                // what would refuse it, and its steps. Nothing is changed.
+                let cluster = match flags.contains(&"--no-cluster") {
+                    true => None,
+                    false => cluster_plan(&mut client, schema, false)?,
+                };
+                let mut after = Vec::new();
+                if let Some((modes, steps)) = cluster {
+                    let name = schema.datasource().map_or("", |d| d.name.as_str());
+                    println!("-- cluster {name}");
+                    for line in modes {
+                        println!("-- {line}");
+                    }
+                    for line in &steps.refused {
+                        eprintln!("cluster: a push would be refused: {line}");
+                    }
+                    for note in &steps.notes {
+                        eprintln!("note: {note}");
+                    }
+                    for step in &steps.outside {
+                        println!("{step}; -- before the transaction, recorded on its own");
+                    }
+                    after = steps.inside;
+                }
                 let live = introspect::state(&mut client)?;
                 for target in targets(&mut client)? {
                     if let Some(t) = &target {
@@ -1208,6 +1264,9 @@ fn run(args: &[String]) -> Result<()> {
                     for note in plan.notes {
                         eprintln!("note: {note}");
                     }
+                }
+                for statement in &after {
+                    println!("{statement};");
                 }
             }
         }
@@ -1496,7 +1555,7 @@ fn run(args: &[String]) -> Result<()> {
             action @ ("dev" | "deploy" | "status" | "resolve" | "reset"),
             file,
         ] => {
-            let (_, parts) = load_parts(file, only, one_url)?;
+            let (source, parts) = load_parts(file, only, one_url)?;
             if *action == "resolve" && parts.len() > 1 {
                 return Err(usage(
                     "migrate resolve names one migration: add --datasource NAME",
@@ -1522,7 +1581,26 @@ fn run(args: &[String]) -> Result<()> {
                         flags.contains(&"--create-only"),
                         accept,
                     )?,
-                    "deploy" => migrate::deploy(&mut client, &dir)?,
+                    "deploy" => {
+                        // The cluster is verified before anything changes, and what cannot
+                        // run in a transaction runs before the files, as in a push. What
+                        // can (database parameters, publications) runs after them, since a
+                        // publication names tables the files create.
+                        let skip = flags.contains(&"--no-cluster");
+                        let inside = cluster_steps(&mut client, schema, &source, false, skip)?;
+                        let said = migrate::deploy(&mut client, &dir)?;
+                        if !inside.is_empty() && !skip {
+                            let mut tx = client.transaction()?;
+                            for statement in &inside {
+                                tx.batch_execute(statement)?;
+                            }
+                            ledger(&mut tx, &inside.join(";\n"), &source)?;
+                            tx.commit()?;
+                            println!("cluster: applied {} statements", inside.len());
+                        }
+                        cluster_report(&mut client, schema, skip)?;
+                        said
+                    }
                     "reset" => migrate::reset(&mut client, &dir, accept)?,
                     "resolve" => {
                         let (name, applied) = match (&applied, &rolled_back) {

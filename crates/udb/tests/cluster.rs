@@ -507,3 +507,129 @@ fn manage_verify_changes_nothing_whatever_the_role_may_do() {
     let (code, text) = udb(&["cluster", "check", &file], &env);
     assert_eq!(code, Some(0), "{text}");
 }
+
+/// `udb diff` shows what a push would do about the cluster and changes nothing: the mode of
+/// each capability, what would refuse the push, and the statements. `udb migrate deploy`
+/// does for the cluster what a push does: verify, then the steps, then the migration files,
+/// then what belongs in a transaction, recorded.
+#[test]
+fn diff_shows_the_cluster_plan_and_deploy_runs_it_around_the_migration_files() {
+    let _held = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut s) = servers("diff") else {
+        return;
+    };
+    let role = format!("udb_cluster_diff_{}", std::process::id());
+    let password = "udb-test-only";
+    s.admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{password}'; GRANT pg_monitor TO {role}"
+        ))
+        .unwrap();
+    let (mut client, database, _) = s.database("diff", Some(&role));
+    let (mut deployed, target, target_url) = s.database("deploy", None);
+    let (mut bare, skipped, skipped_url) = s.database("nocluster", None);
+    let _undo = Undo(
+        s.primary.clone(),
+        vec![
+            format!("DROP DATABASE {database} WITH (FORCE)"),
+            format!("DROP DATABASE {target} WITH (FORCE)"),
+            format!("DROP DATABASE {skipped} WITH (FORCE)"),
+            format!("DROP ROLE {role}"),
+        ],
+    );
+    let url = s.url(&role, password, &database);
+    let env = [("T_URL", url.as_str())];
+    let dir = tempfile::tempdir().unwrap();
+    let rest = "    database {\n      work_mem \"8MB\"\n    }\n    publication feed {\n      tables Note\n    }";
+
+    // The role may set the database and make the publication, and only verify `system`.
+    let level: String = one(&mut client, "SHOW wal_level");
+    let file = schema(
+        dir.path(),
+        &format!("    system {{\n      wal_level \"{level}\"\n    }}\n{rest}"),
+    );
+    let (code, text) = udb(&["diff", &file], &env);
+    assert_eq!(code, Some(0), "{text}");
+    for expected in [
+        "-- cluster main",
+        "--   system        verify   role",
+        "--   database      apply",
+        "ALTER DATABASE",
+        "CREATE PUBLICATION \"feed\"",
+        "CREATE TABLE \"public\".\"Note\"",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    // The publication comes after the table it names.
+    assert!(text.find("CREATE TABLE").unwrap() < text.find("CREATE PUBLICATION").unwrap());
+    assert!(one::<bool>(&mut client, NOTHING), "diff changed something");
+    // What would refuse a push is said, and still nothing is changed.
+    let refusing = schema(
+        dir.path(),
+        &format!("    system {{\n      wal_keep_size \"48MB\"\n    }}\n{rest}"),
+    );
+    let (code, text) = udb(&["diff", &refusing], &env);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("cluster: a push would be refused: setting wal_keep_size: holds"),
+        "{text}"
+    );
+    assert!(one::<bool>(&mut client, NOTHING));
+    let (code, text) = udb(&["diff", &refusing, "--no-cluster"], &env);
+    assert!(code == Some(0) && !text.contains("cluster"), "{text}");
+
+    // Deploy: the file makes the table; the cluster's statements follow it and are recorded.
+    let file = schema(dir.path(), rest);
+    let env = [("T_URL", target_url.as_str())];
+    let (code, text) = udb(
+        &["migrate", "dev", &file, "--name", "init", "--create-only"],
+        &env,
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert!(one::<bool>(&mut deployed, NOTHING));
+    let (code, text) = udb(&["migrate", "deploy", &file], &env);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("cluster main") && text.contains("  database      apply"),
+        "{text}"
+    );
+    assert!(text.contains("cluster: applied 3 statements"), "{text}");
+    let published: String = one(
+        &mut deployed,
+        "SELECT string_agg(tablename, ',') FROM pg_publication_tables WHERE pubname = 'feed'",
+    );
+    assert_eq!(published, "Note");
+    let set: bool = one(
+        &mut deployed,
+        "SELECT EXISTS (SELECT 1 FROM pg_db_role_setting g JOIN pg_database d ON d.oid = g.setdatabase \
+         WHERE d.datname = current_database() AND 'work_mem=8MB' = ANY(g.setconfig))",
+    );
+    assert!(set);
+    let recorded: String = one(
+        &mut deployed,
+        "SELECT string_agg(sql, ';' ORDER BY id) FROM public._udb_migrations",
+    );
+    assert!(
+        recorded.contains("ALTER DATABASE") && recorded.contains("CREATE PUBLICATION \"feed\"")
+    );
+    // The same deploy again has nothing to apply and nothing to set.
+    let (code, text) = udb(&["migrate", "deploy", &file], &env);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("cluster: applied"), "{text}");
+    let rows: i64 = one(&mut deployed, "SELECT count(*) FROM public._udb_migrations");
+    assert_eq!(rows, 1);
+
+    // --no-cluster applies the files and leaves the cluster alone.
+    let env = [("T_URL", skipped_url.as_str())];
+    let (code, text) = udb(&["migrate", "deploy", &file, "--no-cluster"], &env);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("skipped (--no-cluster)"), "{text}");
+    assert!(one::<bool>(
+        &mut bare,
+        "SELECT to_regclass('public.\"Note\"') IS NOT NULL"
+    ));
+    assert!(one::<bool>(
+        &mut bare,
+        "SELECT NOT EXISTS (SELECT 1 FROM pg_publication)"
+    ));
+}

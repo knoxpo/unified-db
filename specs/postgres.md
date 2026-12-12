@@ -188,9 +188,24 @@ publication, and the slot only when nothing uses it. `--no-cluster` skips all of
 says so on its first line and in the ledger row; it is for a database with no standby and
 for a schema fix while a standby is down.
 
+**`udb diff`** with a `cluster` block prints what a push would do about it and changes
+nothing: `-- cluster NAME` and the mode table as comments, each statement that would run
+before the transaction marked as such, then the schema's statements, then the database
+settings and publications. What would refuse a push is printed as
+`cluster: a push would be refused: …`; `diff` still exits 0. `--no-cluster` leaves the block
+out.
+
+**`udb migrate deploy`** with a `cluster` block does for it what a push does. It prints the
+modes, refuses on a difference before anything changes, runs what cannot be in a
+transaction (each statement its own `_udb_migrations` row), applies the pending files, and
+then runs `ALTER DATABASE … SET` and the publication statements in one transaction with one
+`_udb_migrations` row. They come after the files because a publication names tables the
+files create, and they are not written into a migration file: `migrate dev` plans the
+tables only, and a database deployed from files gets its cluster from the schema file, at
+deploy. `--no-cluster` applies the files alone. Deploy never prunes.
+
 Not built: `subscription` and mirrored models; read routing and `reader`; the status call in
-generated clients and the Studio's cluster panel; cluster steps in `udb migrate deploy` (a
-migration file carries no cluster statement) and the mode table in `udb diff`; `ALTER SYSTEM
+generated clients and the Studio's cluster panel; `ALTER SYSTEM
 RESET` of a parameter the schema dropped; `system` inside a `standby`; refusing a push whose
 later step depends on a value that still waits for a restart. Two schema files that set
 `system` on one server see each other's values as drift.
@@ -765,7 +780,10 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   superuser push applies `system`, `database`, a slot and a publication, records each step,
   and plans nothing the second time; a database owner without grants verifies `system`,
   is refused on a difference and applies the rest; `manage "verify"` changes nothing for a
-  superuser; a role without `pg_monitor` is told so. Not run: a standby over its `lag`, a
+  superuser; a role without `pg_monitor` is told so; `udb diff` prints the modes, the
+  statements and what would refuse a push and changes nothing; `udb migrate deploy` applies
+  the files, then the database setting and the publication, records them, does nothing the
+  second time, and leaves the cluster alone with `--no-cluster`. Not run: a standby over its `lag`, a
   synchronous standby, a parameter that waits for a restart, `allow_alter_system` off, a
   role with a per-parameter `ALTER SYSTEM` grant, any managed host.
 
