@@ -183,6 +183,17 @@ procedure forget(customerId: Int) {
   built-ins (`round`, `lower`, `upper`, `substring`, `padStart`, `toHex`, `hex`, `byteAt`,
   `randomBytes`), whose result would depend on the server.
 
+## Writes queued by an action
+
+An action runs in PostgreSQL and queues its redis writes there
+([schema-language.md](schema-language.md), Actions). Each becomes one call,
+`udb_<datasource>_apply`, with the write's version. The library makes it only when that
+version is newer than the one the row holds, in the hash field `@v`, or the one a deleted
+row left behind in `<prefix>@gone:<key>`, kept for seven days. A write that is not newer
+answers `0` and changes nothing, so the same write twice, or writes out of order, leave the
+same row. A direct `set` or `update` keeps the row's version; a direct `delete` removes the
+row and leaves no version.
+
 ## Push
 
 Redis has no catalog, so what a push recorded is the introspection. `udb push FILE` covers
@@ -268,7 +279,8 @@ await visits(db, { customerId: 7 }); // a routine: one call
 ## Not built
 
 - A Go client for a redis datasource.
-- Reading redis from an action.
+- Reading redis from an action. An action writing a redis model with a key of several
+  fields.
 - Paging: a cursor on `findMany`, a bound or `chunk` on a routine's loop over rows, and
   `setMany`/`getMany`/`deleteMany`. Aggregates other than `count` in the client.
 - A `where` type that admits only the queries an index answers: the server refuses the

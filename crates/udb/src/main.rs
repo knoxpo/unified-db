@@ -29,6 +29,25 @@ const CLUSTER: &[Command] = &[Command::new(
     "slot, parameter or publication is not as the schema says. For deploy pipelines and alerts.",
 ])];
 
+/// What `udb outbox` does.
+const OUTBOX: &[Command] = &[
+    Command::new(
+        "drain",
+        "[FILE] [--watch]",
+        "Make the redis writes that committed actions queued",
+    )
+    .flags(&[("--watch", "Keep draining, once a second, until stopped")])
+    .notes(&[
+        "A generated client drains after each action. This makes what a client that died, or a",
+        "Redis that was down, left queued. Exits 1 when a write cannot be made; it stays queued.",
+    ]),
+    Command::new(
+        "status",
+        "[FILE]",
+        "Show how many redis writes wait in the outbox, and the ones that failed",
+    ),
+];
+
 /// What `udb migrate` does.
 const MIGRATE: &[Command] = &[
     Command::new(
@@ -181,6 +200,13 @@ static APP: App = App {
         )
         .subcommands(CLUSTER)
         .examples(&["udb cluster check schema.udb"]),
+        Command::new(
+            "outbox",
+            "drain|status [FILE]",
+            "Make, or show, the redis writes that actions queued in PostgreSQL",
+        )
+        .subcommands(OUTBOX)
+        .examples(&["udb outbox status schema.udb", "udb outbox drain schema.udb --watch"]),
         Command::new(
             "migrate",
             "dev|deploy|status|resolve|reset [FILE]",
@@ -901,6 +927,7 @@ fn run(args: &[String]) -> Result<()> {
         // --no-open was the flag while opening was the default; it is still accepted.
         Some(&"studio") => &["--open", "--token", "--no-open"],
         Some(&"generate") => &["--upgrade-runtime", "--yes"],
+        Some(&"outbox") => &["--watch"],
         _ => &[],
     };
     let tenant_ok = matches!(words.first(), Some(&("push" | "partitions" | "diff")));
@@ -948,6 +975,7 @@ fn run(args: &[String]) -> Result<()> {
             matches!(*action, "dev" | "deploy" | "status" | "resolve" | "reset")
         }
         ["cluster", "check"] => true,
+        ["outbox", "drain" | "status"] => true,
         _ => false,
     };
     if unnamed {
@@ -1322,6 +1350,85 @@ fn run(args: &[String]) -> Result<()> {
             for part in &redis {
                 let modes = (prune, accept, false);
                 push_redis(part, &url_for(Some(part))?, &source, modes)?;
+            }
+        }
+        ["outbox", action @ ("drain" | "status"), file] => {
+            let (_, schema, parts) = load(file, only, one_url)?;
+            // The redis datasource a queued write names, connected to when first needed.
+            let mut servers: std::collections::BTreeMap<String, udb::redis::Redis> =
+                std::collections::BTreeMap::new();
+            let mut apply = |source: &str, function: &str, args: &[String]| -> udb::Result<()> {
+                if !servers.contains_key(source) {
+                    let var = (schema.datasources.iter())
+                        .find(|d| d.name == source && d.provider == udb_schema::Provider::Redis)
+                        .and_then(|d| d.url_env.as_deref())
+                        .ok_or_else(|| {
+                            format!(
+                                "the schema has no redis datasource `{}` with a url",
+                                udb::printable(source)
+                            )
+                        })?;
+                    let url = env::var(var).map_err(|_| {
+                        format!("datasource `{source}` reads the URL from {var}, which is not set")
+                    })?;
+                    servers.insert(source.to_string(), udb::redis::Redis::connect(&url)?);
+                }
+                let mut command = vec!["FCALL", function, "0"];
+                command.extend(args.iter().map(String::as_str));
+                servers
+                    .get_mut(source)
+                    .expect("connected")
+                    .command(&command)
+                    .map(|_| ())
+            };
+            let watch = flags.contains(&"--watch");
+            loop {
+                let mut stuck = Vec::new();
+                for part in parts.iter().filter(|p| !p.action_models.is_empty()) {
+                    heading(&parts, part);
+                    let mut client = connect(Some(part))?;
+                    if !udb::outbox::exists(&mut client)? {
+                        println!("no outbox: push the schema first");
+                        continue;
+                    }
+                    if *action == "status" {
+                        let status = udb::outbox::status(&mut client)?;
+                        let oldest = status.oldest_seconds.map_or(String::new(), |s| {
+                            format!(", the oldest queued {s:.0}s ago")
+                        });
+                        println!("{} writes wait{oldest}", status.pending);
+                        for (model, attempts, error) in &status.stuck {
+                            println!(
+                                "failed {attempts} times: {}: {}",
+                                udb::printable(model),
+                                udb::printable(error)
+                            );
+                        }
+                        continue;
+                    }
+                    match udb::outbox::drain(&mut client, &mut apply)? {
+                        (None, _) => println!("another drain is running"),
+                        (Some(made), None) if made > 0 || !watch => println!("made {made} writes"),
+                        (Some(_), None) => {}
+                        (Some(made), Some(error)) => {
+                            println!("made {made} writes");
+                            stuck.push(error);
+                        }
+                    }
+                }
+                if !watch || *action == "status" {
+                    if let Some(error) = stuck.first() {
+                        return Err(format!(
+                            "a queued write could not be made and stays queued: {error}"
+                        )
+                        .into());
+                    }
+                    break;
+                }
+                for error in &stuck {
+                    eprintln!("a queued write could not be made and stays queued: {error}");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
         ["cluster", "check", file] => {

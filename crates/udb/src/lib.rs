@@ -12,6 +12,7 @@ pub mod go;
 pub mod introspect;
 pub mod logic;
 pub mod migrate;
+pub mod outbox;
 pub mod redis;
 pub mod redis_fn;
 pub mod redis_push;
@@ -33,6 +34,18 @@ pub type Name = (String, String);
 pub const LEDGER: &str = "_udb_migrations";
 /// The table that records every applied migration file, with its checksum. Reserved likewise.
 pub const HISTORY: &str = "_udb_migration_history";
+/// The table an action's redis writes wait in until they are made. Pushed with a schema
+/// whose actions write redis; reserved likewise.
+pub const OUTBOX: &str = "_udb_outbox";
+/// The outbox as a model, so a push, a diff and a migration create it as they do any table.
+/// `v` orders the writes of one redis row: only a newer one is applied.
+fn outbox() -> Result<Model> {
+    let text = format!(
+        "model {OUTBOX} {{\n  id Uuid @id\n  v Int\n  op Json\n  attempts Int\n  error Text?\n  at Timestamp\n\n  @@index([v])\n}}\n"
+    );
+    let schema = udb_schema::parse(&text).map_err(|e| e.to_string())?;
+    Ok(schema.models[0].clone())
+}
 /// PostgreSQL silently truncates longer identifiers, which would never match again.
 const MAX_IDENT: usize = 63;
 
@@ -161,7 +174,7 @@ impl Index {
 
 /// `text` with each control character as its `\u{..}` escape, for text a server supplied
 /// that is about to reach a terminal.
-pub(crate) fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     text.chars()
         .flat_map(|c| match c.is_control() {
             true => c.escape_unicode().collect::<Vec<_>>(),
@@ -893,10 +906,16 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
     for model in &placed.models {
         state.schemas.insert(model.namespace.clone());
         let name = (model.namespace.clone(), model.table.clone());
-        if name.1 == LEDGER || name.1 == HISTORY {
-            return Err(format!("{} is reserved for the migration history", name.1));
+        if name.1 == LEDGER || name.1 == HISTORY || name.1 == OUTBOX {
+            return Err(format!("{} is reserved for what udb records", name.1));
         }
         state.tables.insert(name, table(&placed, model)?);
+    }
+    // The redis writes of this database's actions wait in a table of its own.
+    if !schema.action_models.is_empty() {
+        let name = ("public".to_string(), OUTBOX.to_string());
+        state.schemas.insert(name.0.clone());
+        state.tables.insert(name, table(&placed, &outbox()?)?);
     }
     let vector = |c: &Column| c.ty.starts_with("vector(");
     if state.tables.values().flat_map(|t| &t.columns).any(vector) {
@@ -1019,12 +1038,19 @@ mod tests {
         assert!(
             function
                 .create
-                .contains("_udb_ops := _udb_ops || jsonb_build_object('model', 'Counter'")
+                .contains("INSERT INTO \"public\".\"_udb_outbox\" (\"id\", \"v\", \"op\", \"attempts\", \"at\") VALUES (gen_random_uuid(), (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000 + _udb_n, jsonb_build_object('source', 'cache', 'model', 'Counter', 'f', jsonb_build_array('id', 'hits'), 'set', jsonb_build_array("),
+            "{}",
+            function.create
         );
-        assert!(
-            !function.create.contains("INSERT")
-                && !state.tables.keys().any(|(_, t)| t == "Counter")
-        );
+        // The write waits in a table pushed with the action; redis's own model is no table.
+        let tables: Vec<&str> = state.tables.keys().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(tables, ["Customer", "_udb_outbox"]);
+        let plain = udb_schema::parse(&format!(
+            "{source}\naction see(id: Int): Int {{\n  return count(Customer where Customer.id == id)\n}}\n"
+        ))
+        .unwrap();
+        let plain = desired(&plain.narrow("main")).unwrap();
+        assert!(!plain.tables.keys().any(|(_, t)| t == OUTBOX));
         let named = super::parts(&schema, Some("cache")).unwrap_err();
         assert!(named.contains("its models are keys"), "{named}");
         let missing = super::parts(&schema, Some("archive")).unwrap_err();

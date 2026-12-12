@@ -157,14 +157,25 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
-    /// An action's result, with the redis writes it queued, as the one value it returns.
+    /// An action's result as the one value it returns.
     fn result(result: Option<String>) -> String {
         match result {
-            Some(result) => {
-                format!("RETURN jsonb_build_object('result', {result}, 'ops', _udb_ops);")
-            }
-            None => "RETURN jsonb_build_object('ops', _udb_ops);".into(),
+            Some(result) => format!("RETURN jsonb_build_object('result', {result});"),
+            None => "RETURN '{}'::jsonb;".into(),
         }
+    }
+    /// Queues one redis write in the outbox, in the action's own transaction: it commits or
+    /// rolls back with everything else. Its version orders it among the writes of its row:
+    /// the clock, then its place in this action.
+    fn enqueue(pad: &str, model: &Model, what: &str) -> Result<String> {
+        let source = (model.datasource.as_deref())
+            .ok_or_else(|| format!("`{}` names no datasource", model.name))?;
+        Ok(format!(
+            "{pad}_udb_n := _udb_n + 1;\n{pad}INSERT INTO \"public\".{} (\"id\", \"v\", \"op\", \"attempts\", \"at\") VALUES (gen_random_uuid(), (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000 + _udb_n, jsonb_build_object('source', {}, 'model', {}, {what}), 0, clock_timestamp());",
+            ident(crate::OUTBOX),
+            literal(source),
+            literal(&model.name)
+        ))
     }
     /// A row as a JSON array of its columns as text, in the model's field order.
     fn row(model: &Model, from: &str) -> String {
@@ -564,8 +575,6 @@ impl<'a> Compiler<'a> {
                     let model = self.model(model)?;
                     let columns: Vec<_> = model.scalars().collect();
                     self.raw(out, &pad, model, &columns, values)?;
-                    let key = columns.iter().position(|(f, _)| model.primary_key[0] == *f);
-                    let key = key.ok_or("a redis model has a key")? + 1;
                     let tagged = columns
                         .iter()
                         .enumerate()
@@ -573,12 +582,13 @@ impl<'a> Compiler<'a> {
                             tagged(&scalar.ty, &format!("_udb_raw[{}]", at + 1))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let _ = writeln!(
-                        out,
-                        "{pad}_udb_ops := _udb_ops || jsonb_build_object('model', {}, 'key', _udb_raw[{key}], 'set', jsonb_build_array({}));",
-                        literal(&model.name),
+                    let names: Vec<String> = columns.iter().map(|(f, _)| literal(f)).collect();
+                    let what = format!(
+                        "'f', jsonb_build_array({}), 'set', jsonb_build_array({})",
+                        names.join(", "),
                         tagged.join(", ")
                     );
+                    let _ = writeln!(out, "{}", Self::enqueue(&pad, model, &what)?);
                 }
                 Stmt::Delete { model, filter } if self.queued(self.model(model)?) => {
                     let model = self.model(model)?;
@@ -589,11 +599,11 @@ impl<'a> Compiler<'a> {
                     let scalar = (model.scalar(key)).ok_or("a redis model has a key")?;
                     let value = [(key.clone(), (**right).clone())];
                     self.raw(out, &pad, model, &[(key.as_str(), scalar)], &value)?;
-                    let _ = writeln!(
-                        out,
-                        "{pad}_udb_ops := _udb_ops || jsonb_build_object('model', {}, 'key', _udb_raw[1]);",
-                        literal(&model.name)
+                    let what = format!(
+                        "'del', jsonb_build_array({})",
+                        tagged(&scalar.ty, "_udb_raw[1]")?
                     );
+                    let _ = writeln!(out, "{}", Self::enqueue(&pad, model, &what)?);
                 }
                 Stmt::Return(None) => {
                     let end = match kind {
@@ -947,12 +957,12 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
     let (kind, returns) = match &routine.kind {
         RoutineKind::Function { returns } => ('f', Some(routine_type(returns).map_err(context)?)),
         RoutineKind::Procedure => ('p', None),
-        // Every path ends by returning the result and the redis writes queued on the way.
+        // Every path ends by returning the result; the redis writes are rows of the outbox.
         RoutineKind::Action { returns, .. } => {
             if returns.is_none() {
                 let _ = writeln!(body, "  {}", Compiler::result(None));
             }
-            declare.push_str("  _udb_ops jsonb := '[]';\n  _udb_raw text[];\n");
+            declare.push_str("  _udb_n integer := 0;\n  _udb_raw text[];\n");
             ('f', Some("jsonb".to_string()))
         }
         RoutineKind::Trigger { .. } => {

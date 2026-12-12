@@ -123,22 +123,19 @@ export class UnifiedDb {
  * A client over PostgreSQL through an adapter from ./adapters, such as
  * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.
  */
-export async function createClient(adapter: Adapter | Promise<Adapter>, options: { tenant?: string; /** The Redis connection the actions write to, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter> } = {}): Promise<UnifiedDb> {
+export async function createClient(adapter: Adapter | Promise<Adapter>, options: { tenant?: string; /** The Redis connection the actions' queued writes are made over, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter> } = {}): Promise<UnifiedDb> {
   const orm = await connect(await adapter, SCHEMA, options);
   orm.redis = await options.redis;
   return new UnifiedDb(orm);
 }
-
-/** The redis models the actions write: where a row is stored and its columns in order. */
-const REDIS_MODELS: Record<string, rt.ActionStore> = {"Session":{"fields":["token","customerId","tier","note","seenAt","ref","ok","score"],"table":"asession","ttl":60}};
-/** The schema's `signIn` action. It runs in one PostgreSQL transaction. The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`. */
+/** The schema's `signIn` action. It runs in one PostgreSQL transaction. The redis writes it makes are queued in that transaction and made once it commits: they are not part of it, and one that fails leaves PostgreSQL committed and the write queued for the next `db.orm.drain()`. It cannot run inside `transaction` or `as`. */
 export async function signIn(db: UnifiedDb, args: { customerId: rt.IntInput; token: string; ref: string }): Promise<Customer | null> {
-  return (await db.orm.action("signIn", "SELECT \"public\".\"signIn\"($1, $2, $3)::text", [rt.encode("Int", args.customerId, "customerId"), rt.encode("Text", args.token, "token"), rt.encode("Uuid", args.ref, "ref")], { row: "Customer" }, REDIS_MODELS)) as Customer | null;
+  return (await db.orm.action("signIn", "SELECT \"public\".\"signIn\"($1, $2, $3)::text", [rt.encode("Int", args.customerId, "customerId"), rt.encode("Text", args.token, "token"), rt.encode("Uuid", args.ref, "ref")], { row: "Customer" }, true)) as Customer | null;
 }
 
-/** The schema's `signOut` action. It runs in one PostgreSQL transaction. The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`. */
+/** The schema's `signOut` action. It runs in one PostgreSQL transaction. The redis writes it makes are queued in that transaction and made once it commits: they are not part of it, and one that fails leaves PostgreSQL committed and the write queued for the next `db.orm.drain()`. It cannot run inside `transaction` or `as`. */
 export async function signOut(db: UnifiedDb, args: { token: string }): Promise<void> {
-  return (await db.orm.action("signOut", "SELECT \"public\".\"signOut\"($1)::text", [rt.encode("Text", args.token, "token")], null, REDIS_MODELS)) as void;
+  return (await db.orm.action("signOut", "SELECT \"public\".\"signOut\"($1)::text", [rt.encode("Text", args.token, "token")], null, true)) as void;
 }
 
 /** The schema's `find` action. It runs in one PostgreSQL transaction. */
@@ -161,7 +158,7 @@ export async function place(db: UnifiedDb, args: { id: rt.IntInput; customerId: 
   return (await db.orm.action("place", "SELECT \"public\".\"place\"($1, $2, $3)::text", [rt.encode("Int", args.id, "id"), rt.encode("Int", args.customerId, "customerId"), rt.encode("Float", args.total, "total")], { value: "Int" })) as bigint | null;
 }
 
-/** The schema's `welcome` action. It runs in one PostgreSQL transaction. The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`. */
+/** The schema's `welcome` action. It runs in one PostgreSQL transaction. The redis writes it makes are queued in that transaction and made once it commits: they are not part of it, and one that fails leaves PostgreSQL committed and the write queued for the next `db.orm.drain()`. It cannot run inside `transaction` or `as`. */
 export async function welcome(db: UnifiedDb, args: { token: string; customerId: rt.IntInput }): Promise<void> {
-  return (await db.orm.action("welcome", "SELECT \"public\".\"welcome\"($1, $2)::text", [rt.encode("Text", args.token, "token"), rt.encode("Int", args.customerId, "customerId")], null, REDIS_MODELS)) as void;
+  return (await db.orm.action("welcome", "SELECT \"public\".\"welcome\"($1, $2)::text", [rt.encode("Text", args.token, "token"), rt.encode("Int", args.customerId, "customerId")], null, true)) as void;
 }

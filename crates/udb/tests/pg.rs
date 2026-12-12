@@ -1348,8 +1348,21 @@ action undo(token: Text) {
 }
 "#;
 
-/// An action is one function that returns its result and the redis writes it queued, each
-/// value already the text a key-value client stores. It reads the same under any session
+/// The redis writes an action queued, in the order of their versions, taken out of the
+/// outbox: what a drain would hand to the function library.
+fn queued(client: &mut Client) -> serde_json::Value {
+    let rows = client
+        .query("DELETE FROM public._udb_outbox RETURNING v, op::text", &[])
+        .unwrap();
+    let mut ops: Vec<(i64, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    ops.sort();
+    (ops.iter())
+        .map(|(_, op)| serde_json::from_str::<serde_json::Value>(op).unwrap())
+        .collect()
+}
+
+/// An action is one function that returns its result and queues its redis writes in the
+/// outbox, in its own transaction, each value already the text a key-value client stores. It reads the same under any session
 /// settings, queues nothing it could not write, and migrates like any function.
 #[test]
 fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
@@ -1372,7 +1385,9 @@ fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
                 e.as_db_error()
                     .map_or(e.to_string(), |d| d.message().to_string())
             })?;
-        Ok(serde_json::from_str(&row.get::<_, String>(0)).unwrap())
+        let mut out: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0)).unwrap();
+        out["ops"] = queued(&mut client);
+        Ok(out)
     };
     let json = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
 
@@ -1381,7 +1396,7 @@ fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
         signed,
         json(
             r#"{"result": ["1", "Ann \"A\" é", "gold", "1969-12-31 23:59:59.5+00"],
-                "ops": [{"model": "Session", "key": "tok", "set": [
+                "ops": [{"source": "cache", "model": "Session", "f": ["token", "customerId", "tier", "note", "seen", "ref", "ok", "score"], "set": [
                   "{\"Text\":\"tok\"}", "{\"Int\":1}", "{\"Text\":\"gold\"}",
                   "{\"Text\":\"Ann \\\"A\\\" é\"}", "{\"Timestamp\":-500000}",
                   "{\"Uuid\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}",
@@ -1393,15 +1408,17 @@ fn an_action_returns_its_result_and_the_redis_writes_it_queued() {
     assert_eq!(
         swept,
         json(
-            r#"{"ops": [{"model": "Session", "key": "s:Ann \"A\" é"},
-                        {"model": "Session", "key": "s:Bo", "set": [
+            r#"{"ops": [{"source": "cache", "model": "Session", "del": ["{\"Text\":\"s:Ann \\\"A\\\" é\"}"]},
+                        {"source": "cache", "model": "Session", "f": ["token", "customerId", "tier", "note", "seen", "ref", "ok", "score"], "set": [
                           "{\"Text\":\"s:Bo\"}", "{\"Int\":2}", "{\"Text\":\"standard\"}",
                           "\"Null\"", "\"Null\"", "\"Null\"", "{\"Bool\":false}", "{\"Float\":0}"]}]}"#
         )
     );
     assert_eq!(
         call("\"signOut\"('tok')").unwrap(),
-        json(r#"{"ops": [{"model": "Session", "key": "tok"}]}"#)
+        json(
+            r#"{"ops": [{"source": "cache", "model": "Session", "del": ["{\"Text\":\"tok\"}"]}]}"#
+        )
     );
 
     // Rows come by primary key, each column as text; no row is null, no rows an empty list.
@@ -1575,19 +1592,23 @@ fn function_forms_push_and_run_as_written() {
         let row = client
             .query_one(&format!("SELECT {sql}::text"), &[])
             .unwrap();
-        serde_json::from_str(&row.get::<_, String>(0)).unwrap()
+        let mut out: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0)).unwrap();
+        out["ops"] = queued(&mut client);
+        out
     };
     let json = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
     assert_eq!(
         call("watch(1, 'tok')"),
         json(
             r#"{"result": ["1", "6", "4"],
-                "ops": [{"model": "Session", "key": "tok", "set": ["{\"Text\":\"tok\"}", "{\"Int\":1}"]}]}"#
+                "ops": [{"source": "cache", "model": "Session", "f": ["token", "productId"], "set": ["{\"Text\":\"tok\"}", "{\"Int\":1}"]}]}"#
         )
     );
     assert_eq!(
         call("forget('tok')"),
-        json(r#"{"ops": [{"model": "Session", "key": "tok"}]}"#)
+        json(
+            r#"{"ops": [{"source": "cache", "model": "Session", "del": ["{\"Text\":\"tok\"}"]}]}"#
+        )
     );
     assert_eq!(
         call("low(5)"),

@@ -709,7 +709,7 @@ export class UnifiedDb {
  * A client over PostgreSQL through an adapter from ./adapters, such as
  * `await createClient(nodePostgres(url))`. With `tenant`, `@@tenant` models use that tenant's tables.
  */
-export async function createClient(adapter: Adapter | Promise<Adapter>, options: { tenant?: string; /** The Redis connection the actions write to, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter> } = {}): Promise<UnifiedDb> {
+export async function createClient(adapter: Adapter | Promise<Adapter>, options: { tenant?: string; /** The Redis connection the actions' queued writes are made over, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter> } = {}): Promise<UnifiedDb> {
   const orm = await connect(await adapter, SCHEMA, options);
   orm.redis = await options.redis;
   return new UnifiedDb(orm);
@@ -717,9 +717,6 @@ export async function createClient(adapter: Adapter | Promise<Adapter>, options:
 
 /** Who a request runs as: the key of the `Customer` it runs as; its role and `auth` values are read from that row. */
 export type Auth = { userId: rt.IntInput };
-
-/** The redis models the actions write: where a row is stored and its columns in order. */
-const REDIS_MODELS: Record<string, rt.ActionStore> = {"SessionCache":{"fields":["token","customerId"],"table":"session","ttl":1800}};
 /** The schema's `objectId` function; null when it returns null. PostgreSQL only. */
 export async function objectId(db: UnifiedDb): Promise<string | null> {
   return (await db.orm.queryRaw("SELECT \"public\".\"objectId\"()", [])).rows[0][0] as string | null;
@@ -740,14 +737,14 @@ export async function payOrder(db: UnifiedDb, args: { orderId: rt.IntInput }): P
   await db.orm.executeRaw("CALL \"public\".\"payOrder\"($1)", [rt.encode("Int", args.orderId, "orderId")]);
 }
 
-/** The schema's `signIn` action. It runs in one PostgreSQL transaction. The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`. */
+/** The schema's `signIn` action. It runs in one PostgreSQL transaction. The redis writes it makes are queued in that transaction and made once it commits: they are not part of it, and one that fails leaves PostgreSQL committed and the write queued for the next `db.orm.drain()`. It cannot run inside `transaction` or `as`. */
 export async function signIn(db: UnifiedDb, args: { customerId: rt.IntInput; token: string }): Promise<Customer | null> {
-  return (await db.orm.action("signIn", "SELECT \"public\".\"signIn\"($1, $2)::text", [rt.encode("Int", args.customerId, "customerId"), rt.encode("Text", args.token, "token")], { row: "Customer" }, REDIS_MODELS)) as Customer | null;
+  return (await db.orm.action("signIn", "SELECT \"public\".\"signIn\"($1, $2)::text", [rt.encode("Int", args.customerId, "customerId"), rt.encode("Text", args.token, "token")], { row: "Customer" }, true)) as Customer | null;
 }
 
-/** The schema's `signOut` action. It runs in one PostgreSQL transaction. The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`. */
+/** The schema's `signOut` action. It runs in one PostgreSQL transaction. The redis writes it makes are queued in that transaction and made once it commits: they are not part of it, and one that fails leaves PostgreSQL committed and the write queued for the next `db.orm.drain()`. It cannot run inside `transaction` or `as`. */
 export async function signOut(db: UnifiedDb, args: { token: string }): Promise<void> {
-  return (await db.orm.action("signOut", "SELECT \"public\".\"signOut\"($1)::text", [rt.encode("Text", args.token, "token")], null, REDIS_MODELS)) as void;
+  return (await db.orm.action("signOut", "SELECT \"public\".\"signOut\"($1)::text", [rt.encode("Text", args.token, "token")], null, true)) as void;
 }
 
 /** The schema's `ordersOf` action. It runs in one PostgreSQL transaction. */

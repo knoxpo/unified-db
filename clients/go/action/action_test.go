@@ -14,24 +14,32 @@ import (
 	"os"
 	osexec "os/exec"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
 
-// recorder keeps each MULTI it is sent; call number failAt, counted from 1, fails instead.
+// recorder keeps each FCALL it is sent, without the version in its shape, which is a clock
+// reading; call number failAt, counted from 1, fails instead.
 type recorder struct {
-	steps  [][][]string
+	sent   [][]string
 	calls  int
 	failAt int
 }
 
-func (r *recorder) Multi(_ context.Context, commands [][]string) error {
+var version = regexp.MustCompile(`"v":"[0-9]+"`)
+
+func (r *recorder) Do(_ context.Context, args ...string) (any, error) {
 	if r.calls++; r.calls == r.failAt {
-		return errors.New("connection lost")
+		return nil, errors.New("connection lost")
 	}
-	r.steps = append(r.steps, commands)
-	return nil
+	sent := append([]string{}, args...)
+	if len(sent) > 4 {
+		sent[4] = version.ReplaceAllString(sent[4], `"v":"…"`)
+	}
+	r.sent = append(r.sent, sent)
+	return int64(1), nil
 }
 
 // database makes a database of its own, pushes the schema to it and drops it at the end.
@@ -59,7 +67,7 @@ func database(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	at.Path = "/" + name
-	push := osexec.Command(udb, "push", "../../typescript/test/action/shop.udb")
+	push := osexec.Command(udb, "push", "../../typescript/test/action/shop.udb", "--datasource", "main")
 	push.Env = append(os.Environ(), "UDB_PG_URL="+at.String(), "UDB_REDIS_URL=redis://127.0.0.1:1")
 	if out, err := push.CombinedOutput(); err != nil {
 		t.Fatalf("udb push: %v\n%s", err, out)
@@ -121,24 +129,35 @@ func TestAnActionReturnsWhatTheTablesReadAndQueuesTheRedisWritesOfTheKeyValueCli
 		t.Fatalf("spent: %v %v", spent, err)
 	}
 
-	// The commands are the ones the TypeScript key-value client sends for this row
-	// (clients/typescript/test/action.test.ts holds the same text).
+	// Each queued write is one call of the redis datasource's library, with the values as the
+	// text the TypeScript client stores (clients/typescript/test/action.test.ts holds the
+	// same text), and is gone from the outbox once made.
 	if err := db.SignOut(ctx, redis, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	sent := [][][]string{
-		{
-			{"DEL", "asession:s1"},
-			{"HSET", "asession:s1", "token", `{"Text":"s1"}`, "customerId", `{"Int":1}`, "tier", `{"Text":"gold"}`,
-				"note", `{"Text":"Ann \"A\" é"}`, "seenAt", fmt.Sprintf(`{"Timestamp":%d}`, joined.UnixMicro()),
-				"ref", `{"Uuid":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}`, "ok", `{"Bool":true}`, "score", `{"Float":1.5}`},
-			{"EXPIRE", "asession:s1", "60"},
-		},
-		{{"DEL", "asession:s1"}},
+	sent := [][]string{
+		{"FCALL", "udb_cache_apply", "0", "Session",
+			`{"f":["token","customerId","tier","note","seenAt","ref","ok","score"],"op":"set","v":"…"}`,
+			`{"Text":"s1"}`, `{"Int":1}`, `{"Text":"gold"}`, `{"Text":"Ann \"A\" é"}`, fmt.Sprintf(`{"Timestamp":%d}`, joined.UnixMicro()),
+			`{"Uuid":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}`, `{"Bool":true}`, `{"Float":1.5}`},
+		{"FCALL", "udb_cache_apply", "0", "Session", `{"op":"delete","v":"…"}`, `{"Text":"s1"}`},
 	}
-	if !reflect.DeepEqual(redis.steps, sent) {
-		t.Fatalf("sent %q", redis.steps)
+	if !reflect.DeepEqual(redis.sent, sent) {
+		t.Fatalf("sent %q", redis.sent)
 	}
+	if left := queued(t, conn); left != 0 {
+		t.Fatalf("%d writes are still queued", left)
+	}
+}
+
+// queued counts the writes waiting in the outbox.
+func queued(t *testing.T, conn *sql.DB) int {
+	t.Helper()
+	var count int
+	if err := conn.QueryRow(`SELECT count(*) FROM "public"."_udb_outbox"`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
 }
 
 func TestAFailedActionWritesNothingAndAFailedRedisWriteLeavesPostgresCommitted(t *testing.T) {
@@ -162,18 +181,26 @@ func TestAFailedActionWritesNothingAndAFailedRedisWriteLeavesPostgresCommitted(t
 		t.Fatalf("redis was called %d times", redis.calls)
 	}
 
-	// The second of two writes fails: the order is committed, the first write stays made, and
-	// the error says which step it was.
+	// The second of two writes fails: the order is committed, the first write is made, and
+	// the second waits in the outbox with its error. The next drain makes it.
 	err := db.Welcome(ctx, redis, "w", 2)
 	var failed *ActionError
-	if !errors.As(err, &failed) || failed.Step != 2 || failed.Steps != 2 || failed.Write != "set Session" || failed.Action != "welcome" {
+	if !errors.As(err, &failed) || failed.Action != "welcome" {
 		t.Fatalf("welcome: %v", err)
 	}
-	if err.Error() != "action welcome: redis step 2 of 2 (set Session) failed; postgres is committed: connection lost" {
+	if err.Error() != "action welcome: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: connection lost" {
 		t.Fatal(err)
 	}
-	if !exists(-2) || len(redis.steps) != 1 || redis.steps[0][0][1] != "asession:w" {
-		t.Fatalf("committed %v, sent %q", exists(-2), redis.steps)
+	if !exists(-2) || len(redis.sent) != 1 || redis.sent[0][5] != `{"Text":"w"}` || queued(t, conn) != 1 {
+		t.Fatalf("committed %v, sent %q, queued %d", exists(-2), redis.sent, queued(t, conn))
+	}
+	var attempts int
+	var reason string
+	if err := conn.QueryRow(`SELECT "attempts", "error" FROM "public"."_udb_outbox"`).Scan(&attempts, &reason); err != nil || attempts != 1 || reason != "connection lost" {
+		t.Fatalf("recorded: %d %q %v", attempts, reason, err)
+	}
+	if made, err := db.Drain(ctx, redis); err != nil || made != 1 || queued(t, conn) != 0 || redis.sent[1][5] != `{"Text":"w-2"}` {
+		t.Fatalf("drain: %d %v, sent %q", made, err, redis.sent)
 	}
 
 	// Redis is written after the commit, so not from inside a transaction; an action that only

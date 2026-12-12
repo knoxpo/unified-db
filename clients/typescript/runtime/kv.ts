@@ -190,7 +190,7 @@ export class Store<Row, Create, Key, Where = never, Unique = never, Update = nev
     for (const [name, given] of Object.entries(where ?? {})) {
       if (given === undefined) continue;
       const plain = typeof given === "object" && given !== null && !(given instanceof Date);
-      const ops = plain && Object.keys(given).every((op) => op in OPERATORS) ? (given as Record<string, unknown>) : { equals: given };
+      const ops = plain && Object.keys(given).every((op) => Object.hasOwn(OPERATORS, op)) ? (given as Record<string, unknown>) : { equals: given };
       for (const [op, value] of Object.entries(ops)) {
         if (value === undefined) continue;
         w.push([name, OPERATORS[op]]);

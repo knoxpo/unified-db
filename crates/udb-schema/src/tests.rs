@@ -2321,10 +2321,11 @@ fn the_typescript_action_test_clients_are_current() {
         "    signOut: (token: string): Promise<void> => signOut(this, { token: token }),"
     ));
     assert!(main.contains("  /** @deprecated Each action is an export of this module"));
-    // Only an action that writes redis is given the stores.
+    // Only an action that writes redis drains the outbox after its commit. The client
+    // holds nothing about the redis models: the library in the server does.
     assert!(main.contains("{ rows: \"Order\" })) as Order[]"));
-    assert!(main.contains("null, REDIS_MODELS)) as void"));
-    assert!(!main.contains("asession\\\"") && main.contains("\"table\":\"asession\",\"ttl\":60"));
+    assert!(main.contains("null, true)) as void"));
+    assert!(!main.contains("asession"));
 }
 
 /// The store example's routines in the function forms mean what they meant in the keyword
@@ -3301,4 +3302,19 @@ mod cluster {
             "2min"
         );
     }
+}
+
+/// An action hands a redis row over by its one key column, so a model with a key of several
+/// fields is refused where the action writes it.
+#[test]
+fn an_action_does_not_write_a_redis_model_with_a_key_of_several_fields() {
+    let text = "datasource main {\n  provider \"postgresql\"\n  url env(\"A\")\n}\ndatasource cache {\n  provider \"redis\"\n  url env(\"B\")\n}\nmodel C in main {\n  id Int @id\n}\nmodel Pair in cache {\n  a Int\n  b Int\n\n  @@id([a, b])\n}\naction pair(id: Int) {\n  let c = one(C where C.id == id)\n  set Pair { a: c.id, b: 1 }\n}\n";
+    let error = parse(text).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("`Pair` has a key of several fields; an action cannot write it to redis yet"),
+        "{error}"
+    );
+    assert_eq!(error.line, 20, "{error}");
 }

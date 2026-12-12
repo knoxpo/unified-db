@@ -567,16 +567,21 @@ PL/pgSQL in `public`:
 - Names keep their case: call `orderTotal` from SQL as `"orderTotal"`. The generated clients
   quote it.
 
-Actions. An action's function returns `{"result": …, "ops": […]}`:
+Actions. An action's function returns `{"result": …}`:
 
 - `result` is absent without a result type; otherwise a value as text, a row as an array of
   its columns as text in field order (null when the row variable found none), or an array of
   such rows in primary key order. A client reads each text as the column's type: the
   TypeScript client with the reader it uses for `include`, the Go client by sending the
   array back in a second statement of the same transaction that casts each element.
-- `ops` are the redis writes in order: `{"model", "key", "set": […]}` with one string per
-  column in field order, each the text to store, or without `set` for a delete. A client
-  checks them against the models it was generated with before it commits.
+- A redis write is a row of `public._udb_outbox` (`id uuid`, `v bigint`, `op jsonb`,
+  `attempts`, `error`, `at`), inserted where the action reaches it. `op` is
+  `{"source", "model", "f": [fields], "set": […]}` with one string per column in field
+  order, each the text to store, or `{"source", "model", "del": [key]}` for a delete. `v`
+  is its version: `clock_timestamp()` in microseconds times 1000, plus its place in the
+  action. The table is part of the pushed state of a datasource whose actions write redis:
+  `push`, `diff` and migration files create it as they do a model's table, and drop it,
+  as a data loss, once no action writes redis. A model cannot take its name.
 - The function also pins `TimeZone`, `DateStyle`, `IntervalStyle`, `bytea_output` and
   `extra_float_digits`, so the text is the same whatever the caller's session has set.
 - It is a function like any other for migration: replaced in place, dropped first on a

@@ -249,6 +249,8 @@ local function fill(md, row)
   end
 end
 
+local OPERATORS = { ['=='] = true, ['!='] = true, ['<'] = true, ['<='] = true, ['>'] = true, ['>='] = true }
+
 local function holds(row, c)
   local a, op, b = row[c[1]], c[2], c[3]
   if b == NULL then b = nil end
@@ -275,6 +277,8 @@ local function scan(md, conds, opt)
   local eq, out = {}, {}
   for _, c in ipairs(conds) do
     if not md.f[c[1]] then fail('Invalid', md.name .. ' has no field ' .. tostring(c[1])) end
+    -- An operator this does not know is refused: read as another, it would pass rows it should not.
+    if not OPERATORS[c[2]] then fail('Invalid', md.name .. ': no operator ' .. tostring(c[2])) end
     if c[2] == '==' then eq[c[1]] = c[3] end
   end
   local function keep(k, row)

@@ -8,13 +8,6 @@ export type { RedisAdapter } from "./kv.ts";
 
 /** What an action returns: nothing, a value of a schema type, a row of a model or its rows. */
 export type ActionResult = null | { value: Type } | { row: string } | { rows: string };
-/** A redis model an action writes: where its rows are stored and its columns in order. */
-export interface ActionStore {
-  table: string;
-  fields: string[];
-  ttl?: number;
-}
-
 export * from "./values.ts";
 
 // ---- schema model (the JSON a generated client embeds as SCHEMA) ----
@@ -519,18 +512,17 @@ export class Orm {
 
   /**
    * Runs an action of the schema: its function `sql` in one transaction, which returns the
-   * result and the redis writes it queued, each value already the text to store. Once that
-   * transaction has committed the writes are made in order, each row in one MULTI. They are
-   * not part of the transaction: if one fails, the error says which, the ones before it stay
-   * made and PostgreSQL stays committed.
+   * result. The redis writes it makes (`queues`) are rows of the outbox table, committed
+   * with everything else; once the transaction has committed they are made by `drain`. They
+   * are not part of the transaction: if one fails, PostgreSQL stays committed, the write
+   * stays queued, and the error says so.
    */
-  async action(name: string, sql: string, params: Value[], returns: ActionResult, stores?: Record<string, ActionStore>): Promise<unknown> {
+  async action(name: string, sql: string, params: Value[], returns: ActionResult, queues = false): Promise<unknown> {
     this.unchecked(`action \`${name}\``);
-    if (stores && this.scoped) {
+    if (queues && this.scoped) {
       throw invalid(`action \`${name}\` writes redis after its transaction commits; call it outside a transaction`);
     }
-    const redis = this.redis;
-    if (stores && !redis) {
+    if (queues && !this.redis) {
       throw new UnifiedDbError("Configuration", `action \`${name}\` writes redis: pass \`redis\` to createClient`);
     }
     const reader = this.client.textReader?.bind(this.client);
@@ -541,46 +533,67 @@ export class Orm {
       if (!Array.isArray(cells) || cells.length !== scalars.length) throw bad(`a row that is not a ${model}`);
       return Object.fromEntries(scalars.map(([field, s], i) => [field, decode(reader(s.ty)(cells[i] as string | null))]));
     };
-    const [result, steps] = await this.write(async () => {
+    const result = await this.write(async () => {
       const text = decode((await this.run(sql, params)).rows[0]?.[0] ?? "Null");
       if (typeof text !== "string") throw bad("no result");
       // Every leaf is a string or null, so plain JSON.parse reads it.
-      const out = JSON.parse(text) as { result?: unknown; ops?: { model: string; key: string; set?: string[] }[] };
-      const found = out.result ?? null;
-      let result: unknown = undefined;
-      if (returns === null) result = undefined;
-      else if ("value" in returns) result = decode(reader(returns.value)(found as string | null));
-      else if ("row" in returns) result = found === null ? null : row(returns.row, found);
-      else if (Array.isArray(found)) result = found.map((cells) => row(returns.rows, cells));
-      else throw bad("no rows");
-      // Checked while the transaction can still roll back.
-      const steps: { what: string; commands: string[][] }[] = [];
-      for (const op of out.ops ?? []) {
-        const store = stores?.[op.model];
-        if (!store || typeof op.key !== "string") throw bad(`a write this client cannot make (${String(op.model)})`);
-        const at = `${store.table}:${op.key}`;
-        if (op.set === undefined) {
-          steps.push({ what: `delete ${op.model}`, commands: [["DEL", at]] });
-          continue;
-        }
-        if (!Array.isArray(op.set) || op.set.length !== store.fields.length) throw bad(`a ${op.model} row of another shape`);
-        const commands = [["DEL", at], ["HSET", at, ...store.fields.flatMap((field, i) => [field, String(op.set![i])])]];
-        if (store.ttl !== undefined) commands.push(["EXPIRE", at, String(store.ttl)]);
-        steps.push({ what: `set ${op.model}`, commands });
-      }
-      return [result, steps] as const;
+      const found = (JSON.parse(text) as { result?: unknown }).result ?? null;
+      if (returns === null) return undefined;
+      if ("value" in returns) return decode(reader(returns.value)(found as string | null));
+      if ("row" in returns) return found === null ? null : row(returns.row, found);
+      if (Array.isArray(found)) return found.map((cells) => row(returns.rows, cells));
+      throw bad("no rows");
     });
-    for (const [i, step] of steps.entries()) {
-      try {
-        await redis!.multi(step.commands);
-      } catch (error) {
+    if (queues) {
+      const { stuck } = await this.drain().catch((error) => ({ stuck: (error as Error)?.message ?? String(error) }));
+      if (stuck !== undefined) {
         throw new UnifiedDbError(
           "Transport",
-          `action \`${name}\`: redis step ${i + 1} of ${steps.length} (${step.what}) failed; postgres is committed: ${(error as Error)?.message ?? String(error)}`,
+          `action \`${name}\`: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: ${stuck}`,
         );
       }
     }
     return result;
+  }
+
+  /**
+   * Makes the redis writes that committed actions queued, in the order of their versions,
+   * and removes each from the outbox once it is made. One drain runs at a time for a
+   * database; another returns at once. A write that fails is recorded with its error and
+   * stops the drain there, as `stuck`; nothing is dropped. Making a write twice, or after a
+   * newer one of the same row, changes nothing: the row's version decides.
+   */
+  async drain(): Promise<{ made: number; stuck?: string }> {
+    if (this.scoped) throw invalid("call `drain` on the client, not inside a transaction");
+    const redis = this.redis;
+    if (!redis) throw new UnifiedDbError("Configuration", "draining writes redis: pass `redis` to createClient");
+    const outbox = '"public"."_udb_outbox"';
+    const text = (value: string): Value => ({ Text: value });
+    let made = 0;
+    for (;;) {
+      const batch = await this.write(async () => {
+        const locked = (await this.run("SELECT pg_try_advisory_xact_lock(hashtext('_udb_outbox'))", [])).rows[0][0];
+        if (decode(locked) !== true) return { rows: 0 };
+        const rows = (await this.run(`SELECT "id"::text, "v"::text, "op"::text FROM ${outbox} ORDER BY "v", "id" LIMIT 100`, [])).rows;
+        for (const cells of rows) {
+          const [id, v, op] = cells.map(decode) as string[];
+          const write = JSON.parse(op) as { source: string; model: string; f?: string[]; set?: string[]; del?: string[] };
+          const shape = write.set ? { op: "set", v, f: write.f } : { op: "delete", v };
+          try {
+            await redis.command(["FCALL", `udb_${write.source}_apply`, "0", write.model, JSON.stringify(shape), ...(write.set ?? write.del ?? [])]);
+          } catch (error) {
+            const stuck = (error as Error)?.message ?? String(error);
+            await this.run(`UPDATE ${outbox} SET "attempts" = "attempts" + 1, "error" = $2 WHERE "id" = $1::uuid`, [text(id), text(stuck)]);
+            return { rows: 0, stuck };
+          }
+          await this.run(`DELETE FROM ${outbox} WHERE "id" = $1::uuid`, [text(id)]);
+          made += 1;
+        }
+        return { rows: rows.length };
+      });
+      if (batch.stuck !== undefined) return { made, stuck: batch.stuck };
+      if (batch.rows < 100) return { made };
+    }
   }
 
   // ---- arguments to the internal description ----

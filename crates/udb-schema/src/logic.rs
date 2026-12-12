@@ -513,6 +513,15 @@ impl<'a> Checker<'a> {
     /// A redis model an action writes holds only what the database can hand over as the
     /// text a client stores: one key, and columns of plain types.
     fn writable(&self, model: &Model, pos: Pos) -> Result<()> {
+        if model.primary_key.len() != 1 {
+            return at(
+                pos,
+                format!(
+                    "`{}` has a key of several fields; an action cannot write it to redis yet",
+                    model.name
+                ),
+            );
+        }
         for (name, scalar) in model.scalars() {
             let plain = matches!(
                 scalar.ty,

@@ -610,17 +610,32 @@ How it runs:
 
 - `udb push` compiles an action to one function in its PostgreSQL datasource
   ([postgres.md](postgres.md)). Everything in the body is evaluated there, the values a `set`
-  stores included. A `set` or `delete` of a redis model writes nothing: it adds the write to a
-  list. The function returns the result and that list.
-- A client calls the function in one transaction and commits it. Then it makes the redis
-  writes in the order the action reached them: a `set` replaces the whole row and starts its
-  `@@ttl` anew, in one `MULTI` (`DEL`, `HSET`, `EXPIRE`), as the key-value client's `set`
-  does; a `delete` is one `DEL`. A column `set` leaves out is null.
-- **The two are not one transaction.** If the action raises, PostgreSQL commits nothing and
-  redis is not touched. If a redis write fails, PostgreSQL is already committed, the writes
-  before it stay made and the ones after it are not tried; the error names the action and the
-  step and says PostgreSQL is committed. Nothing is retried and nothing is undone. Between the
-  commit and the last write a reader sees PostgreSQL's new state and redis's old one.
+  stores included. A `set` or `delete` of a redis model writes nothing to Redis: it inserts
+  the write into the **outbox**, the table `_udb_outbox` that the push creates in a
+  datasource whose actions write redis. The row commits, or rolls back, with everything else
+  the action did.
+- A client calls the function in one transaction and commits it. Then it **drains** the
+  outbox: it takes the queued writes in order, makes each by one call of the redis
+  datasource's function library ([redis.md](redis.md)), and deletes its row. A `set`
+  replaces the whole row, with its unique values and index entries, and starts its `@@ttl`
+  anew; a column `set` leaves out takes its default, or null.
+- **The two are not one transaction, and no write is lost.** If the action raises,
+  PostgreSQL commits nothing and nothing is queued. If Redis cannot be reached, or the
+  library refuses a write, PostgreSQL is already committed and the write stays in the
+  outbox with its error and a count of attempts; the drain stops at it, so the writes behind
+  it keep their order, and the client's error says PostgreSQL is committed. The next drain,
+  by any client or by `udb outbox drain`, makes it. Delivery is at least once. Between the
+  commit and the write a reader sees PostgreSQL's new state and redis's old one.
+- **Order, and the version of a row.** Every queued write carries a version: the database's
+  clock in microseconds when it was queued, then its place in its action. The library makes
+  a write only when its version is newer than the one the redis row holds, and a `delete`
+  leaves its version behind for a week. So the outcome for a row is the same whatever order
+  the writes arrive in and however often: an older `set` that arrives late neither undoes a
+  newer one nor brings a deleted row back. Two actions that write one redis row at the same
+  time are ordered by that clock, not by which committed first. A row written directly by
+  the key-value client keeps the version it had. After a failover to a server whose clock is
+  behind, writes are refused as older until it catches up.
+- One drain runs at a time for a database (an advisory lock); another returns at once.
 - What redis could not take is refused in the database, before the commit: a null key, a null
   value for a required column, a value that is not one of an enum's, a Float that is not
   finite.
@@ -657,20 +672,26 @@ Limits:
 - Under database rules an action runs as its caller, so row rules apply to what it reads and
   writes.
 - `all` takes no order or limit. A `@@tenant` model is refused at push, as in any routine.
-- The list of writes is built in memory in the database; an action that queues very many is
-  slow.
+- A redis model an action writes has a key of one field.
+- Under `rules "database"` the outbox has no policy of its own: the role that runs an action
+  must be able to insert into `_udb_outbox`, and the one that drains to read and delete.
 
 Clients (`examples/store` calls one from both):
 
 - TypeScript: `signIn(db, { customerId: 1, token: "t" }): Promise<Customer | null>`, `Promise<Order[]>`,
   `Promise<T | null>` for a value, `Promise<void>`. The PostgreSQL client takes the redis
   connection as `createClient(adapter, { redis })`; the `unified_db.ts` that opens every
-  datasource passes the redis datasource's adapter itself. A failed redis write is a
-  `UnifiedDbError` with code `Transport`.
+  datasource passes the redis datasource's adapter itself. An action drains after its
+  commit; `db.orm.drain()` does it on its own and gives `{ made, stuck? }`. A write that
+  could not be made is a `UnifiedDbError` with code `Transport`.
 - Go: `db.SignIn(ctx, redis, 1, "t") (*Customer, error)`, `([]Order, error)`, `(*T, error)`,
-  `error`. `redis` is a `Redis`, one method (`Multi(ctx, commands [][]string) error`) the
-  program implements over its own driver; an action that writes none does not take it. A
-  failed redis write is an `*ActionError`.
+  `error`. `redis` is a `Redis`, one method (`Do(ctx, args ...string) (any, error)`) the
+  program implements over its own driver; an action that writes none does not take it.
+  `db.Drain(ctx, redis)` drains on its own. A write that could not be made is an
+  `*ActionError`.
+- `udb outbox status FILE` prints how many writes wait and the ones that failed, with their
+  errors; `udb outbox drain FILE [--watch]` makes them, and exits 1 when one cannot be made.
+  Both read each datasource's URL from the variable the schema names.
 
 ## Function defaults
 
@@ -980,7 +1001,8 @@ udb diagram schema.udb --format mermaid|drawio --out docs [--diagrams er,class,u
 
 The connection URL is `--url`, else the variable the datasource names with `url
 env("NAME")`, else `DATABASE_URL`. The other commands (`info`, `migrate`, `partitions`, `tenants`,
-`advise`, `stats`, `studio`, `completions`, `help`) are in [postgres.md](postgres.md).
+`advise`, `stats`, `studio`, `completions`, `help`) are in [postgres.md](postgres.md); `outbox` is
+under Actions.
 
 - **push** plans against the live database and runs the whole plan in one transaction,
   with its entry in the migration history. Any failure rolls all of it back.

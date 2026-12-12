@@ -1093,12 +1093,12 @@ func (d *DB) PayOrder(ctx context.Context, orderId int64) error {
 }
 
 // SignIn runs the action signIn. The result is nil when it found no row.
-// Its redis writes are made after its transaction commits and are not part of it: one that
-// fails is an *ActionError, with PostgreSQL committed. Call it on a client over a *sql.DB,
-// not inside Tx or As.
+// Its redis writes are queued in its transaction and made after it commits: one that fails
+// is an *ActionError, with PostgreSQL committed and the write waiting for the next Drain.
+// Call it on a client over a *sql.DB, not inside Tx or As.
 func (d *DB) SignIn(ctx context.Context, redis Redis, customerId int64, token string) (*Customer, error) {
 	var out *Customer
-	err := runAction(ctx, d, "signIn", "SELECT \"public\".\"signIn\"($1, $2)::text", []any{customerId, token}, redis, actionStores, func(q Querier, result []byte) error {
+	err := runAction(ctx, d, "signIn", "SELECT \"public\".\"signIn\"($1, $2)::text", []any{customerId, token}, redis, true, func(q Querier, result []byte) error {
 		rows, err := actionRows(ctx, q, destsCustomer, "SELECT (e->>0)::bigint, (e->>1)::text, (e->>2)::text, (e->>3)::\"public\".\"CustomerRole\", (e->>4)::\"public\".\"Tier\", (e->>5)::jsonb, (e->>6)::timestamp with time zone FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS t(e, n) ORDER BY n", result, true)
 		if len(rows) == 1 {
 			out = &rows[0]
@@ -1109,17 +1109,17 @@ func (d *DB) SignIn(ctx context.Context, redis Redis, customerId int64, token st
 }
 
 // SignOut runs the action signOut.
-// Its redis writes are made after its transaction commits and are not part of it: one that
-// fails is an *ActionError, with PostgreSQL committed. Call it on a client over a *sql.DB,
-// not inside Tx or As.
+// Its redis writes are queued in its transaction and made after it commits: one that fails
+// is an *ActionError, with PostgreSQL committed and the write waiting for the next Drain.
+// Call it on a client over a *sql.DB, not inside Tx or As.
 func (d *DB) SignOut(ctx context.Context, redis Redis, token string) error {
-	return runAction(ctx, d, "signOut", "SELECT \"public\".\"signOut\"($1)::text", []any{token}, redis, actionStores, nil)
+	return runAction(ctx, d, "signOut", "SELECT \"public\".\"signOut\"($1)::text", []any{token}, redis, true, nil)
 }
 
 // OrdersOf runs the action ordersOf.
 func (d *DB) OrdersOf(ctx context.Context, customerId int64) ([]Order, error) {
 	var out []Order
-	err := runAction(ctx, d, "ordersOf", "SELECT \"public\".\"ordersOf\"($1)::text", []any{customerId}, nil, nil, func(q Querier, result []byte) (err error) {
+	err := runAction(ctx, d, "ordersOf", "SELECT \"public\".\"ordersOf\"($1)::text", []any{customerId}, nil, false, func(q Querier, result []byte) (err error) {
 		out, err = actionRows(ctx, q, destsOrder, "SELECT (e->>0)::bigint, (e->>1)::bigint, (e->>2)::\"public\".\"OrderStatus\", (e->>3)::bigint, (e->>4)::text, (e->>5)::timestamp with time zone FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS t(e, n) ORDER BY n", result, false)
 		return err
 	})
@@ -1143,10 +1143,4 @@ func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
 		settings = append(settings, [2]string{"udb.userid", authText(row.Id)})
 		return role, settings, nil
 	}, fn)
-}
-
-// actionStores are the redis models the actions write: where a row is stored, its columns
-// in order and its @@ttl.
-var actionStores = map[string]actionStore{
-	"SessionCache": {table: "session", fields: []string{"token", "customerId"}, ttl: 1800},
 }

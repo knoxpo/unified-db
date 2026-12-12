@@ -254,14 +254,14 @@ fn ts_actions(schema: &Schema, model: &dyn Fn(&str) -> Result<String>) -> Result
                 format!("{{ rows: {} }}", js(name)?),
             ),
         };
-        // Only an action that writes redis is given the stores, and so refused in a transaction.
+        // Only an action that writes redis drains the outbox, and so is refused in a transaction.
         let writes = crate::logic::models(routine)
             .iter()
             .any(|name| schema.action_models.iter().any(|m| m.name == *name));
         let (stores, after) = match writes {
             true => (
-                ", REDIS_MODELS",
-                " The redis writes it queues are made after that commits, in order: they are not part of it, and one that fails leaves PostgreSQL committed and says which it was. It cannot run inside `transaction` or `as`.",
+                ", true",
+                " The redis writes it makes are queued in that transaction and made once it commits: they are not part of it, and one that fails leaves PostgreSQL committed and the write queued for the next `db.orm.drain()`. It cannot run inside `transaction` or `as`.",
             ),
             false => ("", ""),
         };
@@ -930,25 +930,11 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
             "  return new UnifiedDb(await connect(await adapter, SCHEMA, options));\n",
             String::new(),
         ),
-        false => {
-            let mut stores = serde_json::Map::new();
-            for m in &schema.action_models {
-                let fields: Vec<&str> = m.scalars().map(|(name, _)| name).collect();
-                let mut store = serde_json::json!({ "table": m.table, "fields": fields });
-                if let Some(ttl) = m.ttl {
-                    store["ttl"] = ttl.into();
-                }
-                stores.insert(m.name.clone(), store);
-            }
-            (
-                "; /** The Redis connection the actions write to, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter>",
-                "  const orm = await connect(await adapter, SCHEMA, options);\n  orm.redis = await options.redis;\n  return new UnifiedDb(orm);\n",
-                format!(
-                    "\n\n/** The redis models the actions write: where a row is stored and its columns in order. */\nconst REDIS_MODELS: Record<string, rt.ActionStore> = {};",
-                    serde_json::Value::Object(stores)
-                ),
-            )
-        }
+        false => (
+            "; /** The Redis connection the actions' queued writes are made over, from ./adapters. Not closed by this client. */ redis?: rt.RedisAdapter | Promise<rt.RedisAdapter>",
+            "  const orm = await connect(await adapter, SCHEMA, options);\n  orm.redis = await options.redis;\n  return new UnifiedDb(orm);\n",
+            String::new(),
+        ),
     };
     let _ = writeln!(
         w,

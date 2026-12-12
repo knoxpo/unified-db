@@ -364,8 +364,8 @@ fn action(
     let function = qualified(&("public".to_string(), routine.name.clone()));
     let sql = quoted(&format!("SELECT {function}({})::text", marks.join(", ")))?;
     let (redis, stores) = match writes {
-        true => ("redis", "actionStores"),
-        false => ("nil", "nil"),
+        true => ("redis", "true"),
+        false => ("nil", "false"),
     };
     let run = format!(
         "runAction(ctx, d, {}, {sql}, []any{{{}}}, {redis}, {stores}, ",
@@ -374,7 +374,7 @@ fn action(
     );
     let after = match writes {
         true => {
-            "\n// Its redis writes are made after its transaction commits and are not part of it: one that\n// fails is an *ActionError, with PostgreSQL committed. Call it on a client over a *sql.DB,\n// not inside Tx or As."
+            "\n// Its redis writes are queued in its transaction and made after it commits: one that fails\n// is an *ActionError, with PostgreSQL committed and the write waiting for the next Drain.\n// Call it on a client over a *sql.DB, not inside Tx or As."
         }
         false => "",
     };
@@ -427,32 +427,6 @@ fn action(
         }
     };
     Ok(())
-}
-
-/// The redis models the actions write, for the runtime to turn their queued writes into
-/// commands; empty when no action writes one.
-fn action_stores(schema: &Schema) -> Result<String> {
-    if schema.action_models.is_empty() {
-        return Ok(String::new());
-    }
-    let mut out = String::from(
-        "\n// actionStores are the redis models the actions write: where a row is stored, its columns\n// in order and its @@ttl.\nvar actionStores = map[string]actionStore{\n",
-    );
-    for m in &schema.action_models {
-        let fields = m
-            .scalars()
-            .map(|(name, _)| quoted(name))
-            .collect::<Result<Vec<_>>>()?;
-        let _ = writeln!(
-            out,
-            "\t{}: {{table: {}, fields: []string{{{}}}, ttl: {}}},",
-            quoted(&m.name)?,
-            quoted(&m.table)?,
-            fields.join(", "),
-            m.ttl.unwrap_or(0)
-        );
-    }
-    Ok(out + "}\n")
 }
 
 /// With roles: a constant per role, an `Auth` holding a role and the schema's auth values,
@@ -918,7 +892,6 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         w += methods.trim_end();
         w += "\n";
     }
-    w += &action_stores(schema)?;
     // Go refuses an unused import, so only what the body names is imported.
     let mut imports = vec!["\"context\""];
     for (package, import) in [
@@ -1302,8 +1275,9 @@ mod tests {
             "func (d *DB) Orders(ctx context.Context, customerId int64) ([]Order, error) {",
             "func (d *DB) Spent(ctx context.Context, customerId int64) (*float64, error) {",
             "func (d *DB) SignOut(ctx context.Context, redis Redis, token string) error {",
-            "[]any{customerId}, nil, nil, func(",
-            "\"Session\": {table: \"asession\", fields: []string{\"token\", \"customerId\", \"tier\", \"note\", \"seenAt\", \"ref\", \"ok\", \"score\"}, ttl: 60},",
+            // Only an action that writes redis drains the outbox after its commit.
+            "[]any{customerId}, nil, false, func(",
+            "[]any{token}, redis, true, nil)",
         ] {
             assert!(generated.contains(expected), "{expected}");
         }

@@ -129,12 +129,12 @@ func (d *DB) Tx(ctx context.Context, work func(tx *DB) error) error {
 }
 
 // SignIn runs the action signIn. The result is nil when it found no row.
-// Its redis writes are made after its transaction commits and are not part of it: one that
-// fails is an *ActionError, with PostgreSQL committed. Call it on a client over a *sql.DB,
-// not inside Tx or As.
+// Its redis writes are queued in its transaction and made after it commits: one that fails
+// is an *ActionError, with PostgreSQL committed and the write waiting for the next Drain.
+// Call it on a client over a *sql.DB, not inside Tx or As.
 func (d *DB) SignIn(ctx context.Context, redis Redis, customerId int64, token string, ref string) (*Customer, error) {
 	var out *Customer
-	err := runAction(ctx, d, "signIn", "SELECT \"public\".\"signIn\"($1, $2, $3)::text", []any{customerId, token, ref}, redis, actionStores, func(q Querier, result []byte) error {
+	err := runAction(ctx, d, "signIn", "SELECT \"public\".\"signIn\"($1, $2, $3)::text", []any{customerId, token, ref}, redis, true, func(q Querier, result []byte) error {
 		rows, err := actionRows(ctx, q, destsCustomer, "SELECT (e->>0)::bigint, (e->>1)::text, (e->>2)::\"public\".\"Tier\", (e->>3)::timestamp with time zone FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS t(e, n) ORDER BY n", result, true)
 		if len(rows) == 1 {
 			out = &rows[0]
@@ -145,17 +145,17 @@ func (d *DB) SignIn(ctx context.Context, redis Redis, customerId int64, token st
 }
 
 // SignOut runs the action signOut.
-// Its redis writes are made after its transaction commits and are not part of it: one that
-// fails is an *ActionError, with PostgreSQL committed. Call it on a client over a *sql.DB,
-// not inside Tx or As.
+// Its redis writes are queued in its transaction and made after it commits: one that fails
+// is an *ActionError, with PostgreSQL committed and the write waiting for the next Drain.
+// Call it on a client over a *sql.DB, not inside Tx or As.
 func (d *DB) SignOut(ctx context.Context, redis Redis, token string) error {
-	return runAction(ctx, d, "signOut", "SELECT \"public\".\"signOut\"($1)::text", []any{token}, redis, actionStores, nil)
+	return runAction(ctx, d, "signOut", "SELECT \"public\".\"signOut\"($1)::text", []any{token}, redis, true, nil)
 }
 
 // Find runs the action find. The result is nil when it found no row.
 func (d *DB) Find(ctx context.Context, customerId int64) (*Customer, error) {
 	var out *Customer
-	err := runAction(ctx, d, "find", "SELECT \"public\".\"find\"($1)::text", []any{customerId}, nil, nil, func(q Querier, result []byte) error {
+	err := runAction(ctx, d, "find", "SELECT \"public\".\"find\"($1)::text", []any{customerId}, nil, false, func(q Querier, result []byte) error {
 		rows, err := actionRows(ctx, q, destsCustomer, "SELECT (e->>0)::bigint, (e->>1)::text, (e->>2)::\"public\".\"Tier\", (e->>3)::timestamp with time zone FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS t(e, n) ORDER BY n", result, true)
 		if len(rows) == 1 {
 			out = &rows[0]
@@ -168,7 +168,7 @@ func (d *DB) Find(ctx context.Context, customerId int64) (*Customer, error) {
 // Orders runs the action orders.
 func (d *DB) Orders(ctx context.Context, customerId int64) ([]Order, error) {
 	var out []Order
-	err := runAction(ctx, d, "orders", "SELECT \"public\".\"orders\"($1)::text", []any{customerId}, nil, nil, func(q Querier, result []byte) (err error) {
+	err := runAction(ctx, d, "orders", "SELECT \"public\".\"orders\"($1)::text", []any{customerId}, nil, false, func(q Querier, result []byte) (err error) {
 		out, err = actionRows(ctx, q, destsOrder, "SELECT (e->>0)::bigint, (e->>1)::bigint, (e->>2)::double precision FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS t(e, n) ORDER BY n", result, false)
 		return err
 	})
@@ -178,7 +178,7 @@ func (d *DB) Orders(ctx context.Context, customerId int64) ([]Order, error) {
 // Spent runs the action spent. The result is nil when it returns null.
 func (d *DB) Spent(ctx context.Context, customerId int64) (*float64, error) {
 	var out *float64
-	err := runAction(ctx, d, "spent", "SELECT \"public\".\"spent\"($1)::text", []any{customerId}, nil, nil, func(q Querier, result []byte) (err error) {
+	err := runAction(ctx, d, "spent", "SELECT \"public\".\"spent\"($1)::text", []any{customerId}, nil, false, func(q Querier, result []byte) (err error) {
 		out, err = actionValue[float64](ctx, q, "SELECT ($1::text)::double precision", result)
 		return err
 	})
@@ -188,7 +188,7 @@ func (d *DB) Spent(ctx context.Context, customerId int64) (*float64, error) {
 // Place runs the action place. The result is nil when it returns null.
 func (d *DB) Place(ctx context.Context, id int64, customerId int64, total float64) (*int64, error) {
 	var out *int64
-	err := runAction(ctx, d, "place", "SELECT \"public\".\"place\"($1, $2, $3)::text", []any{id, customerId, total}, nil, nil, func(q Querier, result []byte) (err error) {
+	err := runAction(ctx, d, "place", "SELECT \"public\".\"place\"($1, $2, $3)::text", []any{id, customerId, total}, nil, false, func(q Querier, result []byte) (err error) {
 		out, err = actionValue[int64](ctx, q, "SELECT ($1::text)::bigint", result)
 		return err
 	})
@@ -196,15 +196,9 @@ func (d *DB) Place(ctx context.Context, id int64, customerId int64, total float6
 }
 
 // Welcome runs the action welcome.
-// Its redis writes are made after its transaction commits and are not part of it: one that
-// fails is an *ActionError, with PostgreSQL committed. Call it on a client over a *sql.DB,
-// not inside Tx or As.
+// Its redis writes are queued in its transaction and made after it commits: one that fails
+// is an *ActionError, with PostgreSQL committed and the write waiting for the next Drain.
+// Call it on a client over a *sql.DB, not inside Tx or As.
 func (d *DB) Welcome(ctx context.Context, redis Redis, token string, customerId int64) error {
-	return runAction(ctx, d, "welcome", "SELECT \"public\".\"welcome\"($1, $2)::text", []any{token, customerId}, redis, actionStores, nil)
-}
-
-// actionStores are the redis models the actions write: where a row is stored, its columns
-// in order and its @@ttl.
-var actionStores = map[string]actionStore{
-	"Session": {table: "asession", fields: []string{"token", "customerId", "tier", "note", "seenAt", "ref", "ok", "score"}, ttl: 60},
+	return runAction(ctx, d, "welcome", "SELECT \"public\".\"welcome\"($1, $2)::text", []any{token, customerId}, redis, true, nil)
 }

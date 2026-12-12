@@ -1,4 +1,4 @@
-// udb:owned 230e628c4aafeed3 — written by `udb generate`; this file is yours to edit.
+// udb:owned 72a1dff332a3c8cc — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -543,60 +543,131 @@ func queryOne[T any](ctx context.Context, q Querier, sql string, values ...any) 
 	return out, rows.Close()
 }
 
-// Redis is the connection an action's redis writes are made over. Multi runs the commands as
-// one MULTI/EXEC transaction, each a command name and its arguments. Over go-redis:
+// Redis is the connection to a redis datasource. Do runs one command, its name and then its
+// arguments, and gives the reply: a string, an int64, nil, or a []any of these. Every call
+// this package makes is one FCALL of the library udb push loaded. Over go-redis:
 //
-//	func (r conn) Multi(ctx context.Context, commands [][]string) error {
-//		_, err := r.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
-//			for _, c := range commands {
-//				args := make([]any, len(c))
-//				for i, a := range c {
-//					args[i] = a
-//				}
-//				p.Do(ctx, args...)
-//			}
-//			return nil
-//		})
-//		return err
+//	func (r conn) Do(ctx context.Context, args ...string) (any, error) {
+//		values := make([]any, len(args))
+//		for i, a := range args {
+//			values[i] = a
+//		}
+//		reply, err := r.c.Do(ctx, values...).Result()
+//		if err == redis.Nil {
+//			return nil, nil
+//		}
+//		return reply, err
 //	}
 type Redis interface {
-	Multi(ctx context.Context, commands [][]string) error
+	Do(ctx context.Context, args ...string) (any, error)
 }
 
-// ActionError says a redis write an action queued failed. It is made after the action's
-// PostgreSQL transaction commits and is not part of it: PostgreSQL stays committed and the
-// writes before Step stay made.
+// ActionError says a redis write an action queued could not be made. The writes are queued
+// in the action's PostgreSQL transaction and made after it commits: PostgreSQL stays
+// committed, and the write that failed, and those after it, wait in the outbox for the next
+// Drain. Nothing is lost.
 type ActionError struct {
 	Action string
-	// Step is the write that failed, counted from 1, of Steps; Write names it, as "set Session".
-	Step, Steps int
-	Write       string
-	Err         error
+	Err    error
 }
 
 func (e *ActionError) Error() string {
-	return fmt.Sprintf("action %s: redis step %d of %d (%s) failed; postgres is committed: %v", e.Action, e.Step, e.Steps, e.Write, e.Err)
+	return fmt.Sprintf("action %s: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: %v", e.Action, e.Err)
 }
 func (e *ActionError) Unwrap() error { return e.Err }
 
-// actionStore is a redis model an action writes: where its rows are stored, its columns in
-// order, and its @@ttl in seconds or 0.
-type actionStore struct {
-	table  string
-	fields []string
-	ttl    int64
+// Drain makes the redis writes that committed actions queued, in the order of their
+// versions, and removes each from the outbox once it is made. One drain runs at a time for
+// a database; another returns at once. A write that fails is recorded with its error and
+// stops the drain there: that error is returned, with the number made before it. Making a
+// write twice, or after a newer one of the same row, changes nothing: the row's version
+// decides.
+func (d *DB) Drain(ctx context.Context, redis Redis) (int, error) {
+	if _, ok := d.q.(beginner); !ok || d.role != "" {
+		return 0, errors.New("call Drain on a client over a *sql.DB or *sql.Conn, not inside Tx or As")
+	}
+	if redis == nil {
+		return 0, errors.New("draining writes redis: pass a Redis")
+	}
+	const outbox = `"public"."_udb_outbox"`
+	made := 0
+	for {
+		rows, stuck := 0, error(nil)
+		err := inTx(ctx, d.q, func(tx Querier) error {
+			locked, err := queryOne[bool](ctx, tx, "SELECT pg_try_advisory_xact_lock(hashtext('_udb_outbox'))")
+			if err != nil || locked == nil || !*locked {
+				return err
+			}
+			found, err := tx.QueryContext(ctx, `SELECT "id"::text, "v"::text, "op"::text FROM `+outbox+` ORDER BY "v", "id" LIMIT 100`)
+			if err != nil {
+				return err
+			}
+			var batch [][3]string
+			for found.Next() {
+				var q [3]string
+				if err := found.Scan(&q[0], &q[1], &q[2]); err != nil {
+					_ = found.Close()
+					return err
+				}
+				batch = append(batch, q)
+			}
+			if err := errors.Join(found.Err(), found.Close()); err != nil {
+				return err
+			}
+			rows = len(batch)
+			for _, q := range batch {
+				var op struct {
+					Source string   `json:"source"`
+					Model  string   `json:"model"`
+					F      []string `json:"f"`
+					Set    []string `json:"set"`
+					Del    []string `json:"del"`
+				}
+				if err := json.Unmarshal([]byte(q[2]), &op); err != nil {
+					return fmt.Errorf("the outbox holds a write this client cannot read: %w", err)
+				}
+				shape, values := map[string]any{"op": "delete", "v": q[1]}, op.Del
+				if op.Set != nil {
+					shape, values = map[string]any{"op": "set", "v": q[1], "f": op.F}, op.Set
+				}
+				text, err := json.Marshal(shape)
+				if err != nil {
+					return err
+				}
+				args := append([]string{"FCALL", "udb_" + op.Source + "_apply", "0", op.Model, string(text)}, values...)
+				if _, err := redis.Do(ctx, args...); err != nil {
+					stuck, rows = err, 0
+					_, err := tx.ExecContext(ctx, `UPDATE `+outbox+` SET "attempts" = "attempts" + 1, "error" = $2 WHERE "id" = $1::uuid`, q[0], err.Error())
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+outbox+` WHERE "id" = $1::uuid`, q[0]); err != nil {
+					return err
+				}
+				made++
+			}
+			return nil
+		})
+		if err != nil {
+			return made, err
+		}
+		if stuck != nil {
+			return made, stuck
+		}
+		if rows < 100 {
+			return made, nil
+		}
+	}
 }
 
-// runAction runs an action's function in one transaction. The function returns its result and
-// the redis writes it queued, each value already the text to store; read takes the result in
-// that transaction. The writes are checked before the commit and made after it, in order, each
-// row in one MULTI. stores is nil for an action that writes nothing to redis, which may run
-// inside Tx as part of it.
-func runAction(ctx context.Context, d *DB, name, sql string, values []any, redis Redis, stores map[string]actionStore, read func(q Querier, result []byte) error) error {
+// runAction runs an action's function in one transaction; read takes its result in that
+// transaction. The redis writes it makes are rows of the outbox, committed with everything
+// else, and made by Drain once the transaction has committed. redis is nil for an action
+// that writes nothing to redis, which may run inside Tx as part of it.
+func runAction(ctx context.Context, d *DB, name, sql string, values []any, redis Redis, writes bool, read func(q Querier, result []byte) error) error {
 	if d.role != "" {
 		return errUnchecked
 	}
-	if stores != nil {
+	if writes {
 		if _, ok := d.q.(beginner); !ok {
 			return fmt.Errorf("action %s writes redis after its transaction commits: call it on a client over a *sql.DB or *sql.Conn, not inside Tx or As", name)
 		}
@@ -604,8 +675,6 @@ func runAction(ctx context.Context, d *DB, name, sql string, values []any, redis
 			return fmt.Errorf("action %s writes redis: pass a Redis", name)
 		}
 	}
-	var steps [][][]string
-	var writes []string
 	err := inTx(ctx, d.q, func(tx Querier) error {
 		text, err := queryOne[string](ctx, tx, sql, values...)
 		if err != nil {
@@ -613,52 +682,20 @@ func runAction(ctx context.Context, d *DB, name, sql string, values []any, redis
 		}
 		var out struct {
 			Result json.RawMessage `json:"result"`
-			Ops    []struct {
-				Model string    `json:"model"`
-				Key   *string   `json:"key"`
-				Set   *[]string `json:"set"`
-			} `json:"ops"`
 		}
 		if text == nil || json.Unmarshal([]byte(*text), &out) != nil {
 			return fmt.Errorf("action %s returned no result", name)
 		}
 		if read != nil {
-			if err := read(tx, out.Result); err != nil {
-				return err
-			}
-		}
-		for _, op := range out.Ops {
-			store, ok := stores[op.Model]
-			if !ok || op.Key == nil {
-				return fmt.Errorf("action %s returned a write this client cannot make (%s)", name, op.Model)
-			}
-			at := store.table + ":" + *op.Key
-			if op.Set == nil {
-				steps, writes = append(steps, [][]string{{"DEL", at}}), append(writes, "delete "+op.Model)
-				continue
-			}
-			if len(*op.Set) != len(store.fields) {
-				return fmt.Errorf("action %s returned a %s row of another shape", name, op.Model)
-			}
-			hset := []string{"HSET", at}
-			for i, field := range store.fields {
-				hset = append(hset, field, (*op.Set)[i])
-			}
-			commands := [][]string{{"DEL", at}, hset}
-			if store.ttl > 0 {
-				commands = append(commands, []string{"EXPIRE", at, strconv.FormatInt(store.ttl, 10)})
-			}
-			steps, writes = append(steps, commands), append(writes, "set "+op.Model)
+			return read(tx, out.Result)
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil || !writes {
 		return err
 	}
-	for i, commands := range steps {
-		if err := redis.Multi(ctx, commands); err != nil {
-			return &ActionError{Action: name, Step: i + 1, Steps: len(steps), Write: writes[i], Err: err}
-		}
+	if _, err := d.Drain(ctx, redis); err != nil {
+		return &ActionError{Action: name, Err: err}
 	}
 	return nil
 }

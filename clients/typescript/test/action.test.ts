@@ -1,15 +1,16 @@
-// The actions of test/action/shop.udb, end to end: each runs in PostgreSQL, and the redis
-// writes it queued are made after that commits. Needs UDB_PG_URL to name a server where a
-// database may be created, and the built `udb` (cargo build -p udb, or UDB_BIN) to push to it.
-// Redis is a stand-in that records what it is sent, and a real server too when UDB_REDIS_URL
-// names one and the `redis` package is installed.
+// The actions of test/action/shop.udb, end to end: each runs in PostgreSQL and queues its
+// redis writes in the outbox table in the same transaction; after the commit they are made
+// by one FCALL each. Needs UDB_PG_URL to name a server where a database may be created, and
+// the built `udb` (cargo build -p udb, or UDB_BIN) to push to it. Redis is a stand-in that
+// records what it is sent, and a real server too when UDB_REDIS_URL names one (its database
+// 9, which must be empty).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import type { RedisAdapter } from "../runtime/kv.ts";
-import { nodeRedis } from "../adapters/node-redis.ts";
+import { resp } from "./resp.ts";
 import { adapter } from "./adapter.ts";
 import { createClient } from "./action/unified_db.ts";
 import { createClient as createMain, find, orders as ordersOf, place, signIn, signOut, spent, welcome } from "./action/unified_db_main.ts";
@@ -18,53 +19,48 @@ const url = process.env.UDB_PG_URL;
 const udb = process.env.UDB_BIN ?? fileURLToPath(new URL("../../../target/debug/udb", import.meta.url));
 const skip = !url ? "set UDB_PG_URL" : !existsSync(udb) ? "build udb: cargo build -p udb" : false;
 
-/** Hashes in a map. `failAt` makes that MULTI, counted from 1, fail. */
-function fake(failAt = 0): RedisAdapter & { rows: Map<string, Map<string, string>>; log: string[][] } {
-  const rows = new Map<string, Map<string, string>>();
+/** Records every FCALL and answers 1. `failAt` makes that call, counted from 1, fail. */
+function fake(failAt = 0): RedisAdapter & { log: string[][] } {
   const log: string[][] = [];
-  let multis = 0;
-  const run = ([name, key, ...rest]: string[]): unknown => {
-    if (name === "HGETALL") return [...(rows.get(key) ?? [])].flat();
-    if (name === "DEL") return rows.delete(key) ? 1 : 0;
-    if (name === "EXPIRE") return rows.has(key) ? 1 : 0;
-    if (name !== "HSET") throw new Error(`the stand-in has no ${name}`);
-    const fields = rows.get(key) ?? new Map<string, string>();
-    for (let i = 0; i < rest.length; i += 2) fields.set(rest[i], rest[i + 1]);
-    rows.set(key, fields);
-    return rest.length / 2;
-  };
+  let calls = 0;
   return {
-    rows,
     log,
     async command(args) {
+      if (args[0] !== "FCALL") throw new Error(`the stand-in has no ${args[0]}`);
+      if (++calls === failAt) throw new Error("connection lost");
       log.push(args);
-      return run(args);
+      return 1;
     },
-    async multi(commands) {
-      if (++multis === failAt) throw new Error("connection lost");
-      log.push(...commands);
-      return commands.map(run);
+    async multi() {
+      throw new Error("the client sends no MULTI");
     },
     close() {},
   };
 }
 
-/** A database of its own with the schema pushed, opened with `redis`; `done` drops it. */
-async function open(redis: RedisAdapter) {
+/**
+ * A database of its own with the schema pushed, opened with `redis`; `done` drops it. With
+ * `redisUrl` the redis datasource is pushed there too.
+ */
+async function open(redis: RedisAdapter, redisUrl?: string) {
   const name = `udb_action_${process.pid}_${Date.now() % 1_000_000}`;
   const admin = await adapter(url!);
   await admin.query(`CREATE DATABASE ${name}`, []);
   const at = new URL(url!);
   at.pathname = `/${name}`;
-  const env = { ...process.env, UDB_PG_URL: at.href, UDB_REDIS_URL: "redis://127.0.0.1:1" };
-  execFileSync(udb, ["push", fileURLToPath(new URL("./action/shop.udb", import.meta.url))], { env, stdio: "pipe" });
+  const env = { ...process.env, UDB_PG_URL: at.href, UDB_REDIS_URL: redisUrl ?? "redis://127.0.0.1:1" };
+  const only = redisUrl ? [] : ["--datasource", "main"];
+  execFileSync(udb, ["push", fileURLToPath(new URL("./action/shop.udb", import.meta.url)), ...only], { env, stdio: "pipe" });
   const db = await createClient({ main: adapter(at.href), cache: redis });
   const done = async () => {
     db.close();
     await admin.query(`DROP DATABASE ${name} WITH (FORCE)`, []);
     await admin.close();
   };
-  return { db, at: at.href, done };
+  /** The writes still waiting in the outbox: how often each was tried, and its last error. */
+  const queued = async () =>
+    (await db.main.orm.queryRaw('SELECT "attempts", "error" FROM "public"."_udb_outbox" ORDER BY "v", "id"')).rows;
+  return { db, at: at.href, done, queued };
 }
 
 const ref = "00010203-0405-0607-0809-0a0b0c0d0eff";
@@ -80,9 +76,9 @@ async function seed(db: Awaited<ReturnType<typeof open>>["db"]) {
   assert.equal(await place(db.main, { id: 5, customerId: 2, total: 4 }), 1n);
 }
 
-test("an action returns what the model API reads and writes redis as the key-value client does", { skip }, async () => {
+test("an action returns what the model API reads and queues its redis writes, made after the commit", { skip }, async () => {
   const redis = fake();
-  const { db, done } = await open(redis);
+  const { db, done, queued } = await open(redis);
   try {
     await seed(db);
     // A row, rows and a value come back as the model API returns them, exact beyond 2^53.
@@ -97,67 +93,61 @@ test("an action returns what the model API reads and writes redis as the key-val
     assert.equal(await spent(db.main, { customerId: 1 }), 2.5000001);
     assert.equal(await spent(db.main, { customerId: 404 }), 0);
 
-    // The row in redis is the one the key-value client reads, and byte for byte the one it writes.
-    const session = {
-      token: "s1",
-      customerId: 1n,
-      tier: "gold" as const,
-      note: 'Ann "A" é',
-      seenAt: BigInt(joined.getTime()) * 1000n,
-      ref,
-      ok: true,
-      score: 1.5,
-    };
-    assert.deepEqual(await db.cache.session.get("s1"), session);
-    const written = fake();
-    const direct = await createClient({ main: { query: async () => ({ columns: [], rows: [], affected: 0 }), close: async () => {} }, cache: written });
-    await direct.cache.session.set(session);
-    assert.deepEqual(redis.rows.get("asession:s1"), written.rows.get("asession:s1"));
-    assert.deepEqual(redis.log.slice(0, 3), written.log);
-    assert.deepEqual(redis.log[2], ["EXPIRE", "asession:s1", "60"]);
-    // The Go client is held to the same text (clients/go/action/action_test.go).
-    assert.deepEqual(redis.log[1], [
-      "HSET", "asession:s1", "token", `{"Text":"s1"}`, "customerId", `{"Int":1}`, "tier", `{"Text":"gold"}`,
-      "note", `{"Text":"Ann \\"A\\" é"}`, "seenAt", `{"Timestamp":${BigInt(joined.getTime()) * 1000n}}`,
-      "ref", `{"Uuid":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}`, "ok", `{"Bool":true}`, "score", `{"Float":1.5}`,
+    // The write is one call of the redis datasource's library: the model, the fields, a
+    // version, and each value as the text the key-value client stores. The Go client is
+    // held to the same text (clients/go/action/action_test.go).
+    assert.equal(redis.log.length, 1);
+    const [, name, keys, model, shape, ...values] = redis.log[0];
+    assert.deepEqual([name, keys, model], ["udb_cache_apply", "0", "Session"]);
+    const sent = JSON.parse(shape) as { op: string; v: string; f: string[] };
+    assert.deepEqual([sent.op, sent.f], ["set", ["token", "customerId", "tier", "note", "seenAt", "ref", "ok", "score"]]);
+    assert.match(sent.v, /^[1-9][0-9]{15,}$/);
+    assert.deepEqual(values, [
+      `{"Text":"s1"}`, `{"Int":1}`, `{"Text":"gold"}`, `{"Text":"Ann \\"A\\" é"}`, `{"Timestamp":${BigInt(joined.getTime()) * 1000n}}`,
+      `{"Uuid":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}`, `{"Bool":true}`, `{"Float":1.5}`,
     ]);
+    // Made, so no longer queued.
+    assert.deepEqual(await queued(), []);
 
-    // A delete by key, and a row whose nullable columns are left out.
+    // A delete by key, with a later version; then two writes of one action, in order.
     await signOut(db.main, { token: "s1" });
-    assert.equal(await db.cache.session.get("s1"), null);
+    const gone = JSON.parse(redis.log[1][4]) as { op: string; v: string };
+    assert.deepEqual([redis.log[1][3], gone.op, redis.log[1].slice(5)], ["Session", "delete", [`{"Text":"s1"}`]]);
+    assert.ok(BigInt(gone.v) > BigInt(sent.v));
     await welcome(db.main, { token: "w", customerId: 2 });
-    assert.deepEqual(await db.cache.session.get("w-2"), {
-      token: "w-2",
-      customerId: 2n,
-      tier: "standard",
-      note: null,
-      seenAt: null,
-      ref: null,
-      ok: false,
-      score: 0,
-    });
+    const two = redis.log.slice(2).map((call) => [call[5], BigInt((JSON.parse(call[4]) as { v: string }).v)] as const);
+    assert.deepEqual(two.map(([token]) => token), [`{"Text":"w"}`, `{"Text":"w-2"}`]);
+    assert.ok(two[1][1] > two[0][1] && two[0][1] > BigInt(gone.v));
+    // A column `set` leaves out is null.
+    assert.deepEqual(redis.log[3].slice(5), [`{"Text":"w-2"}`, `{"Int":2}`, `{"Text":"standard"}`, `"Null"`, `"Null"`, `"Null"`, `{"Bool":false}`, `{"Float":0}`]);
   } finally {
     await done();
   }
 });
 
-test("an action that fails writes nothing; a redis write that fails leaves postgres committed and is named", { skip }, async () => {
+test("an action that fails queues nothing; a redis write that fails stays queued, with postgres committed, and the next drain makes it", { skip }, async () => {
   const redis = fake(2);
-  const { db, at, done } = await open(redis);
+  const { db, at, done, queued } = await open(redis);
   try {
     await seed(db);
-    // Raised in the database: nothing is committed and redis is not touched.
+    // Raised in the database: nothing is committed, nothing is queued and redis is not touched.
     await assert.rejects(signIn(db.main, { customerId: 404, token: "s", ref: ref }), /no such customer/);
     assert.deepEqual(redis.log, []);
+    assert.deepEqual(await queued(), []);
 
-    // The second of two writes fails: the order is committed, the first write stays, and the
-    // error says which step it was.
+    // The second of two writes fails: the order is committed, the first write is made, and
+    // the second waits in the outbox with what went wrong. Nothing is lost.
     await assert.rejects(welcome(db.main, { token: "w", customerId: 2 }), {
       code: "Transport",
-      message: /action `welcome`: redis step 2 of 2 \(set Session\) failed; postgres is committed: connection lost/,
+      message: /action `welcome`: postgres is committed and its redis writes are queued; one could not be made and waits for the next drain: connection lost/,
     });
     assert.notEqual(await db.main.order.findUnique({ where: { id: -2 } }), null);
-    assert.deepEqual([...redis.rows.keys()], ["asession:w"]);
+    assert.deepEqual(redis.log.map((call) => call[5]), [`{"Text":"w"}`]);
+    assert.deepEqual(await queued(), [[1n, "connection lost"]]);
+    assert.deepEqual(await db.main.orm.drain(), { made: 1 });
+    assert.deepEqual(redis.log.map((call) => call[5]), [`{"Text":"w"}`, `{"Text":"w-2"}`]);
+    assert.deepEqual(await queued(), []);
+    assert.deepEqual(await db.main.orm.drain(), { made: 0 });
 
     // Redis is written after the commit, so not from inside a transaction; an action that
     // only uses PostgreSQL is part of the transaction it is called in.
@@ -189,22 +179,59 @@ test("an action that fails writes nothing; a redis write that fails leaves postg
 });
 
 const redisUrl = process.env.UDB_REDIS_URL;
-test("the same writes over a Redis server", { skip: skip || (!redisUrl && "set UDB_REDIS_URL") }, async () => {
-  // Not a dependency of this package: `npm install redis` to run this test.
-  const name = "redis";
-  const { createClient: connect } = await import(name);
-  const { db, done } = await open(nodeRedis(await connect({ url: redisUrl }).connect()));
+test("over a Redis server: the queued writes become the rows the key-value client reads, and an older write never undoes a newer one", { skip: skip || (!redisUrl && "set UDB_REDIS_URL") }, async () => {
+  const cache = new URL(redisUrl!);
+  cache.pathname = "/9";
+  const redis = await resp(cache.href);
+  assert.equal(await redis.command(["DBSIZE"]), 0, "database 9 of UDB_REDIS_URL must be empty: this test empties it");
+  const { db, done } = await open(redis, cache.href);
   try {
     await seed(db);
-    const token = `t${process.pid}`;
-    await signIn(db.main, { customerId: 1, token: token, ref: ref });
-    const found = await db.cache.session.get(token);
-    assert.deepEqual(found && [found.customerId, found.note, found.seenAt, found.ref, found.score], [1n, 'Ann "A" é', BigInt(joined.getTime()) * 1000n, ref, 1.5]);
-    const left = await db.cache.session.ttl(token);
+    await signIn(db.main, { customerId: 1, token: "s1", ref: ref });
+    assert.deepEqual(await db.cache.session.get("s1"), {
+      token: "s1",
+      customerId: 1n,
+      tier: "gold",
+      note: 'Ann "A" é',
+      seenAt: BigInt(joined.getTime()) * 1000n,
+      ref,
+      ok: true,
+      score: 1.5,
+    });
+    const left = await db.cache.session.ttl("s1");
     assert.ok(typeof left === "number" && left > 0 && left <= 60, String(left));
-    await signOut(db.main, { token: token });
-    assert.equal(await db.cache.session.get(token), null);
+    await signOut(db.main, { token: "s1" });
+    assert.equal(await db.cache.session.get("s1"), null);
+
+    // Writes of one row may reach redis in any order, and more than once. The row's version
+    // decides: a write is made only when it is newer than what the row holds, or held.
+    const apply = (op: string, v: number, token: string, customerId?: number) =>
+      redis.command([
+        "FCALL", "udb_cache_apply", "0", "Session",
+        JSON.stringify(op === "set" ? { op, v: String(v), f: ["token", "customerId", "tier", "ok", "score"] } : { op, v: String(v) }),
+        `{"Text":"${token}"}`,
+        ...(op === "set" ? [`{"Int":${customerId}}`, `{"Text":"gold"}`, `{"Bool":true}`, `{"Float":1}`] : []),
+      ]);
+    const holder = async (token: string) => (await db.cache.session.get(token))?.customerId ?? null;
+    assert.equal(await apply("set", 50, "v", 5), 1);
+    assert.equal(await apply("set", 30, "v", 3), 0); // older: not made
+    assert.equal(await apply("set", 50, "v", 9), 0); // the same write again: not made twice
+    assert.equal(await holder("v"), 5n);
+    assert.equal(await apply("set", 70, "v", 7), 1);
+    assert.equal(await holder("v"), 7n);
+    // A delete leaves its version behind, so an older set that arrives late brings nothing back.
+    assert.equal(await apply("delete", 90, "v"), 1);
+    assert.equal(await apply("set", 80, "v", 8), 0);
+    assert.equal(await holder("v"), null);
+    assert.equal(await apply("delete", 60, "v"), 0);
+    assert.equal(await apply("set", 100, "v", 10), 1);
+    assert.equal(await holder("v"), 10n);
+    // A write made directly keeps the row's version: a queued write older than it is still refused.
+    await db.cache.session.set({ token: "v", customerId: 11, tier: "gold", ok: true, score: 1 });
+    assert.equal(await apply("set", 95, "v", 9), 0);
+    assert.equal(await holder("v"), 11n);
   } finally {
+    await redis.command(["FLUSHDB"]);
     await done();
   }
 });

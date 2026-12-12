@@ -1,4 +1,4 @@
-// udb:owned 12d0f13e86912972 — written by `udb generate`; this file is yours to edit.
+// udb:owned 53ff63e500efe487 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runtime for a `redis` datasource. Each row of a model is one hash at `table:key`; its
 // unique values, indexes, defaults and relations are kept by the function library that
@@ -192,7 +192,7 @@ export class Store<Row, Create, Key, Where = never, Unique = never, Update = nev
     for (const [name, given] of Object.entries(where ?? {})) {
       if (given === undefined) continue;
       const plain = typeof given === "object" && given !== null && !(given instanceof Date);
-      const ops = plain && Object.keys(given).every((op) => op in OPERATORS) ? (given as Record<string, unknown>) : { equals: given };
+      const ops = plain && Object.keys(given).every((op) => Object.hasOwn(OPERATORS, op)) ? (given as Record<string, unknown>) : { equals: given };
       for (const [op, value] of Object.entries(ops)) {
         if (value === undefined) continue;
         w.push([name, OPERATORS[op]]);
