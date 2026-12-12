@@ -615,7 +615,17 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 24] = [
+const ATTRIBUTES: [Attribute; 25] = [
+    attribute(
+        "paging",
+        true,
+        "paging(${1|cursor,offset|})",
+        &["max"],
+        "How a client pages this model's queries; a model in a `redis` datasource only. \
+         `cursor`: `findPage` gives a page and the cursor of the next, and reads only that \
+         page. `offset`: `skip` on `findMany`, where `skip + take` is at most `max` (1000). \
+         Both may be given; without the attribute a query takes `take` alone.",
+    ),
     attribute(
         "ttl",
         true,

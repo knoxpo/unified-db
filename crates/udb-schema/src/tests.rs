@@ -1946,6 +1946,95 @@ fn a_model_and_what_it_reaches_stay_in_one_datasource() {
     assert_eq!(error.line, 23, "{error}");
 }
 
+/// `@@paging` picks how a redis model's queries are paged: by a cursor, by an offset with a
+/// cap, or both. It prints as written, is embedded for the clients, and is refused where it
+/// cannot be honoured.
+#[test]
+fn paging_is_picked_per_model_on_redis() {
+    let with = |line: &str| {
+        TWO_SOURCES.replace(
+            "  @@ttl(3600)\n",
+            &format!("  @@ttl(3600)\n  @@index([customerId])\n{line}\n"),
+        )
+    };
+    let of = |line: &str| parse(&with(line)).unwrap().model("Session").unwrap().paging;
+    let paging = |cursor, offset, max| {
+        Some(Paging {
+            cursor,
+            offset,
+            max,
+        })
+    };
+    assert_eq!(of("  @@paging(cursor)"), paging(true, false, 1000));
+    assert_eq!(of("  @@paging(offset)"), paging(false, true, 1000));
+    assert_eq!(
+        of("  @@paging(offset, cursor, max: 50)"),
+        paging(true, true, 50)
+    );
+    assert_eq!(
+        parse(TWO_SOURCES).unwrap().model("Session").unwrap().paging,
+        None
+    );
+    for line in ["  @@paging(cursor)", "  @@paging(cursor, offset, max: 50)"] {
+        let schema = parse(&with(line)).unwrap();
+        assert!(print(&schema).contains(line), "{}", print(&schema));
+        assert_eq!(parse(&print(&schema)).unwrap(), schema);
+    }
+    // A client reads the choice from the model it embeds.
+    let embedded = serde_json::to_string(
+        &parse(&with("  @@paging(offset, max: 50)"))
+            .unwrap()
+            .narrow("cache"),
+    )
+    .unwrap();
+    assert!(
+        embedded.contains("\"paging\":{\"cursor\":false,\"offset\":true,\"max\":50}"),
+        "{embedded}"
+    );
+    let cases = [
+        (with("  @@paging"), "@@paging takes cursor, offset or both"),
+        (
+            with("  @@paging()"),
+            "@@paging takes cursor, offset or both",
+        ),
+        (
+            with("  @@paging(keyset)"),
+            "@@paging takes cursor, offset or both",
+        ),
+        (
+            with("  @@paging(offset, max: 0)"),
+            "max is the largest skip + take of @@paging(offset)",
+        ),
+        (
+            with("  @@paging(cursor, max: 5)"),
+            "max is the largest skip + take of @@paging(offset)",
+        ),
+        (
+            with("  @@paging(cursor, size: 5)"),
+            "unexpected argument to `paging`",
+        ),
+        (
+            TWO_SOURCES.replace("  @@ttl(3600)\n", "  @@paging(cursor)\n"),
+            "model `Session`: @@paging pages the rows of an index, and `Session` has no `@@index`",
+        ),
+        (
+            TWO_SOURCES.replace(
+                "model Order in main {\n  id Int @id\n",
+                "model Order in main {\n  id Int @id\n\n  @@paging(offset)\n",
+            ),
+            "model `Order`: @@paging is not supported on datasource `main` (postgresql)",
+        ),
+        (
+            "model A {\n  id Int @id\n\n  @@paging(cursor)\n}\n".to_string(),
+            "model `A`: @@paging needs a redis datasource",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = parse(&text).unwrap_err();
+        assert!(error.message.contains(expected), "{expected}: {error}");
+    }
+}
+
 /// A model asks only for what its datasource can do: a redis model is one hash found by its
 /// key, with an optional expiry, and `@@ttl` is refused anywhere else.
 #[test]

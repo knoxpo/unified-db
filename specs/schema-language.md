@@ -281,6 +281,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
 | `@@tenant` | one copy of the collection per tenant; PostgreSQL only (see Tenants) |
 | `@@ttl(seconds)` | a row is removed that long after it was last written; a model in a `redis` datasource only (see [redis.md](redis.md)) |
+| `@@paging(cursor)`, `@@paging(offset, max: n)`, `@@paging(cursor, offset)` | how a client pages the model's queries: by a cursor, by `skip` with a cap, or either per query; a model in a `redis` datasource only (see [redis.md](redis.md)) |
 | `@@shard(key: f)`, `@@shard(reference)` | a distributed or reference table on a Citus cluster; PostgreSQL with Citus only (see Shards) |
 | `@@allow(ops, roles, where: …, check: …)` | lets roles at rows; repeatable; PostgreSQL only (see Access) |
 | `@@was("old_collection")` | the collection's earlier name in the same namespace |

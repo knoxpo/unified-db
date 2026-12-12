@@ -1,4 +1,4 @@
-// udb:owned 53ff63e500efe487 — written by `udb generate`; this file is yours to edit.
+// udb:owned bf53bf8755c86d1e — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Runtime for a `redis` datasource. Each row of a model is one hash at `table:key`; its
 // unique values, indexes, defaults and relations are kept by the function library that
@@ -22,6 +22,8 @@ interface ModelDef {
   name: string;
   table: string;
   primary_key: string[];
+  /** `@@paging`: the ways a query on this model may be paged. */
+  paging?: { cursor: boolean; offset: boolean; max: number };
   fields: { name: string; kind: { Scalar?: { ty: Type; nullable: boolean; default: unknown } } }[];
 }
 interface SchemaDef {
@@ -240,15 +242,48 @@ export class Store<Row, Create, Key, Where = never, Unique = never, Update = nev
 
   /**
    * The rows that pass every condition, in the order of the index that answers them
-   * (`desc` for the other way), at most `take` of them.
+   * (`desc` for the other way), at most `take` of them. On a model with `@@paging(offset)`,
+   * `skip` passes over that many rows first: they are read and thrown away each time, so
+   * `skip + take` is at most the model's `max`.
    */
-  async findMany(query: { where?: Where; take?: number; desc?: boolean } = {}): Promise<Row[]> {
+  async findMany(query: { where?: Where; take?: number; skip?: number; desc?: boolean } = {}): Promise<Row[]> {
     const { w, values } = this.where(query.where as object | undefined);
-    if (query.take !== undefined && (!Number.isInteger(query.take) || query.take < 1)) {
-      throw invalid("take: a whole number, 1 or more");
+    this.whole(query.take);
+    if (query.skip !== undefined) {
+      const max = this.def.paging?.offset ? this.def.paging.max : undefined;
+      if (max === undefined) throw invalid(`${this.def.name} has no @@paging(offset): it takes no skip`);
+      if (!Number.isInteger(query.skip) || query.skip < 0 || query.take === undefined || query.skip + query.take > max) {
+        throw invalid(`${this.def.name}: skip needs take, and skip + take is at most ${max}`);
+      }
     }
-    const shape = { w, take: query.take, desc: query.desc === true ? true : undefined };
+    const shape = { w, take: query.take, skip: query.skip, desc: query.desc === true ? true : undefined };
     return ((await this.run("find", shape, values)) as unknown[]).map((row) => this.row(row));
+  }
+
+  private whole(take: number | undefined): void {
+    if (take !== undefined && (!Number.isInteger(take) || take < 1)) throw invalid("take: a whole number, 1 or more");
+  }
+
+  /**
+   * One page of the rows that pass every condition, on a model with `@@paging(cursor)`: at
+   * most `take` rows in the index's order, and `next`, the cursor to pass as `after` for the
+   * page behind it, or `null` at the end. A page reads its own rows only, however far in it
+   * is. The cursor is the index entry the page stopped at (the last value and the row's
+   * key), so rows written or removed between two pages neither repeat nor hide a row that
+   * stayed. It belongs to this `where` and `desc`.
+   */
+  async findPage(query: { where?: Where; take: number; after?: string | null; desc?: boolean }): Promise<{ rows: Row[]; next: string | null }> {
+    const { w, values } = this.where(query.where as object | undefined);
+    if (!this.def.paging?.cursor) throw invalid(`${this.def.name} has no @@paging(cursor)`);
+    if (query.take === undefined) throw invalid("take: a page needs it");
+    this.whole(query.take);
+    if (query.after !== undefined && query.after !== null && !/^([0-9a-f]{2})+$/.test(query.after)) {
+      throw invalid(`${this.def.name}: the cursor is not one of this query`);
+    }
+    const shape = { w, take: query.take, page: true, desc: query.desc === true ? true : undefined };
+    const reply = await this.run("find", shape, [...values, query.after ?? ""]);
+    const [rows, next] = Array.isArray(reply) ? reply : [[], null];
+    return { rows: (rows as unknown[]).map((row) => this.row(row)), next: next === null || next === undefined ? null : String(next) };
   }
 
   /** How many rows pass every condition. */

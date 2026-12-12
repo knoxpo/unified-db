@@ -46,6 +46,7 @@ model Visit in cache {
   note       Text?
 
   @@index([customerId, at])
+  @@paging(cursor, offset, max: 50)
 }
 
 model Team in cache {

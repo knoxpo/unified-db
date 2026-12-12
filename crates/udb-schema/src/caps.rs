@@ -36,6 +36,8 @@ pub struct Caps {
     /// A primary key of several fields.
     pub composite_key: bool,
     pub ttl: bool,
+    /// `@@paging`: a cursor or an offset on a client's query.
+    pub paging: bool,
 }
 
 const POSTGRESQL: Caps = Caps {
@@ -57,6 +59,7 @@ const POSTGRESQL: Caps = Caps {
     composites: true,
     composite_key: true,
     ttl: false,
+    paging: false,
 };
 
 // A row is one hash; unique values, indexes, defaults and relations are kept by the function
@@ -80,6 +83,7 @@ const REDIS: Caps = Caps {
     composites: false,
     composite_key: true,
     ttl: true,
+    paging: true,
 };
 
 /// What `source` supports. Every engine is named: none is what the others fall back to.
@@ -143,6 +147,7 @@ fn unsupported(m: &Model, caps: Caps) -> Option<&'static str> {
             "a primary key of several fields",
         ),
         (caps.ttl, m.ttl.is_some(), "@@ttl"),
+        (caps.paging, m.paging.is_some(), "@@paging"),
     ];
     checks
         .into_iter()
@@ -164,6 +169,7 @@ pub(crate) fn check(schema: &Schema) -> Result<()> {
                 ))),
                 // No datasource at all: the command run picks the database, as before.
                 None if m.ttl.is_some() => Err(at("@@ttl needs a redis datasource".into())),
+                None if m.paging.is_some() => Err(at("@@paging needs a redis datasource".into())),
                 None => continue,
             };
         };

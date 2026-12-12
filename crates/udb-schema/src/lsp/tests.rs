@@ -81,8 +81,7 @@ auth {
 "#;
 
 /// What only a redis datasource takes; `EVERYTHING` is for PostgreSQL.
-const KEYS: &str =
-    "datasource cache {\n  provider \"redis\"\n}\nmodel Session {\n  id Int @id\n  @@ttl(60)\n}\n";
+const KEYS: &str = "datasource cache {\n  provider \"redis\"\n}\nmodel Session {\n  id Int @id\n  @@ttl(60)\n  @@index([id])\n  @@paging(cursor, offset, max: 20)\n}\n";
 
 #[test]
 fn the_attribute_table_names_only_what_the_parser_accepts() {
@@ -98,7 +97,11 @@ fn the_attribute_table_names_only_what_the_parser_accepts() {
             attribute.name
         );
         for arg in attribute.args {
-            assert!(EVERYTHING.contains(&format!("{arg}: ")), "{arg}");
+            let named = format!("{arg}: ");
+            assert!(
+                EVERYTHING.contains(&named) || KEYS.contains(&named),
+                "{arg}"
+            );
         }
         // The snippet itself, with its placeholders removed, starts with the attribute name.
         assert!(attribute.snippet.starts_with(attribute.name));
@@ -1348,7 +1351,20 @@ fn a_model_is_placed_in_a_datasource_and_checked_against_it() {
         labels(&source.replace("model S in cache", "model S in |")),
         ["main", "cache"]
     );
-    has(&labels(&source.replace("  @@tenant", "  @@|")), &["ttl"]);
+    has(
+        &labels(&source.replace("  @@tenant", "  @@|")),
+        &["ttl", "paging"],
+    );
+    assert_eq!(
+        diagnostics(
+            &source.replace(
+                "  @@tenant",
+                "  @@index([id])\n  @@paging(cursor, offset, max: 20)"
+            ),
+            None
+        ),
+        json!([])
+    );
     let found = diagnostics(source, None);
     assert_eq!(
         found[0]["message"],

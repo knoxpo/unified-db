@@ -156,6 +156,12 @@ pub(crate) fn check_model(schema: &Schema, source: &str, m: &Model) -> Result<()
     if m.edge.is_some() || !m.traversals.is_empty() {
         return Err(no("@edge"));
     }
+    if m.paging.is_some() && indexes(m).is_empty() {
+        return Err(format!(
+            "@@paging pages the rows of an index, and `{}` has no `@@index`",
+            m.name
+        ));
+    }
     if (m.scalars()).any(|(_, s)| matches!(s.default, Some(DefaultValue::Call(_)))) {
         return Err(no("@default with a function"));
     }

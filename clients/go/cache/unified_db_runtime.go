@@ -1,4 +1,4 @@
-// udb:owned b985ef431785844c — written by `udb generate`; this file is yours to edit.
+// udb:owned c4f0c111aa9ddd51 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime of a generated Go client for a redis datasource. A row is one hash; its unique
 // values, indexes, defaults and relations are kept by the function library udb push loads
@@ -247,10 +247,17 @@ func (f Field[T]) SetNull() Change { return Change{f.name, null} }
 // Query is what Find reads: the rows that pass every condition, in the order of the index
 // that answers them (Desc for the other way), at most Take of them when Take is set. The
 // server refuses a query that no key, unique value or index answers.
+//
+// A model with @@paging(offset) takes Skip: that many rows are passed over first, read and
+// thrown away each time, so Skip + Take is at most the model's max. A model with
+// @@paging(cursor) takes After in FindPage. The server refuses either on a model whose
+// schema did not pick it.
 type Query struct {
 	Where []Cond
 	Take  int
 	Desc  bool
+	Skip  int
+	After string
 }
 
 // Store is the rows of one model: R a row, I the input of a write, K the key.
@@ -339,8 +346,7 @@ func (s *Store[R, I, K]) Update(ctx context.Context, key K, changes ...Change) (
 	return s.row(reply)
 }
 
-// Find gives the rows that pass every condition of the query.
-func (s *Store[R, I, K]) Find(ctx context.Context, q Query) ([]R, error) {
+func (q Query) shape() (map[string]any, []string) {
 	where, values := conditions(q.Where)
 	shape := map[string]any{"w": where}
 	if q.Take > 0 {
@@ -349,10 +355,53 @@ func (s *Store[R, I, K]) Find(ctx context.Context, q Query) ([]R, error) {
 	if q.Desc {
 		shape["desc"] = true
 	}
+	return shape, values
+}
+
+// Find gives the rows that pass every condition of the query.
+func (s *Store[R, I, K]) Find(ctx context.Context, q Query) ([]R, error) {
+	shape, values := q.shape()
+	if q.Skip > 0 {
+		shape["skip"] = q.Skip
+	}
+	if q.After != "" {
+		return nil, &Error{Code: "Invalid", Message: s.model + ": a cursor pages FindPage, not Find"}
+	}
 	reply, err := s.run(ctx, "find", shape, values)
 	if err != nil {
 		return nil, err
 	}
+	return s.rows(reply)
+}
+
+// FindPage gives one page of the rows that pass every condition, on a model with
+// @@paging(cursor): at most Take rows in the index's order, and the cursor to pass as After
+// for the page behind it, or "" at the end. A page reads its own rows only, however far in
+// it is. The cursor is the index entry the page stopped at (the last value and the row's
+// key), so rows written or removed between two pages neither repeat nor hide a row that
+// stayed. It belongs to this Where and Desc.
+func (s *Store[R, I, K]) FindPage(ctx context.Context, q Query) (rows []R, next string, err error) {
+	shape, values := q.shape()
+	if q.Skip > 0 {
+		return nil, "", &Error{Code: "Invalid", Message: s.model + ": a query pages by a cursor or by Skip, not both"}
+	}
+	shape["page"] = true
+	reply, err := s.run(ctx, "find", shape, append(values, q.After))
+	if err != nil {
+		return nil, "", err
+	}
+	parts, _ := reply.([]any)
+	if len(parts) != 2 {
+		return nil, "", fmt.Errorf("%s: the library answered with no page", s.model)
+	}
+	if parts[1] != nil {
+		next = fmt.Sprint(parts[1])
+	}
+	rows, err = s.rows(parts[0])
+	return rows, next, err
+}
+
+func (s *Store[R, I, K]) rows(reply any) ([]R, error) {
 	found, _ := reply.([]any)
 	rows := make([]R, 0, len(found))
 	for _, one := range found {

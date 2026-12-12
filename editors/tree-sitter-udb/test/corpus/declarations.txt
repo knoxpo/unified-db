@@ -840,3 +840,49 @@ model Session in cache {
       (arguments
         (argument
           value: (number))))))
+
+================================================================================
+A redis model that picks how its queries are paged
+================================================================================
+
+model Visit in cache {
+  id Int @id
+  at Int
+
+  @@index([at])
+  @@paging(cursor, offset, max: 50)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (model_declaration
+    (identifier)
+    (identifier)
+    (field
+      (identifier)
+      (type
+        (identifier))
+      (attribute
+        (identifier)))
+    (field
+      (identifier)
+      (type
+        (identifier)))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (list
+            (argument
+              (identifier))))))
+    (model_attribute
+      (identifier)
+      (arguments
+        (argument
+          (identifier))
+        (argument
+          (identifier))
+        (argument
+          (identifier)
+          (number))))))

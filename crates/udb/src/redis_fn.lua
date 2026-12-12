@@ -249,6 +249,16 @@ local function fill(md, row)
   end
 end
 
+-- A cursor travels as hex: an index entry holds bytes a client's text would not keep.
+local function tohex(s)
+  return (s:gsub('.', function(c) return string.format('%02x', c:byte()) end))
+end
+local function unhex(md, h)
+  if #h % 2 ~= 0 or h:find('%X') then fail('Invalid', md.name .. ': the cursor is not one of this query') end
+  return (h:gsub('%x%x', function(b) return string.char(tonumber(b, 16)) end))
+end
+local EXACT = 9007199254740992
+
 local OPERATORS = { ['=='] = true, ['!='] = true, ['<'] = true, ['<='] = true, ['>'] = true, ['>='] = true }
 
 local function holds(row, c)
@@ -272,9 +282,11 @@ end
 -- value or an index, in that order of preference. A model is never walked row by row: a
 -- query none of them answers is refused. Every condition is checked again on the row
 -- itself, so an index entry left behind by a row that expired gives nothing, and is removed.
--- opt: take (a count), desc, filter (a function of the row).
+-- opt: take (a count), desc, filter (a function of the row), skip (rows passed over first),
+-- after (the index entry to go on from). The second result is the entry the rows stop at
+-- when `take` cut them short and the index holds more: the cursor of the next page.
 local function scan(md, conds, opt)
-  local eq, out = {}, {}
+  local eq, out, skipped = {}, {}, 0
   for _, c in ipairs(conds) do
     if not md.f[c[1]] then fail('Invalid', md.name .. ' has no field ' .. tostring(c[1])) end
     -- An operator this does not know is refused: read as another, it would pass rows it should not.
@@ -287,6 +299,10 @@ local function scan(md, conds, opt)
       if not holds(row, c) then return end
     end
     if opt.filter and not opt.filter(row) then return end
+    if skipped < (opt.skip or 0) then
+      skipped = skipped + 1
+      return
+    end
     out[#out + 1] = { k, row }
   end
   local function covered(fields)
@@ -334,20 +350,38 @@ local function scan(md, conds, opt)
       elseif c[2] == '<=' then hi = '(' .. e .. '\255' end
     end
   end
-  -- ponytail: the whole range is read at once; page it with LIMIT if one index range ever
-  -- holds more members than a reply should.
-  local members = opt.desc and redis.call('ZREVRANGEBYLEX', best.at, hi, lo) or redis.call('ZRANGEBYLEX', best.at, lo, hi)
-  for _, m in ipairs(members) do
-    if opt.take and #out >= opt.take then break end
-    local k = m:sub(-5 - tonumber(m:sub(-5)), -6)
-    local row = load(md, k)
-    if not row or member(best, k, row) ~= m then
-      redis.call('ZREM', best.at, m)
-    else
-      keep(k, row)
+  if opt.after then
+    -- A cursor of another query, or of this model before its index changed, is refused.
+    if less(opt.after, lo:sub(2)) or less(hi:sub(2), opt.after) then
+      fail('Invalid', md.name .. ': the cursor is not one of this query')
     end
+    if opt.desc then hi = '(' .. opt.after else lo = '(' .. opt.after end
   end
-  return out
+  -- With `take` the range is read a batch at a time, so a page costs its own rows and not
+  -- the range's; without it the whole range is one reply.
+  local batch = opt.take and (opt.take + (opt.skip or 0) + 16)
+  local last = nil
+  while true do
+    local members
+    if opt.desc then
+      members = batch and redis.call('ZREVRANGEBYLEX', best.at, hi, lo, 'LIMIT', 0, batch) or redis.call('ZREVRANGEBYLEX', best.at, hi, lo)
+    else
+      members = batch and redis.call('ZRANGEBYLEX', best.at, lo, hi, 'LIMIT', 0, batch) or redis.call('ZRANGEBYLEX', best.at, lo, hi)
+    end
+    for _, m in ipairs(members) do
+      if opt.take and #out >= opt.take then return out, last end
+      local k = m:sub(-5 - tonumber(m:sub(-5)), -6)
+      local row = load(md, k)
+      if not row or member(best, k, row) ~= m then
+        redis.call('ZREM', best.at, m)
+      else
+        keep(k, row)
+      end
+      last = m
+    end
+    if not batch or #members < batch then return out end
+    if opt.desc then hi = '(' .. last else lo = '(' .. last end
+  end
 end
 
 local function insert(md, row, replace)
@@ -494,10 +528,36 @@ function ops.update(md, shape, args)
   for i, name in ipairs(shape.f or {}) do patch[name] = args[2 + #md.key + i] or NULL end
   return reply(md, update(md, k, old, patch))
 end
--- shape.w: {field, operator} pairs whose values follow; shape.take; shape.desc.
+local function whole(n, least)
+  return type(n) == 'number' and n >= least and n == math.floor(n) and n < EXACT
+end
+-- shape.w: {field, operator} pairs whose values follow; shape.take; shape.desc. A model with
+-- @@paging(offset) takes shape.skip; one with @@paging(cursor) takes shape.page, with the
+-- cursor of the page before as the value after the conditions', and answers the rows and
+-- the next cursor, or none at the end.
 function ops.find(md, shape, args)
+  local conds = conditions(shape, args, 3)
+  local opt = { take = shape.take, desc = shape.desc }
+  if shape.take ~= nil and not whole(shape.take, 1) then fail('Invalid', md.name .. ': take is a whole number, 1 or more') end
+  if shape.skip ~= nil then
+    local max = md.page and md.page.max
+    if not max then fail('Invalid', md.name .. ' has no @@paging(offset): it takes no skip') end
+    if shape.page then fail('Invalid', md.name .. ': a query pages by a cursor or by skip, not both') end
+    if not whole(shape.skip, 0) or not shape.take or shape.skip + shape.take > max then
+      fail('Invalid', md.name .. ': skip needs take, and skip + take is at most ' .. max)
+    end
+    opt.skip = shape.skip
+  end
+  if shape.page then
+    if not (md.page and md.page.cursor) then fail('Invalid', md.name .. ' has no @@paging(cursor)') end
+    if not shape.take then fail('Invalid', md.name .. ': a page needs take') end
+    local after = args[3 + #conds]
+    if after ~= nil and after ~= '' then opt.after = unhex(md, after) end
+  end
+  local hits, last = scan(md, conds, opt)
   local rows = {}
-  for i, hit in ipairs(scan(md, conditions(shape, args, 3), shape)) do rows[i] = reply(md, hit[2]) end
+  for i, hit in ipairs(hits) do rows[i] = reply(md, hit[2]) end
+  if shape.page then return { rows, last and tohex(last) or false } end
   return rows
 end
 function ops.count(md, shape, args)
@@ -593,7 +653,6 @@ register('refield')
 
 -- What compiled routines are written with. Values are Lua's own there: a number, a string,
 -- a boolean, nil for null. An integer is exact or the call fails.
-local EXACT = 9007199254740992
 local function exact(n)
   if n ~= n or n >= EXACT or n <= -EXACT or n ~= math.floor(n) then fail('Range', 'integer out of exact range') end
   return n

@@ -230,6 +230,42 @@ func TestRowsUniqueValuesIndexesDefaultsRelationsAndRoutinesHoldTogether(t *test
 		t.Fatalf("a query no index answers: %v", err)
 	}
 
+	// @@paging(cursor): pages of two, each with the cursor of the one behind it, are the
+	// rows once each, in order. @@paging(offset): Skip, capped by the model's max.
+	paged, after := []string{}, ""
+	for {
+		rows, next, err := db.Visit.FindPage(ctx, Query{Where: []Cond{f.CustomerId.Eq(7)}, Take: 2, After: after})
+		fatal("a page", err)
+		for _, row := range rows {
+			paged = append(paged, row.Token)
+		}
+		if after = next; after == "" {
+			break
+		}
+	}
+	if !reflect.DeepEqual(paged, []string{"t3", "t2", "t1"}) {
+		t.Fatalf("pages: %v", paged)
+	}
+	_, cursor, err := db.Visit.FindPage(ctx, Query{Where: []Cond{f.CustomerId.Eq(7)}, Take: 1})
+	fatal("a first page", err)
+	if _, _, err := db.Visit.FindPage(ctx, Query{Where: []Cond{f.CustomerId.Eq(8)}, Take: 1, After: cursor}); code(err) != "Invalid" {
+		t.Fatalf("a cursor of another query: %v", err)
+	}
+	if got := tokens(Query{Where: []Cond{f.CustomerId.Eq(7)}, Skip: 1, Take: 2}); !reflect.DeepEqual(got, []string{"t2", "t1"}) {
+		t.Fatalf("skip: %v", got)
+	}
+	if _, err := db.Visit.Find(ctx, Query{Where: []Cond{f.CustomerId.Eq(7)}, Skip: 49, Take: 2}); code(err) != "Invalid" {
+		t.Fatalf("skip + take past the model's max: %v", err)
+	}
+	// A model whose schema picked neither is refused both by the library.
+	byUser := []Cond{MemberFields.UserId.Eq("c")}
+	if _, err := db.Member.Find(ctx, Query{Where: byUser, Skip: 1, Take: 1}); code(err) != "Invalid" {
+		t.Fatalf("skip without @@paging(offset): %v", err)
+	}
+	if _, _, err := db.Member.FindPage(ctx, Query{Where: byUser, Take: 1}); code(err) != "Invalid" {
+		t.Fatalf("a page without @@paging(cursor): %v", err)
+	}
+
 	// An update moves the row's index entries and unique value with it.
 	moved, err := db.Visit.Update(ctx, first.Id, f.CustomerId.Set(8), f.Token.Set("t9"), f.Note.Set("moved"))
 	if err != nil || moved.CustomerId != 8 || moved.Token != "t9" || moved.Note == nil || *moved.Note != "moved" || !moved.At.Equal(first.At) {

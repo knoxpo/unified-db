@@ -376,6 +376,10 @@ pub struct Model {
     /// `@@ttl(seconds)`: a row is removed that long after it was last written. Redis only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u64>,
+    /// `@@paging(cursor, offset, max: n)`: how a client may page a query on this model. Redis
+    /// only; a model without it takes `take` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paging: Option<Paging>,
     /// Collection name inside `namespace`.
     pub table: String,
     pub namespace: String,
@@ -494,6 +498,20 @@ impl Relation {
     pub fn owns_key(&self) -> bool {
         !self.fields.is_empty()
     }
+}
+/// The ways a client may page a redis model's queries; the schema picks one or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paging {
+    /// `findPage`: resumes after the last index entry a page read, however far in it is.
+    pub cursor: bool,
+    /// `skip` on `findMany`: passes over that many rows, read and thrown away each time.
+    pub offset: bool,
+    /// The largest `skip + take` of one query.
+    pub max: u64,
+}
+impl Paging {
+    /// `max` when the schema gives none.
+    pub const MAX: u64 = 1000;
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Index {

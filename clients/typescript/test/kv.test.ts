@@ -40,6 +40,11 @@ test("every call is one FCALL: the model, the shape of the call, then each value
   assert.equal(await db.visit.count({ where: { customerId: 7 } }), 3);
   await db.visit.update("00010203-0405-0607-0809-0a0b0c0d0e0f", { note: null });
   assert.equal(await visits(db, { customerId: 7 }), 2n);
+  await db.visit.findMany({ where: { customerId: 7 }, skip: 4, take: 2 });
+  redis.log.pop();
+  const paged = recorder({ udb_cache_find: [[], "00ff"] });
+  assert.deepEqual(await (await createClient(paged)).visit.findPage({ where: { customerId: 7 }, take: 2, after: "0a" }), { rows: [], next: "00ff" });
+  assert.deepEqual(paged.log, [["FCALL", "udb_cache_find", "0", "Visit", '{"w":[["customerId","=="]],"take":2,"page":true}', '{"Int":7}', "0a"]]);
   const sent = redis.log.map((command) => command.map((arg) => arg.replace(/"rand":"[0-9a-f]{32}"/, '"rand":"…"')));
   assert.deepEqual(sent.slice(0, 6), [
     ["FCALL", "udb_cache_set", "0", "Session", '{"f":["token","customerId","tier","tags"],"rand":"…"}', '{"Text":"s1"}', '{"Int":9007199254740993}', '{"Text":"gold"}', '{"Array":[{"Text":"a"}]}'],
@@ -155,6 +160,48 @@ test("over a Redis server: rows, unique values, indexes, defaults, relations and
     assert.equal(await db.visit.count(), 5);
     // What no key or index answers is refused, not walked.
     await assert.rejects(db.visit.findMany({ where: { tier: "gold" } }), { code: "Invalid", message: /no key, unique value or index answers this query/ });
+
+    // @@paging(cursor): a page, and the cursor of the one behind it. A row written between
+    // two pages, before the cursor, neither repeats a row nor hides one.
+    const first2 = await db.visit.findPage({ where: { customerId: 7 }, take: 2 });
+    assert.deepEqual(first2.rows.map((v) => v.token), ["t3", "t2"]);
+    await db.visit.create({ token: "t0", customerId: 7, at: 5n });
+    const rest = await db.visit.findPage({ where: { customerId: 7 }, take: 2, after: first2.next });
+    assert.deepEqual([rest.rows.map((v) => v.token), rest.next], [["t1"], null]);
+    assert.equal(await db.visit.delete((await db.visit.findUnique({ token: "t0" }))!.id), true);
+    const newest = await db.visit.findPage({ where: { customerId: 7 }, take: 1, desc: true });
+    assert.deepEqual(newest.rows.map((v) => v.token), ["t1"]);
+    const older = await db.visit.findPage({ where: { customerId: 7 }, take: 5, desc: true, after: newest.next });
+    assert.deepEqual([older.rows.map((v) => v.token), older.next], [["t2", "t3"], null]);
+    // A cursor belongs to its query.
+    await assert.rejects(db.visit.findPage({ where: { customerId: 8 }, take: 1, after: first2.next }), { code: "Invalid", message: /the cursor is not one of this query/ });
+    // More rows than one read of the index brings, with a condition no index orders: every
+    // page is full until the last, and together they are the rows, once each, in order.
+    for (let i = 0; i < 60; i++) await db.visit.create({ token: `p${i}`, customerId: 100, at: BigInt(i), tier: i % 2 ? "standard" : "gold" });
+    const paged: string[] = [];
+    let after: string | null = null;
+    let pages = 0;
+    do {
+      const page: { rows: { token: string }[]; next: string | null } = await db.visit.findPage({ where: { customerId: 100, tier: "gold" }, take: 4, after });
+      assert.ok(page.rows.length === 4 || page.next === null);
+      paged.push(...page.rows.map((v) => v.token));
+      after = page.next;
+      pages++;
+    } while (after !== null);
+    assert.deepEqual(paged, Array.from({ length: 30 }, (_, i) => `p${i * 2}`));
+    assert.ok(pages === 8 || pages === 9, `${pages} pages`);
+    // @@paging(offset): skip passes over rows, and skip + take is capped by the model's max.
+    assert.deepEqual(await tokens({ where: { customerId: 100 }, skip: 10, take: 3 }), ["p10", "p11", "p12"]);
+    assert.deepEqual(await tokens({ where: { customerId: 100, tier: "gold" }, skip: 28, take: 5, desc: false }), ["p56", "p58"]);
+    assert.deepEqual(await tokens({ where: { customerId: 7 }, skip: 1, take: 2 }), ["t2", "t1"]);
+    await assert.rejects(db.visit.findMany({ where: { customerId: 7 }, skip: 49, take: 2 }), { code: "Invalid", message: /skip \+ take is at most 50/ });
+    await assert.rejects(redis.command(["FCALL", "udb_cache_find", "0", "Visit", '{"w":[["customerId","=="]],"take":2,"skip":49}', '{"Int":7}']), /UDB:Invalid Visit: skip needs take, and skip \+ take is at most 50/);
+    // A model whose schema picked neither takes neither, in the client and in the library.
+    await assert.rejects(db.member.findMany({ where: { userId: "c" }, skip: 1, take: 1 }), { code: "Invalid", message: /Member has no @@paging\(offset\)/ });
+    await assert.rejects(db.member.findPage({ where: { userId: "c" }, take: 1 }), { code: "Invalid", message: /Member has no @@paging\(cursor\)/ });
+    await assert.rejects(redis.command(["FCALL", "udb_cache_find", "0", "Member", '{"w":[["userId","=="]],"take":1,"skip":1}', '{"Text":"c"}']), /UDB:Invalid Member has no @@paging\(offset\)/);
+    await assert.rejects(redis.command(["FCALL", "udb_cache_find", "0", "Member", '{"w":[["userId","=="]],"take":1,"page":true}', '{"Text":"c"}', ""]), /UDB:Invalid Member has no @@paging\(cursor\)/);
+    await forget(db, { customerId: 100 });
 
     // An update moves the row's index entries and unique value with it.
     const moved = await db.visit.update(first.id, { customerId: 8, token: "t9", note: "moved" });

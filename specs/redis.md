@@ -51,6 +51,7 @@ model Member in cache {
 | `@map`, `@@map("name")` | `@@map` is the key prefix (default: the model's name). It is an ASCII identifier, so it has no `:`, and two models of a datasource cannot share one: a key of one model is never another's |
 | `@was("old")`, `@@was("old")` | a push renames the field in every row, or moves the rows to the new prefix (see Push) |
 | `@@ttl(seconds)` | the row is removed that many whole seconds after it was last written |
+| `@@paging(cursor)`, `@@paging(offset, max: n)`, `@@paging(cursor, offset)` | how a client may page the model's queries (see Paging); the model has an `@@index` |
 | `function`, `procedure` over the datasource's models | compiled into the library; one call each (see Routines) |
 
 A key field, and a field of `@unique` or `@@index`, is `Bool`, `Int`, `Text`, `Varchar`,
@@ -142,8 +143,46 @@ walking every row. In this order:
 Every condition is checked again on each row found, so a condition no index orders (a
 *residual*) narrows the rows an index gave. Conditions compare `Bool`, `Int`, `Text`,
 `Varchar`, `Uuid`, `Timestamp`, `Date`, `Time` and enum fields. Order is the index's;
-`take` stops after that many rows. The whole range is read in one call: a query that
-matches very many rows blocks the server while it runs.
+`take` stops after that many rows. With `take` the index is read a batch at a time, so a
+query costs the rows it reads, not the rows its range holds; without it the whole range is
+read in one call, and a query that matches very many rows blocks the server while it runs.
+
+### Paging
+
+A model picks how its queries are paged, and a query then uses what the model picked.
+Both are built; neither is on unless the schema says so, and the library refuses the one a
+model did not pick (`Session has no @@paging(offset): it takes no skip`).
+
+```
+model Visit in cache {
+  …
+  @@index([customerId, at])
+  @@paging(cursor, offset, max: 500)
+}
+```
+
+| | `@@paging(cursor)` | `@@paging(offset)` |
+| --- | --- | --- |
+| The query | `findPage({ where, take, after })` gives `{ rows, next }`; pass `next` as `after` | `findMany({ where, take, skip })` |
+| What a page costs | its own rows, however far in it is | every row before it too: they are read and thrown away |
+| The bound | none | `skip + take` is at most `max` (1000 when not given); `skip` needs `take` |
+| Rows written or removed between two pages | a row not changed in between is given once: never twice, never missed | rows shift: one may be given twice or missed |
+| Jump to page n | no: pages are walked in order | yes |
+
+- The cursor is the index entry the page stopped at: the values of the index's fields in
+  that row and the row's key, as hex. It is not a row count, so it stays right when rows
+  before it come and go. `next` is `null` (Go: `""`) when the index has no entry past the
+  page.
+- A cursor belongs to its `where` and `desc`. One that lies outside the range the query
+  reads is refused (`the cursor is not one of this query`); one of another query that
+  happens to lie inside it is not told apart.
+- A condition no index orders is checked on each row, so a page may hold fewer than `take`
+  rows only at the end: the library reads on until the page is full.
+- A query answered by the key or a unique value gives one row; its `next` is `null`.
+- `max` bounds the work of one call, since an offset query reads `skip + take` rows while
+  nothing else runs on the server.
+- PostgreSQL models take no `@@paging`: their client has `take`, `skip` and `cursor`
+  already ([schema-language.md](schema-language.md)).
 
 ## Routines
 
@@ -250,6 +289,9 @@ const db = await createClient(nodeRedis(await redis({ url }).connect()));
 const made = await db.session.create({ token: "abc", customerId: 7, tags: [] }); // defaults filled in Redis
 await db.session.findUnique({ token: "abc" }); // by the key or a unique value; or null
 await db.session.findMany({ where: { customerId: 7, createdAt: { gte: since } }, take: 20, desc: true });
+const page = await db.session.findPage({ where: { customerId: 7 }, take: 20 }); // @@paging(cursor): { rows, next }
+await db.session.findPage({ where: { customerId: 7 }, take: 20, after: page.next }); // the page behind it
+await db.session.findMany({ where: { customerId: 7 }, take: 20, skip: 40 }); // @@paging(offset)
 await db.session.count({ where: { customerId: 7 } });
 await db.session.update(made.id, { seenAt: new Date() }); // the row, or null
 await db.session.set({ ...made, tier: "gold" }); // the whole row, replacing any with its key
@@ -290,6 +332,8 @@ made, err := db.Session.Create(ctx, cache.SessionInput{Token: "abc", CustomerId:
 row, err := db.Session.Get(ctx, made.Id)                                             // nil when there is none
 f := cache.SessionFields
 rows, err := db.Session.Find(ctx, cache.Query{Where: []cache.Cond{f.CustomerId.Eq(7), f.CreatedAt.Ge(since)}, Take: 20, Desc: true})
+rows, next, err := db.Session.FindPage(ctx, cache.Query{Where: []cache.Cond{f.CustomerId.Eq(7)}, Take: 20, After: next}) // @@paging(cursor)
+rows, err = db.Session.Find(ctx, cache.Query{Where: []cache.Cond{f.CustomerId.Eq(7)}, Take: 20, Skip: 40})              // @@paging(offset)
 n, err := db.Session.Count(ctx, f.CustomerId.Eq(7))
 row, err = db.Session.Update(ctx, made.Id, f.SeenAt.Set(time.Now()), f.Note.SetNull())
 err = db.Session.Set(ctx, cache.SessionInput{…})          // the whole row
@@ -310,7 +354,9 @@ count, err := db.Visits(ctx, 7)                           // a routine: one call
 - Columns are `Bool`, `Int`, `Float`, `Text`, `Varchar`, an enum, `Uuid`, `Timestamp`,
   `Bytes`, `Json` and lists of these. A model with a `Decimal`, `Date`, `Time` or
   `Interval` column is refused by the generator, by name: not built yet.
-- Not in the Go client: reading the time a row has left (`ttl`).
+- Not in the Go client: reading the time a row has left (`ttl`), and refusing `Skip` or
+  `FindPage` before the call is sent: the Go client embeds no model, so the library refuses
+  them.
 
 Source: `crates/udb/src/go_redis.rs`, `crates/udb/src/runtime_kv.go`.
 
@@ -318,8 +364,10 @@ Source: `crates/udb/src/go_redis.rs`, `crates/udb/src/runtime_kv.go`.
 
 - Reading redis from an action. An action writing a redis model with a key of several
   fields.
-- Paging: a cursor on `findMany`, a bound or `chunk` on a routine's loop over rows, and
-  `setMany`/`getMany`/`deleteMany`. Aggregates other than `count` in the client.
+- A bound or `chunk` on a routine's loop over rows, and `setMany`/`getMany`/`deleteMany`.
+  Aggregates other than `count` in the client.
+- A `where` and `skip` typed per model in TypeScript: `skip` and `findPage` are on every
+  store, and refused at run time for a model that did not pick them.
 - A `where` type that admits only the queries an index answers: the server refuses the
   others at run time.
 - `udb explain` for a routine's commands.
@@ -351,6 +399,12 @@ query no index answers is refused; an update moves the row's index entries and u
 value; a row that expires leaves no ghost in an index and frees its unique value; a key of
 several fields; a relation refuses a missing parent and its `Cascade` removes the children;
 a function and a procedure run in the server.
+Run on 2026-12-13 against `redis:8` in Docker, in the same tests: pages of a cursor are the
+rows once each in order, across more rows than one read of the index brings and with a
+condition no index orders; a row written before the cursor between two pages is neither
+repeated nor hides one; a cursor of another query is refused; `skip` passes over rows and
+`skip + take` past `max` is refused by the client and by the library; a model without
+`@@paging` is refused both.
 
 `UDB_REDIS_URL=... go test ./cache/` in `clients/go`: the same behaviour through the Go
 client, and the stored text of a row is the TypeScript client's.

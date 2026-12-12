@@ -905,6 +905,7 @@ fn build_model(
         name: raw.name,
         datasource: raw.source,
         ttl: None,
+        paging: None,
         namespace: "public".into(),
         storage: StoragePolicy::Durable,
         was: None,
@@ -1229,6 +1230,36 @@ fn build_model(
                     Ok(seconds) if seconds > 0 => Some(seconds),
                     _ => return at(pos, "@@ttl takes whole seconds, 1 or more"),
                 }
+            }
+            "paging" => {
+                let mut paging = Paging {
+                    cursor: false,
+                    offset: false,
+                    max: Paging::MAX,
+                };
+                let max = args.named("max");
+                while let Some(kind) = args.take("kind") {
+                    match name(kind)?.as_str() {
+                        "cursor" => paging.cursor = true,
+                        "offset" => paging.offset = true,
+                        _ => return at(pos, "@@paging takes cursor, offset or both"),
+                    }
+                }
+                if !(paging.cursor || paging.offset) {
+                    return at(pos, "@@paging takes cursor, offset or both");
+                }
+                if let Some(max) = max {
+                    paging.max = match number::<u64>(&max) {
+                        Ok(max) if max > 0 && paging.offset => max,
+                        _ => {
+                            return at(
+                                max.pos,
+                                "max is the largest skip + take of @@paging(offset): a whole number, 1 or more",
+                            );
+                        }
+                    };
+                }
+                model.paging = Some(paging);
             }
             "shard" => model.shard = Some(shard(&mut args, pos)?),
             "allow" => {

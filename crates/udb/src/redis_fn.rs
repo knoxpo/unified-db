@@ -154,8 +154,15 @@ fn model(schema: &Schema, m: &Model) -> Result<String> {
         }
     }
     let ttl = m.ttl.map_or(String::new(), |ttl| format!(", ttl = {ttl}"));
+    let page = m.paging.map_or(String::new(), |p| {
+        let max = match p.offset {
+            true => format!(", max = {}", p.max),
+            false => String::new(),
+        };
+        format!(", page = {{cursor = {}{max}}}", p.cursor)
+    });
     Ok(format!(
-        "  [{name}] = {{name = {name}, p = {}, key = {}, order = {}{ttl},\n    f = {{{}}},\n    u = {}, x = {}, refs = {{{}}}, kids = {{{}}}}},\n",
+        "  [{name}] = {{name = {name}, p = {}, key = {}, order = {}{ttl}{page},\n    f = {{{}}},\n    u = {}, x = {}, refs = {{{}}}, kids = {{{}}}}},\n",
         text(&m.table),
         list(&m.primary_key),
         list(&order),
@@ -511,7 +518,7 @@ mod tests {
         let schema = udb_schema::parse(
             "datasource cache {\n  provider \"redis\"\n  url env(\"CACHE_URL\")\n}\n\
              enum Tier { basic gold }\n\
-             model Session {\n  id Uuid @id @default(uuid())\n  token Text @unique\n  customerId Int\n  tier Tier @default(\"basic\")\n  at Timestamp @default(now())\n  @@map(\"session\")\n  @@index([customerId, at])\n  @@ttl(60)\n}\n\
+             model Session {\n  id Uuid @id @default(uuid())\n  token Text @unique\n  customerId Int\n  tier Tier @default(\"basic\")\n  at Timestamp @default(now())\n  @@map(\"session\")\n  @@index([customerId, at])\n  @@ttl(60)\n  @@paging(cursor, offset, max: 50)\n}\n\
              function active(customerId: Int): Int {\n  return count(Session where Session.customerId == customerId && Session.tier != \"gold\")\n}\n",
         )
         .unwrap();
@@ -520,6 +527,7 @@ mod tests {
         for part in [
             "p = \"session\", key = {\"id\"}",
             "ttl = 60",
+            "page = {cursor = true, max = 50}",
             "[\"tier\"] = {t = \"Text\", e = {[\"basic\"] = true, [\"gold\"] = true}, d = \"{\\\"Text\\\":\\\"basic\\\"}\"}",
             "[\"id\"] = {t = \"Uuid\", d = \"uuid\"}",
             "u = {{at = \"session@unique:token\", f = {\"token\"}}}",

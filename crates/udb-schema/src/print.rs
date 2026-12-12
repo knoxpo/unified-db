@@ -394,6 +394,19 @@ pub fn print(schema: &Schema) -> String {
         if let Some(seconds) = m.ttl {
             attrs.push(format!("@@ttl({seconds})"));
         }
+        if let Some(p) = m.paging {
+            let mut parts = Vec::new();
+            if p.cursor {
+                parts.push("cursor".to_string());
+            }
+            if p.offset {
+                parts.push("offset".to_string());
+            }
+            if p.max != crate::ir::Paging::MAX {
+                parts.push(format!("max: {}", p.max));
+            }
+            attrs.push(format!("@@paging({})", parts.join(", ")));
+        }
         if let Some(was) = &m.was {
             attrs.push(format!("@@was({})", quote(was)));
         }
