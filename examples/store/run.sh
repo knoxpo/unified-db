@@ -2,7 +2,8 @@
 # Pushes the schema to its two PostgreSQL datasources, generates the clients from its
 # generator blocks, and runs:
 #   - the store program in TypeScript (on Node with node-postgres, and on Bun with its
-#     built-in driver when bun is installed) and in Go, each checked against expected.txt;
+#     built-in driver when bun is installed), in Go and in Rust, each checked against
+#     expected.txt;
 #   - typescript/sources.ts, which uses all three datasources, against expected-sources.txt.
 set -eu
 cd "$(dirname "$0")"
@@ -17,8 +18,8 @@ UDB=${UDB:-../../target/debug/udb}
 "$UDB" generate schema.udb
 [ -d typescript/node_modules/redis ] || (cd typescript && npm install --silent)
 
-runs="typescript go sources"
-if command -v bun > /dev/null; then runs="typescript bun go sources"; else echo "== bun not installed: skipping the Bun run"; fi
+runs="typescript go rust sources"
+if command -v bun > /dev/null; then runs="typescript bun go rust sources"; else echo "== bun not installed: skipping the Bun run"; fi
 status=0
 for run in $runs; do
   echo "== $run"
@@ -27,6 +28,7 @@ for run in $runs; do
     typescript) node typescript/main.ts > "$run.out" ;;
     bun) UDB_ADAPTER=bun bun typescript/main.ts > "$run.out" ;;
     go) (cd go && go run .) > "$run.out" ;;
+    rust) (cd rust && cargo run -q) > "$run.out" ;;
     sources) expected=expected-sources.txt; node typescript/sources.ts > "$run.out" ;;
   esac
   cat "$run.out"

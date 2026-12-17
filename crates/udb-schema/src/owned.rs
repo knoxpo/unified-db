@@ -47,9 +47,23 @@ fn hash(text: &str) -> String {
 
 /// `body` with the ownership header, in `//` comments (TypeScript, Go and Rust all read them).
 pub fn with_header(body: &str) -> String {
+    with_header_for("", body)
+}
+
+/// The comment mark of the file at `path`: `#` in TOML, `//` elsewhere.
+fn mark(path: &str) -> &'static str {
+    match path.ends_with(".toml") {
+        true => "#",
+        false => "//",
+    }
+}
+
+/// `body` with the ownership header, in the comments the file at `path` takes.
+pub fn with_header_for(path: &str, body: &str) -> String {
+    let mark = mark(path);
     format!(
-        "// {TAG}{} — written by `udb generate`; this file is yours to edit.\n\
-         // `udb generate --upgrade-runtime` replaces it only while it is unedited.\n{body}",
+        "{mark} {TAG}{} — written by `udb generate`; this file is yours to edit.\n\
+         {mark} `udb generate --upgrade-runtime` replaces it only while it is unedited.\n{body}",
         hash(body)
     )
 }
@@ -57,7 +71,10 @@ pub fn with_header(body: &str) -> String {
 /// The body of a file written by [`with_header`], and whether it is unedited.
 fn read(text: &str) -> Option<(&str, bool)> {
     let first = text.lines().next()?;
-    let recorded = first.strip_prefix("// ")?.strip_prefix(TAG)?.get(..16)?;
+    let marked = first
+        .strip_prefix("// ")
+        .or_else(|| first.strip_prefix("# "))?;
+    let recorded = marked.strip_prefix(TAG)?.get(..16)?;
     let body = text.splitn(3, '\n').nth(2)?;
     Some((body, hash(body) == recorded))
 }
@@ -142,7 +159,7 @@ pub fn place(
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&target, with_header(&file.body))?;
+            std::fs::write(&target, with_header_for(&file.path, &file.body))?;
         }
         out.push((target, placed));
     }
@@ -352,5 +369,36 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown adapter `mysql`")
         );
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    /// A TOML file takes its header in `#` comments, so it still parses, and is told
+    /// unedited from edited like any other owned file.
+    #[test]
+    fn a_toml_file_carries_its_header_in_its_own_comments() {
+        let dir = std::env::temp_dir().join(format!("udb-owned-toml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = |body: &str| File {
+            path: "Cargo.toml".into(),
+            body: body.into(),
+        };
+        let placed = place(&dir, &[file("[package]\n")], false, false).unwrap();
+        assert_eq!(placed[0].1, Placed::Written);
+        let text = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        assert!(text.starts_with("# udb:owned ") && text.ends_with("[package]\n"));
+        assert!(
+            text.lines().take(2).all(|line| line.starts_with('#')),
+            "{text}"
+        );
+        let upgraded = place(&dir, &[file("[package]\nname = \"a\"\n")], true, false).unwrap();
+        assert_eq!(upgraded[0].1, Placed::Upgraded);
+        std::fs::write(dir.join("Cargo.toml"), format!("{text}# mine\n")).unwrap();
+        let kept = place(&dir, &[file("[package]\n")], true, false).unwrap();
+        assert_eq!(kept[0].1, Placed::Edited);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

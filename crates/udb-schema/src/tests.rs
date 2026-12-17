@@ -1798,6 +1798,7 @@ fn a_generator_kind_must_match_its_provider() {
     for (kind, provider) in [
         ("client", "typescript"),
         ("client", "go"),
+        ("client", "rust"),
         ("diagram", "mermaid"),
         ("diagram", "drawio"),
     ] {
@@ -1808,7 +1809,7 @@ fn a_generator_kind_must_match_its_provider() {
     let cases = [
         (
             block("client", "mermaid"),
-            "a client generator's provider is typescript, go; `mermaid` is not one",
+            "a client generator's provider is typescript, go, rust; `mermaid` is not one",
         ),
         (
             block("diagram", "go"),

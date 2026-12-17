@@ -1,0 +1,9 @@
+[package]
+name = "testkit"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+deadpool-postgres = "0.15"
+tokio-postgres = "0.7"

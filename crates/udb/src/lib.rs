@@ -20,6 +20,7 @@ pub mod push;
 pub mod redis;
 pub mod redis_fn;
 pub mod redis_push;
+pub mod rust;
 pub mod stats;
 pub mod studio;
 

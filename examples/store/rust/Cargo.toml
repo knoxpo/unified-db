@@ -1,0 +1,18 @@
+# The store example in Rust: this program, and in db/ the crate `udb generate` writes.
+[package]
+name = "store-example"
+version = "0.0.0"
+edition = "2024"
+publish = false
+default-run = "store-example"
+
+[dependencies]
+store_db = { path = "db" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+debug = false
+
+# Its own workspace: not part of the repository's.
+[workspace]
+members = ["db"]

@@ -29,3 +29,9 @@ generator go {
   output  "."
   package "routed"
 }
+
+// The Rust client, held to the same routing (clients/rust/routed/tests).
+generator rust {
+  output  "../../rust/routed"
+  package "routed"
+}

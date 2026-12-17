@@ -88,3 +88,9 @@ generator go {
   package     "action"
   datasources "main"
 }
+
+// The Rust client of both datasources, as one crate (clients/rust/shop/tests).
+generator rust {
+  output  "../../../rust/shop"
+  package "shop"
+}

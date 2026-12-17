@@ -98,7 +98,7 @@ fn optional(ty: &Type) -> Result<String> {
 
 /// How SQL names a model's table. A tenant table has no schema: the connection's search path,
 /// set by `InTenant` for one transaction, picks the tenant.
-fn table_ref(m: &Model) -> String {
+pub(crate) fn table_ref(m: &Model) -> String {
     match m.tenant {
         true => ident(&m.table),
         false => qualified(&(m.namespace.clone(), m.table.clone())),
@@ -107,7 +107,12 @@ fn table_ref(m: &Model) -> String {
 
 /// The recursive query behind an edge model: records of `reached` within `$n` steps of the
 /// start key over the edge table, nearest first, never the start itself when both ends are one model.
-fn traverse_sql(edge: &Model, near: &[String], far: &[String], reached: &Model) -> Result<String> {
+pub(crate) fn traverse_sql(
+    edge: &Model,
+    near: &[String],
+    far: &[String],
+    reached: &Model,
+) -> Result<String> {
     let missing = || format!("{}: edge refers to an undeclared field", edge.name);
     let columns = |m: &Model, fields: &[String], alias: &str| -> Result<Vec<String>> {
         let columns = m.columns(fields).ok_or_else(missing)?;
@@ -1154,6 +1159,7 @@ mod tests {
             [
                 ("typescript", "./typescript"),
                 ("go", "./go/store"),
+                ("rust", "./rust/db"),
                 ("mermaid", "./diagrams"),
                 ("drawio", "./diagrams")
             ]

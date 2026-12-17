@@ -31,3 +31,9 @@ model Seat {
 
   @@map("seats")
 }
+
+// The Rust client of this schema (clients/rust/relations/tests).
+generator rust {
+  output  "../../rust/relations"
+  package "relations"
+}

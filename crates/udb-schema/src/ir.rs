@@ -358,13 +358,13 @@ impl RulesAt {
     }
 }
 /// The providers a generator of each kind takes.
-pub const CLIENT_PROVIDERS: [&str; 2] = ["typescript", "go"];
+pub const CLIENT_PROVIDERS: [&str; 3] = ["typescript", "go", "rust"];
 pub const DIAGRAM_PROVIDERS: [&str; 2] = ["mermaid", "drawio"];
 /// `generator name { provider "…" output "…" key "value" }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Generator {
     pub name: String,
-    /// `typescript` or `go`; the generator's name unless given.
+    /// `typescript`, `go` or `rust`; the generator's name unless given.
     pub provider: String,
     /// A directory, relative to the schema file.
     pub output: String,

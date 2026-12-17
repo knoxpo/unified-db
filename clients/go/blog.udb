@@ -71,3 +71,9 @@ model FeedCache {
   @@map("feed_cache")
   @@storage(MemoryOnly)
 }
+
+// The Rust client of this schema, held to the same behaviour (clients/rust/blog/tests).
+generator rust {
+  output  "../rust/blog"
+  package "blog"
+}

@@ -8,8 +8,9 @@
 | `store` | PostgreSQL 19 with pgvector | the store: tables, typed JSON, search, vectors, a graph of four edges, database logic (a function, two procedures, five triggers, three actions), access rules for three roles, identifiers made by the built-in crypto plugin |
 | `tasks` | Redis 8 | background tasks and caches of every kind, as keys, some with an expiry |
 
-Each model says where it lives with `model Name in source`. A TypeScript program and a Go
-program run the same steps against the `store` database and print the same lines; a second
+Each model says where it lives with `model Name in source`. A TypeScript program, a Go
+program and a Rust program run the same steps against the `store` database and print the
+same lines; a second
 TypeScript program, `typescript/sources.ts`, uses all three together.
 
 | File | What it is |
@@ -23,18 +24,20 @@ TypeScript program, `typescript/sources.ts`, uses all three together.
 | `models.udb` | `auth from Customer` (who a request runs as), the tables, their graph edges and the access rules on each: they refer to one another, so they share a file |
 | `storage.udb` | A partitioned history table |
 | `logic.udb` | The function, procedures, triggers and actions, each a `fn` |
-| `typescript/main.ts`, `go/main.go` | The two programs over `store` |
+| `typescript/main.ts`, `go/main.go`, `rust/src/main.rs` | The three programs over `store` |
 | `typescript/sources.ts` | One program over all three datasources |
 | `typescript/unified_db_identity.ts`, `unified_db_store.ts`, `unified_db_tasks.ts` | A generated client per datasource; the `tasks` one is a key-value client |
 | `typescript/unified_db.ts` | Generated: `createClient({ identity, store, tasks })` opens the three together |
 | `go/store/unified_db.go` | The generated Go client, of `store` alone (`datasources "store"` on its generator) |
+| `rust/db/` | The generated Rust crate `store_db`, one module per datasource it names: `src/store.rs` (PostgreSQL) and `src/tasks.rs` (Redis). `Cargo.toml`, `src/runtime.rs` and `src/runtime_kv.rs` are written once and then this project's own |
+| `bench.sh`, `go/bench/main.go`, `rust/src/bin/bench.rs` | The same statements timed through the Go and the Rust client |
 | `typescript/runtime/`, `typescript/adapters/`, `go/store/unified_db_runtime.go` | The runtime and the database adapters, written once by `udb generate` and then this project's own code: no client package is installed |
 | `diagrams/` | The schema drawn by `udb generate`: `er.mmd`, `class.mmd`, `usecase.mmd` and a `sequence-MODEL.mmd` per model with access rules (Mermaid), and the same as pages of `schema.drawio` |
-| `expected.txt` | What both store programs print |
+| `expected.txt` | What the three store programs print |
 | `expected-sources.txt` | What `sources.ts` prints |
 | `run.sh` | Push, generate, run all three, compare with the expected files |
 
-Needs Docker, Node 22.18+, Go 1.24+ and Rust (to build `udb`). Bun, when installed, runs the TypeScript program a second time on its built-in driver.
+Needs Docker, Node 22.18+, Go 1.24+ and Rust (to build `udb`, and for the Rust program). Bun, when installed, runs the TypeScript program a second time on its built-in driver.
 
 ## Run it
 
@@ -67,7 +70,7 @@ pushed to Redis.
 `run.sh` builds `udb` if needed, runs `udb push schema.udb`, runs `udb generate schema.udb`
 (which writes the clients and the diagrams from the `generator` blocks), installs `pg` and `redis` for the
 adapters once, and runs the store program in TypeScript on Node, again on Bun with `UDB_ADAPTER=bun`
-when Bun is installed, and in Go, then `sources.ts`. It exits non-zero if any output differs from
+when Bun is installed, in Go and in Rust, then `sources.ts`. It exits non-zero if any output differs from
 its expected file. Running it again is fine: the programs start by clearing their rows.
 
 ## What it shows

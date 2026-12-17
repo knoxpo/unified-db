@@ -89,3 +89,10 @@ generator go {
   package     "cache"
   datasources "cache"
 }
+
+// The Rust client of the redis datasource (clients/rust/cache/tests).
+generator rust {
+  output      "../../../rust/cache"
+  package     "cache"
+  datasources "cache"
+}

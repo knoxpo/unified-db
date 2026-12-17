@@ -328,7 +328,7 @@ static APP: App = App {
             "udb generate schema.udb --out ./db --package store",
         ])
         .notes(&[
-            "Generators: go, typescript, mermaid, drawio.",
+            "Generators: go, rust, typescript, mermaid, drawio.",
             "Each writes into its output directory, relative to FILE.",
             "The runtime and adapter files beside the clients are written once and are then yours.",
         ]),
@@ -538,7 +538,11 @@ fn is_redis(part: &udb_schema::Schema) -> bool {
 
 /// Writes generated files into `dir`. Only a file this tool wrote, which starts with the
 /// `@generated` marker in its first line, is replaced; checking all first means nothing is half written.
-fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Result<()> {
+fn write_generated(
+    dir: &Path,
+    files: Vec<(String, String)>,
+    format: Option<&[&str]>,
+) -> Result<()> {
     for (name, _) in &files {
         let target = dir.join(name);
         let generated = |text: String| {
@@ -556,13 +560,19 @@ fn write_generated(dir: &Path, files: Vec<(String, String)>, gofmt: bool) -> Res
     }
     fs::create_dir_all(dir)?;
     for (name, content) in files {
-        let target = dir.join(name);
+        let target = dir.join(&name);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&target, content)?;
-        if gofmt {
-            // Standard formatting when gofmt is installed; the code compiles either way.
-            let _ = std::process::Command::new("gofmt")
-                .arg("-w")
+        // rustfmt follows a crate root into its modules, the runtime the user owns among them:
+        // `src/lib.rs` is written formatted and left alone.
+        if let Some([formatter, arguments @ ..]) = format.filter(|_| !name.ends_with("lib.rs")) {
+            // Standard formatting when the formatter is installed; the code compiles either way.
+            let _ = std::process::Command::new(formatter)
+                .args(arguments)
                 .arg(&target)
+                .stderr(std::process::Stdio::null())
                 .status();
         }
         println!("wrote {}", target.display());
@@ -870,10 +880,14 @@ fn run(args: &[String]) -> Result<()> {
                     // `unified_db.ts`, which opens them together.
                     "typescript" => udb_schema::generate::typescript_files(&parts, "./runtime")
                         .map_err(|e| format!("{file}: {e}"))?,
+                    // A crate: one module per datasource, and `src/lib.rs`, which names them.
+                    "rust" => {
+                        udb::rust::generate(&parts, &package).map_err(|e| format!("{file}: {e}"))?
+                    }
                     "mermaid" | "drawio" => diagrams(&schema, &provider, list.as_deref())
                         .map_err(|e| format!("{file}: {e}"))?,
                     other => {
-                        return Err(format!("{file}: unknown generator provider `{other}`; use go, typescript, mermaid or drawio").into());
+                        return Err(format!("{file}: unknown generator provider `{other}`; use go, rust, typescript, mermaid or drawio").into());
                     }
                 };
                 use udb_schema::owned::{self, File};
@@ -907,9 +921,17 @@ fn run(args: &[String]) -> Result<()> {
                         );
                         all
                     }
+                    "rust" => {
+                        udb::rust::owned(&parts, &package).map_err(|e| format!("{file}: {e}"))?
+                    }
                     _ => Vec::new(),
                 };
-                write_generated(&dir, files, provider == "go")?;
+                let format: Option<&[&str]> = match provider.as_str() {
+                    "go" => Some(&["gofmt", "-w"]),
+                    "rust" => Some(&["rustfmt", "--edition", "2024"]),
+                    _ => None,
+                };
+                write_generated(&dir, files, format)?;
                 place_owned(&dir, &owned_files, upgrade, replace)?;
             }
         }
@@ -925,7 +947,7 @@ fn run(args: &[String]) -> Result<()> {
             if files.is_empty() {
                 println!("{file}: nothing to draw");
             }
-            write_generated(Path::new(out), files, false)?;
+            write_generated(Path::new(out), files, None)?;
         }
         ["validate", file] => {
             // The whole schema is checked; --datasource only picks what is reported.

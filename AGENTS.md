@@ -5,8 +5,8 @@ production-ready release.
 
 - Keep the schema language, the `udb` command line, tests and tooling logic in Rust. Do not
   introduce Python runtimes or helpers; shell scripts may orchestrate existing tools. The
-  generated clients (`clients/`) and the Studio's web interface (`studio/`) are TypeScript
-  and Go by nature; their database work stays in Rust behind `udb`.
+  generated clients (`clients/`) and the Studio's web interface (`studio/`) are TypeScript,
+  Go and Rust by nature; their database work stays in Rust behind `udb`.
 - One schema model (`udb-schema`) is the source for every backend, generator and editor
   feature. A backend never reinterprets the text.
 - Reject constructs a backend cannot honor exactly rather than approximating them, with an

@@ -28,6 +28,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The generated Rust clients, against the same servers. Those that need pgvector or a
+      # standby are skipped here; the driver benchmark is not built.
+      - run: cargo clippy --manifest-path clients/rust/Cargo.toml --workspace --exclude driver-bench --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path clients/rust/Cargo.toml --workspace --exclude driver-bench --locked
   web:
     runs-on: ubuntu-latest
     steps:

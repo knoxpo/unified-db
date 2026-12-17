@@ -1,0 +1,25 @@
+# udb:owned 59118b325cd28676 — written by `udb generate`; this file is yours to edit.
+# `udb generate --upgrade-runtime` replaces it only while it is unedited.
+[package]
+name = "blog"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# A datasource named `main` is the module src/main.rs, not a program.
+autobins = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+deadpool-postgres = "0.15"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+testkit = { path = "../testkit" }

@@ -39,6 +39,15 @@ generator go {
   datasources "store"
 }
 
+// A Rust crate of two datasources, one module each: `store` over PostgreSQL and `tasks`
+// over Redis. package: the crate's name.
+generator rust {
+  kind        "client"
+  output      "./rust/db"
+  package     "store_db"
+  datasources "store, tasks"
+}
+
 // Diagrams of the whole schema. diagrams: which to draw (default: er, class, usecase, sequence).
 generator mermaid {
   output "./diagrams"
