@@ -42,4 +42,4 @@ the method or type the Go client declares
 
 ::end-tabs
 
-The tab chosen is remembered across pages. There is no Rust tab: `udb` does not generate a Rust client yet.
+The tab chosen is remembered across pages. There is no Rust tab yet: the [Rust client](/docs/clients/rust) has a page of its own.

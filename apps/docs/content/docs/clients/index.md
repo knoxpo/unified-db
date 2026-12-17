@@ -254,7 +254,7 @@ err = db.LoadCategoryChildren(ctx, roots)
 
 ::end-tabs
 
-A model that another datasource publishes and this one subscribes to (a mirror) is read-only in both clients: TypeScript types it without write methods and the runtime refuses a write; Go's `Create`, `Update` and `Delete` return an error.
+A model that another datasource publishes and this one subscribes to (a mirror) is read-only in every client: TypeScript types it without write methods and the runtime refuses a write; Go's `Create`, `Update` and `Delete` return an error.
 
 ### Transactions
 
@@ -493,7 +493,7 @@ db.Routed() // Route{Target, Standby, Pinned}
 
 ::end-tabs
 
-Rules both clients follow:
+Rules every client follows:
 
 - At connect the client asks each connection `pg_is_in_recovery()`. The first must be the primary and each standby a standby, or the client is refused.
 - A client never reads from a standby anything older than its own last write. After a write it takes the primary's position and uses a standby only once it has replayed up to it.

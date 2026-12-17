@@ -118,7 +118,7 @@ What it selects depends on the command:
 | `diff`, `push` | Only that datasource, PostgreSQL or Redis. |
 | `partitions`, `advise`, `cluster check`, `migrate`, `outbox` | Only that PostgreSQL datasource. Naming a Redis one is an error: these commands have nothing to do for it. |
 | `stats` | Only that datasource's server. |
-| `generate --out DIR` | The datasource the Go client holds. |
+| `generate --out DIR` | The datasources the client holds; a Go client holds one. |
 | `explain`, `format`, `diagram`, `studio`, `generate` (without `--out`), `info`, `tenants` | Not used. |
 
 With `--url` and no `--datasource`, on a schema that has a PostgreSQL datasource and a Redis one, the URL is taken to name the PostgreSQL database and the Redis datasource is skipped, with a note on standard error.
