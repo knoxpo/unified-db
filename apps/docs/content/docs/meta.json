@@ -1,0 +1,25 @@
+{
+  "modules": [
+    {
+      "title": "Guide",
+      "description": "The language, the backends and how they fit",
+      "sections": [
+        { "title": "Getting started", "pages": ["index", "installation", "getting-started"] },
+        { "title": "Language", "pages": ["language"] },
+        { "title": "Backends", "pages": ["postgresql", "redis"] },
+        { "title": "Concepts", "pages": ["architecture"] },
+        { "title": "Tools", "pages": ["studio", "editors", "diagrams"] }
+      ]
+    },
+    {
+      "title": "CLI",
+      "description": "Every udb command and flag",
+      "sections": [{ "title": "Command line", "pages": ["cli"] }]
+    },
+    {
+      "title": "Clients",
+      "description": "The generated TypeScript and Go clients",
+      "sections": [{ "title": "API reference", "pages": ["clients"] }]
+    }
+  ]
+}

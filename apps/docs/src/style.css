@@ -1,0 +1,250 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+
+/* Tailwind scans the Fumadocs UI components for the classes they use. */
+@source "../node_modules/fumadocs-ui/dist/**/*.js";
+
+/* The logo's terracotta and amber, as a Fumadocs color theme. */
+@theme {
+  --color-fd-background: hsl(30, 55%, 97%);
+  --color-fd-foreground: hsl(18, 40%, 14%);
+  --color-fd-primary: hsl(15, 62%, 42%);
+  --color-fd-primary-foreground: hsl(30, 55%, 97%);
+  --color-fd-border: hsla(20, 45%, 62%, 0.4);
+  --color-fd-ring: hsl(15, 62%, 42%);
+  --color-fd-accent: hsl(28, 65%, 91%);
+  --color-fd-accent-foreground: hsl(15, 60%, 26%);
+  --color-fd-muted: hsl(30, 45%, 93%);
+  --color-fd-muted-foreground: hsl(20, 18%, 36%);
+  --color-fd-secondary: hsl(28, 55%, 90%);
+  --color-fd-secondary-foreground: hsl(18, 45%, 18%);
+  --color-fd-card: hsl(30, 55%, 95%);
+  --color-fd-card-foreground: hsl(18, 40%, 14%);
+  --color-fd-popover: hsl(30, 55%, 98%);
+  --color-fd-popover-foreground: hsl(18, 40%, 14%);
+}
+.dark {
+  --color-fd-background: hsl(20, 14%, 7%);
+  --color-fd-foreground: hsl(30, 40%, 90%);
+  --color-fd-primary: hsl(22, 82%, 68%);
+  --color-fd-primary-foreground: hsl(20, 30%, 8%);
+  --color-fd-border: hsla(22, 40%, 45%, 0.3);
+  --color-fd-ring: hsl(22, 82%, 68%);
+  --color-fd-accent: hsl(20, 18%, 16%);
+  --color-fd-accent-foreground: hsl(26, 80%, 78%);
+  --color-fd-muted: hsl(20, 14%, 12%);
+  --color-fd-muted-foreground: hsl(28, 16%, 66%);
+  --color-fd-secondary: hsl(20, 16%, 15%);
+  --color-fd-secondary-foreground: hsl(30, 40%, 90%);
+  --color-fd-card: hsl(20, 14%, 10%);
+  --color-fd-card-foreground: hsl(30, 40%, 90%);
+  --color-fd-popover: hsl(20, 14%, 8%);
+  --color-fd-popover-foreground: hsl(30, 40%, 90%);
+}
+
+/* The logo ships a light and a dark drawing; show the one for the theme. */
+.udb-logo-dark,
+.dark .udb-logo-light {
+  display: none;
+}
+.dark .udb-logo-dark {
+  display: block;
+}
+
+/* Figures are inline SVG drawn in the theme's colors. */
+.udb-figure {
+  margin-block: 1.5rem;
+  overflow-x: auto;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.75rem;
+  background: var(--color-fd-card);
+  padding: 1.25rem;
+}
+.udb-figure svg {
+  display: block;
+  margin-inline: auto;
+  min-width: 40rem;
+  max-width: 100%;
+  height: auto;
+}
+
+/* The home page's listing renders Shiki variables without a Shiki container. */
+.shiki span {
+  color: var(--shiki-light);
+}
+.dark .shiki span {
+  color: var(--shiki-dark);
+}
+
+/* Landing page effects. */
+.udb-grid {
+  background-image:
+    linear-gradient(to right, var(--color-fd-border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--color-fd-border) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, black 30%, transparent 75%);
+  opacity: 0.55;
+}
+.udb-glow {
+  background: radial-gradient(
+    closest-side,
+    color-mix(in oklab, var(--color-fd-primary) 30%, transparent),
+    transparent
+  );
+  filter: blur(40px);
+}
+.udb-gradient-text {
+  background: linear-gradient(100deg, #c9603f, #eb964b);
+  background-clip: text;
+  color: transparent;
+}
+.udb-rise {
+  animation: udb-rise 700ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+.udb-float {
+  animation: udb-float 5s ease-in-out infinite;
+}
+.udb-flow {
+  stroke-dasharray: 6 4;
+  animation: udb-flow 1.2s linear infinite;
+}
+.udb-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    400px circle at 0% 0%,
+    color-mix(in oklab, var(--color-fd-primary) 10%, transparent),
+    transparent 60%
+  );
+  opacity: 0;
+  transition: opacity 200ms;
+  pointer-events: none;
+}
+.udb-card:hover::after {
+  opacity: 1;
+}
+@keyframes udb-rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+@keyframes udb-float {
+  50% {
+    transform: translateY(-8px);
+  }
+}
+@keyframes udb-flow {
+  to {
+    stroke-dashoffset: -10;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .udb-rise,
+  .udb-float,
+  .udb-flow {
+    animation: none;
+  }
+}
+
+/* Build-highlighted code: one block, not per-line inline code. */
+.prose pre.shiki code,
+.prose pre.shiki .line {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding-block: 0;
+  font-size: inherit;
+}
+.prose pre.shiki code {
+  display: grid;
+  padding: 0;
+}
+
+/* Prose inside a tab of a tab group. */
+.udb-tab > div > :is(p, ul, ol) {
+  margin-block: 0.5rem;
+  padding-inline: 1rem;
+  font-size: 0.875rem;
+}
+
+/*
+ * Docs header: one row that spans the whole window, with its border edge to edge. The section
+ * links replace Fumadocs' second row of tabs, which stays in the mobile sidebar.
+ */
+#nd-subnav {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+#nd-subnav > [data-header-body] {
+  grid-column: 2 / -2;
+  border-bottom: 0;
+}
+#nd-subnav > [data-header-tabs] {
+  display: none;
+}
+@media (min-width: 64rem) {
+  #nd-notebook-layout:has(> #nd-subnav) {
+    --fd-header-height: 3.5rem;
+  }
+  #nd-subnav > [data-header-body] > div:first-child {
+    flex: none;
+  }
+  #nd-subnav > [data-header-body] > [data-search-full] {
+    margin-inline-start: auto;
+    max-width: 16rem;
+  }
+  #nd-subnav > [data-header-body] > div:last-child {
+    flex: none;
+    padding-inline-start: 0.75rem;
+  }
+}
+
+/* Coloured icon tile for the sidebar's module menu. */
+.udb-tile {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.375rem;
+  background: color-mix(in oklab, var(--udb-tone) 16%, transparent);
+  color: var(--udb-tone);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--udb-tone) 28%, transparent);
+}
+.udb-tile svg {
+  width: 62%;
+  height: 62%;
+}
+
+/* Anchors land below the sticky header, and below the "On this page" bar on narrower screens. */
+html {
+  scroll-padding-top: 7rem;
+}
+@media (min-width: 80rem) {
+  html {
+    scroll-padding-top: 4.5rem;
+  }
+}
+
+.udb-table-scroll {
+  overflow-x: auto;
+  margin-block: 1.5em;
+  -webkit-overflow-scrolling: touch;
+}
+.udb-table-scroll > table {
+  margin-block: 0;
+}
+@media (max-width: 40rem) {
+  .udb-table-scroll :is(th, td) {
+    min-width: 9rem;
+  }
+  .udb-table-scroll :is(th, td):first-child {
+    min-width: 7rem;
+  }
+}

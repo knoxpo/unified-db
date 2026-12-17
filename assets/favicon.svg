@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="40 36 176 176">
+  <title>Unified DB</title>
+  <style>
+    .o { stroke: #3a1d12 } .f { fill: #3a1d12 } .b { fill: #fbdcb9 }
+    @media (prefers-color-scheme: dark) { .o { stroke: #fbe3cc } .f { fill: #fff1e2 } .b { fill: #7a4129 } }
+  </style>
+  <path class="o b" d="M52 76 V178 A76 26 0 0 0 204 178 V76 Z" stroke-width="10" stroke-linejoin="round"/>
+  <path class="o" d="M128 50 A76 26 0 0 0 128 102 Z" fill="#da7756" stroke-width="10" stroke-linejoin="round"/>
+  <path class="o" d="M128 50 A76 26 0 0 1 128 102 Z" fill="#eb964b" stroke-width="10" stroke-linejoin="round"/>
+  <ellipse class="f" cx="104" cy="140" rx="10" ry="14"/>
+  <ellipse class="f" cx="152" cy="140" rx="10" ry="14"/>
+  <path class="o" d="M116 164 Q128 176 140 164" fill="none" stroke-width="8" stroke-linecap="round"/>
+</svg>

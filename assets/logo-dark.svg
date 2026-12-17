@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="udb-logo-dark">
+  <title id="udb-logo-dark">Unified DB</title>
+  <defs>
+    <linearGradient id="udb-logo-dark-body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5a3122"/>
+      <stop offset="0.55" stop-color="#7a4129"/>
+      <stop offset="1" stop-color="#9a5433"/>
+    </linearGradient>
+    <linearGradient id="udb-logo-dark-left" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#c9603f"/>
+      <stop offset="1" stop-color="#e58a66"/>
+    </linearGradient>
+    <linearGradient id="udb-logo-dark-right" x1="1" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#eb964b"/>
+      <stop offset="1" stop-color="#f6bd7a"/>
+    </linearGradient>
+  </defs>
+  <!-- soft ground shadow -->
+  <ellipse cx="128" cy="232" rx="74" ry="10" fill="#000000" opacity="0.35"/>
+  <!-- one body: the schema every store shares -->
+  <path d="M52 76 V190 A76 26 0 0 0 204 190 V76 Z" fill="url(#udb-logo-dark-body)" stroke="#fbe3cc" stroke-width="6" stroke-linejoin="round"/>
+  <!-- a lower disc seam -->
+  <path d="M52 152 A76 26 0 0 0 204 152" fill="none" stroke="#fbe3cc" stroke-opacity="0.3" stroke-width="3" stroke-linecap="round"/>
+  <!-- the lid: two stores that join in the middle -->
+  <path d="M128 50 A76 26 0 0 0 128 102 Z" fill="url(#udb-logo-dark-left)" stroke="#fbe3cc" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M128 50 A76 26 0 0 1 128 102 Z" fill="url(#udb-logo-dark-right)" stroke="#fbe3cc" stroke-width="6" stroke-linejoin="round"/>
+  <!-- glossy highlight -->
+  <path d="M70 118 V150" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="8" stroke-linecap="round"/>
+  <!-- blush -->
+  <ellipse cx="90" cy="160" rx="13" ry="8" fill="#f4a3a8" opacity="0.75"/>
+  <ellipse cx="166" cy="160" rx="13" ry="8" fill="#f4a3a8" opacity="0.75"/>
+  <!-- eyes -->
+  <ellipse cx="106" cy="140" rx="8" ry="11" fill="#fff1e2"/>
+  <ellipse cx="150" cy="140" rx="8" ry="11" fill="#fff1e2"/>
+  <circle cx="109" cy="135.500" r="3.200" fill="#ffffff"/>
+  <circle cx="153" cy="135.500" r="3.200" fill="#ffffff"/>
+  <!-- smile -->
+  <path d="M118 158 Q128 168 138 158" fill="none" stroke="#fff1e2" stroke-width="5" stroke-linecap="round"/>
+</svg>

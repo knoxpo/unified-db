@@ -98,6 +98,22 @@ the `udb` process. A record is inserted, edited or deleted one at a time by its 
 key; anything wider goes through the console, as written, and is not undone. A graph view
 follows foreign keys between records and shows the statements it read.
 
+## Documentation site
+
+[apps/docs](apps/docs) is the documentation site: Markdown pages in `apps/docs/content/docs`,
+rendered at build time and shown with Fumadocs UI. It needs [Bun](https://bun.sh). The logo is
+in [assets/](assets).
+
+```sh
+cd apps/docs
+bun install
+bun run dev      # render the pages, then serve them with reload on change
+bun run check    # render, type-check, build to dist/ with one HTML entry per route
+```
+
+A link to a page or heading that does not exist, or a page no `meta.json` lists, stops the
+build.
+
 ## Limits
 
 - Experimental: formats, commands and generated code may change without migration.

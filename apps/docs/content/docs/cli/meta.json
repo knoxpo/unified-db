@@ -1,0 +1,19 @@
+{
+  "pages": [
+    "---Schema---",
+    "validate-format",
+    "explain",
+    "generate-diagram",
+    "---Database---",
+    "diff-push",
+    "migrate",
+    "partitions-tenants-advise",
+    "cluster",
+    "outbox",
+    "---Inspect---",
+    "info-stats",
+    "studio",
+    "---Tooling---",
+    "lsp-completions"
+  ]
+}
