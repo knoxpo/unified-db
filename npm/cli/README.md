@@ -1,6 +1,6 @@
 # @knoxpo/udb
 
-The `udb` command line of [Unified DB](https://knoxpo.github.io/unified-db/): one `.udb` schema
+The `udb` command line of [Unified DB](https://unified-orm.knoxpo.com/): one `.udb` schema
 for PostgreSQL and Redis, pushed, migrated and turned into typed TypeScript and Go clients.
 Experimental.
 

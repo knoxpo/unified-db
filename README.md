@@ -103,7 +103,7 @@ follows foreign keys between records and shows the statements it read.
 Prebuilt `udb` binaries for macOS, Linux and Windows are attached to GitHub releases, with an
 install script that fetches them; an npm launcher is prepared for later; `./install.sh`
 builds from this checkout instead. The
-[installation page](https://knoxpo.github.io/unified-db/docs/installation) has each way.
+[installation page](https://unified-orm.knoxpo.com/docs/installation) has each way.
 [docs/releasing.md](docs/releasing.md) says how a release is built, checked and published, and
 why the crates are not on crates.io yet. No release has been published so far.
 

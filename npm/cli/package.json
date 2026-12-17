@@ -8,7 +8,7 @@
     "url": "git+https://github.com/knoxpo/unified-db.git",
     "directory": "npm/cli"
   },
-  "homepage": "https://knoxpo.github.io/unified-db/",
+  "homepage": "https://unified-orm.knoxpo.com/",
   "bugs": "https://github.com/knoxpo/unified-db/issues",
   "keywords": ["udb", "unified-db", "schema", "postgresql", "redis", "cli"],
   "bin": {
