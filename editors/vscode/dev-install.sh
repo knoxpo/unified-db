@@ -11,9 +11,9 @@ cd "$here"
 [ $# -gt 0 ] || set -- code
 
 echo "== package"
-[ -d node_modules ] || npm install --no-audit --no-fund
+[ -x node_modules/.bin/vsce ] || npm ci --no-audit --no-fund
 rm -f ./*.vsix
-npx --yes @vscode/vsce package --allow-missing-repository >/dev/null
+node_modules/.bin/vsce package >/dev/null
 vsix=$(ls ./*.vsix)
 
 for editor in "$@"; do

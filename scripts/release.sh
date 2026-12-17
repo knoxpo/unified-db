@@ -98,24 +98,26 @@ launcher() {
 editors() {
   check >/dev/null
   rm -rf "$out/vscode" && mkdir -p "$out/vscode"
-  (cd "$root/editors/vscode" && npm ci --no-audit --no-fund >/dev/null &&
-    npx --yes @vscode/vsce package -o "$out/vscode/" >/dev/null)
+  (cd "$root/editors/vscode" && npm ci --no-audit --no-fund --ignore-scripts >/dev/null &&
+    node_modules/.bin/vsce package -o "$out/vscode/" >/dev/null)
   echo "packaged $(ls "$out/vscode")"
 }
 
 # Publishes the .vsix to the VS Code Marketplace (VSCE_PAT) and Open VSX (OVSX_PAT). Neither
 # registry has a dry run: without --yes this only shows what the package holds.
 extensions() {
-  local vsix; vsix=$(ls "$out"/vscode/*.vsix)
+  local vsix bin="$root/editors/vscode/node_modules/.bin"; vsix=$(ls "$out"/vscode/*.vsix)
+  # vsce and ovsx are the exact versions in editors/vscode/package-lock.json, never fetched here.
+  [ -x "$bin/vsce" ] && [ -x "$bin/ovsx" ] || (cd "$root/editors/vscode" && npm ci --no-audit --no-fund --ignore-scripts >/dev/null)
   if [ "${1:-}" != "--yes" ]; then
-    npx --yes @vscode/vsce ls --packagePath "$vsix" 2>/dev/null | grep -v '^node_modules/' || true
+    "$root/editors/vscode/node_modules/.bin/vsce" ls --packagePath "$vsix" 2>/dev/null | grep -v '^node_modules/' || true
     echo "would publish $(basename "$vsix") to the VS Code Marketplace and Open VSX"
     return
   fi
   [ -n "${VSCE_PAT:-}" ] || { echo "release: set VSCE_PAT to publish to the VS Code Marketplace" >&2; exit 1; }
   [ -n "${OVSX_PAT:-}" ] || { echo "release: set OVSX_PAT to publish to Open VSX" >&2; exit 1; }
-  npx --yes @vscode/vsce publish --skip-duplicate --packagePath "$vsix"
-  npx --yes ovsx publish --skip-duplicate "$vsix"
+  "$bin/vsce" publish --skip-duplicate --packagePath "$vsix"
+  "$bin/ovsx" publish --skip-duplicate "$vsix"
 }
 
 sums() {
