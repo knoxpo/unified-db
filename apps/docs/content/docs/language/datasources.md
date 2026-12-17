@@ -215,15 +215,15 @@ A generator is `generator name { key "value" … }`. Every value is a quoted str
 | `provider` | `"typescript"`, `"go"`, `"mermaid"` or `"drawio"`. Defaults to the block's name | all |
 | `kind` | `"client"` or `"diagram"`. Optional; the provider must be of that kind | all |
 | `datasources` | the datasources whose models the client holds, comma separated: `"main, cache"`. All of them when absent | clients |
-| `package` | the Go package name. Default `db` | `go` |
+| `package` | the Go package name, or the Rust crate name. Default `db` | `go`, `rust` |
 | `adapters` | the driver adapters to write, comma separated | `typescript` |
 | `diagrams` | the diagrams to draw, comma separated. Default `er, class, usecase, sequence` | `mermaid`, `drawio` |
 
 The parser checks `output`, that no key repeats, and `kind` against `provider`. It keeps every other key as an option without checking its name, so a misspelt key is not reported; `provider` and the options are checked when `udb generate` runs.
 
 ```text
-schema.udb:2:1: a client generator's provider is typescript, go; `mermaid` is not one
-schema.udb: unknown generator provider `x`; use go, typescript, mermaid or drawio
+schema.udb:2:1: a client generator's provider is typescript, go, rust; `mermaid` is not one
+schema.udb: unknown generator provider `x`; use go, rust, typescript, mermaid or drawio
 ```
 
 ### Clients

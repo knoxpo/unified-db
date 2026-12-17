@@ -40,7 +40,7 @@ const features = [
   },
   {
     title: 'Typed clients',
-    body: 'TypeScript and Go clients generated into your project with their runtime. Connection URLs stay in the environment.',
+    body: 'TypeScript, Go and Rust clients generated into your project with their runtime. Connection URLs stay in the environment.',
     href: '/docs/clients',
     glyph: 'M5 5h5v5H5zM14 14h5v5h-5zM10 7.500h4.500V14',
   },
@@ -126,7 +126,7 @@ const stages: Array<[string, string]> = [
   ['schema.udb', 'models, rules, logic'],
   ['udb validate', 'one schema model, checked per backend'],
   ['udb push · migrate', 'PostgreSQL and Redis match it'],
-  ['udb generate', 'typed TypeScript and Go clients'],
+  ['udb generate', 'typed TypeScript, Go and Rust clients'],
 ];
 
 export function Home({ listing, version }: { listing: SyntaxToken[]; version: string }) {
@@ -161,8 +161,8 @@ export function Home({ listing, version }: { listing: SyntaxToken[]; version: st
               A <code className="font-mono text-base">.udb</code> file describes the models, access
               rules and logic of the databases an application uses. The{' '}
               <code className="font-mono text-base">udb</code> command line checks it, pushes it to
-              PostgreSQL and Redis, writes migrations, and generates typed TypeScript and Go
-              clients.
+              PostgreSQL and Redis, writes migrations, and generates typed TypeScript, Go and
+              Rust clients.
             </p>
             <div
               className="udb-rise mt-8 flex flex-wrap items-center gap-3"

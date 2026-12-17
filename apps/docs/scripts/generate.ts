@@ -272,7 +272,7 @@ await writeFile(
 // root-relative.
 const site = (process.env.DOCS_URL || process.env.DOCS_BASE || '').replace(/\/$/, '');
 const summary =
-  'Unified DB (UDB) is an experimental schema language and toolchain over PostgreSQL and Redis: one .udb schema describes models, access rules and logic; the udb command line checks it, pushes it, writes migrations, and generates typed TypeScript and Go clients.';
+  'Unified DB (UDB) is an experimental schema language and toolchain over PostgreSQL and Redis: one .udb schema describes models, access rules and logic; the udb command line checks it, pushes it, writes migrations, and generates typed TypeScript, Go and Rust clients.';
 const link = (url: string) => `${site}${markdownPath(url.replace(/\/$/, ''))}`;
 const sections = new Map<string, ReferencePage[]>();
 const full: string[] = [];

@@ -8,7 +8,9 @@ generates typed clients, reports server statistics and opens a Studio on the dat
   or later as a key-value store ([specs/redis.md](specs/redis.md)).
 - **Language:** [specs/schema-language.md](specs/schema-language.md). Editor support (VS
   Code, Zed, tree-sitter) is in [editors/](editors/README.md).
-- **Clients:** TypeScript and Go, generated into your project with their runtime.
+- **Clients:** TypeScript, Go and Rust, generated into your project with their runtime.
+  The Rust one, its tests and the measurement behind its drivers are in
+  [clients/rust](clients/rust/README.md).
 - **Example:** [examples/store](examples/store/README.md) uses two PostgreSQL servers and a
   Redis server from one schema.
 
@@ -126,7 +128,7 @@ build.
 ## Limits
 
 - Experimental: formats, commands and generated code may change without migration.
-- Not built: a Rust client, a hosted Studio, row editing in the Studio, host-level metrics.
+- Not built: a hosted Studio, row editing in the Studio, host-level metrics.
 - No continuous integration has run on a hosted runner for this layout yet; the checks
   above are the ones to run locally.
 - The database engine this repository once held is kept at the git tag `engine-final`.

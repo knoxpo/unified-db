@@ -181,7 +181,7 @@ A field's type may also be an `enum` name, a `type` name (JSON with a declared s
 The parser turns a file and its imports into one schema model, the `Schema` value of the `udb-schema` crate. Every later step reads that model and never the text again:
 
 - `udb push`, `udb diff` and `udb migrate` plan PostgreSQL statements and the Redis function library from it;
-- `udb generate` writes the TypeScript and Go clients and the diagrams from it;
+- `udb generate` writes the TypeScript, Go and Rust clients and the diagrams from it;
 - `udb lsp` and `udb format` serve editors from the same parser.
 
 With several datasources, each backend and each client is given its datasource's part of the model: its models, the routines over them, and of the shared enums, types, roles and `auth` values only those its models use.
