@@ -142,7 +142,7 @@ var clientRules = map[string]tableRules{
 		"buyer": {read: "", create: "", update: "", updateCheck: "", delete: "", denyRead: []string{}, denyUpdate: []string{}},
 	}},
 	"Order": {name: "\"public\".\"Order\"", base: "\"Order\"", columns: []string{"\"customer_id\"", "\"id\"", "\"country\"", "\"note\""}, roles: map[string]ruleSet{
-		"buyer": {read: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", create: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", update: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", updateCheck: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", delete: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", denyRead: []string{}, denyUpdate: []string{}},
+		"buyer": {read: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", create: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", update: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", updateCheck: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", delete: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))", denyRead: []string{}, denyUpdate: []string{}},
 	}},
 }
 

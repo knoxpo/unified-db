@@ -1856,6 +1856,16 @@ mod tests {
             "{spread}"
         );
         assert!(RUNTIME.contains("SET LOCAL citus.propagate_set_commands TO 'local'"));
+        // And a rule of a sharded model reads them without a subquery, which Citus refuses
+        // in a policy on a distributed table; other models read them once per statement.
+        assert!(
+            spread.contains("=(NULLIF(pg_catalog.current_setting("),
+            "{spread}"
+        );
+        assert!(
+            client.contains("=(SELECTNULLIF(pg_catalog.current_setting("),
+            "{client}"
+        );
         assert!(both.contains(&dense(&own)), "{both}");
         let database = generated(&source.replace("\"client\"", "\"database\""));
         assert!(

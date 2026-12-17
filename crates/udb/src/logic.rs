@@ -73,6 +73,9 @@ struct Compiler<'a> {
     /// a row of in the statement being written, and its model.
     joined: Vec<(String, String, String)>,
     aliases: usize,
+    /// A condition of a model Citus spreads over its nodes: Citus refuses a subquery in a
+    /// policy on a distributed table, so an auth value is read without one.
+    spread: bool,
     /// Extensions the compiled body calls into.
     extensions: std::collections::BTreeSet<&'static str>,
 }
@@ -290,9 +293,11 @@ impl<'a> Compiler<'a> {
                         .find(|a| &a.name == field)
                         .ok_or_else(|| format!("`auth` has no value `{field}`"))?;
                     // Unset, or set to the empty string, it is null. A scalar subquery is
-                    // evaluated once per statement, not once per row a policy filters.
+                    // evaluated once per statement, not once per row a policy filters; on a
+                    // table Citus spreads it is left out (see `spread`).
                     format!(
-                        "(SELECT NULLIF(pg_catalog.current_setting({}, TRUE), '')::{})",
+                        "({}NULLIF(pg_catalog.current_setting({}, TRUE), '')::{})",
+                        if self.spread { "" } else { "SELECT " },
                         literal(&setting(field)),
                         routine_type(&value.ty)?
                     )
@@ -949,6 +954,7 @@ pub fn compile(schema: &Schema, routine: &Routine) -> Result<Compiled> {
         joined: Vec::new(),
         aliases: 0,
         extensions: Default::default(),
+        spread: false,
     };
     let context = |e: String| format!("{}: {e}", routine.name);
     let mut params = Vec::new();
@@ -1093,6 +1099,7 @@ pub fn condition(schema: &Schema, model: &Model, table: &str, expr: &Expr) -> Re
         joined: Vec::new(),
         aliases: 0,
         extensions: Default::default(),
+        spread: model.shard.is_some(),
     };
     c.expr(expr)
 }

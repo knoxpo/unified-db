@@ -282,11 +282,11 @@ const RULES: rt::Rules = rt::Rules {
             roles: &[(
                 "buyer",
                 rt::RuleSet {
-                    read: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
-                    create: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
-                    update: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
-                    update_check: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
-                    delete: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    read: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    create: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    update: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    update_check: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    delete: "((\"Order\".\"customer_id\" = (NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
                     deny_read: &[],
                     deny_update: &[],
                 },

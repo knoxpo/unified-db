@@ -23,9 +23,16 @@ fn database_at(variable: &str, name: &str) -> Option<(Client, impl FnOnce())> {
     let mut client = config.clone().dbname(&database).connect(NoTls).unwrap();
     introspect::caps(&mut client).unwrap();
     let drop = move || {
-        admin
-            .batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
-            .unwrap()
+        // Tried again for a moment: a session Citus opened for the test's own, to run a
+        // statement on a shard, may still be closing, and FORCE does not wait for it.
+        let statement = format!("DROP DATABASE {database} WITH (FORCE)");
+        for _ in 0..50 {
+            if admin.batch_execute(&statement).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        admin.batch_execute(&statement).unwrap()
     };
     Some((client, drop))
 }
@@ -1249,6 +1256,59 @@ fn sharded_tables_push_to_citus_and_route_by_key() {
     )
     .unwrap_err();
     assert!(error.contains("moves its rows between nodes"), "{error}");
+    std::mem::drop(client);
+    drop();
+}
+
+/// Rules the database enforces push to a Citus server and hold on a table it spreads. Citus
+/// refuses a subquery in a policy on a distributed table, so there an auth value is read
+/// without the one that other tables' policies read it through.
+#[test]
+fn rules_push_to_citus_and_hold_on_a_distributed_table() {
+    let Some((mut client, drop)) = database_at("UDB_CITUS_URL", "citus_rules") else {
+        return;
+    };
+    let schema = "role citus_buyer\nauth {\n  userId Int\n}\n\
+        model Plain {\n  id Int @id\n  @@allow(read, citus_buyer, where: id == auth.userId)\n}\n\
+        model Order {\n  customerId Int\n  id Int\n  note Text\n  @@id([customerId, id])\n  @@shard(key: customerId)\n  \
+        @@allow(all, citus_buyer, where: customerId == auth.userId)\n}";
+    push(&mut client, &state(schema));
+    let mut policy = |table: &str| -> String {
+        let found = client
+            .query_one(
+                "SELECT qual FROM pg_policies WHERE tablename = $1 LIMIT 1",
+                &[&table],
+            )
+            .unwrap();
+        found.get(0)
+    };
+    assert!(policy("Plain").contains("SELECT"), "once per statement");
+    assert!(!policy("Order").contains("SELECT"), "no subquery on Citus");
+    client
+        .batch_execute("INSERT INTO \"Order\" VALUES (1, 1, 'mine'), (2, 1, 'theirs')")
+        .unwrap();
+    // As the role, with its auth value: its own rows, read and written.
+    let mut tx = client.transaction().unwrap();
+    tx.batch_execute("SET LOCAL ROLE citus_buyer; SELECT set_config('udb.userid', '1', true)")
+        .unwrap();
+    let seen: i64 = tx
+        .query_one("SELECT count(*) FROM \"Order\"", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(seen, 1);
+    let changed = tx
+        .execute("UPDATE \"Order\" SET note = 'edited'", &[])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let stray = tx.execute("INSERT INTO \"Order\" VALUES (2, 9, 'stray')", &[]);
+    let refused = stray.unwrap_err();
+    assert_eq!(refused.code().map(|c| c.code()), Some("42501"), "{refused}");
+    tx.rollback().unwrap();
+    let theirs: String = client
+        .query_one("SELECT note FROM \"Order\" WHERE \"customerId\" = 2", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(theirs, "theirs");
     std::mem::drop(client);
     drop();
 }
