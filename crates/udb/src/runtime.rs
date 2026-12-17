@@ -1958,7 +1958,9 @@ impl Cond {
     /// `run_as` with rules the client applies it is refused: the client cannot check it.
     pub fn raw(sql: &str, args: Vec<Arg>) -> Cond {
         let (mut parts, mut args) = (vec![Part::Raw], args.into_iter());
-        let mut pending = String::new();
+        // In parentheses: whatever the client adds beside it (another condition, a page's
+        // key, a shard key) applies to all of it, even when the text holds an OR.
+        let mut pending = String::from("(");
         let mut chars = sql.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
@@ -1977,6 +1979,7 @@ impl Cond {
                 other => pending.push(other),
             }
         }
+        pending.push(')');
         parts.push(Part::Text(Cow::Owned(pending)));
         Cond { parts }
     }

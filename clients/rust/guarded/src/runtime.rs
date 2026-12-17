@@ -1,4 +1,4 @@
-// udb:owned 6c4ce35f4a79600f — written by `udb generate`; this file is yours to edit.
+// udb:owned 585942bb9ae622b3 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 //! The runtime every generated Rust client of a PostgreSQL datasource runs on: typed tables,
 //! conditions and queries over tokio-postgres, with connections from a deadpool-postgres
@@ -1960,7 +1960,9 @@ impl Cond {
     /// `run_as` with rules the client applies it is refused: the client cannot check it.
     pub fn raw(sql: &str, args: Vec<Arg>) -> Cond {
         let (mut parts, mut args) = (vec![Part::Raw], args.into_iter());
-        let mut pending = String::new();
+        // In parentheses: whatever the client adds beside it (another condition, a page's
+        // key, a shard key) applies to all of it, even when the text holds an OR.
+        let mut pending = String::from("(");
         let mut chars = sql.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
@@ -1979,6 +1981,7 @@ impl Cond {
                 other => pending.push(other),
             }
         }
+        pending.push(')');
         parts.push(Part::Text(Cow::Owned(pending)));
         Cond { parts }
     }

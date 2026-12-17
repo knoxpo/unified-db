@@ -26,16 +26,21 @@ async fn run_as_applies_the_roles_rules_to_every_statement() -> rt::Result<()> {
     testkit::run_udb(&["push", &schema, "--url", &url], &[]);
     let pool = rt::pool(&url, 4)?;
     let db = Db::new(pool.clone());
-    // The database itself guards nothing: the roles do not exist in it.
-    let roles = pool.get().await?;
-    let made = roles
+    // The database itself guards nothing: this database has no policy and no table with row
+    // security. (Roles are the server's, and another schema's push may have made its own.)
+    let conn = pool.get().await?;
+    let guarded = conn
         .query_one(
-            "SELECT count(*) FROM pg_roles WHERE rolname IN ('reader', 'auditor')",
+            "SELECT (SELECT count(*) FROM pg_policies) + (SELECT count(*) FROM pg_class WHERE relrowsecurity)",
             &[],
         )
         .await?;
-    assert_eq!(made.get::<_, i64>(0), 0, "rules \"client\" makes no roles");
-    drop(roles);
+    assert_eq!(
+        guarded.get::<_, i64>(0),
+        0,
+        "rules \"client\" makes no policy"
+    );
+    drop(conn);
 
     let (ann, bob) = (1_i64, 2_i64);
     db.author()
