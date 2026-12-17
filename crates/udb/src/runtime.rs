@@ -980,24 +980,25 @@ impl Checking {
 
     /// 1 for a row that passes `check`; for one that does not, an error PostgreSQL raises
     /// while running the statement, so the write never stands, even if the caller ignores
-    /// the error and commits.
-    fn enforce(&self, model: &str, check: &str) -> String {
-        enforce(
-            &format!(
-                "new row violates the rules of role {} for {model}",
-                self.role
-            ),
-            check,
+    /// the error and commits. `key` is a primary key column of the row.
+    ///
+    /// It is a term of a SELECT over the rows the write returns, in the same statement
+    /// (`WITH table AS (INSERT … RETURNING *) SELECT …`), not of the write's own RETURNING:
+    /// on a distributed table Citus allows neither a subquery, which a rule's condition
+    /// reads its auth values through, nor anything volatile there. The failing branch is
+    /// text that is no number, cast to one. It reads the row (`num_nulls` of a key column,
+    /// which is 0) so that the planner cannot work the cast out early, and fail a statement
+    /// that changes no row, when `check` is a constant.
+    fn enforce(&self, model: &str, key: &str, check: &str) -> String {
+        let message = format!(
+            "new row violates the rules of role {} for {model}",
+            self.role
+        );
+        format!(
+            "(CASE WHEN COALESCE({check}, FALSE) THEN '1' ELSE '{}' || pg_catalog.repeat('', pg_catalog.num_nulls({key})) END)::int",
+            message.replace('\'', "''")
         )
     }
-}
-
-/// See [`Checking::enforce`]. The volatile term keeps the planner from evaluating it early.
-fn enforce(message: &str, check: &str) -> String {
-    format!(
-        "(CASE WHEN COALESCE({check}, FALSE) THEN 1 ELSE ('{}' || left(pg_catalog.random()::text, 0))::int END)",
-        message.replace('\'', "''")
-    )
 }
 
 /// The table a read names: the model's own, or for a checking role, what it may read of it.
@@ -2584,9 +2585,14 @@ impl<'a, M: Model> Table<'a, M> {
             .ok_or_else(|| Error::Decode("count returned no row".into()))
     }
 
-    /// The insert of a row; `checks` are terms ahead of the row in RETURNING.
-    fn insert_sql(columns: &[&'static str], checks: &str) -> String {
-        let mut sql = format!("INSERT INTO {}", M::TABLE);
+    /// The insert of a row; `checks` are terms ahead of the row in what it returns. For a
+    /// checking role the insert is `around`ed by a SELECT over the rows it returns, named as
+    /// the table (see [`Checking::enforce`]).
+    fn insert_sql(columns: &[&'static str], checks: &str, around: Option<&str>) -> String {
+        let mut sql = match around {
+            Some(base) => format!("WITH {base} AS (INSERT INTO {}", M::TABLE),
+            None => format!("INSERT INTO {}", M::TABLE),
+        };
         if columns.is_empty() {
             sql.push_str(" DEFAULT VALUES");
         } else {
@@ -2597,9 +2603,17 @@ impl<'a, M: Model> Table<'a, M> {
                 marks.join(", ")
             ));
         }
-        sql.push_str(" RETURNING ");
-        sql.push_str(checks);
-        sql.push_str(M::COLUMNS);
+        match around {
+            Some(base) => sql.push_str(&format!(
+                " RETURNING *) SELECT {checks}{} FROM {base}",
+                M::COLUMNS
+            )),
+            None => {
+                sql.push_str(" RETURNING ");
+                sql.push_str(checks);
+                sql.push_str(M::COLUMNS);
+            }
+        }
         sql
     }
 
@@ -2608,9 +2622,10 @@ impl<'a, M: Model> Table<'a, M> {
         self.writable()?;
         let (mut columns, mut args) = (Vec::new(), Vec::new());
         M::insert(input, &mut columns, &mut args);
-        // Terms ahead of the row in RETURNING. Each fails the statement for a row it refuses,
-        // so the row never stands, even if the caller ignores the error and commits.
-        let (mut checks, mut lead) = (String::new(), 0);
+        // Terms ahead of the row in what the statement returns. Each fails the statement for a
+        // row it refuses, so the row never stands, even if the caller ignores the error and
+        // commits.
+        let (mut checks, mut lead, mut around) = (String::new(), 0, None);
         if let (Some(scope), Some(column)) = (&self.core.scope, M::SHARD) {
             // A client limited to a shard key fills it, and fails on another value.
             let given = columns.contains(&column);
@@ -2635,7 +2650,8 @@ impl<'a, M: Model> Table<'a, M> {
         if let Some(checking) = self.core.checking {
             // A checking role: the new row must pass its create rule and, being read back, its
             // read rule over every column, as PostgreSQL requires of RETURNING.
-            let (_, set) = checking.rules(M::NAME, "create")?;
+            let (table, set) = checking.rules(M::NAME, "create")?;
+            around = Some(table.base);
             if set.read.is_empty() || !set.deny_read.is_empty() {
                 return denied(format!(
                     "role {:?} may not read back a new {}",
@@ -2644,15 +2660,17 @@ impl<'a, M: Model> Table<'a, M> {
                 ));
             }
             let check = format!("({}) AND ({})", set.create, set.read);
-            checks.push_str(&checking.enforce(M::NAME, &check));
+            checks.push_str(&checking.enforce(M::NAME, M::KEY[0], &check));
             checks.push_str(", ");
             lead += 1;
         }
         let exec = self.core.primary();
         let mut rows = exec
-            .rows(&Self::insert_sql(&columns, &checks), params(&args), |row| {
-                M::from_row(row, lead)
-            })
+            .rows(
+                &Self::insert_sql(&columns, &checks, around),
+                params(&args),
+                |row| M::from_row(row, lead),
+            )
             .await?;
         rows.pop()
             .ok_or_else(|| Error::Decode("the insert returned no row".into()))
@@ -2703,12 +2721,21 @@ impl<'a, M: Model> Table<'a, M> {
         // denied, and each row must pass its rules afterwards. The rows come back, so it must
         // be able to read every column of them.
         let checked = match self.core.checking {
-            Some(checking) => Some((checking, checking.rules(M::NAME, "update")?.1)),
+            Some(checking) => {
+                let (table, rule) = checking.rules(M::NAME, "update")?;
+                Some((checking, rule, table.base))
+            }
             None => None,
         };
-        let (mut sql, mut args) = (format!("UPDATE {} SET ", M::TABLE), Vec::new());
+        // For a checking role the update is inside a SELECT over the rows it returns, named
+        // as the table, which checks each (see `Checking::enforce`).
+        let mut sql = match checked {
+            Some((_, _, base)) => format!("WITH {base} AS (UPDATE {} SET ", M::TABLE),
+            None => format!("UPDATE {} SET ", M::TABLE),
+        };
+        let mut args = Vec::new();
         for (i, assign) in set.into_iter().enumerate() {
-            if let Some((checking, rule)) = checked
+            if let Some((checking, rule, _)) = checked
                 && rule.deny_update.contains(&assign.column)
             {
                 return denied(format!(
@@ -2739,8 +2766,9 @@ impl<'a, M: Model> Table<'a, M> {
             None => {
                 filter.render(&mut sql, &mut args, None)?;
                 sql.push_str(" RETURNING ");
+                sql.push_str(M::COLUMNS);
             }
-            Some((checking, rule)) => {
+            Some((checking, rule, base)) => {
                 if !rule.deny_read.is_empty() {
                     return denied(format!(
                         "role {:?} may not read back every column of {}",
@@ -2751,13 +2779,14 @@ impl<'a, M: Model> Table<'a, M> {
                 sql.push_str(&format!("({}) AND ", rule.update));
                 Self::visible(checking, filter, &mut sql, &mut args)?;
                 let check = format!("({}) AND ({})", rule.update_check, rule.read);
-                sql.push_str(" RETURNING ");
-                sql.push_str(&checking.enforce(M::NAME, &check));
-                sql.push_str(", ");
+                sql.push_str(&format!(
+                    " RETURNING *) SELECT {}, {} FROM {base}",
+                    checking.enforce(M::NAME, M::KEY[0], &check),
+                    M::COLUMNS
+                ));
                 lead = 1;
             }
         }
-        sql.push_str(M::COLUMNS);
         let exec = self.core.primary();
         exec.rows(&sql, params(&args), |row| M::from_row(row, lead))
             .await

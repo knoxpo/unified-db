@@ -127,3 +127,109 @@ async fn a_client_limited_to_a_shard_key_reaches_only_its_rows() -> rt::Result<(
     assert_eq!(db.shard(2).order().count(Cond::default()).await?, 1);
     Ok(())
 }
+
+/// Rules the client applies hold on a distributed table: Citus allows nothing volatile in the
+/// RETURNING of a write to one, and the check the client adds there is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_the_client_applies_hold_on_distributed_tables() -> rt::Result<()> {
+    let Some(url) = testkit::scratch("UDB_CITUS_URL", "sharded_rules").await else {
+        return Ok(());
+    };
+    let url = format!(
+        "{url}{}sslmode=disable",
+        if url.contains('?') { '&' } else { '?' }
+    );
+    let pool = rt::pool(&url, 4)?;
+    pool.get()
+        .await?
+        .batch_execute("CREATE EXTENSION citus")
+        .await?;
+    let schema = testkit::repo("clients/rust/sharded/sharded.udb");
+    testkit::run_udb(&["push", &schema, "--url", &url], &[]);
+    let db = Db::new(pool.clone());
+    let distributed = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM citus_tables WHERE citus_table_type = 'distributed'",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        distributed.get::<_, i64>(0),
+        2,
+        "Customer and Order are spread"
+    );
+
+    db.country().create(CountryCreate::new("in")).await?;
+    for id in [1_i64, 2] {
+        db.customer().create(CustomerCreate::new(id, "c")).await?;
+        db.order()
+            .create(OrderCreate::new(id, 1_i64, "in", "first"))
+            .await?;
+    }
+    let buyer = |user_id: i64| Auth {
+        role: ROLE_BUYER.into(),
+        user_id,
+    };
+
+    // As a buyer, with and without the client limited to the buyer's shard key.
+    for limited in [false, true] {
+        let db = if limited { db.shard(1) } else { db.clone() };
+        let made = db
+            .run_as(buyer(1), |tx| async move {
+                assert_eq!(tx.order().count(Cond::default()).await?, 1);
+                assert!(
+                    tx.order().find_one(&(2, 1)).await?.is_none(),
+                    "another buyer's order"
+                );
+                let made = tx
+                    .order()
+                    .create(OrderCreate::new(1_i64, 2_i64, "in", "second"))
+                    .await?;
+                let changed = tx
+                    .order()
+                    .update(Cond::all(), [order::NOTE.set("edited")])
+                    .await?;
+                assert_eq!(changed.len(), 2);
+                assert_eq!(tx.order().delete(order::ID.eq(2)).await?, 1);
+                Ok(made)
+            })
+            .await?;
+        assert_eq!((made.customer_id, made.id), (1, 2), "limited: {limited}");
+    }
+    // A row for another buyer fails the statement that writes it, by the client's check,
+    // and does not stand; so does moving a row to another buyer.
+    let other = db
+        .run_as(buyer(1), |tx| async move {
+            tx.order()
+                .create(OrderCreate::new(2_i64, 9_i64, "in", "stray"))
+                .await
+        })
+        .await;
+    assert!(
+        other
+            .unwrap_err()
+            .to_string()
+            .contains("violates the rules of role buyer for Order")
+    );
+    let renamed = db
+        .run_as(buyer(1), |tx| async move {
+            tx.order().update(Cond::all(), [order::ID.set(1_i64)]).await
+        })
+        .await?;
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(
+        db.order().count(order::ID.eq(9)).await?,
+        0,
+        "a refused row stood"
+    );
+    // Only the buyer's own row was ever changed.
+    let theirs = db
+        .order()
+        .find_one(&(2, 1))
+        .await?
+        .expect("the other buyer's order");
+    assert_eq!(theirs.note, "first");
+    Ok(())
+}

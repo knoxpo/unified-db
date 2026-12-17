@@ -1,5 +1,17 @@
 // Fixture for the Rust client's `shard`: tables Citus spreads over its nodes by a key, and
-// a reference table every node holds. Its test is in tests/ and needs a Citus server.
+// a reference table every node holds, with access rules the client applies itself. Its
+// tests are in tests/ and need a Citus server.
+
+datasource db {
+  provider "postgresql"
+  rules    "client"
+}
+
+role buyer
+
+auth {
+  userId Int
+}
 
 generator rust {
   output  "./"
@@ -28,6 +40,8 @@ model Order {
   customer   Customer @relation(fields: [customerId], references: [id])
   land       Country  @relation(fields: [country], references: [code])
 
+  @@allow([read, update, delete], buyer, where: customerId == auth.userId)
+  @@allow(create, buyer, check: customerId == auth.userId)
   @@id([customerId, id])
   @@search(name: "notes", fields: [note])
   @@shard(key: customerId)

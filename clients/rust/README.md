@@ -12,7 +12,7 @@ of their own, not part of the repository's.
 | `cache` | `clients/typescript/test/kv/cache.udb` | the Redis client: rows, unique values, indexes, paging, expiry, routines |
 | `routed` | `clients/go/routed/routed.udb` | read routing against a primary and a streaming standby; cluster status |
 | `guarded` | `clients/rust/guarded/guarded.udb` | two datasources: `rules "client"`, where `run_as` alone applies a role's rules to every statement, and `rules "both"`, where PostgreSQL enforces them too; `Numeric`, `Lists`, and keys of a Float, an Interval and five fields |
-| `sharded` | `clients/rust/sharded/sharded.udb` | `shard`: a client limited to one shard key, on Citus |
+| `sharded` | `clients/rust/sharded/sharded.udb` | on Citus: `shard`, a client limited to one shard key; and `rules "client"` on distributed tables |
 | `testkit` | | what the tests share: a database of their own, and `udb push` |
 | `driver-bench` | | the measurement behind the driver choice, in [DRIVERS.md](DRIVERS.md) |
 

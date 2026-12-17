@@ -286,7 +286,7 @@ A client that applies the rules:
 
 - reads only the rows and columns the role may read: `find_one`, `find_many`, `find_first`, `find_page`, `count`, `search`, `nearest`, `load_…`, and the other table of a `where_…` condition. A statement naming a column the role may not read fails (SQLSTATE `42703`);
 - updates and deletes only rows the role may read and change, and refuses to set a column it is denied;
-- checks every new or changed row against the rule in the statement that writes it. A row that does not pass fails the statement in PostgreSQL, so it never stands, even if the closure ignores the error;
+- checks every new or changed row against the rule in the statement that writes it (`WITH t AS (INSERT … RETURNING *) SELECT check, … FROM t`). A row that does not pass fails the statement in PostgreSQL, so it never stands, even if the closure ignores the error;
 - applies the same rules in a `tx` opened inside it;
 - refuses what it cannot check, with `Error::Denied`: a function, procedure, action or graph walk, a `Cond::raw`, the cluster status, and a model no rule names for the role. It also refuses an update that returns a column the role may not read, and a delete on a model that hides a column from the role, since which rows go would tell the hidden values.
 
@@ -303,7 +303,7 @@ let orders = one.order().find_many(Query::new()).await?;
 
 Reads, updates and deletes of key-sharded models get `key = value`, so Citus sends them to the one node that holds it; `create` fills the key, and fails on another value without the row standing. `find_one`, `search`, `nearest` and `load_…` are limited too. Reference tables are not limited. The limit holds inside `tx`, `read` and `run_as` of the client `shard` gives. The value is typed as the key when every sharded model's key has one type, and is an `rt::Arg` (`rt::arg(value)`) when they differ.
 
-Citus allows only immutable functions in the `RETURNING` of a write to a distributed table, and the check a client applying rules adds to a write is not one: with `rules "client"` or `"both"`, writes to a sharded model inside `run_as` are refused by Citus. Use `rules "database"` for sharded models.
+Rules the client applies hold on sharded models too. Citus allows neither a subquery nor anything volatile in the `RETURNING` of a write to a distributed table, so the client checks a written row in a `SELECT` around the write, in the same statement, which fails as a whole for a row that does not pass. This is tested on a Citus server of one node; with worker nodes, whether the auth values of `run_as` reach a worker's session was not tried.
 
 A client not limited by `shard` reads and writes sharded models like any other; unlike the TypeScript client it does not warn about a query that does not pin the key.
 

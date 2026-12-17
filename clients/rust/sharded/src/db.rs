@@ -220,6 +220,80 @@ impl rt::Model for Order {
     }
 }
 
+/// The roles of the schema, for `Auth::role`.
+pub const ROLE_BUYER: &str = "buyer";
+
+/// Who a transaction runs as: a role of the schema and its auth values. A `None`
+/// value is unset, and rules comparing it match nothing.
+#[derive(Debug, Clone)]
+pub struct Auth {
+    pub role: String,
+    pub user_id: i64,
+}
+
+const ROLES: &[&str] = &["buyer"];
+
+/// The schema's access rules as `run_as` applies them.
+const RULES: rt::Rules = rt::Rules {
+    at: rt::RulesAt::Client,
+    tables: &[
+        rt::TableRules {
+            model: "Country",
+            table: "\"public\".\"Country\"",
+            base: "\"Country\"",
+            columns: &["\"code\""],
+            roles: &[(
+                "buyer",
+                rt::RuleSet {
+                    read: "",
+                    create: "",
+                    update: "",
+                    update_check: "",
+                    delete: "",
+                    deny_read: &[],
+                    deny_update: &[],
+                },
+            )],
+        },
+        rt::TableRules {
+            model: "Customer",
+            table: "\"public\".\"Customer\"",
+            base: "\"Customer\"",
+            columns: &["\"id\"", "\"name\""],
+            roles: &[(
+                "buyer",
+                rt::RuleSet {
+                    read: "",
+                    create: "",
+                    update: "",
+                    update_check: "",
+                    delete: "",
+                    deny_read: &[],
+                    deny_update: &[],
+                },
+            )],
+        },
+        rt::TableRules {
+            model: "Order",
+            table: "\"public\".\"Order\"",
+            base: "\"Order\"",
+            columns: &["\"customer_id\"", "\"id\"", "\"country\"", "\"note\""],
+            roles: &[(
+                "buyer",
+                rt::RuleSet {
+                    read: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    create: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    update: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    update_check: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    delete: "((\"Order\".\"customer_id\" = (SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)))",
+                    deny_read: &[],
+                    deny_update: &[],
+                },
+            )],
+        },
+    ],
+};
+
 /// The client: one table per model, over a pool of connections. Cloning it is cheap and
 /// shares the pool.
 #[derive(Clone)]
@@ -317,6 +391,57 @@ impl Db {
         Db {
             core: self.core.shard(rt::arg(value.into())),
         }
+    }
+
+    /// Runs `work` in one transaction as the role `auth` names, with its values set for that
+    /// transaction only: the client `work` is given applies the role's rules to every
+    /// statement, and refuses what it cannot check (a routine, a graph walk, a raw condition)
+    /// with `Error::Denied`. The database has no such role and checks nothing.
+    /// Call it on the client itself, not inside `tx`.
+    pub async fn run_as<T, Fut>(&self, auth: Auth, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>
+    where
+        Fut: ::std::future::Future<Output = rt::Result<T>>,
+    {
+        self.core
+            .run_as(
+                false,
+                false,
+                RULES,
+                ROLES,
+                |tx| Self::who(tx, auth),
+                |core| work(Db { core }),
+            )
+            .await
+    }
+
+    /// `run_as` in a transaction that only reads, as `read` runs one: on a standby when the
+    /// client has one to use, and the server refuses any write in it.
+    pub async fn run_as_read<T, Fut>(
+        &self,
+        auth: Auth,
+        work: impl FnOnce(Db) -> Fut,
+    ) -> rt::Result<T>
+    where
+        Fut: ::std::future::Future<Output = rt::Result<T>>,
+    {
+        self.core
+            .run_as(
+                true,
+                false,
+                RULES,
+                ROLES,
+                |tx| Self::who(tx, auth),
+                |core| work(Db { core }),
+            )
+            .await
+    }
+
+    /// Which role and settings a request runs as.
+    async fn who(tx: rt::Core, auth: Auth) -> rt::Result<(String, Vec<(&'static str, String)>)> {
+        let _ = tx;
+        let mut settings = Vec::new();
+        settings.push(("udb.userid", rt::AuthText::auth_text(&auth.user_id)));
+        Ok((auth.role, settings))
     }
 }
 
