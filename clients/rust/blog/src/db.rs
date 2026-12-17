@@ -375,6 +375,7 @@ const ROLES: &[&str] = &["reader"];
 /// The schema's access rules as `run_as` applies them.
 const RULES: rt::Rules = rt::Rules {
     at: rt::RulesAt::Database,
+    spread: false,
     tables: &[],
 };
 

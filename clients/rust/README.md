@@ -31,6 +31,7 @@ with it. Each test needs a server named by a variable and is skipped, saying so,
 | `UDB_PGVECTOR_URL` | PostgreSQL 17 or later with pgvector | `blog` |
 | `UDB_PG_URL` | PostgreSQL 17 or later, as a superuser | `relations`, `shop`, `routed`, `guarded` |
 | `UDB_CITUS_URL` | PostgreSQL with Citus, as a superuser | `sharded` |
+| `UDB_CITUS_CLUSTER_URL` | a database of a Citus coordinator with worker nodes added, nothing pushed to it | `sharded`, its test on worker nodes |
 | `UDB_PG_REPLICA_URL` | a streaming standby of `UDB_PG_URL` | `routed` |
 | `UDB_REDIS_URL` | Redis 7 or later; its databases 7 and 8 must be empty | `cache`, `shop` |
 

@@ -144,8 +144,39 @@ async fn rules_the_client_applies_hold_on_distributed_tables() -> rt::Result<()>
         .await?
         .batch_execute("CREATE EXTENSION citus")
         .await?;
+    rules_hold(&url, pool).await
+}
+
+/// The same on a cluster with worker nodes, where the statements run in the workers' own
+/// sessions: the auth values `run_as` sets on the coordinator must decide there too.
+/// UDB_CITUS_CLUSTER_URL names a database of a coordinator whose workers are added
+/// (`citus_add_node`) and to which nothing was pushed; the test leaves its tables in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_the_client_applies_hold_on_worker_nodes() -> rt::Result<()> {
+    let Ok(url) = std::env::var("UDB_CITUS_CLUSTER_URL") else {
+        eprintln!("skipped: set UDB_CITUS_CLUSTER_URL");
+        return Ok(());
+    };
+    let pool = rt::pool(&url, 4)?;
+    rules_hold(&url, pool.clone()).await?;
+    let nodes = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(DISTINCT nodename) FROM citus_shards WHERE table_name = '\"Order\"'::regclass",
+            &[],
+        )
+        .await?;
+    assert!(
+        nodes.get::<_, i64>(0) > 1,
+        "the orders are on more than one node"
+    );
+    Ok(())
+}
+
+async fn rules_hold(url: &str, pool: rt::Pool) -> rt::Result<()> {
     let schema = testkit::repo("clients/rust/sharded/sharded.udb");
-    testkit::run_udb(&["push", &schema, "--url", &url], &[]);
+    testkit::run_udb(&["push", &schema, "--url", url], &[]);
     let db = Db::new(pool.clone());
     let distributed = pool
         .get()

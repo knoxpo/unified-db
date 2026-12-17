@@ -1016,7 +1016,8 @@ fn client_rules(schema: &Schema, at: RulesAt) -> Result<String> {
         RulesAt::Both => "Both",
     };
     let mut out = format!(
-        "/// The schema's access rules as `run_as` applies them.\nconst RULES: rt::Rules = rt::Rules {{\n    at: rt::RulesAt::{name},\n    tables: &["
+        "/// The schema's access rules as `run_as` applies them.\nconst RULES: rt::Rules = rt::Rules {{\n    at: rt::RulesAt::{name},\n    spread: {},\n    tables: &[",
+        schema.models.iter().any(|m| m.shard.is_some())
     );
     let text = |s: &Option<String>| lit(s.as_deref().unwrap_or(""));
     let list = |items: &[String]| -> String {
@@ -1835,7 +1836,7 @@ mod tests {
         let own = lit(&format!("((\"A\".\"id\" = {me}))"));
         let client = generated(source);
         for expected in [
-            "const RULES: rt::Rules = rt::Rules { at: rt::RulesAt::Client,".to_string(),
+            "const RULES: rt::Rules = rt::Rules { at: rt::RulesAt::Client, spread: false,".to_string(),
             "rt::TableRules { model: \"A\", table: \"\\\"public\\\".\\\"A\\\"\", base: \"\\\"A\\\"\", columns: &[\"\\\"id\\\"\", \"\\\"note\\\"\"],".to_string(),
             format!("(\"member\", rt::RuleSet {{ read: {own}, create: \"\", update: {own}, update_check: {own}, delete: \"\", deny_read: &[], deny_update: &[\"\\\"note\\\"\"] }})"),
             "(\"staff\", rt::RuleSet { read: \"TRUE\", create: \"\", update: \"\", update_check: \"\", delete: \"\", deny_read: &[\"\\\"note\\\"\"], deny_update: &[] })".to_string(),
@@ -1845,11 +1846,22 @@ mod tests {
         }
         let both = generated(&source.replace("\"client\"", "\"both\""));
         assert!(both.contains("at:rt::RulesAt::Both,"), "{both}");
+        // With a sharded model the auth values are set so that Citus carries them to workers.
+        let spread = generated(&source.replace(
+            "  @@allow(read, staff)",
+            "  @@allow(read, staff)\n  @@shard(key: id)",
+        ));
+        assert!(
+            spread.contains("at:rt::RulesAt::Client,spread:true,"),
+            "{spread}"
+        );
+        assert!(RUNTIME.contains("SET LOCAL citus.propagate_set_commands TO 'local'"));
         assert!(both.contains(&dense(&own)), "{both}");
         let database = generated(&source.replace("\"client\"", "\"database\""));
         assert!(
-            database
-                .contains("constRULES:rt::Rules=rt::Rules{at:rt::RulesAt::Database,tables:&[]};"),
+            database.contains(
+                "constRULES:rt::Rules=rt::Rules{at:rt::RulesAt::Database,spread:false,tables:&[]};"
+            ),
             "{database}"
         );
         // What the runtime promises of them: no database role without one, the same rules

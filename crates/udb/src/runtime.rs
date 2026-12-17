@@ -873,7 +873,25 @@ async fn enter_role(
             .batch(&format!("SET LOCAL ROLE \"{}\"", role.replace('"', "\"\"")))
             .await?;
     }
-    if !settings.is_empty() {
+    if rules.spread && !settings.is_empty() {
+        // With tables spread over Citus nodes, a statement runs in the workers' own
+        // sessions, which a set_config on this one does not reach: the rules would read no
+        // auth value there and match nothing. Citus carries SET LOCAL to them while
+        // citus.propagate_set_commands is 'local'. SET takes no arguments, so each value is
+        // written as a string in which a quote and a backslash stand for themselves. The
+        // role, set before, is not carried.
+        let mut sql = String::from("SET LOCAL citus.propagate_set_commands TO 'local'");
+        for (name, value) in settings {
+            let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "._".contains(c);
+            if name.is_empty() || !name.chars().all(plain) {
+                return invalid(format!("{name:?} cannot name an auth value"));
+            }
+            let value = value.replace('\\', "\\\\").replace('\'', "''");
+            sql.push_str(&format!("; SET LOCAL {name} = E'{value}'"));
+        }
+        sql.push_str("; SET LOCAL citus.propagate_set_commands TO 'none'");
+        tx.exec.batch(&sql).await?;
+    } else if !settings.is_empty() {
         // Every setting in one statement: one round trip, however many there are.
         let (mut sql, mut params) = (String::from("SELECT "), Vec::<Param>::new());
         for (i, (name, value)) in settings.iter().enumerate() {
@@ -932,6 +950,9 @@ pub struct TableRules {
 #[derive(Clone, Copy)]
 pub struct Rules {
     pub at: RulesAt,
+    /// Whether a model of the schema is spread over Citus nodes (`@@shard`): the auth
+    /// values of `run_as` are then set so that they reach the workers.
+    pub spread: bool,
     pub tables: &'static [TableRules],
 }
 

@@ -236,6 +236,7 @@ const ROLES: &[&str] = &["buyer"];
 /// The schema's access rules as `run_as` applies them.
 const RULES: rt::Rules = rt::Rules {
     at: rt::RulesAt::Client,
+    spread: true,
     tables: &[
         rt::TableRules {
             model: "Country",
