@@ -43,6 +43,13 @@ func TestClientRulesHoldOnDistributedTables(t *testing.T) {
 		must(err)
 	}
 	buyer := Auth{Role: RoleBuyer, UserId: 1}
+	// A client limited to a shard key searches that key's rows only.
+	for client, want := range map[*DB]int{db: 2, db.Shard(int64(1)): 1} {
+		hits, err := client.Order.Search(ctx, "notes", "first", 10)
+		if err != nil || len(hits) != want {
+			t.Fatalf("search found %d, want %d: %v", len(hits), want, err)
+		}
+	}
 
 	// As a buyer, with and without the client limited to the buyer's shard key: the buyer's
 	// rows only, and writes the rules allow go through.

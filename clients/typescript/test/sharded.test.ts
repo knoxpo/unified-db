@@ -21,6 +21,9 @@ test("client-checked rules hold on distributed tables", { skip: !url && "set UDB
       await db.order.create({ data: { customerId: id, id: 1, country: "in", note: "first" } });
     }
     const buyer = { role: "buyer" as const, userId: 1 };
+    // A client limited to a shard key searches that key's rows only.
+    assert.equal((await db.order.search("notes", "first", 10)).length, 2);
+    assert.equal((await db.shard(1).order.search("notes", "first", 10)).length, 1);
 
     // As a buyer, with and without the client limited to the buyer's shard key: the buyer's
     // rows only, and writes the rules allow go through.

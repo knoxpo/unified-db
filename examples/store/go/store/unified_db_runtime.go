@@ -1,4 +1,4 @@
-// udb:owned fb723e3d4fc87e2e — written by `udb generate`; this file is yours to edit.
+// udb:owned d236082a0f3039dd — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -1653,11 +1653,16 @@ func (t Table[M, C]) Search(ctx context.Context, index, text string, limit int) 
 	if err != nil {
 		return nil, err
 	}
+	// A client limited by Shard searches that key's rows only, as its other reads do.
+	only, args := "", []any{text}
+	if t.scope != nil {
+		only, args = " AND "+t.scope.column+" = $2", append(args, t.scope.value)
+	}
 	sql := "SELECT ts_rank('" + found.weights + "', (" + found.document + "), _udb_q)::float8, " + t.list() +
 		" FROM " + from + ", websearch_to_tsquery(" + found.config + ", $1) _udb_q WHERE (" + found.document +
-		") @@ _udb_q ORDER BY 1 DESC, " + strings.Join(t.key, ", ") + " LIMIT " + strconv.Itoa(limit)
+		") @@ _udb_q" + only + " ORDER BY 1 DESC, " + strings.Join(t.key, ", ") + " LIMIT " + strconv.Itoa(limit)
 	scores := []float64{}
-	rows, err := queryAll(ctx, t.q, t.dests, &scores, sql, text)
+	rows, err := queryAll(ctx, t.q, t.dests, &scores, sql, args...)
 	hits := make([]Hit[M], len(rows))
 	for i, row := range rows {
 		hits[i] = Hit[M]{Record: row, Score: scores[i]}
@@ -1674,7 +1679,7 @@ func (t Table[M, C]) Nearest(ctx context.Context, column VectorCol, vector Vecto
 	if limit < 1 || vector == nil {
 		return nil, errors.New("nearest needs a vector and a limit above zero")
 	}
-	where, err := t.checked(where)
+	where, err := t.checked(t.scoped(where))
 	if err != nil {
 		return nil, err
 	}

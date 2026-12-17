@@ -458,7 +458,14 @@ ${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
    * `query` is PostgreSQL's web search syntax (words, "phrases", `or`, `-word`), and the
    * score is `ts_rank`, not BM25.
    */
-  private async search(args: { table: string; index: string; query: string; limit: number }): Promise<{ row: Record<string, Value>; score: number }[]> {
+  private async search(args: {
+    table: string;
+    index: string;
+    query: string;
+    limit: number;
+    /** A field the rows must hold this value in, as text: the shard key of a limited client. */
+    only?: { field: string; text: string };
+  }): Promise<{ row: Record<string, Value>; score: number }[]> {
     const model = this.model(args.table);
     const index = model.search.find((s: any) => s.name === args.index);
     if (!index) throw invalid(`no search index ${args.index}`);
@@ -474,9 +481,9 @@ ${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
     const scale = ["A", "B", "C", "D"].map((_, i) => (weights[i] ?? 0) / weights[0]).reverse();
     const sql = `SELECT ts_rank('{${scale.join(",")}}', (${document}), q)::float8 AS "__score", t.*
 FROM ${this.table(model)} t, websearch_to_tsquery(${config}, $1) q
-WHERE (${document}) @@ q
+WHERE (${document}) @@ q${args.only ? ` AND t.${this.columns(model, [args.only.field])[0]} = $3` : ""}
 ORDER BY 1 DESC, ${this.columns(model, model.primary_key).join(", ")} LIMIT $2`;
-    const hits = await this.records(sql, [args.query, String(args.limit)]);
+    const hits = await this.records(sql, [args.query, String(args.limit), ...(args.only ? [args.only.text] : [])]);
     return hits.map(({ __score, ...row }) => ({ row, score: (__score as { Float: number }).Float }));
   }
 

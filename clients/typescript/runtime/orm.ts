@@ -1722,7 +1722,10 @@ export class Orm {
     return this.reading(model, async () => {
       const info = this.info(model);
       if (!info.def.search.some((s) => s.name === index)) throw invalid(`\`${model}\` has no search index \`${index}\``);
-      const operation = { Search: { table: canonical(info), index, query: text, limit: count(limit, "limit") } };
+      // A client limited by `shard` searches that key's rows only, as its other reads do.
+      const key = this.shardValue === undefined ? undefined : this.shardKey(info);
+      const only = key === undefined ? undefined : { field: key, text: String(this.shardValue) };
+      const operation = { Search: { table: canonical(info), index, query: text, limit: count(limit, "limit"), only } };
       const output = await this.client.execute(this.tx, operation);
       if (!Array.isArray(output?.Search)) throw invalid("unexpected response to search");
       return output.Search.map((hit: Rec) => ({ record: this.stored(info, hit.row), score: Number(hit.score) }));
@@ -1748,7 +1751,9 @@ export class Orm {
       const params: Value[] = [encode(ty, vector, `${model}.${field}`)];
       const at = column(info, "t0", field);
       let text = `SELECT (${at} ${operator} $1::vector) AS "__distance", t0.* FROM ${this.from(info, "read")} AS t0 WHERE ${at} IS NOT NULL`;
-      if (args.where !== undefined) text += ` AND (${this.sql(info, "t0", this.filter(info, args.where), 0, params)})`;
+      // Limited to the shard key of a client `shard` gave, as its other reads are.
+      const where = this.scopeWhere(info, args.where);
+      if (where !== undefined) text += ` AND (${this.sql(info, "t0", this.filter(info, where), 0, params)})`;
       const { columns, rows } = await this.run(`${text} ORDER BY 1 LIMIT ${limit}`, params);
       return rows.map((row) => {
         const { __distance, ...stored } = Object.fromEntries(row.map((value, i) => [columns[i], value]));
