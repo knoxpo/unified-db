@@ -62,22 +62,23 @@ native() {
   if [ "$os" = win32 ]; then
     rm -f "$out/github/udb-$v-$target.zip"
     (cd "$(dirname "$bin")" && 7z a -bso0 "$out/github/udb-$v-$target.zip" "udb$exe")
+    (cd "$root" && 7z a -bso0 "$out/github/udb-$v-$target.zip" LICENSE-MIT LICENSE-APACHE)
   else
-    tar -czf "$out/github/udb-$v-$target.tar.gz" -C "$(dirname "$bin")" udb
+    tar -czf "$out/github/udb-$v-$target.tar.gz" -C "$(dirname "$bin")" udb -C "$root" LICENSE-MIT LICENSE-APACHE
   fi
   local pkg="$out/npm/udb-$name"
   rm -rf "$pkg" && mkdir -p "$pkg"
-  cp "$bin" "$pkg/"
+  cp "$bin" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$pkg/"
   echo "The udb binary for $name. Install $scope/udb instead: it picks this package for your platform." >"$pkg/README.md"
   node -e '
     const [file, name, v, os, cpu, libc, exe] = process.argv.slice(1);
     require("fs").writeFileSync(file, JSON.stringify({
       name, version: v,
       description: "The udb binary for " + os + " " + cpu + ".",
-      license: "UNLICENSED",
+      license: "MIT OR Apache-2.0",
       repository: { type: "git", url: "git+https://github.com/knoxpo/unified-db.git" },
       os: [os], cpu: [cpu], ...(libc === "-" ? {} : { libc: [libc] }),
-      files: ["udb" + exe, "README.md"],
+      files: ["udb" + exe, "README.md", "LICENSE-MIT", "LICENSE-APACHE"],
       publishConfig: { access: "public" },
     }, null, 2) + "\n");
   ' "$pkg/package.json" "$scope/udb-$name" "$v" "$os" "$cpu" "$libc" "$exe"
@@ -89,7 +90,10 @@ native() {
 launcher() {
   check >/dev/null
   mkdir -p "$out/npm"
+  # The launcher carries the licence texts; they live at the repository root.
+  cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/npm/cli/"
   (cd "$root/npm/cli" && npm pack --silent --pack-destination "$out/npm" >/dev/null)
+  rm -f "$root/npm/cli/LICENSE-MIT" "$root/npm/cli/LICENSE-APACHE"
   echo "packed $(ls "$out/npm" | grep -v -- '-\(darwin\|linux\|win32\)-')"
 }
 

@@ -63,13 +63,11 @@ and leaves the artifacts attached to the run.
 ## crates.io: what stands in the way
 
 `scripts/release.sh crates` dry-runs `cargo publish --workspace`. It is not in the workflow,
-because three things must be settled first:
+because two things must be settled first:
 
 1. **The name `udb` is taken** on crates.io by an unrelated project. The command-line crate
    needs another package name; its library and binary can stay `udb`.
-2. **The license.** The manifests say `UNLICENSED`, which is not an SPDX expression; crates.io
-   takes an SPDX expression or a `license-file`.
-3. **Files outside the crates.** `crates/udb-schema/src/owned.rs` and
+2. **Files outside the crates.** `crates/udb-schema/src/owned.rs` and
    `crates/udb/src/go_redis.rs` include the client runtime from `clients/` with
    `include_str!`. A packaged crate holds only its own directory, so the packaged build fails.
 
@@ -111,6 +109,6 @@ version = "0.1.0"
 ```
 
 The registry requires a license file with an accepted open-source license in `editors/zed`.
-The project has none (`UNLICENSED`), so this waits on the license question. `extension.toml`
+`editors/zed/LICENSE-MIT` and `editors/zed/LICENSE-APACHE` are copies of the root files. `extension.toml`
 names the grammar by repository and commit; `editors/zed/dev-install.sh` keeps that commit
 current.

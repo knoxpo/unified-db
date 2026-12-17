@@ -132,3 +132,17 @@ build.
 - No continuous integration has run on a hosted runner for this layout yet; the checks
   above are the ones to run locally.
 - The database engine this repository once held is kept at the git tag `engine-final`.
+
+## Licence
+
+Copyright (c) 2026 Knoxpo. Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
+in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.

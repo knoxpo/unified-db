@@ -36,8 +36,8 @@ Highlighting works without the binary.
 | `extension.js` `RELEASE_REPO` | `""` | optional: GitHub `owner/repo` for binary downloads |
 
 Also remove `"private": true` from `package.json` if the Marketplace rejects it.
-The package declares `"license": "UNLICENSED"` and ships no licence file, matching
-the workspace. Choosing a licence is the owner's decision.
+The package declares `"license": "MIT OR Apache-2.0"`, the workspace licence; the texts are
+`LICENSE-MIT` and `LICENSE-APACHE` at the repository root.
 
 ## Release download (off by default)
 

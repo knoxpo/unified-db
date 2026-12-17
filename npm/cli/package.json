@@ -2,7 +2,7 @@
   "name": "@knoxpo/udb",
   "version": "0.1.0",
   "description": "The udb command line: .udb schema files on PostgreSQL and Redis, with generated TypeScript and Go clients.",
-  "license": "UNLICENSED",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/knoxpo/unified-db.git",
@@ -14,7 +14,7 @@
   "bin": {
     "udb": "bin/udb.js"
   },
-  "files": ["bin", "README.md"],
+  "files": ["bin", "README.md", "LICENSE-MIT", "LICENSE-APACHE"],
   "engines": {
     "node": ">=20"
   },

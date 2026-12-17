@@ -161,5 +161,5 @@ Only spacing changes. The formatter parses its own output and writes it only if 
 - One error at a time: the parser stops at the first.
 - References, highlights and the call hierarchy do not cross files.
 - No rename.
-- The extensions are unpublished. `publisher`, the repository URLs and the grammar commit in `editors/vscode/package.json` and `editors/zed/extension.toml` are placeholders, and the workspace has no licence file, which both registries expect.
+- The extensions are not on the VS Code Marketplace, Open VSX or the Zed registry yet; GitHub releases carry the `.vsix`. The licence is `MIT OR Apache-2.0`; `editors/zed/` carries copies of both texts for the Zed registry.
 - Some hover texts in the server are behind the code they describe; see the language pages ([Datasources](/docs/language/datasources)) for what a redis datasource supports.

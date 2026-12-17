@@ -4,7 +4,7 @@
   "description": "Syntax highlighting and language server client for Unified DB schema files (.udb).",
   "version": "0.1.0",
   "publisher": "knoxpo",
-  "license": "UNLICENSED",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/knoxpo/unified-db.git",

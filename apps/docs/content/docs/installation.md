@@ -103,7 +103,7 @@ Start a new shell afterwards. See [lsp, completions and help](/docs/cli/lsp-comp
 
 ## The Rust crates
 
-The workspace has two crates, both version `0.1.0`, edition 2024, license field `UNLICENSED`. Neither is on crates.io (the name `udb` there belongs to an unrelated project): depend on them by git, or by path from a checkout.
+The workspace has two crates, both version `0.1.0`, edition 2024, licensed `MIT OR Apache-2.0`. Neither is on crates.io (the name `udb` there belongs to an unrelated project): depend on them by git, or by path from a checkout.
 
 | Crate | Path | What it is |
 | --- | --- | --- |
@@ -263,6 +263,12 @@ export STORE_DATABASE_URL=postgres://postgres:example@127.0.0.1:5432/postgres
 `udb` reads that variable when a command connects. The generated clients do not read it: your program passes the URL, or a connection, to the adapter or driver. See [the CLI overview](/docs/cli#connection-urls) for `--url` and `DATABASE_URL`.
 
 PostgreSQL connections use TLS when the server offers it, verified against the system's root certificates; `sslmode=require` in the URL refuses a plaintext connection. A Redis URL starts with `redis://` or `rediss://`; `rediss://` is TLS, verified the same way.
+
+## Licence
+
+Unified DB is copyright (c) 2026 Knoxpo and licensed under either of the [Apache License, Version 2.0](https://github.com/knoxpo/unified-db/blob/main/LICENSE-APACHE) or the [MIT license](https://github.com/knoxpo/unified-db/blob/main/LICENSE-MIT), at your option: the SPDX expression `MIT OR Apache-2.0`, as the crates, the npm packages and the VS Code extension declare it. Release archives and npm packages carry both texts.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 ## Next
 

@@ -134,7 +134,7 @@ Values only the owner can supply. Each is a marked placeholder, none is guessed:
 | Grammar commit | `zed/extension.toml` `[grammars.udb] rev` |
 | VS Code publisher ID | `vscode/package.json` `publisher` (also remove `"private": true`) |
 | Release repository, `owner/repo` | `RELEASE_REPO` in `vscode/extension.js` and `zed/src/lib.rs` |
-| Licence | The workspace is `UNLICENSED` and has no licence file. The Zed registry requires an accepted open-source licence file inside `editors/zed/`; the VS Code Marketplace expects one too. |
+| Licence | `MIT OR Apache-2.0`, with `LICENSE-MIT` and `LICENSE-APACHE` at the repository root and copies in `editors/zed/`, where the Zed registry looks for them. |
 
 While `RELEASE_REPO` is empty the launchers never download anything: they use
 `unifiedDb.serverPath` (VS Code) or `udb` on `PATH`. When it is set they fetch,
