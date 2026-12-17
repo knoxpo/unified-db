@@ -86,10 +86,12 @@ extensions run `udb lsp`, so `udb` must be on `PATH` (or set `unifiedDb.serverPa
 
 To publish the extension from the release workflow, once:
 
-1. **VS Code Marketplace.** Create the `knoxpo` publisher at
-   marketplace.visualstudio.com/manage. Store an Azure DevOps token with the Marketplace ›
-   Manage scope, made by the account that owns the publisher, as `VSCE_PAT` in the `release`
-   environment.
+1. **VS Code Marketplace, by trusted publishing.** Create the `knoxpo` publisher at
+   marketplace.visualstudio.com/manage. Under **Trusted Publishing**, add a GitHub Actions
+   policy for owner `knoxpo`, repository `unified-db`, workflow `release.yml` and environment
+   `release`. The workflow then publishes with `vsce publish --oidc` and stores no Marketplace
+   token. To publish from your own machine instead, set `VSCE_PAT` to an Azure DevOps token with
+   the Marketplace › Manage scope, made by the account that owns the publisher.
 2. **Open VSX.** Sign in at open-vsx.org, create the `knoxpo` namespace
    (`npx ovsx create-namespace knoxpo`) and store the token as `OVSX_PAT`.
 3. Set the repository variable `PUBLISH_EDITORS` to `true`.

@@ -107,8 +107,10 @@ editors() {
   echo "packaged $(ls "$out/vscode")"
 }
 
-# Publishes the .vsix to the VS Code Marketplace (VSCE_PAT) and Open VSX (OVSX_PAT). Neither
-# registry has a dry run: without --yes this only shows what the package holds.
+# Publishes the .vsix to the VS Code Marketplace and Open VSX (OVSX_PAT). In GitHub Actions the
+# Marketplace takes the job's OIDC identity through the publisher's trusted publishing policy,
+# so no token is stored; elsewhere it takes VSCE_PAT. Neither registry has a dry run: without
+# --yes this only shows what the package holds.
 extensions() {
   local vsix bin="$root/editors/vscode/node_modules/.bin"; vsix=$(ls "$out"/vscode/*.vsix)
   # vsce and ovsx are the exact versions in editors/vscode/package-lock.json, never fetched here.
@@ -118,9 +120,12 @@ extensions() {
     echo "would publish $(basename "$vsix") to the VS Code Marketplace and Open VSX"
     return
   fi
-  [ -n "${VSCE_PAT:-}" ] || { echo "release: set VSCE_PAT to publish to the VS Code Marketplace" >&2; exit 1; }
+  local auth=()
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then auth=(--oidc)
+  else [ -n "${VSCE_PAT:-}" ] || { echo "release: set VSCE_PAT to publish to the VS Code Marketplace from this machine" >&2; exit 1; }
+  fi
   [ -n "${OVSX_PAT:-}" ] || { echo "release: set OVSX_PAT to publish to Open VSX" >&2; exit 1; }
-  "$bin/vsce" publish --skip-duplicate --packagePath "$vsix"
+  "$bin/vsce" publish ${auth[@]+"${auth[@]}"} --skip-duplicate --packagePath "$vsix"
   "$bin/ovsx" publish --skip-duplicate "$vsix"
 }
 
