@@ -1273,7 +1273,7 @@ fn rules_push_to_citus_and_hold_on_a_distributed_table() {
         model Order {\n  customerId Int\n  id Int\n  note Text\n  @@id([customerId, id])\n  @@shard(key: customerId)\n  \
         @@allow(all, citus_buyer, where: customerId == auth.userId)\n}";
     push(&mut client, &state(schema));
-    let mut policy = |table: &str| -> String {
+    let policy = |client: &mut Client, table: &str| -> String {
         let found = client
             .query_one(
                 "SELECT qual FROM pg_policies WHERE tablename = $1 LIMIT 1",
@@ -1282,8 +1282,36 @@ fn rules_push_to_citus_and_hold_on_a_distributed_table() {
             .unwrap();
         found.get(0)
     };
-    assert!(policy("Plain").contains("SELECT"), "once per statement");
-    assert!(!policy("Order").contains("SELECT"), "no subquery on Citus");
+    assert!(
+        policy(&mut client, "Plain").contains("SELECT"),
+        "once per statement"
+    );
+    assert!(
+        !policy(&mut client, "Order").contains("SELECT"),
+        "no subquery on Citus"
+    );
+    // The role may log in: Citus connects to its workers as the role a transaction switched
+    // to. One made before, which may not, is let in by the next push.
+    let may_log_in = |client: &mut Client| -> bool {
+        let role = client
+            .query_one(
+                "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'citus_buyer'",
+                &[],
+            )
+            .unwrap();
+        role.get(0)
+    };
+    assert!(may_log_in(&mut client));
+    client
+        .batch_execute("ALTER ROLE citus_buyer NOLOGIN")
+        .unwrap();
+    let plan = push(&mut client, &state(schema));
+    assert_eq!(
+        plan.statements.last().map(String::as_str),
+        Some("ALTER ROLE \"citus_buyer\" LOGIN")
+    );
+    assert_eq!(plan.statements.len(), 2, "that, after Citus's own setting");
+    assert!(may_log_in(&mut client));
     client
         .batch_execute("INSERT INTO \"Order\" VALUES (1, 1, 'mine'), (2, 1, 'theirs')")
         .unwrap();
