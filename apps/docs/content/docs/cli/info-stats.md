@@ -4,92 +4,79 @@
 
 ## udb info
 
-```text
-udb info
+Show the server version and optional capabilities.
+
+### Synopsis
+
+```sh
+udb info [--url URL]
 ```
+
+### Description
 
 Connects to one PostgreSQL server and prints two lines:
 
-```text
-PostgreSQL 17.10
-vector extension available: false
-```
-
-- The version is the server's `server_version_num`.
-- `vector extension available` says whether the server has the pgvector extension to install (`pg_available_extensions`), which a schema with a `Vector` field needs. It does not say whether the extension is installed in this database; a push installs it when the schema asks for it.
+- the version, from the server's `server_version_num`;
+- `vector extension available`: whether the server has the pgvector extension to install (`pg_available_extensions`), which a schema with a `Vector` field needs. It does not say whether the extension is installed in this database; a push installs it when the schema asks for it.
 
 It takes no schema file. The URL is `--url`, else `DATABASE_URL`. A datasource's `url env("NAME")` is not read, since no schema is.
 
-```sh
-udb info --url "$STORE_DATABASE_URL"
-DATABASE_URL=postgres://localhost/app udb info
-```
+`info` is for PostgreSQL only. For a Redis server, `udb stats` prints the version.
 
 ### Flags
 
-| Flag | Meaning |
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--url` | `URL` | `DATABASE_URL` | The connection URL. |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
 | --- | --- |
-| `--url URL` | The connection URL; else `DATABASE_URL`. |
-| `-h`, `--help` | Show the command's help. |
+| `0` | The lines were printed. |
+| `1` | There is no URL, the server cannot be reached, or it is older than PostgreSQL 17. |
+| `2` | Usage error. |
 
-### Exit
+### Examples
 
-`0` when the lines were printed. `1` when there is no URL (`no --url or DATABASE_URL`), the server cannot be reached, or it is older than PostgreSQL 17. `2` for a usage error.
+On the PostgreSQL 19 server with pgvector that `examples/store` uses:
 
-`info` is for PostgreSQL only. For a Redis server, `udb stats` prints the version.
+```sh
+udb info --url "$STORE_DATABASE_URL"
+```
+
+```text
+PostgreSQL 19.0
+vector extension available: true
+```
+
+With neither `--url` nor `DATABASE_URL` (exit 1):
+
+```text
+no --url or DATABASE_URL
+```
+
+### See also
+
+- [`udb stats`](#udb-stats)
+- [Connection URLs](/docs/cli#connection-urls)
 
 ## udb stats
 
-```text
-udb stats [FILE] [--json]
-```
+Show what each datasource's server reports about itself.
 
-Connects to every datasource of the schema, PostgreSQL and Redis, and prints one reading of each server's own counters. Nothing is written.
-
-### Flags
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--json` | off | Print the readings as JSON. |
-| `--datasource NAME` | every datasource | Only that datasource. A name the schema does not declare is an error. |
-| `--url URL` | from the environment | The connection URL. It names one server, so a schema with several datasources needs `--datasource NAME` with it. |
-| `-h`, `--help` | | Show the command's help. |
-
-### Output
+### Synopsis
 
 ```sh
-udb stats schema.udb
+udb stats [FILE] [--json] [--datasource NAME] [--url URL]
 ```
 
-```text
-datasource store
-  server            PostgreSQL 17.10
-  uptime            0m
-  database          postgres (7.5 MiB)
-  connections       1 of 100 (1 active, 0 idle, 0 idle in transaction)
-  transactions      88 committed, 1 rolled back
-  cache hit ratio   96.9%
-  rows              182 inserted, 9 updated, 0 deleted, 9155 fetched
-  deadlocks         0
-  temp files        0 B
-  table             public._udb_migrations: ? rows, 32.0 KiB
-  table             public.products: ? rows, 32.0 KiB
-  table             public.categories: ? rows, 24.0 KiB
-datasource tasks
-  server            Redis 8.12.2 (master)
-  uptime            0m
-  memory            1.9 MiB used, 1.9 MiB peak, no limit
-  clients           1 connected, 0 blocked
-  commands          16 per second, 34 in all
-  key hit ratio     50.0%
-  keys              db0: 2
-  expired, evicted  0, 0
-  cpu               0.2s
-```
+### Description
 
-A schema with no `datasource` block is read as one PostgreSQL database named `default`.
+Connects to every datasource of the schema, PostgreSQL and Redis, and prints one reading of each server's own counters. Nothing is written. A schema with no `datasource` block is read as one PostgreSQL database named `default`.
 
-### PostgreSQL
+**PostgreSQL.**
 
 | Line | What it is |
 | --- | --- |
@@ -108,56 +95,121 @@ A schema with no `datasource` block is read as one PostgreSQL database named `de
 
 `udb`'s own tables (`_udb_migrations` and the like) are listed like any other.
 
-### Redis
+**Redis.** From the server's `INFO`: version and role, uptime, memory used, peak and limit, connected and blocked clients, commands per second and in all, the key hit ratio, the number of keys per database, expired and evicted keys, and CPU seconds.
 
-From the server's `INFO`: version and role, uptime, memory used, peak and limit, connected and blocked clients, commands per second and in all, the key hit ratio, the number of keys per database, expired and evicted keys, and CPU seconds.
+**Checks.** A PostgreSQL server older than 17 is refused, as is one of a major version the datasource's `version` does not list. A Redis server's version is not checked against the datasource by `stats`.
 
-### Checks
+**JSON.** `--json` prints one array, an object per datasource, `{"datasource": NAME, "stats": {...}}`. `stats.provider` is `postgresql` or `redis` and decides the other fields. For PostgreSQL, `statements` is `null` when `pg_stat_statements` is not installed.
 
-A PostgreSQL server older than 17 is refused, as is one of a major version the datasource's `version` does not list. A Redis server's version is not checked against the datasource by `stats`.
+**Counters, not rates.** Counters are totals since the server's statistics were last reset. A rate is the difference between two readings; `udb stats` takes one. The Studio's monitor takes a reading every two seconds and draws the differences.
 
-### JSON
+### Flags
 
-`--json` prints one array, an object per datasource:
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--json` | | off | Print the readings as JSON. |
+| `--datasource` | `NAME` | every datasource | Only that datasource. A name the schema does not declare is an error. |
+| `--url` | `URL` | from the environment | The connection URL. It names one server, so a schema with several datasources needs `--datasource NAME` with it. |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every reading was printed. |
+| `1` | The schema is invalid, a datasource's URL is missing, or a server cannot be reached or is refused: the error names the datasource, and no reading is printed. |
+| `2` | Usage error. |
+
+### Examples
+
+```sh
+udb stats examples/store/schema.udb
+```
+
+```text
+datasource store
+  server            PostgreSQL 19.0 (Debian 19.0-1.pgdg12+1)
+  uptime            3m
+  database          postgres (8.7 MiB)
+  connections       1 of 100 (1 active, 0 idle, 0 idle in transaction)
+  transactions      447 committed, 6 rolled back
+  cache hit ratio   99.4%
+  rows              3060 inserted, 289 updated, 208 deleted, 81051 fetched
+  deadlocks         0
+  temp files        0 B
+  table             public._udb_migrations: ? rows, 80.0 KiB
+  table             public.products: ? rows, 72.0 KiB
+  table             public.stock_events: 0 rows, 40.0 KiB
+  table             public.reviews: ? rows, 32.0 KiB
+  table             public._udb_outbox: ? rows, 24.0 KiB
+  table             public.categories: ? rows, 24.0 KiB
+  table             public.customers: ? rows, 24.0 KiB
+  table             public.orders: ? rows, 24.0 KiB
+  table             public.order_items: ? rows, 16.0 KiB
+  table             public.suppliers: ? rows, 16.0 KiB
+                    … and 4 smaller tables (--json lists all)
+datasource identity
+  server            PostgreSQL 17.10
+  uptime            3m
+  database          postgres (7.5 MiB)
+  connections       1 of 100 (1 active, 0 idle, 0 idle in transaction)
+  transactions      97 committed, 2 rolled back
+  cache hit ratio   97.6%
+  rows              171 inserted, 11 updated, 0 deleted, 11197 fetched
+  deadlocks         0
+  temp files        0 B
+  table             public._udb_migrations: ? rows, 32.0 KiB
+  table             public.accounts: ? rows, 24.0 KiB
+  table             public.logins: ? rows, 24.0 KiB
+datasource tasks
+  server            Redis 8.12.2 (master)
+  uptime            0m
+  memory            1.9 MiB used, 1.9 MiB peak, no limit
+  clients           1 connected, 0 blocked
+  commands          7 per second, 19 in all
+  key hit ratio     0.0%
+  keys              db0: 2
+  expired, evicted  0, 0
+  cpu               0.0s
+```
+
+```sh
+udb stats examples/store/schema.udb --datasource tasks --json
+```
 
 ```json
 [
   {
-    "datasource": "store",
+    "datasource": "tasks",
     "stats": {
-      "provider": "postgresql",
-      "version": "17.10",
-      "database": "postgres",
-      "database_bytes": 7911091,
-      "connections": { "active": 1, "idle": 0, "idle_in_transaction": 0, "max": 100, "total": 1 },
-      "commits": 165,
-      "rollbacks": 1,
-      "cache_hit_ratio": 0.9999542773535732,
-      "replicas": [],
-      "tables": [],
-      "statements": null
+      "blocked_clients": 0,
+      "connected_clients": 1,
+      "cpu_seconds": 0.035097,
+      "evicted_keys": 0,
+      "expired_keys": 0,
+      "hit_ratio": 0.0,
+      "keys": {
+        "db0": 2
+      },
+      "keyspace_hits": 0,
+      "keyspace_misses": 3,
+      "max_memory_bytes": null,
+      "ops_per_second": 7,
+      "peak_memory_bytes": 2036464,
+      "provider": "redis",
+      "role": "master",
+      "total_commands": 20,
+      "uptime_seconds": 3,
+      "used_memory_bytes": 1976840,
+      "version": "8.12.2"
     }
   }
 ]
 ```
 
-The object above is cut down. `stats.provider` is `postgresql` or `redis` and decides the other fields. `statements` is `null` when `pg_stat_statements` is not installed.
+### See also
 
-### Counters, not rates
-
-Counters are totals since the server's statistics were last reset. A rate is the difference between two readings; `udb stats` takes one. The Studio's monitor takes a reading every two seconds and draws the differences.
-
-### Examples
-
-```sh
-udb stats schema.udb
-udb stats schema.udb --datasource tasks --json
-udb stats --url postgres://localhost/app
-```
-
-### Exit
-
-`0` when every reading was printed. `1` when the schema is invalid, a datasource's URL is missing, or a server cannot be reached or is refused: the error names the datasource, and no reading is printed. `2` for a usage error.
+- [`udb info`](#udb-info), [`udb cluster check`](/docs/cli/cluster), [Studio](/docs/studio)
 
 ## Limits
 

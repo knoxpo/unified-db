@@ -18,6 +18,9 @@ pub struct Access {
     pub roles: BTreeMap<String, BTreeSet<String>>,
     /// Live only: every role on the server, to refuse taking over one this tool did not make.
     pub existing: BTreeSet<String>,
+    /// Managed roles that may log in. Desired: every role, when a model is spread over Citus
+    /// nodes, since Citus connects to its workers as the role a transaction switched to.
+    pub login: BTreeSet<String>,
     pub tables: BTreeMap<Name, TableAccess>,
     /// `USAGE` on a schema other than `public`: (schema, role).
     pub usage: BTreeSet<(String, String)>,
@@ -143,6 +146,9 @@ pub fn desired(schema: &Schema) -> Result<Access> {
         let parents = role.parents.iter().cloned().collect();
         access.roles.insert(role.name.clone(), parents);
     }
+    if schema.models.iter().any(|m| m.shard.is_some()) {
+        access.login = access.roles.keys().cloned().collect();
+    }
     for model in &schema.models {
         let mut table = TableAccess {
             rls: !model.rules.is_empty(),
@@ -250,13 +256,16 @@ const TABLES: &str = "c.relkind IN ('r', 'p') AND NOT c.relispartition \
 /// privileges managed roles hold on tables and schemas.
 pub fn live(client: &mut impl GenericClient) -> Result<Access> {
     let mut access = Access::default();
-    let roles = "SELECT r.rolname::text, d.description FROM pg_roles r \
+    let roles = "SELECT r.rolname::text, d.description, r.rolcanlogin FROM pg_roles r \
                  LEFT JOIN pg_shdescription d ON d.objoid = r.oid \
                  AND d.classoid = 'pg_authid'::regclass";
     for row in sql(client.query(roles, &[]))? {
         let (name, comment): (String, Option<String>) = (row.get(0), row.get(1));
         if comment.is_some_and(|c| c.starts_with("udb:")) {
             access.roles.insert(name.clone(), BTreeSet::new());
+            if row.get::<_, bool>(2) {
+                access.login.insert(name.clone());
+            }
         }
         access.existing.insert(name);
     }
@@ -348,6 +357,20 @@ pub fn plan(
 ) -> Result<(Vec<String>, Vec<String>)> {
     let (want, have) = (&desired.access, &live.access);
     let (mut before, mut after) = (Vec::new(), Vec::new());
+    // A role of a schema with a model Citus spreads may log in: Citus connects to each
+    // worker as the role a transaction switched to, and a statement on a distributed table
+    // fails for one that may not. It is given no password, so where it can log in is what
+    // each node's pg_hba.conf allows without one. LOGIN is given and never taken back here:
+    // roles belong to the whole server, and another database's schema may need it.
+    for role in want.login.difference(&have.login) {
+        notes.push(format!(
+            "role {role} may log in, as Citus connects to its workers as it; it has no password, so each \
+             node's pg_hba.conf decides where from"
+        ));
+        if have.roles.contains_key(role) {
+            after.push(format!("ALTER ROLE {} LOGIN", ident(role)));
+        }
+    }
     for role in want.roles.keys() {
         if have.roles.contains_key(role) {
             continue;
@@ -360,7 +383,11 @@ pub fn plan(
             ));
         }
         let name = ident(role);
-        after.push(format!("CREATE ROLE {name} NOLOGIN"));
+        let login = match want.login.contains(role) {
+            true => "LOGIN",
+            false => "NOLOGIN",
+        };
+        after.push(format!("CREATE ROLE {name} {login}"));
         after.push(format!("COMMENT ON ROLE {name} IS 'udb:'"));
         // The pushing login may switch to it; it does not take on the role's privileges or
         // policies itself.

@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 560" role="img" aria-label="udb push, for each PostgreSQL datasource, subscribers first. udb connects and refuses a server version the datasource does not list. With a cluster block, it reads the server's replication and refuses before any change if the server differs in a way it may not change; then it runs what cannot be in a transaction, ALTER SYSTEM, a reload and slots, each step recorded on its own. Then one transaction: read the catalogs, plan the difference, stop on data loss unless --accept-data-loss, run the statements one at a time, the cluster's transactional statements, insert one _udb_migrations row and commit. A failure rolls everything in the transaction back. After every PostgreSQL datasource, subscriptions are made, each recorded; then the Redis datasources are pushed.">
+  <defs>
+    <marker id="udb-push-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-primary)"/>
+    </marker>
+    <marker id="udb-push-reply" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-muted-foreground)"/>
+    </marker>
+  </defs>
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="var(--color-fd-foreground)">
+    <rect x="20" y="62" width="860" height="398" rx="10" fill="none" stroke="var(--color-fd-border)" stroke-width="1.500"/>
+    <text x="30" y="80" font-size="12" font-weight="600" fill="var(--color-fd-muted-foreground)">each postgresql datasource, subscribers first</text>
+    <rect x="40" y="230" width="820" height="215" rx="10" fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" stroke-dasharray="6 5"/>
+    <text x="50" y="248" font-size="12" font-weight="600" fill="var(--color-fd-primary)">one transaction</text>
+    <g fill="none" stroke="var(--color-fd-border)" stroke-width="1.500" stroke-dasharray="4 4">
+      <path d="M220 50 V550"/>
+      <path d="M620 50 V550"/>
+    </g>
+    <g fill="var(--color-fd-background)" stroke="var(--color-fd-border)" stroke-width="1.500">
+      <rect x="160" y="10" width="120" height="40" rx="10" stroke="var(--color-fd-primary)"/>
+      <rect x="560" y="10" width="120" height="40" rx="10"/>
+      <rect x="60" y="300" width="320" height="44" rx="8"/>
+      <rect x="640" y="380" width="210" height="44" rx="8"/>
+    </g>
+    <g text-anchor="middle" font-weight="600">
+      <text x="220" y="35">udb push</text>
+      <text x="620" y="35">PostgreSQL</text>
+    </g>
+    <g fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" marker-end="url(#udb-push-arrow)">
+      <path d="M220 105 H618"/>
+      <path d="M220 145 H618"/>
+      <path d="M220 200 H618"/>
+      <path d="M220 270 H618"/>
+      <path d="M220 365 H618"/>
+      <path d="M220 390 H618"/>
+      <path d="M220 420 H618"/>
+      <path d="M220 495 H618"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-muted-foreground)" stroke-width="1.500" stroke-dasharray="5 4" marker-end="url(#udb-push-reply)">
+      <path d="M620 290 H222"/>
+    </g>
+    <g text-anchor="middle" font-size="12">
+      <text x="420" y="98">connect; refuse a major version the datasource does not list</text>
+      <text x="420" y="138">cluster block: read replication, compare</text>
+      <text x="750" y="140" fill="var(--color-fd-muted-foreground)">differs where it may not</text>
+      <text x="750" y="155" fill="var(--color-fd-muted-foreground)">change: refuse, nothing done</text>
+      <text x="420" y="186">ALTER SYSTEM · reload · slots</text>
+      <text x="420" y="214" fill="var(--color-fd-muted-foreground)">each step, then its own _udb_migrations row</text>
+      <text x="420" y="263">read the catalogs (each tenant's schema too)</text>
+      <text x="530" y="285" fill="var(--color-fd-muted-foreground)">live State</text>
+      <text x="220" y="319">diff::plan(wanted, live)</text>
+      <text x="220" y="336">data loss stops it without --accept-data-loss</text>
+      <text x="420" y="359">the statements, one at a time</text>
+      <text x="420" y="384">the cluster's transactional statements</text>
+      <text x="420" y="414">one _udb_migrations row · COMMIT</text>
+      <text x="745" y="399">any failure: ROLLBACK,</text>
+      <text x="745" y="416">nothing recorded</text>
+      <text x="420" y="488">after all of them: subscriptions, each recorded</text>
+      <text x="420" y="530" fill="var(--color-fd-muted-foreground)">then each redis datasource: steps safe to run again, its record last</text>
+    </g>
+  </g>
+</svg>

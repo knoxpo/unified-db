@@ -1,0 +1,56 @@
+// Fixture for the Rust client's `shard`: tables Citus spreads over its nodes by a key, and
+// a reference table every node holds, with access rules the client applies itself. Its
+// tests are in tests/ and need a Citus server.
+
+datasource db {
+  provider "postgresql"
+  rules    "client"
+}
+
+role buyer
+
+auth {
+  userId Int
+}
+
+generator rust {
+  output  "./"
+  package "sharded"
+}
+
+model Country {
+  code Text @id
+
+  @@shard(reference)
+}
+
+model Customer {
+  id     Int     @id
+  name   Text
+  orders Order[]
+
+  @@shard(key: id)
+}
+
+model Order {
+  customerId Int      @map("customer_id")
+  id         Int
+  country    Text
+  note       Text
+  customer   Customer @relation(fields: [customerId], references: [id])
+  land       Country  @relation(fields: [country], references: [code])
+
+  @@allow([read, update, delete], buyer, where: customerId == auth.userId)
+  @@allow(create, buyer, check: customerId == auth.userId)
+  @@id([customerId, id])
+  @@search(name: "notes", fields: [note])
+  @@shard(key: customerId)
+}
+
+// The Go client of this schema, for the same checks on Citus (clients/go/sharded). The
+// TypeScript one, clients/typescript/test/sharded/unified_db.ts, imports the runtime beside
+// the tests and is kept current by a test of crates/udb.
+generator go {
+  output  "../../go/sharded"
+  package "sharded"
+}

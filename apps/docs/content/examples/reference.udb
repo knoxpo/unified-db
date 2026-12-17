@@ -1,0 +1,179 @@
+// The schema every example of the language reference is taken from. Each ```udb block of
+// `content/docs/reference/` appears here word for word, and each PostgreSQL or Redis tab
+// under it is what `udb explain` prints for that routine (`crates/udb/tests/docs.rs`).
+
+datasource shop {
+  provider "postgresql"
+  version  "17"
+  url      env("SHOP_DATABASE_URL")
+}
+
+datasource cache {
+  provider "redis"
+  version  "8"
+  url      env("CACHE_REDIS_URL")
+}
+
+generator typescript {
+  output "./typescript"
+}
+
+generator go {
+  output      "./go"
+  datasources "shop"
+}
+
+enum Status {
+  pending
+  paid
+}
+
+model Product in shop {
+  id        Int        @id
+  name      Text
+  stock     Int
+  price     Int
+  updatedAt Timestamp?
+}
+
+model Order in shop {
+  id     Int    @id
+  status Status
+  total  Int?
+}
+
+model OrderItem in shop {
+  id        Int @id
+  orderId   Int
+  productId Int
+  qty       Int
+  unitPrice Int
+}
+
+model StockEvent in shop {
+  id        Int @id
+  productId Int
+  delta     Int
+}
+
+model Session in cache {
+  token      Text @id
+  customerId Int
+  tier       Text
+
+  @@index([customerId])
+  @@index([tier])
+}
+
+// ---- Queries
+
+fn lineCount(orderId: Int): Int {
+  return count(OrderItem, { orderId: orderId })
+}
+
+fn hasBulkLine(orderId: Int): Bool {
+  return exists(OrderItem, (item) => item.orderId == orderId && item.qty >= 10)
+}
+
+fn orderTotal(orderId: Int): Int {
+  let total = sum(OrderItem, { orderId: orderId }, (item) => item.qty * item.unitPrice)
+  if (total == null) {
+    return 0
+  }
+  return total
+}
+
+fn meanQty(orderId: Int): Float {
+  return avg(OrderItem, { orderId: orderId }, (item) => item.qty)
+}
+
+fn cheapest(orderId: Int): Int {
+  return min(OrderItem, { orderId: orderId }, (item) => item.unitPrice)
+}
+
+fn dearest(): Int {
+  return max(OrderItem, (item) => item.unitPrice)
+}
+
+// ---- Statements and forms
+
+fn triangle(n: Int): Int {
+  let total = 0
+  for (i in 0..n) {
+    total = total + i
+  }
+  return total
+}
+
+@procedure
+fn restock(productId: Int, amount: Int) {
+  if (amount <= 0) {
+    raise("restock amount must be positive")
+  }
+  update(Product, { id: productId }, (product) => { stock: product.stock + amount })
+}
+
+fn payOrder(orderId: Int) {
+  let order = findOne(Order, { id: orderId })
+  if (order == null) {
+    raise("no such order")
+  }
+  if (order.status != "pending") {
+    raise("only a pending order can be paid")
+  }
+  let items = findMany(OrderItem, { orderId: orderId })
+  each(items, (item) => {
+    update(Product, { id: item.productId }, (product) => { stock: product.stock - item.qty })
+  })
+  update(Order, { id: orderId }, { status: "paid" })
+}
+
+fn clearOrder(orderId: Int) {
+  delete(OrderItem, { orderId: orderId })
+  delete(Order, (order) => order.id == orderId && order.status != "paid")
+}
+
+fn recordStock(id: Int, productId: Int, delta: Int) {
+  insert(StockEvent, { id: id, productId: productId, delta: delta })
+}
+
+fn logShipment(orderId: Int) {
+  batch(shop, findMany(OrderItem, { orderId: orderId }), (item) => {
+    insert(StockEvent, { id: item.id, productId: item.productId, delta: -item.qty })
+  })
+}
+
+// ---- Triggers and actions
+
+@trigger(before, [update], on: Product)
+fn touchProduct(new: Product?) {
+  new.updatedAt = now()
+}
+
+@trigger(after, [update], on: Product, when: old.stock != new.stock)
+fn auditStock(new: Product?, old: Product?) {
+  insert(StockEvent, { id: epochSeconds(), productId: new.id, delta: new.stock - old.stock })
+}
+
+@action
+fn signIn(customerId: Int, token: Text): Order[] {
+  afterCommit(() => set(Session, { token: token, customerId: customerId, tier: "member" }))
+  return findMany(Order, (order) => order.status == "pending" && order.id > customerId)
+}
+
+@action(in: shop)
+fn signOut(token: Text) {
+  afterCommit(() => delete(Session, { token: token }))
+}
+
+// ---- Redis routines
+
+fn sessionsOf(customerId: Int): Int {
+  return count(Session, { customerId: customerId })
+}
+
+fn endTrials() {
+  chunk(500, findMany(Session, { tier: "trial" }), (session) => {
+    delete(Session, { token: session.token })
+  })
+}

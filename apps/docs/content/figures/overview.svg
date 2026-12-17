@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 270" role="img" aria-label="One schema file is read by the udb command, which pushes it to PostgreSQL and Redis, generates TypeScript and Go clients, and serves the local Studio. The generated clients talk to the databases with ordinary drivers.">
+  <defs>
+    <marker id="udb-overview-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-primary)"/>
+    </marker>
+  </defs>
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="var(--color-fd-foreground)">
+    <g fill="var(--color-fd-background)" stroke="var(--color-fd-border)" stroke-width="1.500">
+      <rect x="10" y="100" width="140" height="70" rx="12"/>
+      <rect x="230" y="100" width="150" height="70" rx="12" stroke="var(--color-fd-primary)"/>
+      <rect x="500" y="10" width="190" height="54" rx="12"/>
+      <rect x="500" y="76" width="190" height="54" rx="12"/>
+      <rect x="500" y="142" width="190" height="54" rx="12"/>
+      <rect x="500" y="208" width="190" height="54" rx="12"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" marker-end="url(#udb-overview-arrow)">
+      <path d="M150 135 H228"/>
+      <path d="M380 118 C440 118 440 37 498 37"/>
+      <path d="M380 128 C440 128 440 103 498 103"/>
+      <path d="M380 142 C440 142 440 169 498 169"/>
+      <path d="M380 152 C440 152 440 235 498 235"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-muted-foreground)" stroke-width="1.500" stroke-dasharray="5 4" marker-end="url(#udb-overview-arrow)">
+      <path d="M690 169 C780 169 780 50 692 41"/>
+      <path d="M690 160 C750 160 750 110 692 107"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="80" y="131" font-weight="600">schema.udb</text>
+      <text x="80" y="150" fill="var(--color-fd-muted-foreground)" font-size="12">models, rules, fn</text>
+      <text x="305" y="131" font-weight="600">udb</text>
+      <text x="305" y="150" fill="var(--color-fd-muted-foreground)" font-size="12">validate · diff · push</text>
+      <text x="595" y="33" font-weight="600">PostgreSQL</text>
+      <text x="595" y="51" fill="var(--color-fd-muted-foreground)" font-size="12">tables, PL/pgSQL, roles</text>
+      <text x="595" y="99" font-weight="600">Redis</text>
+      <text x="595" y="117" fill="var(--color-fd-muted-foreground)" font-size="12">hashes, a function library</text>
+      <text x="595" y="165" font-weight="600">Generated clients</text>
+      <text x="595" y="183" fill="var(--color-fd-muted-foreground)" font-size="12">TypeScript and Go, in your project</text>
+      <text x="595" y="231" font-weight="600">Studio</text>
+      <text x="595" y="249" fill="var(--color-fd-muted-foreground)" font-size="12">local web interface</text>
+    </g>
+    <g fill="var(--color-fd-muted-foreground)" font-size="12">
+      <text x="400" y="30">push · migrate</text>
+      <text x="400" y="96">push</text>
+      <text x="400" y="192">generate</text>
+      <text x="400" y="246">studio</text>
+      <text x="772" y="110">your program, over</text>
+      <text x="772" y="126">ordinary drivers</text>
+    </g>
+  </g>
+</svg>

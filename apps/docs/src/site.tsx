@@ -9,6 +9,7 @@ export const siteLinks = [
   { text: 'Docs', url: '/docs' },
   { text: 'CLI', url: '/docs/cli' },
   { text: 'Language', url: '/docs/language' },
+  { text: 'Reference', url: '/docs/reference' },
   { text: 'Clients', url: '/docs/clients' },
 ];
 

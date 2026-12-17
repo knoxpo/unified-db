@@ -68,6 +68,7 @@ function withBase(html: string) {
 /** Tab groups whose choice persists across pages, by the group a page's `::tabs` names. */
 const tabGroups: Record<string, { groupId: string; persist: true }> = {
   client: { groupId: 'udb-client', persist: true },
+  output: { groupId: 'udb-output', persist: true },
 };
 
 type Segment =

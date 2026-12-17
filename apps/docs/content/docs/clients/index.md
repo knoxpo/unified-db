@@ -1,8 +1,50 @@
 # Generated clients
 
-`udb generate` writes a typed TypeScript or Go client into your project, together with the runtime it runs on. Nothing is installed: the generated file is rewritten on every run, and the runtime and adapter files are written once and then belong to the project.
+`udb generate` writes a typed TypeScript, Go or Rust client into your project, together with the runtime it runs on. Nothing is installed: the generated file is rewritten on every run, and the runtime and adapter files are written once and then belong to the project.
 
-This page covers what both clients share. The full API of each is on its own page: [TypeScript](/docs/clients/typescript) and [Go](/docs/clients/go). A Rust client is not built.
+This page covers what the clients share. The TypeScript and Go clients each have a reference page with one entry per method: its signature, options, return value, errors, the SQL it sends and an example: [TypeScript](/docs/clients/typescript) and [Go](/docs/clients/go). The [Rust client](/docs/clients/rust) has a page of its own. The examples below are in TypeScript and Go; the Rust page has the same ones in Rust.
+
+## API index
+
+The same operation in the TypeScript and Go clients. A dash means the client has no such entry.
+
+| Operation | TypeScript | Go |
+| --- | --- | --- |
+| Open a PostgreSQL client | [`createClient`](/docs/clients/typescript#createclient-postgresql) | [`New`](/docs/clients/go#new) |
+| Open a Redis client | [`createClient`](/docs/clients/typescript#createclient-redis) | [`New`](/docs/clients/go#new-redis) |
+| Open every datasource together | [`createClient`](/docs/clients/typescript#createclient-several-datasources) | — |
+| Rows by condition | [`findMany`](/docs/clients/typescript#findmany) | [`FindMany`](/docs/clients/go#findmany) |
+| First row | [`findFirst`](/docs/clients/typescript#findfirst) | [`FindFirst`](/docs/clients/go#findfirst) |
+| One row by unique key | [`findUnique`](/docs/clients/typescript#findunique) | — (use `FindFirst`) |
+| Count | [`count`](/docs/clients/typescript#count) | [`Count`](/docs/clients/go#count) |
+| Aggregates | [`aggregate`](/docs/clients/typescript#aggregate), [`groupBy`](/docs/clients/typescript#groupby) | — |
+| Insert | [`create`](/docs/clients/typescript#create), [`createMany`](/docs/clients/typescript#createmany) | [`Create`](/docs/clients/go#create) |
+| Update | [`update`](/docs/clients/typescript#update), [`updateMany`](/docs/clients/typescript#updatemany) | [`Update`](/docs/clients/go#update) |
+| Insert or update | [`upsert`](/docs/clients/typescript#upsert) | — |
+| Delete | [`delete`](/docs/clients/typescript#delete), [`deleteMany`](/docs/clients/typescript#deletemany) | [`Delete`](/docs/clients/go#delete) |
+| Conditions | [`where`](/docs/clients/typescript#conditions-where) | [`Cond`](/docs/clients/go#cond), [`Col[T]`](/docs/clients/go#colt), [`TextCol`](/docs/clients/go#textcol) |
+| Relations | [`include`](/docs/clients/typescript#include), [nested writes](/docs/clients/typescript#nested-writes) | [`Load…`](/docs/clients/go#loadmodelfield), [`Where…`](/docs/clients/go#wheremodelfield) |
+| Full-text search | [`search`](/docs/clients/typescript#search) | [`Search`](/docs/clients/go#search) |
+| Vector similarity | [`nearest`](/docs/clients/typescript#nearest) | [`Nearest`](/docs/clients/go#nearest) |
+| JSON patch | [`patchJson`](/docs/clients/typescript#patchjson) | — |
+| Graph reach | [`reach.FIELD`](/docs/clients/typescript#reachfield), [`traverse`](/docs/clients/typescript#traverse) | [`Reach…`](/docs/clients/go#reachmodelfield) |
+| Transaction | [`transaction`](/docs/clients/typescript#transaction) | [`Tx`](/docs/clients/go#tx) |
+| Read-only transaction | [`read`](/docs/clients/typescript#read) | [`Read`](/docs/clients/go#read) |
+| Run as an auth identity | [`as`](/docs/clients/typescript#as) | [`As`](/docs/clients/go#as), [`AsRead`](/docs/clients/go#asread) |
+| Functions, procedures | [functions](/docs/clients/typescript#functions), [procedures](/docs/clients/typescript#procedures) | [functions](/docs/clients/go#functions), [procedures](/docs/clients/go#procedures) |
+| Actions | [actions](/docs/clients/typescript#actions) | [actions](/docs/clients/go#actions) |
+| Make queued Redis writes | [`orm.drain`](/docs/clients/typescript#ormdrain) | [`Drain`](/docs/clients/go#drain) |
+| Raw SQL | [`orm.queryRaw`](/docs/clients/typescript#ormqueryraw), [`readRaw`](/docs/clients/typescript#ormreadraw), [`executeRaw`](/docs/clients/typescript#ormexecuteraw) | [`Raw`](/docs/clients/go#raw) conditions |
+| Tenants | `tenant` option of [`createClient`](/docs/clients/typescript#createclient-postgresql) | [`InTenant`](/docs/clients/go#intenant) |
+| Shards | [`shard`](/docs/clients/typescript#shard) | [`Shard`](/docs/clients/go#shard) |
+| Read routing | `standbys` option, [`orm.routed`](/docs/clients/typescript#ormrouted) | [`Route`](/docs/clients/go#route), [`Routed`](/docs/clients/go#routed) |
+| Cluster status | [`cluster.status`](/docs/clients/typescript#clusterstatus) | [`Cluster`](/docs/clients/go#cluster) |
+| Errors | [`UnifiedDbError`](/docs/clients/typescript#unifieddberror) | [`SQLState`](/docs/clients/go#sqlstate), [`ActionError`](/docs/clients/go#actionerror) |
+| Redis: read a row | [`get`](/docs/clients/typescript#get), [`findUnique`](/docs/clients/typescript#findunique-redis) | [`Get`](/docs/clients/go#get) |
+| Redis: write a row | [`set`](/docs/clients/typescript#set), [`create`](/docs/clients/typescript#create-redis), [`update`](/docs/clients/typescript#update-redis) | [`Set`](/docs/clients/go#set), [`Create`](/docs/clients/go#create-redis), [`Update`](/docs/clients/go#update-redis) |
+| Redis: query | [`findMany`](/docs/clients/typescript#findmany-redis), [`findPage`](/docs/clients/typescript#findpage), [`count`](/docs/clients/typescript#count-redis) | [`Find`](/docs/clients/go#find), [`FindPage`](/docs/clients/go#findpage), [`Count`](/docs/clients/go#count-redis) |
+| Redis: delete | [`delete`](/docs/clients/typescript#delete-redis) | [`Delete`](/docs/clients/go#delete-redis) |
+| Redis: expiry | [`ttl`](/docs/clients/typescript#ttl), [`expire`](/docs/clients/typescript#expire) | [`Expire`](/docs/clients/go#expire) |
 
 ## Generator blocks
 
@@ -21,6 +63,13 @@ generator go {
   package     "store"
   datasources "store"
 }
+
+generator rust {
+  kind        "client"
+  output      "./rust/db"
+  package     "store_db"
+  datasources "store, tasks"
+}
 ```
 
 Every value is a quoted string. A key set twice is an error.
@@ -28,11 +77,11 @@ Every value is a quoted string. A key set twice is an error.
 | Key | Applies to | Meaning |
 | --- | --- | --- |
 | block name | all | Names the block. It is also the provider unless `provider` is set. |
-| `provider` | all | `typescript` or `go` for a client; `mermaid` or `drawio` for diagrams. Any other provider is refused by `udb generate`. |
+| `provider` | all | `typescript`, `go` or `rust` for a client; `mermaid` or `drawio` for diagrams. Any other provider is refused by `udb generate`. |
 | `output` | all | Required. A directory, relative to the schema file. |
 | `kind` | all | `"client"` or `"diagram"`. Optional; when set, the provider must be one of that kind. |
 | `datasources` | clients | Comma-separated datasource names the client holds. Default: every datasource of the schema. A diagram generator refuses this key. |
-| `package` | `go` | The Go package name. Default `db`. |
+| `package` | `go`, `rust` | The Go package name, or the Rust crate name. Default `db`. |
 | `adapters` | `typescript` | Comma-separated adapter names to write: `node-postgres`, `bun`, `postgres-js`, `node-redis`. An unknown name is refused. |
 | `diagrams` | diagrams | Which diagrams to draw. |
 
@@ -41,6 +90,8 @@ Other keys are kept as options and not checked.
 When `adapters` is absent, the TypeScript generator writes `node-postgres`, `bun` and `postgres-js` if the client holds a PostgreSQL datasource, and `node-redis` if it holds a Redis one. When `adapters` is set, exactly the adapters it names are written.
 
 A Go client holds exactly one datasource. With several datasources in the schema, name one with `datasources`, or `udb generate` stops with `the go client holds one datasource; name it with datasources "NAME"`.
+
+A Rust client is one crate with a module per datasource it names; it holds several.
 
 A Go client can also be written without a block:
 
@@ -69,6 +120,12 @@ typescript/adapters/bun.ts           owned
 typescript/adapters/node-redis.ts    owned
 go/store/unified_db.go               generated
 go/store/unified_db_runtime.go       owned
+rust/db/src/lib.rs                   generated, names the modules
+rust/db/src/store.rs                 generated, PostgreSQL client of `store`
+rust/db/src/tasks.rs                 generated, key-value client of `tasks`
+rust/db/Cargo.toml                   owned
+rust/db/src/runtime.rs               owned
+rust/db/src/runtime_kv.rs            owned, only with a Redis datasource
 ```
 
 | Client | Generated on every run | Written once, then yours |
@@ -77,12 +134,13 @@ go/store/unified_db_runtime.go       owned
 | TypeScript, several datasources | `unified_db_NAME.ts` per datasource, and `unified_db.ts`, which opens them together | the same |
 | Go, PostgreSQL datasource | `unified_db.go` | `unified_db_runtime.go` (the SQL runtime) |
 | Go, Redis datasource | `unified_db.go` | `unified_db_runtime.go` (the key-value runtime) |
+| Rust | `src/lib.rs`, and `src/<datasource>.rs` per datasource | `Cargo.toml`, `src/runtime.rs` (PostgreSQL), `src/runtime_kv.rs` (Redis) |
 
 The TypeScript runtime files `values.ts`, `orm.ts` and `postgres.ts` are written for every TypeScript client, including one that holds only a Redis datasource.
 
 ### Generated files
 
-A generated file starts with a `// @generated` line. `udb generate` replaces a file only when its first line carries that marker. If a target exists without it, the command stops with `exists and was not generated; refusing to replace it`, and it checks every target before writing any. Go files are passed through `gofmt -w` when `gofmt` is installed.
+A generated file starts with a `// @generated` line. `udb generate` replaces a file only when its first line carries that marker. If a target exists without it, the command stops with `exists and was not generated; refusing to replace it`, and it checks every target before writing any. Go files are passed through `gofmt -w` when `gofmt` is installed, and Rust modules through `rustfmt` when it is.
 
 A generated TypeScript file holds:
 
@@ -107,7 +165,7 @@ Each owned file starts with two comment lines:
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 ```
 
-The value is a hash of the file body as written.
+The value is a hash of the file body as written. In `Cargo.toml` the two lines are `#` comments.
 
 | Command | Missing file | Unedited file | Edited file |
 | --- | --- | --- | --- |
@@ -168,7 +226,7 @@ db := store.New(conn)
 
 ::end-tabs
 
-A TypeScript client of several datasources is one module per datasource plus `unified_db.ts`. A Go program that needs several datasources generates one package per datasource, each from its own generator block.
+A TypeScript client of several datasources is one module per datasource plus `unified_db.ts`. A Go program that needs several datasources generates one package per datasource, each from its own generator block. A Rust crate has one module per datasource: `store_db::store::Db` and `store_db::tasks::Db`.
 
 ### Model accessors
 
@@ -196,7 +254,7 @@ err = db.LoadCategoryChildren(ctx, roots)
 
 ::end-tabs
 
-A model that another datasource publishes and this one subscribes to (a mirror) is read-only in both clients: TypeScript types it without write methods and the runtime refuses a write; Go's `Create`, `Update` and `Delete` return an error.
+A model that another datasource publishes and this one subscribes to (a mirror) is read-only in every client: TypeScript types it without write methods and the runtime refuses a write; Go's `Create`, `Update` and `Delete` return an error.
 
 ### Transactions
 
@@ -435,7 +493,7 @@ db.Routed() // Route{Target, Standby, Pinned}
 
 ::end-tabs
 
-Rules both clients follow:
+Rules every client follows:
 
 - At connect the client asks each connection `pg_is_in_recovery()`. The first must be the primary and each standby a standby, or the client is refused.
 - A client never reads from a standby anything older than its own last write. After a write it takes the primary's position and uses a standby only once it has replayed up to it.
@@ -452,6 +510,8 @@ Which reads are routed differs: TypeScript routes every model read outside a tra
 - **Go** returns `error`. A PostgreSQL error is the driver's own, and `SQLState(err)` reads its SQLSTATE. A Redis library refusal is an `*Error` with a `Code`. A queued Redis write that could not be made is an `*ActionError`.
 
 ## Feature table
+
+The Rust client's column is on [its own page](/docs/clients/rust), with what it does not build. In short it offers what the Go client does, except rules applied by the client and `Shard`, and adds `find_one`, cursor paging (`find_page`), batches (`create_many`), `ttl` on Redis rows and several datasources in one crate.
 
 | Feature | TypeScript | Go |
 | --- | --- | --- |
@@ -509,4 +569,4 @@ Which reads are routed differs: TypeScript routes every model read outside a tra
 | `T[]` | `T[]` | `T[]` | `[]T` | `[]T` |
 | `Vector(n)` | `number[]` | `number[]` | `Vector` (`[]float32`) | not built |
 
-Details and nullability are on each client's page.
+Details and nullability are on each client's page; the Rust types are in [its table](/docs/clients/rust#value-types).

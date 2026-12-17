@@ -331,14 +331,14 @@ func WherePostAuthor(cond Cond) Cond {
 // transaction only: the database's rules for the role decide what fn's client sees and
 // changes. Call it on a client over a *sql.DB or *sql.Conn.
 func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
-	return asRole(ctx, d.q, nil, false, "database", []string{"reader"}, d.who(ctx, auth), fn)
+	return asRole(ctx, d.q, nil, false, "database", false, []string{"reader"}, d.who(ctx, auth), fn)
 }
 
 // AsRead is As in a transaction that only reads, as Read runs one: on a standby when the
 // client has one to use, and the server refuses any write in it.
 func (d *DB) AsRead(ctx context.Context, auth Auth, fn func(*DB) error) error {
 	primary, read := d.readers(ctx)
-	return asRole(ctx, primary, read, false, "database", []string{"reader"}, d.who(ctx, auth), fn)
+	return asRole(ctx, primary, read, false, "database", false, []string{"reader"}, d.who(ctx, auth), fn)
 }
 
 // who says which role and settings a request runs as.

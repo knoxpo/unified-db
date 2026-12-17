@@ -61,7 +61,7 @@ func TestAsAppliesClientCheckedRules(t *testing.T) {
 		}},
 	}
 	asRoleNamed := func(user, role string, fn func(*DB) error) error {
-		return asRole(ctx, conn, nil, false, "client", []string{"reader", "auditor"}, func(*DB) (string, [][2]string, error) {
+		return asRole(ctx, conn, nil, false, "client", false, []string{"reader", "auditor"}, func(*DB) (string, [][2]string, error) {
 			return role, [][2]string{{"udb.userid", user}}, nil
 		}, fn)
 	}

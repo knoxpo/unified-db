@@ -122,6 +122,8 @@ Rules, each refused where it is written:
 | `error` | the last failure, at most 500 characters |
 | `at` | when it was queued |
 
+::figure outbox
+
 How an action runs (`crates/udb/src/logic.rs`, `crates/udb/src/outbox.rs`):
 
 1. `udb push` compiles the action to one PL/pgSQL function. Everything in the body is evaluated there, the values of a `set` included.

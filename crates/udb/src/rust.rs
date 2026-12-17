@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use udb_schema::logic::{Returns, Routine, RoutineKind};
 use udb_schema::owned::File;
-use udb_schema::{Arity, Model, Provider, Schema, Type};
+use udb_schema::{Arity, Model, Provider, RulesAt, Schema, Shard, Type};
 
 pub const MARKER: &str = "// @generated";
 const RUNTIME: &str = include_str!("runtime.rs");
@@ -127,12 +127,8 @@ fn rust_type(ty: &Type) -> Result<String> {
         Type::Float => "f64".into(),
         Type::Text | Type::Varchar(_) => "String".into(),
         Type::Uuid => "::uuid::Uuid".into(),
-        // rust_decimal holds 28 digits; a wider column would not always fit.
-        Type::Decimal { precision, .. } if *precision > 28 => {
-            return Err(format!(
-                "Decimal({precision}, …) does not fit the Rust client's Decimal, which holds 28 digits"
-            ));
-        }
+        // rust_decimal holds 28 digits; a wider column is held as the digits PostgreSQL writes.
+        Type::Decimal { precision, .. } if *precision > 28 => "rt::Numeric".into(),
         Type::Decimal { .. } => "rt::Decimal".into(),
         Type::Bytes => "Vec<u8>".into(),
         Type::Timestamp | Type::TimestampP(_) => "::chrono::DateTime<::chrono::Utc>".into(),
@@ -142,12 +138,17 @@ fn rust_type(ty: &Type) -> Result<String> {
         Type::Json => "::serde_json::Value".into(),
         Type::Enum(name) | Type::Composite(name) => exported(name),
         Type::Vector(_) => "rt::Vector".into(),
-        Type::Array(inner) if matches!(**inner, Type::Array(_)) && !declared(inner) => {
-            return Err(
-                "a list of lists is not held by the Rust client yet, except of a declared type"
-                    .into(),
-            );
-        }
+        // PostgreSQL arrays are rectangular: a list of lists is one of two dimensions.
+        Type::Array(inner) if !declared(inner) => match &**inner {
+            Type::Array(deeper) if matches!(**deeper, Type::Array(_)) => {
+                return Err(
+                    "a list of lists of lists is not held by the Rust client, except of a declared type"
+                        .into(),
+                );
+            }
+            Type::Array(element) => format!("rt::Lists<{}>", rust_type(element)?),
+            element => format!("Vec<{}>", rust_type(element)?),
+        },
         Type::Array(inner) => format!("Vec<{}>", rust_type(inner)?),
         Type::File => return Err("File fields have no Rust type".into()),
     })
@@ -167,6 +168,10 @@ fn by_value(ty: &Type) -> bool {
     !matches!(
         ty,
         Type::Text
+            | Type::Decimal {
+                precision: 29..,
+                ..
+            }
             | Type::Varchar(_)
             | Type::Bytes
             | Type::Json
@@ -193,6 +198,7 @@ fn keyable(ty: &Type) -> bool {
             | Type::Date
             | Type::Time
             | Type::TimeP(_)
+            | Type::Interval
             | Type::Enum(_)
     )
 }
@@ -242,7 +248,8 @@ fn key_of(m: &Model) -> Result<(String, String, Vec<String>)> {
         let scalar = m
             .scalar(field)
             .ok_or_else(|| format!("{}: unknown key field {field}", m.name))?;
-        if !keyable(&scalar.ty) {
+        // A Float is a key by its value; it has no hash, so no relation runs over one.
+        if !keyable(&scalar.ty) && scalar.ty != Type::Float {
             return Err(format!(
                 "{}.{field}: a {} cannot be a key in the Rust client",
                 m.name,
@@ -258,9 +265,9 @@ fn key_of(m: &Model) -> Result<(String, String, Vec<String>)> {
     Ok(match parts.as_slice() {
         [] => return Err(format!("{}: the Rust client needs a primary key", m.name)),
         [(ty, get)] => (ty.clone(), get.clone(), vec!["key".into()]),
-        parts if parts.len() > 4 => {
+        parts if parts.len() > 8 => {
             return Err(format!(
-                "{}: a key of more than four fields is not held by the Rust client",
+                "{}: a key of more than eight fields is not held by the Rust client",
                 m.name
             ));
         }
@@ -506,6 +513,15 @@ fn model(schema: &Schema, m: &Model, w: &mut String) -> Result<()> {
     if m.storage == udb_schema::StoragePolicy::MemoryOnly {
         w.push_str("    const ROUTED: bool = false;\n");
     }
+    // Spread over Citus nodes by a key: a client limited by `shard` adds key = value.
+    if let Some(Shard::Key(key)) = &m.shard {
+        let column = m.scalar(key).ok_or("@@shard: no such field")?;
+        let _ = writeln!(
+            w,
+            "    const SHARD: Option<&'static str> = Some({});",
+            lit(&ident(&column.column))
+        );
+    }
     let _ = writeln!(
         w,
         "\n    fn from_row(row: &rt::Row, at: usize) -> rt::Result<Self> {{\n        Ok({name} {{\n{read}{empty}        }})\n    }}\n\n    fn insert(input: {name}Create, columns: &mut Vec<&'static str>, args: &mut Vec<rt::Arg>) {{\n{insert}    }}\n\n    fn key(&self) -> {key_type} {{\n        {key_get}\n    }}\n}}\n"
@@ -531,9 +547,9 @@ fn relations(schema: &Schema, m: &Model, methods: &mut String, free: &mut String
                 r.arity == Arity::Many,
             )
         };
-        if local.len() > 4 {
+        if local.len() > 8 {
             return Err(format!(
-                "{}.{field}: a relation over more than four fields is not held by the Rust client",
+                "{}.{field}: a relation over more than eight fields is not held by the Rust client",
                 m.name
             ));
         }
@@ -599,12 +615,13 @@ fn relations(schema: &Schema, m: &Model, methods: &mut String, free: &mut String
         let remote_list: Vec<String> = remote_columns.iter().map(|c| lit(c)).collect();
         let _ = writeln!(
             free,
-            "/// Matches {name} records with a related {other} that satisfies `cond`; the default `Cond`\n/// asks only that one exists. `where_{0}_{1}(cond).not()` matches those with none.\npub fn where_{0}_{1}(cond: rt::Cond) -> rt::Cond {{\n    rt::related(\n        {2},\n        {3},\n        &[{4}],\n        cond,\n    )\n}}\n",
+            "/// Matches {name} records with a related {other} that satisfies `cond`; the default `Cond`\n/// asks only that one exists. `where_{0}_{1}(cond).not()` matches those with none.\npub fn where_{0}_{1}(cond: rt::Cond) -> rt::Cond {{\n    rt::related(\n        {2},\n        {5},\n        {3},\n        &[{4}],\n        cond,\n    )\n}}\n",
             snake(&m.name),
             snake(field),
             lit(&local_columns.join(", ")),
             lit(&table_ref(target)),
             remote_list.join(", "),
+            lit(&target.name),
         );
     }
     Ok(())
@@ -840,12 +857,6 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
     if schema.roles.is_empty() {
         return Ok(());
     }
-    if schema.datasource().is_some_and(|d| d.rules.client()) {
-        return Err(
-            "the Rust client does not apply access rules itself yet: use rules \"database\" on its datasource"
-                .into(),
-        );
-    }
     w.push_str("/// The roles of the schema, for `Auth::role`.\n");
     distinct(
         "roles",
@@ -933,6 +944,8 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
     }
     w.push_str("}\n\n");
     let roles: Vec<String> = schema.roles.iter().map(|r| lit(&r.name)).collect();
+    // Who applies the rules: the database (a role switch), the client (checks), or both.
+    let at = schema.datasource().map_or(RulesAt::Database, |d| d.rules);
     // With `auth from Model`: find the row by its key, as the program's own login, and take
     // the role from it unless the caller passes one.
     let resolve = match identity {
@@ -978,11 +991,71 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
     };
     let _ = writeln!(
         methods,
-        "    /// Runs `work` in one transaction as the role `auth` names, with its values set for that\n    /// transaction only: the database's rules for the role decide what the client `work` is\n    /// given sees and changes. Call it on the client itself, not inside `tx`.\n    pub async fn run_as<T, Fut>(&self, auth: Auth, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>\n    where\n        Fut: ::std::future::Future<Output = rt::Result<T>>,\n    {{\n        self.core\n            .run_as(false, {lookup}, ROLES, |tx| Self::who(tx, auth), |core| work(Db {{ core }}))\n            .await\n    }}\n\n    /// `run_as` in a transaction that only reads, as `read` runs one: on a standby when the\n    /// client has one to use, and the server refuses any write in it.{first}\n    pub async fn run_as_read<T, Fut>(&self, auth: Auth, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>\n    where\n        Fut: ::std::future::Future<Output = rt::Result<T>>,\n    {{\n        self.core\n            .run_as(true, {lookup}, ROLES, |tx| Self::who(tx, auth), |core| work(Db {{ core }}))\n            .await\n    }}\n\n    /// Which role and settings a request runs as.\n    async fn who(tx: rt::Core, auth: Auth) -> rt::Result<(String, Vec<(&'static str, String)>)> {{\n{resolve}    }}\n",
+        "    /// Runs `work` in one transaction as the role `auth` names, with its values set for that\n    /// transaction only: {who}\n    /// Call it on the client itself, not inside `tx`.\n    pub async fn run_as<T, Fut>(&self, auth: Auth, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>\n    where\n        Fut: ::std::future::Future<Output = rt::Result<T>>,\n    {{\n        self.core\n            .run_as(false, {lookup}, RULES, ROLES, |tx| Self::who(tx, auth), |core| work(Db {{ core }}))\n            .await\n    }}\n\n    /// `run_as` in a transaction that only reads, as `read` runs one: on a standby when the\n    /// client has one to use, and the server refuses any write in it.{first}\n    pub async fn run_as_read<T, Fut>(&self, auth: Auth, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>\n    where\n        Fut: ::std::future::Future<Output = rt::Result<T>>,\n    {{\n        self.core\n            .run_as(true, {lookup}, RULES, ROLES, |tx| Self::who(tx, auth), |core| work(Db {{ core }}))\n            .await\n    }}\n\n    /// Which role and settings a request runs as.\n    async fn who(tx: rt::Core, auth: Auth) -> rt::Result<(String, Vec<(&'static str, String)>)> {{\n{resolve}    }}\n",
         lookup = identity.is_some(),
+        who = match at {
+            RulesAt::Database =>
+                "the database's rules for the role decide what the client `work`\n    /// is given sees and changes.",
+            RulesAt::Client =>
+                "the client `work` is given applies the role's rules to every\n    /// statement, and refuses what it cannot check (a routine, a graph walk, a raw condition)\n    /// with `Error::Denied`. The database has no such role and checks nothing.",
+            RulesAt::Both =>
+                "the database's rules for the role decide what the client `work`\n    /// is given sees and changes, and that client applies them to every statement too. It\n    /// refuses what it cannot check (a routine, a graph walk, a raw condition) with\n    /// `Error::Denied`.",
+        },
     );
     let _ = writeln!(w, "const ROLES: &[&str] = &[{}];\n", roles.join(", "));
+    w.push_str(&client_rules(schema, at)?);
     Ok(())
+}
+
+/// `RULES`: who applies the schema's access rules and, with `rules "client"` or `"both"`,
+/// each model's table and its rules per role, which `run_as` makes every statement apply.
+fn client_rules(schema: &Schema, at: RulesAt) -> Result<String> {
+    let name = match at {
+        RulesAt::Database => "Database",
+        RulesAt::Client => "Client",
+        RulesAt::Both => "Both",
+    };
+    let mut out = format!(
+        "/// The schema's access rules as `run_as` applies them.\nconst RULES: rt::Rules = rt::Rules {{\n    at: rt::RulesAt::{name},\n    spread: {},\n    tables: &[",
+        schema.models.iter().any(|m| m.shard.is_some())
+    );
+    let text = |s: &Option<String>| lit(s.as_deref().unwrap_or(""));
+    let list = |items: &[String]| -> String {
+        let quoted: Vec<String> = items.iter().map(|c| lit(&ident(c))).collect();
+        quoted.join(", ")
+    };
+    for (model, roles) in &schema.client_rules {
+        let m = schema.model(model).ok_or("client rules for no model")?;
+        let columns: Vec<String> = m.scalars().map(|(_, s)| s.column.clone()).collect();
+        let _ = write!(
+            out,
+            "\n        rt::TableRules {{\n            model: {},\n            table: {},\n            base: {},\n            columns: &[{}],\n            roles: &[",
+            lit(model),
+            lit(&table_ref(m)),
+            lit(&ident(&m.table)),
+            list(&columns)
+        );
+        for (role, r) in roles {
+            let _ = write!(
+                out,
+                "\n                (\n                    {},\n                    rt::RuleSet {{\n                        read: {},\n                        create: {},\n                        update: {},\n                        update_check: {},\n                        delete: {},\n                        deny_read: &[{}],\n                        deny_update: &[{}],\n                    }},\n                ),",
+                lit(role),
+                text(&r.read),
+                text(&r.create),
+                text(&r.update),
+                text(&r.update_check),
+                text(&r.delete),
+                list(&r.deny_read),
+                list(&r.deny_update)
+            );
+        }
+        out.push_str("\n            ],\n        },");
+    }
+    if !schema.client_rules.is_empty() {
+        out.push_str("\n    ");
+    }
+    out.push_str("],\n};\n\n");
+    Ok(out)
 }
 
 /// The module of one PostgreSQL datasource.
@@ -1017,6 +1090,7 @@ fn postgres_module(schema: &Schema) -> Result<String> {
         "cluster",
         "drain",
         "in_tenant",
+        "shard",
     ]
     .iter()
     .map(|name| name.to_string())
@@ -1098,6 +1172,25 @@ fn postgres_module(schema: &Schema) -> Result<String> {
     if schema.models.iter().any(|m| m.tenant) {
         methods.push_str(
             "    /// Runs `work` in a transaction in which the tables of `@@tenant` models are that\n    /// tenant's; shared tables are unchanged. It fails when the tenant has no schema.\n    pub async fn in_tenant<T, Fut>(&self, tenant: &str, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>\n    where\n        Fut: ::std::future::Future<Output = rt::Result<T>>,\n    {\n        self.core.in_tenant(tenant, |core| work(Db { core })).await\n    }\n\n",
+        );
+    }
+    // With a model spread over Citus nodes by a key: `shard`, typed as the key when every
+    // such model's key is the same type.
+    let mut keys = BTreeSet::new();
+    for m in &schema.models {
+        if let Some(Shard::Key(key)) = &m.shard {
+            let scalar = m.scalar(key).ok_or("@@shard: no such field")?;
+            keys.insert(rust_type(&scalar.ty)?);
+        }
+    }
+    if let Some(first) = keys.first() {
+        let (value, pass) = match keys.len() {
+            1 => (format!("impl Into<{first}>"), "rt::arg(value.into())"),
+            _ => ("rt::Arg".to_string(), "value"),
+        };
+        let _ = writeln!(
+            methods,
+            "    /// The client limited to one shard key value: reads, updates and deletes of\n    /// `@@shard(key:)` models get key = value, so Citus sends them to the one node that holds\n    /// it, and `create` fills the key or fails on another value. Reference tables are not\n    /// limited. The limit holds inside `tx`, `read` and `run_as` of the client it gives.\n    pub fn shard(&self, value: {value}) -> Db {{\n        Db {{\n            core: self.core.shard({pass}),\n        }}\n    }}\n"
         );
     }
     // With a `cluster` block: the status reading, by the statement `udb stats` sends.
@@ -1511,6 +1604,9 @@ mod tests {
             if let Some(declared) = crate::cluster::declared_of(part).unwrap() {
                 part.cluster_status_sql = Some(crate::cluster::status_sql(Some(&declared)));
             }
+            if part.datasource().is_some_and(|d| d.rules.client()) {
+                part.client_rules = crate::access::client_rules(part).unwrap();
+            }
         }
         parts
     }
@@ -1525,7 +1621,19 @@ mod tests {
     #[test]
     fn the_checked_in_rust_clients_are_current() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let clients: [(&str, &[&str], &str, &str); 6] = [
+        let clients: [(&str, &[&str], &str, &str); 8] = [
+            (
+                "clients/rust/guarded/guarded.udb",
+                &[],
+                "guarded",
+                "clients/rust/guarded",
+            ),
+            (
+                "clients/rust/sharded/sharded.udb",
+                &[],
+                "sharded",
+                "clients/rust/sharded",
+            ),
             ("clients/go/blog.udb", &[], "blog", "clients/rust/blog"),
             (
                 "clients/go/relations/relations.udb",
@@ -1683,37 +1791,183 @@ mod tests {
         }
     }
 
+    /// Values rust_decimal and Vec cannot hold exactly get a type of the runtime's own: a
+    /// Decimal of more than 28 digits is the digits PostgreSQL writes, never a Decimal that
+    /// would round it, and a list of lists is an array of two dimensions. A Float is a key.
+    #[test]
+    fn wide_decimals_and_lists_of_lists_have_exact_types() {
+        let db = one(
+            "model D {\n  at Float @id\n  small Decimal(28, 2)\n  wide Decimal(29, 2)\n  grid Int[][]\n  rows Decimal(38, 0)[]\n}",
+        )
+        .unwrap();
+        for expected in [
+            "pub small: rt::Decimal,",
+            "pub wide: rt::Numeric,",
+            "pub grid: rt::Lists<i64>,",
+            "pub rows: Vec<rt::Numeric>,",
+            "type Key = f64;",
+        ] {
+            assert!(db.contains(expected), "{expected}\n{db}");
+        }
+        // The runtime's own codecs: no digit goes through a float or a narrower decimal.
+        for promised in [
+            "impl ToSql for Numeric {",
+            "impl<'a> FromSql<'a> for Numeric {",
+            "a list of lists needs inner lists of one length, none empty",
+        ] {
+            assert!(RUNTIME.contains(promised), "{promised}");
+        }
+    }
+
+    /// With rules "client" or "both" the client holds each model's compiled rules per role
+    /// and `run_as` hands them to the runtime, which applies them to every statement; with
+    /// rules "database" it holds none and only switches role.
+    #[test]
+    fn client_rules_are_compiled_into_the_client_that_applies_them() {
+        let source = "datasource db {\n  provider \"postgresql\"\n  rules    \"client\"\n}\nrole member\nrole staff\nauth {\n  userId Int\n}\nmodel A {\n  id Int @id\n  note Text @deny(read, staff) @deny(update, member)\n  @@allow([read, update], member, where: id == auth.userId)\n  @@allow(read, staff)\n}";
+        let generated = |source: &str| {
+            let mut schema = udb_schema::parse(source).unwrap();
+            if schema.datasource().is_some_and(|d| d.rules.client()) {
+                schema.client_rules = crate::access::client_rules(&schema).unwrap();
+            }
+            dense(&generate(&[schema], "app").unwrap().remove(1).1)
+        };
+        let me = "(SELECT NULLIF(pg_catalog.current_setting('udb.userid', TRUE), '')::bigint)";
+        let own = lit(&format!("((\"A\".\"id\" = {me}))"));
+        let client = generated(source);
+        for expected in [
+            "const RULES: rt::Rules = rt::Rules { at: rt::RulesAt::Client, spread: false,".to_string(),
+            "rt::TableRules { model: \"A\", table: \"\\\"public\\\".\\\"A\\\"\", base: \"\\\"A\\\"\", columns: &[\"\\\"id\\\"\", \"\\\"note\\\"\"],".to_string(),
+            format!("(\"member\", rt::RuleSet {{ read: {own}, create: \"\", update: {own}, update_check: {own}, delete: \"\", deny_read: &[], deny_update: &[\"\\\"note\\\"\"] }})"),
+            "(\"staff\", rt::RuleSet { read: \"TRUE\", create: \"\", update: \"\", update_check: \"\", delete: \"\", deny_read: &[\"\\\"note\\\"\"], deny_update: &[] })".to_string(),
+            ".run_as(false, false, RULES, ROLES, |tx| Self::who(tx, auth), |core| work(Db { core }))".to_string(),
+        ] {
+            assert!(client.contains(&dense(&expected)), "{expected}\n{client}");
+        }
+        let both = generated(&source.replace("\"client\"", "\"both\""));
+        assert!(both.contains("at:rt::RulesAt::Both,"), "{both}");
+        // With a sharded model the auth values are set so that Citus carries them to workers.
+        let spread = generated(&source.replace(
+            "  @@allow(read, staff)",
+            "  @@allow(read, staff)\n  @@shard(key: id)",
+        ));
+        assert!(
+            spread.contains("at:rt::RulesAt::Client,spread:true,"),
+            "{spread}"
+        );
+        assert!(RUNTIME.contains("SET LOCAL citus.propagate_set_commands TO 'local'"));
+        // And a rule of a sharded model reads them without a subquery, which Citus refuses
+        // in a policy on a distributed table; other models read them once per statement.
+        assert!(
+            spread.contains("=(NULLIF(pg_catalog.current_setting("),
+            "{spread}"
+        );
+        assert!(
+            client.contains("=(SELECTNULLIF(pg_catalog.current_setting("),
+            "{client}"
+        );
+        assert!(both.contains(&dense(&own)), "{both}");
+        let database = generated(&source.replace("\"client\"", "\"database\""));
+        assert!(
+            database.contains(
+                "constRULES:rt::Rules=rt::Rules{at:rt::RulesAt::Database,spread:false,tables:&[]};"
+            ),
+            "{database}"
+        );
+        // What the runtime promises of them: no database role without one, the same rules
+        // inside a nested transaction, and a refusal of what it cannot check.
+        for promised in [
+            "if rules.at != RulesAt::Client {",
+            "if rules.at != RulesAt::Database {",
+            "checking: self.checking,",
+            "this is not checked by the client; run it outside run_as",
+            "a raw condition is not checked by the client; run it outside run_as",
+            "SELECT 1; COMMIT",
+        ] {
+            assert!(RUNTIME.contains(promised), "{promised}");
+        }
+    }
+
+    /// `shard` limits every key-sharded table to the key, by its column, and leaves
+    /// reference tables alone; a schema without shards has no `shard`. It is typed as the
+    /// key when every sharded model has the same key type.
+    #[test]
+    fn shard_limits_key_sharded_tables_to_one_key() {
+        let source = "model Country {\n  id Int @id\n  @@shard(reference)\n}\nmodel Order {\n  customerId Int @map(\"customer_id\")\n  id Int\n  @@id([customerId, id])\n  @@shard(key: customerId)\n}";
+        let db = one(source).unwrap();
+        assert_eq!(db.matches("const SHARD:").count(), 1, "{db}");
+        for expected in [
+            "const SHARD: Option<&'static str> = Some(\"\\\"customer_id\\\"\");",
+            "pub fn shard(&self, value: impl Into<i64>) -> Db {",
+            "core: self.core.shard(rt::arg(value.into())),",
+        ] {
+            assert!(db.contains(expected), "{expected}\n{db}");
+        }
+        let mixed = format!("{source}\nmodel Tag {{\n  name Text @id\n  @@shard(key: name)\n}}");
+        let db = one(&mixed).unwrap();
+        assert!(
+            db.contains("pub fn shard(&self, value: rt::Arg) -> Db {"),
+            "{db}"
+        );
+        let plain = one("model Country {\n  id Int @id\n}").unwrap();
+        assert!(!plain.contains("shard"), "{plain}");
+        // Every statement path of the runtime adds the key, and the limit holds in tx.
+        assert!(
+            RUNTIME.matches("M::SHARD").count() >= 4,
+            "create, find_one, search, scoped"
+        );
+        assert!(RUNTIME.contains("scope: self.scope.clone(),"));
+    }
+
+    /// The Go and TypeScript clients of the sharded fixture, which their own Citus tests
+    /// run, are what the generators write today, client rules included.
+    #[test]
+    fn the_sharded_fixtures_go_and_typescript_clients_are_current() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let parts = parts("clients/rust/sharded/sharded.udb", &[]);
+        let regenerate = "regenerate: udb generate clients/rust/sharded/sharded.udb";
+        for (name, body) in crate::go::generate(&parts[0], "sharded").unwrap() {
+            // gofmt realigns what is generated: compare without white space.
+            let held = std::fs::read_to_string(root.join("clients/go/sharded").join(name));
+            let bare = |text: &str| text.split_whitespace().collect::<String>();
+            assert!(
+                bare(&held.unwrap_or_default()) == bare(&body),
+                "clients/go/sharded/{name}: {regenerate}"
+            );
+        }
+        let typescript = udb_schema::generate::typescript_at(&parts[0], "../../runtime").unwrap();
+        let held = root.join("clients/typescript/test/sharded/unified_db.ts");
+        assert!(
+            std::fs::read_to_string(held).unwrap_or_default() == typescript,
+            "clients/typescript/test/sharded/unified_db.ts is stale: generate it with a typescript generator block and point its imports at ../../runtime"
+        );
+        assert!(
+            typescript.contains("client_rules"),
+            "the rules travel in the model"
+        );
+    }
+
     /// What the client cannot hold exactly is refused by name, not approximated.
     #[test]
     fn what_the_client_cannot_hold_exactly_is_refused() {
         for (source, problem) in [
             ("model D {\n  id Int @id\n  body File\n}", "no Rust type"),
             (
-                "model D {\n  id Int @id\n  amount Decimal(30, 2)\n}",
-                "does not fit the Rust client's Decimal",
+                "model D {\n  id Int @id\n  cube Int[][][]\n}",
+                "a list of lists of lists is not held",
             ),
             (
-                "model D {\n  id Int @id\n  grid Int[][]\n}",
-                "a list of lists is not held",
+                "model D {\n  doc Json @id\n}",
+                "a Json cannot be a key in the Rust client",
             ),
             (
-                "model D {\n  at Float @id\n}",
-                "a Float cannot be a key in the Rust client",
+                "model D {\n  at Float @id\n  es E[]\n}\nmodel E {\n  id Int @id\n  at Float\n  d D @relation(fields: [at], references: [at])\n}",
+                "a relation over a Float is not held by the Rust client",
             ),
         ] {
             let error = one(source).unwrap_err();
             assert!(error.contains(problem), "{source}: {error}");
         }
-        // Rules the client would have to apply itself: the Go and TypeScript clients do, this
-        // one does not yet, so it says so rather than leave them unapplied.
-        let rules = "datasource db {\n  provider \"postgresql\"\n  rules    \"client\"\n}\nrole member\nauth {\n  userId Int\n}\nmodel A {\n  id Int @id\n  @@allow(read, member, where: id == auth.userId)\n}";
-        let mut schema = udb_schema::parse(rules).unwrap();
-        schema.client_rules = crate::access::client_rules(&schema).unwrap();
-        let error = generate(&[schema], "app").unwrap_err();
-        assert!(
-            error.contains("does not apply access rules itself yet"),
-            "{error}"
-        );
         // A redis type the runtime does not hold.
         let dated = udb_schema::parse(
             "datasource cache {\n  provider \"redis\"\n}\nmodel Day {\n  id Int @id\n  on Date\n}\n",

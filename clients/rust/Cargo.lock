@@ -751,6 +751,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "guarded"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "deadpool-postgres",
+ "futures-util",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "testkit",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1695,6 +1712,23 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sharded"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "deadpool-postgres",
+ "futures-util",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "testkit",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]

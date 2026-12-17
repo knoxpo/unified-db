@@ -12,7 +12,7 @@ Unified DB is experimental. What is described here is what the code does today; 
 2. **Parse and check.** `parse.rs` turns the text into a `Schema` (`ir.rs`, `model.rs`), with routines parsed and checked by `logic.rs`. Parsing ends in `Schema::validate`, which also runs the capability check of `caps.rs`: every model and routine may ask only for what its datasource's engine supports. An error carries a line and a column. There is no second, looser reading: `udb validate`, the language server's diagnostics and every command go through this one function.
 3. **Split by datasource.** `Schema::narrow(name)` gives one datasource's part of the schema: the models placed in it and what they use. A command works on one part at a time.
 4. **Apply.** Either `udb push` (compare with the live server and make it match) or `udb migrate` (write the change as SQL files and apply them; PostgreSQL only). `udb diff` prints what a push would run and changes nothing.
-5. **Generate.** `udb generate` writes what the file's `generator` blocks name: TypeScript and Go clients, Mermaid and draw.io diagrams. A generated TypeScript client embeds the schema model it was generated from, with a model version (`MODEL_VERSION`, currently 1) that a runtime refuses to read if it is not its own.
+5. **Generate.** `udb generate` writes what the file's `generator` blocks name: TypeScript, Go and Rust clients, Mermaid and draw.io diagrams. A generated TypeScript client embeds the schema model it was generated from, with a model version (`MODEL_VERSION`, currently 1) that a runtime refuses to read if it is not its own.
 
 `udb studio` reads the schema file at start to know the datasources and their models ([Studio](/docs/studio)). The same model also serves, without a database:
 
@@ -22,6 +22,8 @@ Unified DB is experimental. What is described here is what the code does today; 
 - the Studio's "Schema file" diagrams.
 
 For PostgreSQL the apply step works on a second, lower shape. `udb::desired` lowers a part of the schema to a `State` (schemas, enum types, tables, functions, roles and policies); `introspect::state` reads the live database into the same `State`; `diff::plan` turns the difference into a list of SQL statements, with what would lose data listed apart. Redis has no catalog to introspect, so a push compares the schema with what the last push recorded in the hash `udb:meta`.
+
+::figure dataflow
 
 ## Crate layout
 
@@ -75,6 +77,7 @@ The `udb` binary and the library behind it.
 | `redis_fn.rs`, `redis_fn.lua` | The function library a redis push loads: Rust lays out the models and compiles the routines, the Lua file is what they run on. |
 | `go.rs`, `runtime.go` | The Go client generator for PostgreSQL, and its runtime. |
 | `go_redis.rs`, `runtime_kv.go` | The Go client generator for a redis datasource, and its runtime. |
+| `rust.rs`, `runtime.rs`, `runtime_kv.rs` | The Rust client generator, for both kinds of datasource, and its two runtimes. The runtimes are not modules of this crate: they are text it writes into a generated crate, compiled and tested in `clients/rust`. |
 | `explain.rs` | `udb explain`. |
 | `advise.rs` | `udb advise`. |
 | `stats.rs` | What a server reports about itself, for `udb stats` and the Studio. |

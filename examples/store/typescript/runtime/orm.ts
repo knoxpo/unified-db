@@ -1,4 +1,4 @@
-// udb:owned 9f3c189f0530d801 — written by `udb generate`; this file is yours to edit.
+// udb:owned 85d3c4b4760ae141 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
@@ -685,8 +685,22 @@ export class Orm {
       // `rules "client"` makes no database roles: the client alone applies the role's rules.
       const at = this.schema.datasource?.rules ?? "database";
       if (at !== "client") await tx.run(`SET LOCAL ROLE "${role!.replaceAll('"', '""')}"`, []);
-      // Every value in one statement: one round trip, however many there are.
-      if (params.length > 0) {
+      if (params.length > 0 && this.schema.models.some((m) => m.shard)) {
+        // With tables spread over Citus nodes, a statement runs in the workers' own sessions,
+        // which a set_config on this one does not reach: the rules would read no auth value
+        // there and match nothing. Citus carries SET LOCAL to them while
+        // citus.propagate_set_commands is 'local'. SET takes no arguments, so each value is
+        // written as a string in which a quote and a backslash stand for themselves. The
+        // role, set before, is not carried.
+        await tx.run("SET LOCAL citus.propagate_set_commands TO 'local'", []);
+        for (let i = 0; i < params.length; i += 2) {
+          const [name, text] = [(params[i] as { Text: string }).Text, (params[i + 1] as { Text: string }).Text];
+          if (!/^[a-z0-9_.]+$/.test(name) || text.includes("\0")) throw invalid(`\`${name}\` cannot name or hold an auth value`);
+          await tx.run(`SET LOCAL ${name} = E'${text.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`, []);
+        }
+        await tx.run("SET LOCAL citus.propagate_set_commands TO 'none'", []);
+      } else if (params.length > 0) {
+        // Every value in one statement: one round trip, however many there are.
         const calls = Array.from({ length: params.length / 2 }, (_, i) => `set_config($${2 * i + 1}, $${2 * i + 2}, true)`);
         await tx.run(`SELECT ${calls.join(", ")}`, params);
       }
@@ -1401,21 +1415,32 @@ export class Orm {
     }
     // Rows the role may read and update; each must still pass the rule after the change, and,
     // being returned, its read rule. A failing row aborts the statement in the database.
-    const { rows } = await this.run(
-      `UPDATE ${table(info)} SET ${assignments.join(", ")} WHERE (${rules.update}) AND ${this.checkedRows(info, filter, params)} ` +
-        `RETURNING ${this.enforce(info, `(${rules.update_check}) AND (${rules.read})`)}`,
-      params,
-    );
+    const update = `UPDATE ${table(info)} SET ${assignments.join(", ")} WHERE (${rules.update}) AND ${this.checkedRows(info, filter, params)}`;
+    const check = this.enforce(info, `(${rules.update_check}) AND (${rules.read})`);
+    const { rows } = await this.run(this.checkedWrite(info, update, check), params);
     return rows.length;
   }
   /**
    * TRUE for a row that passes `check`; for one that does not, an error PostgreSQL raises
    * while running the statement, so the write never stands, even if the caller catches the
-   * error and carries on. The volatile term keeps the planner from evaluating it early.
+   * error and carries on. The failing branch reads a primary key column of the row
+   * (`num_nulls` of it is 0), so the planner cannot work the cast out early and fail a
+   * statement that changes no row when `check` is a constant.
    */
   private enforce(info: Info, check: string): string {
     const message = `new row violates the rules of role ${this.checking} for ${info.def.name}`.replaceAll("'", "''");
-    return `CASE WHEN COALESCE(${check}, FALSE) THEN TRUE ELSE ('${message}' || left(pg_catalog.random()::text, 0))::boolean END`;
+    const key = column(info, "", info.def.primary_key[0]);
+    return `CASE WHEN COALESCE(${check}, FALSE) THEN TRUE ELSE ('${message}' || pg_catalog.repeat('', pg_catalog.num_nulls(${key})))::boolean END`;
+  }
+  /**
+   * A write with its check as a term of a SELECT over the rows it returns, named as the
+   * table, in the same statement, not of the write's own RETURNING: on a distributed table
+   * Citus allows neither a subquery, which a rule's condition reads its auth values through,
+   * nor anything volatile there.
+   */
+  private checkedWrite(info: Info, write: string, check: string, columns = ""): string {
+    const base = quote(info.def.table);
+    return `WITH ${base} AS (${write} RETURNING *) SELECT ${columns}${check} AS "__udb_allowed" FROM ${base}`;
   }
   private async deleteWhere(info: Info, filter: Cond): Promise<number> {
     const params: Value[] = [];
@@ -1522,9 +1547,9 @@ export class Orm {
       throw new UnifiedDbError("Validation", `permission denied: role \`${this.checking}\` may not read back a new \`${info.def.name}\``);
     }
     // A failing row aborts the statement in the database (see `enforce`).
-    const checks = rules ? `, ${this.enforce(info, `(${rules.create}) AND (${rules.read})`)} AS "__udb_allowed"` : "";
+    const insert = `INSERT INTO ${table(info)} (${names.map((f) => column(info, "", f)).join(", ")}) VALUES (${places.join(", ")})`;
     const { columns, rows } = await this.run(
-      `INSERT INTO ${table(info)} (${names.map((f) => column(info, "", f)).join(", ")}) VALUES (${places.join(", ")}) RETURNING *${checks}`,
+      rules ? this.checkedWrite(info, insert, this.enforce(info, `(${rules.create}) AND (${rules.read})`), "*, ") : `${insert} RETURNING *`,
       params,
     );
     // The stored row is authoritative: triggers may have changed what was sent.
@@ -1699,7 +1724,10 @@ export class Orm {
     return this.reading(model, async () => {
       const info = this.info(model);
       if (!info.def.search.some((s) => s.name === index)) throw invalid(`\`${model}\` has no search index \`${index}\``);
-      const operation = { Search: { table: canonical(info), index, query: text, limit: count(limit, "limit") } };
+      // A client limited by `shard` searches that key's rows only, as its other reads do.
+      const key = this.shardValue === undefined ? undefined : this.shardKey(info);
+      const only = key === undefined ? undefined : { field: key, text: String(this.shardValue) };
+      const operation = { Search: { table: canonical(info), index, query: text, limit: count(limit, "limit"), only } };
       const output = await this.client.execute(this.tx, operation);
       if (!Array.isArray(output?.Search)) throw invalid("unexpected response to search");
       return output.Search.map((hit: Rec) => ({ record: this.stored(info, hit.row), score: Number(hit.score) }));
@@ -1725,7 +1753,9 @@ export class Orm {
       const params: Value[] = [encode(ty, vector, `${model}.${field}`)];
       const at = column(info, "t0", field);
       let text = `SELECT (${at} ${operator} $1::vector) AS "__distance", t0.* FROM ${this.from(info, "read")} AS t0 WHERE ${at} IS NOT NULL`;
-      if (args.where !== undefined) text += ` AND (${this.sql(info, "t0", this.filter(info, args.where), 0, params)})`;
+      // Limited to the shard key of a client `shard` gave, as its other reads are.
+      const where = this.scopeWhere(info, args.where);
+      if (where !== undefined) text += ` AND (${this.sql(info, "t0", this.filter(info, where), 0, params)})`;
       const { columns, rows } = await this.run(`${text} ORDER BY 1 LIMIT ${limit}`, params);
       return rows.map((row) => {
         const { __distance, ...stored } = Object.fromEntries(row.map((value, i) => [columns[i], value]));

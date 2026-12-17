@@ -1,4 +1,4 @@
-// udb:owned 15c49a20ad67406a — written by `udb generate`; this file is yours to edit.
+// udb:owned 8b5d89b96b33bb51 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 //! The runtime every generated Rust client of a PostgreSQL datasource runs on: typed tables,
 //! conditions and queries over tokio-postgres, with connections from a deadpool-postgres
@@ -54,6 +54,10 @@ pub enum Error {
     /// The client refused the call before anything was sent.
     #[error("{0}")]
     Invalid(String),
+    /// The access rules the client applies for the role of `run_as` refuse the call, or the
+    /// client cannot check it for that role.
+    #[error("permission denied: {0}")]
+    Denied(String),
     /// A statement returned something this client cannot read.
     #[error("{0}")]
     Decode(String),
@@ -103,6 +107,10 @@ fn invalid<T>(message: impl Into<String>) -> Result<T> {
     Err(Error::Invalid(message.into()))
 }
 
+fn denied<T>(message: impl Into<String>) -> Result<T> {
+    Err(Error::Denied(message.into()))
+}
+
 /// A pool of up to `size` connections to the server at `url`, without TLS. For TLS, build a
 /// `deadpool_postgres::Pool` with your connector and pass that to `Db::new` instead.
 pub fn pool(url: &str, size: usize) -> Result<Pool> {
@@ -142,10 +150,23 @@ impl Tx {
         }
     }
 
-    async fn end(&self, statement: &str) -> Result<()> {
+    async fn end(&self, commit: bool) -> Result<()> {
         let conn = self.conn()?;
         self.open.store(false, Ordering::Release);
-        Ok(conn.batch_execute(statement).await?)
+        if !commit {
+            return Ok(conn.batch_execute("ROLLBACK").await?);
+        }
+        // A statement that failed has aborted the transaction, even if the work swallowed
+        // its error, and PostgreSQL answers COMMIT by rolling back without saying so. The
+        // SELECT fails first then (SQLSTATE 25P02), in the same round trip, so the caller is
+        // told that nothing was committed.
+        match conn.batch_execute("SELECT 1; COMMIT").await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = conn.batch_execute("ROLLBACK").await;
+                Err(e.into())
+            }
+        }
     }
 }
 
@@ -282,10 +303,7 @@ impl Exec {
                     .batch_execute(if read_only { BEGIN_READ } else { BEGIN })
                     .await?;
                 let out = work(Exec::Tx(tx.clone())).await;
-                let ended = match out.is_ok() && !read_only {
-                    true => tx.end("COMMIT").await,
-                    false => tx.end("ROLLBACK").await,
-                };
+                let ended = tx.end(out.is_ok() && !read_only).await;
                 // The work's own error says more than a failed rollback after it.
                 match (out, ended) {
                     (Ok(_), Err(e)) => Err(e),
@@ -513,6 +531,11 @@ impl Router {
 pub struct Core {
     exec: Exec,
     router: Option<Arc<Router>>,
+    /// Inside `run_as` with rules the client applies: the role whose rules every statement
+    /// is held to.
+    checking: Option<Checking>,
+    /// After `shard`: the one shard key value its statements are limited to.
+    scope: Option<Shared>,
 }
 
 impl Core {
@@ -520,6 +543,37 @@ impl Core {
         Core {
             exec: Exec::Pool(pool),
             router: None,
+            checking: None,
+            scope: None,
+        }
+    }
+
+    /// This client inside a transaction: the same role's rules and the same shard key apply.
+    fn within(&self, exec: Exec) -> Core {
+        Core {
+            exec,
+            router: None,
+            checking: self.checking,
+            scope: self.scope.clone(),
+        }
+    }
+
+    /// The client limited to one shard key value: reads, updates and deletes of
+    /// `@@shard(key:)` models get key = value, so Citus sends them to the one node that
+    /// holds it, and `create` fills the key or fails on another value.
+    pub fn shard(&self, value: Arg) -> Core {
+        Core {
+            scope: Some(Shared(Arc::from(value))),
+            ..self.clone()
+        }
+    }
+
+    /// Refuses what the client cannot check for a role: a routine, a walk or anything else
+    /// whose statement it does not build from a model's rules.
+    fn unchecked(&self) -> Result<()> {
+        match self.checking {
+            Some(_) => denied("this is not checked by the client; run it outside run_as"),
+            None => Ok(()),
         }
     }
 
@@ -567,6 +621,7 @@ impl Core {
         I: IntoIterator<Item = Param<'a>>,
         I::IntoIter: ExactSizeIterator,
     {
+        self.unchecked()?;
         self.primary().value(sql, params).await
     }
 
@@ -577,6 +632,7 @@ impl Core {
         I: IntoIterator<Item = Param<'a>> + Clone,
         I::IntoIter: ExactSizeIterator,
     {
+        self.unchecked()?;
         let mut rows = self
             .read_rows(true, sql, params, |row| Ok(row.try_get::<_, Option<T>>(0)?))
             .await?;
@@ -592,6 +648,7 @@ impl Core {
         I: IntoIterator<Item = Param<'a>>,
         I::IntoIter: ExactSizeIterator,
     {
+        self.unchecked()?;
         self.primary().execute(sql, params).await.map(|_| ())
     }
 
@@ -601,19 +658,21 @@ impl Core {
         I: IntoIterator<Item = Param<'a>>,
         I::IntoIter: ExactSizeIterator,
     {
+        self.unchecked()?;
         self.primary()
             .rows(sql, params, |row| M::from_row(row, 0))
             .await
     }
 
     /// Runs `work` in one transaction: committed if it returns `Ok`, rolled back otherwise.
-    /// Inside a transaction, a savepoint of it.
+    /// Inside a transaction, a savepoint of it. Inside `run_as` with rules the client
+    /// applies, it applies the same role's rules.
     pub async fn tx<T, Fut>(&self, work: impl FnOnce(Core) -> Fut) -> Result<T>
     where
         Fut: Future<Output = Result<T>>,
     {
         self.primary()
-            .transaction(false, |exec| work(Core { exec, router: None }))
+            .transaction(false, |exec| work(self.within(exec)))
             .await
     }
 
@@ -628,8 +687,7 @@ impl Core {
             Some(router) => router.reader().await,
             None => &self.exec,
         };
-        exec.transaction(true, |exec| work(Core { exec, router: None }))
-            .await
+        exec.transaction(true, |exec| work(self.within(exec))).await
     }
 
     /// Gives the client standbys to read from. It checks first that the client's own
@@ -678,6 +736,8 @@ impl Core {
         Ok(Core {
             exec: self.exec.clone(),
             router: Some(Arc::new(router)).filter(|r| !r.standbys.is_empty()),
+            checking: None,
+            scope: self.scope.clone(),
         })
     }
 
@@ -734,10 +794,13 @@ impl Core {
     }
 
     /// Runs `work` in a transaction as a role, one of `roles`, with each setting set for that
-    /// transaction only, so the database's rules for that role decide what `work` sees and
-    /// changes. `resolve` says which role and settings; it runs first, in the same
-    /// transaction and as the program's own login, so it may read the row a user's role comes
-    /// from.
+    /// transaction only, so the rules for that role decide what `work` sees and changes.
+    /// `resolve` says which role and settings; it runs first, in the same transaction and as
+    /// the program's own login, so it may read the row a user's role comes from.
+    ///
+    /// `rules` says who applies the rules. The database: the transaction switches to the
+    /// role. The client: no such database role exists, and every statement of `work` is held
+    /// to the role's compiled rules instead. Both: it switches and checks too.
     ///
     /// With `read`, the transaction only reads, on a standby or the primary. When `lookup`
     /// says `resolve` reads a row, it does so on the primary first and in a transaction of
@@ -747,7 +810,8 @@ impl Core {
         &self,
         read: bool,
         lookup: bool,
-        roles: &[&str],
+        rules: Rules,
+        roles: &'static [&'static str],
         resolve: impl FnOnce(Core) -> Who,
         work: impl FnOnce(Core) -> Fut,
     ) -> Result<T>
@@ -764,29 +828,28 @@ impl Core {
             return self
                 .tx(|tx| async move {
                     let (role, settings) = resolve(tx.clone()).await?;
-                    enter_role(&tx, roles, &role, &settings).await?;
-                    work(tx).await
+                    work(enter_role(tx, rules, roles, &role, &settings).await?).await
                 })
                 .await;
         }
         let (role, settings) = match lookup {
             true => {
                 self.exec
-                    .transaction(true, |exec| resolve(Core { exec, router: None }))
+                    .transaction(true, |exec| resolve(self.within(exec)))
                     .await?
             }
             false => resolve(self.clone()).await?,
         };
-        self.read(|tx| async move {
-            enter_role(&tx, roles, &role, &settings).await?;
-            work(tx).await
-        })
+        self.read(
+            |tx| async move { work(enter_role(tx, rules, roles, &role, &settings).await?).await },
+        )
         .await
     }
 
     /// Reads the cluster as the server reports it, with the statement the generated client
     /// embeds: the one `udb stats` and `udb cluster check` send.
     pub async fn cluster(&self, sql: &str) -> Result<ClusterStatus> {
+        self.unchecked()?;
         let text = self.primary().value::<String, _>(sql, []).await?;
         text.and_then(|text| serde_json::from_str(&text).ok())
             .ok_or_else(|| {
@@ -795,33 +858,208 @@ impl Core {
     }
 }
 
-/// Switches `tx` to `role` with its settings.
+/// Switches `tx` to `role` with its settings, and gives the client `work` runs on.
 async fn enter_role(
-    tx: &Core,
-    roles: &[&str],
+    mut tx: Core,
+    rules: Rules,
+    roles: &'static [&'static str],
     role: &str,
     settings: &[(&'static str, String)],
-) -> Result<()> {
-    if !roles.contains(&role) {
+) -> Result<Core> {
+    let Some(role) = roles.iter().copied().find(|known| *known == role) else {
         return invalid(format!("{role:?} is not a role of the schema"));
+    };
+    // With rules "client" there are no database roles: the client alone applies the rules.
+    if rules.at != RulesAt::Client {
+        tx.exec
+            .batch(&format!("SET LOCAL ROLE \"{}\"", role.replace('"', "\"\"")))
+            .await?;
     }
-    tx.exec
-        .batch(&format!("SET LOCAL ROLE \"{}\"", role.replace('"', "\"\"")))
-        .await?;
-    if settings.is_empty() {
-        return Ok(());
-    }
-    // Every setting in one statement: one round trip, however many there are.
-    let (mut sql, mut params) = (String::from("SELECT "), Vec::<Param>::new());
-    for (i, (name, value)) in settings.iter().enumerate() {
-        if i > 0 {
-            sql.push_str(", ");
+    if rules.spread && !settings.is_empty() {
+        // With tables spread over Citus nodes, a statement runs in the workers' own
+        // sessions, which a set_config on this one does not reach: the rules would read no
+        // auth value there and match nothing. Citus carries SET LOCAL to them while
+        // citus.propagate_set_commands is 'local'. SET takes no arguments, so each value is
+        // written as a string in which a quote and a backslash stand for themselves. The
+        // role, set before, is not carried.
+        let mut sql = String::from("SET LOCAL citus.propagate_set_commands TO 'local'");
+        for (name, value) in settings {
+            let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "._".contains(c);
+            if name.is_empty() || !name.chars().all(plain) {
+                return invalid(format!("{name:?} cannot name an auth value"));
+            }
+            let value = value.replace('\\', "\\\\").replace('\'', "''");
+            sql.push_str(&format!("; SET LOCAL {name} = E'{value}'"));
         }
-        sql.push_str(&format!("set_config(${}, ${}, true)", 2 * i + 1, 2 * i + 2));
-        params.push(name);
-        params.push(value);
+        sql.push_str("; SET LOCAL citus.propagate_set_commands TO 'none'");
+        tx.exec.batch(&sql).await?;
+    } else if !settings.is_empty() {
+        // Every setting in one statement: one round trip, however many there are.
+        let (mut sql, mut params) = (String::from("SELECT "), Vec::<Param>::new());
+        for (i, (name, value)) in settings.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!("set_config(${}, ${}, true)", 2 * i + 1, 2 * i + 2));
+            params.push(name);
+            params.push(value);
+        }
+        tx.exec.rows(&sql, params, |_| Ok(())).await?;
     }
-    tx.exec.rows(&sql, params, |_| Ok(())).await.map(|_| ())
+    if rules.at != RulesAt::Database {
+        tx.checking = Some(Checking {
+            role,
+            tables: rules.tables,
+        });
+    }
+    Ok(tx)
+}
+
+// ---- access rules the client applies ----
+
+/// Who applies a datasource's access rules: its `rules` in the schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesAt {
+    Database,
+    Client,
+    Both,
+}
+
+/// What one role may do to one model: SQL conditions over the model's table, `""` for not
+/// at all, and the columns it may not read or set.
+pub struct RuleSet {
+    pub read: &'static str,
+    pub create: &'static str,
+    pub update: &'static str,
+    pub update_check: &'static str,
+    pub delete: &'static str,
+    pub deny_read: &'static [&'static str],
+    pub deny_update: &'static [&'static str],
+}
+
+/// One model's table and its rules per role.
+pub struct TableRules {
+    pub model: &'static str,
+    /// The table, quoted and with its schema.
+    pub table: &'static str,
+    /// The table's own name, quoted: what the rules' conditions call it.
+    pub base: &'static str,
+    pub columns: &'static [&'static str],
+    pub roles: &'static [(&'static str, RuleSet)],
+}
+
+/// A schema's rules as the generated client holds them.
+#[derive(Clone, Copy)]
+pub struct Rules {
+    pub at: RulesAt,
+    /// Whether a model of the schema is spread over Citus nodes (`@@shard`): the auth
+    /// values of `run_as` are then set so that they reach the workers.
+    pub spread: bool,
+    pub tables: &'static [TableRules],
+}
+
+/// The role a client inside `run_as` checks every statement for.
+#[derive(Clone, Copy)]
+struct Checking {
+    role: &'static str,
+    tables: &'static [TableRules],
+}
+
+impl Checking {
+    /// The role's rules for a model, refused when they do not allow `op`.
+    fn rules(&self, model: &str, op: &str) -> Result<(&'static TableRules, &'static RuleSet)> {
+        let table = self.tables.iter().find(|t| t.model == model);
+        let found = table.and_then(|table| {
+            let (_, set) = table.roles.iter().find(|(role, _)| *role == self.role)?;
+            let allowed = match op {
+                "read" => set.read,
+                "create" => set.create,
+                "update" => set.update,
+                _ => set.delete,
+            };
+            (!allowed.is_empty()).then_some((table, set))
+        });
+        match found {
+            Some(found) => Ok(found),
+            None => denied(format!("role {:?} may not {op} {model}", self.role)),
+        }
+    }
+
+    /// The rows and columns of a model the role may read, as a table: a column it may not
+    /// read is left out, so a statement naming it fails.
+    fn readable(&self, model: &str) -> Result<String> {
+        let (table, set) = self.rules(model, "read")?;
+        let columns: Vec<&str> = (table.columns.iter().copied())
+            .filter(|column| !set.deny_read.contains(column))
+            .collect();
+        Ok(format!(
+            "(SELECT {} FROM {} WHERE {}) AS {}",
+            columns.join(", "),
+            table.table,
+            set.read,
+            table.base
+        ))
+    }
+
+    /// 1 for a row that passes `check`; for one that does not, an error PostgreSQL raises
+    /// while running the statement, so the write never stands, even if the caller ignores
+    /// the error and commits. `key` is a primary key column of the row.
+    ///
+    /// It is a term of a SELECT over the rows the write returns, in the same statement
+    /// (`WITH table AS (INSERT … RETURNING *) SELECT …`), not of the write's own RETURNING:
+    /// on a distributed table Citus allows neither a subquery, which a rule's condition
+    /// reads its auth values through, nor anything volatile there. The failing branch is
+    /// text that is no number, cast to one. It reads the row (`num_nulls` of a key column,
+    /// which is 0) so that the planner cannot work the cast out early, and fail a statement
+    /// that changes no row, when `check` is a constant.
+    fn enforce(&self, model: &str, key: &str, check: &str) -> String {
+        let message = format!(
+            "new row violates the rules of role {} for {model}",
+            self.role
+        );
+        format!(
+            "(CASE WHEN COALESCE({check}, FALSE) THEN '1' ELSE '{}' || pg_catalog.repeat('', pg_catalog.num_nulls({key})) END)::int",
+            message.replace('\'', "''")
+        )
+    }
+}
+
+/// The table a read names: the model's own, or for a checking role, what it may read of it.
+fn readable<M: Model>(checking: Option<Checking>) -> Result<Cow<'static, str>> {
+    match checking {
+        Some(checking) => checking.readable(M::NAME).map(Cow::Owned),
+        None => Ok(Cow::Borrowed(M::TABLE)),
+    }
+}
+
+/// A shard key value, shared by every statement of a client limited to it.
+#[derive(Clone)]
+struct Shared(Arc<dyn ToSql + Sync + Send>);
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl ToSql for Shared {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut tokio_postgres::types::private::BytesMut,
+    ) -> std::result::Result<IsNull, BoxError> {
+        self.0.to_sql_checked(ty, out)
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+    fn to_sql_checked(
+        &self,
+        ty: &Type,
+        out: &mut tokio_postgres::types::private::BytesMut,
+    ) -> std::result::Result<IsNull, BoxError> {
+        self.0.to_sql_checked(ty, out)
+    }
 }
 
 /// An auth value in the text form PostgreSQL reads it back from a setting.
@@ -845,7 +1083,8 @@ auth_text!(
     String,
     uuid::Uuid,
     Decimal,
-    chrono::NaiveDate
+    chrono::NaiveDate,
+    Numeric
 );
 
 impl AuthText for chrono::DateTime<chrono::Utc> {
@@ -1020,7 +1259,7 @@ impl Core {
     /// rest, since the order between rows does not matter: making a write twice, or after a
     /// newer one of the same row, changes nothing, the row's version decides.
     pub async fn drain(&self, redis: &impl Redis) -> Result<usize> {
-        if !self.exec.pooled() {
+        if !self.exec.pooled() || self.checking.is_some() {
             return invalid("call drain on the client itself, not inside tx or run_as");
         }
         let (mut made, mut failed, mut first) = (0usize, 0usize, None::<String>);
@@ -1139,6 +1378,7 @@ impl Core {
         R: Redis,
         Fut: Future<Output = Result<T>>,
     {
+        self.unchecked()?;
         if redis.is_some() && !self.exec.pooled() {
             return invalid(format!(
                 "action {name} writes redis after its transaction commits: call it on the client itself, not inside tx or run_as"
@@ -1388,11 +1628,333 @@ pub fn enum_or_text(ty: &Type) -> bool {
     matches!(ty.kind(), Kind::Enum(_)) || matches!(*ty, Type::TEXT | Type::VARCHAR)
 }
 
+// ---- lists of lists ----
+
+/// A list of lists, which PostgreSQL holds as an array of two dimensions: every inner list
+/// is the same length, and none is empty. One that is not is refused when it is sent.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Lists<T>(pub Vec<Vec<T>>);
+
+impl<T> From<Vec<Vec<T>>> for Lists<T> {
+    fn from(lists: Vec<Vec<T>>) -> Lists<T> {
+        Lists(lists)
+    }
+}
+
+impl<T> std::ops::Deref for Lists<T> {
+    type Target = Vec<Vec<T>>;
+    fn deref(&self) -> &Vec<Vec<T>> {
+        &self.0
+    }
+}
+
+/// The type of an array's elements.
+fn member(ty: &Type) -> std::result::Result<&Type, BoxError> {
+    match ty.kind() {
+        Kind::Array(member) => Ok(member),
+        _ => Err("not an array".into()),
+    }
+}
+
+/// PostgreSQL's binary array: its dimensions, then each element behind its length.
+impl<T: ToSql + std::fmt::Debug> ToSql for Lists<T> {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut tokio_postgres::types::private::BytesMut,
+    ) -> std::result::Result<IsNull, BoxError> {
+        let member = member(ty)?;
+        let width = self.0.first().map_or(0, Vec::len);
+        if self.0.iter().any(|list| list.len() != width || width == 0) {
+            return Err("a list of lists needs inner lists of one length, none empty".into());
+        }
+        let dimensions: &[usize] = if self.0.is_empty() {
+            &[]
+        } else {
+            &[self.0.len(), width]
+        };
+        out.extend_from_slice(&(dimensions.len() as i32).to_be_bytes());
+        // Whether a NULL follows: known once the elements are written.
+        let nulls = out.len();
+        out.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&member.oid().to_be_bytes());
+        for length in dimensions {
+            out.extend_from_slice(&i32::try_from(*length)?.to_be_bytes());
+            out.extend_from_slice(&1i32.to_be_bytes());
+        }
+        for value in self.0.iter().flatten() {
+            let at = out.len();
+            out.extend_from_slice(&[0; 4]);
+            let length = match value.to_sql(member, out)? {
+                IsNull::No => i32::try_from(out.len() - at - 4)?,
+                IsNull::Yes => {
+                    out[nulls..nulls + 4].copy_from_slice(&1i32.to_be_bytes());
+                    -1
+                }
+            };
+            out[at..at + 4].copy_from_slice(&length.to_be_bytes());
+        }
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        matches!(ty.kind(), Kind::Array(member) if T::accepts(member))
+    }
+    to_sql_checked!();
+}
+
+impl<'a, T: FromSql<'a>> FromSql<'a> for Lists<T> {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> std::result::Result<Lists<T>, BoxError> {
+        let member = member(ty)?;
+        let mut at = 0;
+        let word = |at: &mut usize| {
+            let bytes = raw.get(*at..*at + 4).ok_or("not an array")?;
+            *at += 4;
+            Ok::<i32, BoxError>(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+        let dimensions = word(&mut at)?;
+        let (_nulls, _member) = (word(&mut at)?, word(&mut at)?);
+        if dimensions == 0 {
+            return Ok(Lists(Vec::new()));
+        }
+        if dimensions != 2 {
+            return Err(
+                format!("an array of {dimensions} dimensions is not a list of lists").into(),
+            );
+        }
+        let (lists, _) = (usize::try_from(word(&mut at)?)?, word(&mut at)?);
+        let (width, _) = (usize::try_from(word(&mut at)?)?, word(&mut at)?);
+        let mut out = Vec::new();
+        for _ in 0..lists {
+            let mut list = Vec::new();
+            for _ in 0..width {
+                let length = word(&mut at)?;
+                let value = match usize::try_from(length) {
+                    // A NULL element: `T` says whether it holds one.
+                    Err(_) => T::from_sql_null(member)?,
+                    Ok(length) => {
+                        let bytes = raw.get(at..at + length).ok_or("not an array")?;
+                        at += length;
+                        T::from_sql(member, bytes)?
+                    }
+                };
+                list.push(value);
+            }
+            out.push(list);
+        }
+        Ok(Lists(out))
+    }
+    fn accepts(ty: &Type) -> bool {
+        matches!(ty.kind(), Kind::Array(member) if T::accepts(member))
+    }
+}
+
+// ---- wide decimals ----
+
+/// A `Decimal` column of more than 28 digits, which [`Decimal`] cannot hold: the number as
+/// PostgreSQL writes it, such as `"12.50"`, exact at any precision. Parse one from text, and
+/// compute with it through `as_str` and a big-number crate of your choice. Two are equal
+/// when they are the same number, whatever zeros they are written with.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Numeric(String);
+
+impl Numeric {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether it is negative, its whole digits and its fraction digits; `None` for NaN.
+    fn parts(&self) -> Option<(bool, &str, &str)> {
+        if self.0 == "NaN" {
+            return None;
+        }
+        let digits = self.0.strip_prefix('-').unwrap_or(&self.0);
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        Some((self.0.starts_with('-'), whole, fraction))
+    }
+
+    /// The number without the zeros that do not change it: what equality and hashing read.
+    fn canonical(&self) -> (bool, &str, &str) {
+        let Some((negative, whole, fraction)) = self.parts() else {
+            return (false, "NaN", "");
+        };
+        let whole = whole.trim_start_matches('0');
+        let fraction = fraction.trim_end_matches('0');
+        let zero = whole.is_empty() && fraction.is_empty();
+        (negative && !zero, whole, fraction)
+    }
+}
+
+impl std::str::FromStr for Numeric {
+    type Err = Error;
+
+    /// Reads digits with an optional leading `-` and an optional fraction, or `NaN`.
+    fn from_str(text: &str) -> Result<Numeric> {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+        let number = !whole.is_empty()
+            && !fraction.is_empty()
+            && (whole.bytes().chain(fraction.bytes())).all(|b| b.is_ascii_digit());
+        match number || text == "NaN" {
+            true => Ok(Numeric(text.to_string())),
+            false => invalid(format!("{text:?} is not a decimal number")),
+        }
+    }
+}
+
+impl TryFrom<String> for Numeric {
+    type Error = Error;
+    fn try_from(text: String) -> Result<Numeric> {
+        text.parse()
+    }
+}
+
+impl From<Numeric> for String {
+    fn from(number: Numeric) -> String {
+        number.0
+    }
+}
+
+impl From<i64> for Numeric {
+    fn from(number: i64) -> Numeric {
+        Numeric(number.to_string())
+    }
+}
+
+impl From<Decimal> for Numeric {
+    fn from(number: Decimal) -> Numeric {
+        Numeric(number.to_string())
+    }
+}
+
+impl std::fmt::Display for Numeric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq for Numeric {
+    fn eq(&self, other: &Numeric) -> bool {
+        self.canonical() == other.canonical()
+    }
+}
+impl Eq for Numeric {}
+
+impl Hash for Numeric {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical().hash(state)
+    }
+}
+
+/// PostgreSQL's binary numeric: digits in base 10000, the first worth 10000^weight.
+impl ToSql for Numeric {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut tokio_postgres::types::private::BytesMut,
+    ) -> std::result::Result<IsNull, BoxError> {
+        let Some((negative, whole, fraction)) = self.parts() else {
+            out.extend_from_slice(&[0, 0, 0, 0, 0xC0, 0, 0, 0]);
+            return Ok(IsNull::No);
+        };
+        // The decimal point falls between two base 10000 digits.
+        let mut padded = "0".repeat((4 - whole.len() % 4) % 4);
+        padded.push_str(whole);
+        padded.push_str(fraction);
+        padded.push_str(&"0".repeat((4 - fraction.len() % 4) % 4));
+        let mut digits: Vec<i16> = (padded.as_bytes().chunks(4))
+            .map(|group| group.iter().fold(0, |n, b| n * 10 + i16::from(b - b'0')))
+            .collect();
+        let leading = digits.iter().take_while(|digit| **digit == 0).count();
+        digits.drain(..leading);
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        let weight = match digits.is_empty() {
+            true => 0,
+            false => whole.len().div_ceil(4) as i64 - 1 - leading as i64,
+        };
+        let sign: u16 = if negative && !digits.is_empty() {
+            0x4000
+        } else {
+            0
+        };
+        let short = |n: i64| i16::try_from(n).map_err(|_| "a decimal number has too many digits");
+        out.extend_from_slice(&short(digits.len() as i64)?.to_be_bytes());
+        out.extend_from_slice(&short(weight)?.to_be_bytes());
+        out.extend_from_slice(&sign.to_be_bytes());
+        out.extend_from_slice(&short(fraction.len() as i64)?.to_be_bytes());
+        for digit in digits {
+            out.extend_from_slice(&digit.to_be_bytes());
+        }
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+    to_sql_checked!();
+}
+
+impl<'a> FromSql<'a> for Numeric {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> std::result::Result<Numeric, BoxError> {
+        use std::fmt::Write;
+        let word = |at: usize| match raw.get(2 * at..2 * at + 2) {
+            Some(bytes) => Ok(i16::from_be_bytes([bytes[0], bytes[1]])),
+            None => Err("not a numeric"),
+        };
+        let (count, weight) = (usize::try_from(word(0)?)?, i64::from(word(1)?));
+        let (sign, scale) = (word(2)? as u16, usize::try_from(word(3)?)?);
+        match sign {
+            0 | 0x4000 => {}
+            0xC000 => return Ok(Numeric("NaN".into())),
+            _ => return Err("an infinite numeric is not a decimal number".into()),
+        }
+        // The digit worth 10000^(weight - at); those the value does not store are zero.
+        let digit = |at: i64| match usize::try_from(at) {
+            Ok(at) if at < count => word(4 + at),
+            _ => Ok(0),
+        };
+        let mut text = String::from(if sign == 0 { "" } else { "-" });
+        match weight < 0 {
+            true => text.push('0'),
+            false => {
+                write!(text, "{}", digit(0)?)?;
+                for at in 1..=weight {
+                    write!(text, "{:04}", digit(at)?)?;
+                }
+            }
+        }
+        if scale > 0 {
+            text.push('.');
+            let (from, mut at) = (text.len(), weight + 1);
+            while text.len() - from < scale {
+                write!(text, "{:04}", digit(at)?)?;
+                at += 1;
+            }
+            text.truncate(from + scale);
+        }
+        Ok(Numeric(text))
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+}
+
 // ---- conditions ----
 
 enum Part {
     Text(Cow<'static, str>),
     Arg(Arg),
+    /// Another model's table: the table itself, or for a role whose rules the client
+    /// applies, the rows of it the role may read.
+    Table {
+        model: &'static str,
+        table: &'static str,
+    },
+    /// Marks a condition holding text the program wrote: the client cannot see into it, so
+    /// a checking role is refused it.
+    Raw,
 }
 
 /// A condition over one table's columns. The default `Cond` matches every row in a read;
@@ -1416,10 +1978,13 @@ impl Cond {
 
     /// A condition the typed columns cannot express. Write `?` for each argument and `??`
     /// for a literal question mark. Values only ever travel as arguments, never inside the
-    /// text. An argument must have the Rust type PostgreSQL's type for it maps to.
+    /// text. An argument must have the Rust type PostgreSQL's type for it maps to. Inside
+    /// `run_as` with rules the client applies it is refused: the client cannot check it.
     pub fn raw(sql: &str, args: Vec<Arg>) -> Cond {
-        let (mut parts, mut args) = (Vec::new(), args.into_iter());
-        let mut pending = String::new();
+        let (mut parts, mut args) = (vec![Part::Raw], args.into_iter());
+        // In parentheses: whatever the client adds beside it (another condition, a page's
+        // key, a shard key) applies to all of it, even when the text holds an OR.
+        let mut pending = String::from("(");
         let mut chars = sql.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
@@ -1438,6 +2003,7 @@ impl Cond {
                 other => pending.push(other),
             }
         }
+        pending.push(')');
         parts.push(Part::Text(Cow::Owned(pending)));
         Cond { parts }
     }
@@ -1480,18 +2046,36 @@ impl Cond {
         self.parts.is_empty()
     }
 
-    /// Writes the condition into `sql`, numbering its arguments after those already in `args`.
-    fn render(self, sql: &mut String, args: &mut Vec<Arg>) {
+    /// Writes the condition into `sql`, numbering its arguments after those already in
+    /// `args`. For a checking role, the other tables it names are what the role may read of
+    /// them.
+    fn render(
+        self,
+        sql: &mut String,
+        args: &mut Vec<Arg>,
+        checking: Option<Checking>,
+    ) -> Result<()> {
         use std::fmt::Write;
         for part in self.parts {
-            match part {
-                Part::Text(text) => sql.push_str(&text),
-                Part::Arg(arg) => {
+            match (part, checking) {
+                (Part::Text(text), _) => sql.push_str(&text),
+                (Part::Arg(arg), _) => {
                     args.push(arg);
                     let _ = write!(sql, "${}", args.len());
                 }
+                (Part::Table { table, .. }, None) => sql.push_str(table),
+                (Part::Table { model, .. }, Some(checking)) => {
+                    sql.push_str(&checking.readable(model)?)
+                }
+                (Part::Raw, None) => {}
+                (Part::Raw, Some(_)) => {
+                    return denied(
+                        "a raw condition is not checked by the client; run it outside run_as",
+                    );
+                }
             }
         }
+        Ok(())
     }
 
     /// The condition as SQL, its arguments numbered from `$1`: for logs and tests.
@@ -1504,6 +2088,8 @@ impl Cond {
                     n += 1;
                     sql.push_str(&format!("${n}"));
                 }
+                Part::Table { table, .. } => sql.push_str(table),
+                Part::Raw => {}
             }
         }
         sql
@@ -1702,7 +2288,7 @@ impl From<Cond> for Query {
 
 // ---- keys ----
 
-/// The primary key of a model: one value, or a tuple of up to four.
+/// The primary key of a model: one value, or a tuple of up to eight.
 pub trait Key: Clone + Send + Sync + 'static {
     /// The key's parts, borrowed as arguments.
     fn params(&self) -> impl ExactSizeIterator<Item = Param<'_>> + Clone + Send;
@@ -1727,13 +2313,16 @@ pub(crate) use scalar_key;
 scalar_key!(
     bool,
     i64,
+    f64,
+    Interval,
     String,
     uuid::Uuid,
     Decimal,
     chrono::DateTime<chrono::Utc>,
     chrono::NaiveDate,
     chrono::NaiveTime,
-    Vec<u8>
+    Vec<u8>,
+    Numeric
 );
 
 /// Keys of relations, as tuples: they are sent as one array per column and matched by value.
@@ -1763,7 +2352,11 @@ macro_rules! tuple_keys {
         }
     )*};
 }
-tuple_keys! { (A 0) (A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3) }
+tuple_keys! {
+    (A 0) (A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3) (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5) (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+}
 
 // ---- tables ----
 
@@ -1800,6 +2393,8 @@ pub trait Model: Sized + Send + 'static {
     /// Whether its reads may go to a standby. A `@@storage(MemoryOnly)` table is unlogged: a
     /// standby does not have it.
     const ROUTED: bool = true;
+    /// The column of its shard key, quoted, when the model is spread over Citus nodes by one.
+    const SHARD: Option<&'static str> = None;
 
     /// Reads a row whose columns start at `at`.
     fn from_row(row: &Row, at: usize) -> Result<Self>;
@@ -1860,26 +2455,72 @@ impl<'a, M: Model> Table<'a, M> {
         }
     }
 
+    /// The filter with the shard key of a client limited by `shard`, for a model spread by one.
+    fn scoped(&self, filter: Cond) -> Cond {
+        match (&self.core.scope, M::SHARD) {
+            (Some(scope), Some(column)) => filter.and(Cond {
+                parts: vec![
+                    text(column),
+                    text(" = "),
+                    Part::Arg(Box::new(scope.clone())),
+                ],
+            }),
+            _ => filter,
+        }
+    }
+
+    /// `SELECT columns FROM` the table, or for a checking role, what it may read of it.
+    fn select(&self, sql: &mut String) -> Result<()> {
+        match self.core.checking {
+            None => sql.push_str(M::SELECT),
+            Some(checking) => {
+                sql.push_str("SELECT ");
+                sql.push_str(M::COLUMNS);
+                sql.push_str(" FROM ");
+                sql.push_str(&checking.readable(M::NAME)?);
+            }
+        }
+        Ok(())
+    }
+
     /// The row with this primary key, or `None`. The statement is fixed, so nothing is built
-    /// or boxed for it.
+    /// or boxed for it, unless the client is limited to a shard key or checks a role's rules.
     pub async fn find_one(&self, key: &M::Key) -> Result<Option<M>> {
-        let mut rows = self
-            .core
-            .read_rows(M::ROUTED, M::FIND_ONE, key.params(), |row| {
-                M::from_row(row, 0)
-            })
-            .await?;
+        let limit = self.core.scope.as_ref().zip(M::SHARD);
+        let mut rows = match (self.core.checking, limit) {
+            (None, None) => {
+                self.core
+                    .read_rows(M::ROUTED, M::FIND_ONE, key.params(), |row| {
+                        M::from_row(row, 0)
+                    })
+                    .await?
+            }
+            _ => {
+                let mut sql = String::new();
+                self.select(&mut sql)?;
+                sql.push_str(&M::FIND_ONE[M::SELECT.len()..]);
+                let mut args: Vec<Param> = key.params().collect();
+                if let Some((scope, column)) = limit {
+                    args.push(scope);
+                    sql.push_str(&format!(" AND {column} = ${}", args.len()));
+                }
+                self.core
+                    .read_rows(M::ROUTED, &sql, args, |row| M::from_row(row, 0))
+                    .await?
+            }
+        };
         Ok(rows.pop())
     }
 
     /// The rows a query selects.
     pub async fn find_many(&self, query: impl Into<Query>) -> Result<Vec<M>> {
         let query = query.into();
+        let filter = self.scoped(query.filter);
         let (mut sql, mut args) = (String::with_capacity(M::SELECT.len() + 64), Vec::new());
-        sql.push_str(M::SELECT);
-        if !query.filter.is_empty() {
+        self.select(&mut sql)?;
+        if !filter.is_empty() {
             sql.push_str(" WHERE ");
-            query.filter.render(&mut sql, &mut args);
+            filter.render(&mut sql, &mut args, self.core.checking)?;
         }
         for (i, order) in query.order.iter().enumerate() {
             sql.push_str(if i == 0 { " ORDER BY " } else { ", " });
@@ -1919,12 +2560,13 @@ impl<'a, M: Model> Table<'a, M> {
         if take == 0 {
             return invalid("find_page needs a take above zero");
         }
+        let filter = self.scoped(filter);
         let (mut sql, mut args) = (String::with_capacity(M::SELECT.len() + 96), Vec::new());
-        sql.push_str(M::SELECT);
+        self.select(&mut sql)?;
         let mut word = " WHERE ";
         if !filter.is_empty() {
             sql.push_str(word);
-            filter.render(&mut sql, &mut args);
+            filter.render(&mut sql, &mut args, self.core.checking)?;
             word = " AND ";
         }
         let keys = key_list::<M>();
@@ -1949,10 +2591,12 @@ impl<'a, M: Model> Table<'a, M> {
 
     /// How many rows match.
     pub async fn count(&self, filter: Cond) -> Result<i64> {
-        let (mut sql, mut args) = (format!("SELECT count(*) FROM {}", M::TABLE), Vec::new());
+        let filter = self.scoped(filter);
+        let from = readable::<M>(self.core.checking)?;
+        let (mut sql, mut args) = (format!("SELECT count(*) FROM {from}"), Vec::new());
         if !filter.is_empty() {
             sql.push_str(" WHERE ");
-            filter.render(&mut sql, &mut args);
+            filter.render(&mut sql, &mut args, self.core.checking)?;
         }
         let mut rows = self
             .core
@@ -1964,8 +2608,14 @@ impl<'a, M: Model> Table<'a, M> {
             .ok_or_else(|| Error::Decode("count returned no row".into()))
     }
 
-    fn insert_sql(columns: &[&'static str]) -> String {
-        let mut sql = format!("INSERT INTO {}", M::TABLE);
+    /// The insert of a row; `checks` are terms ahead of the row in what it returns. For a
+    /// checking role the insert is `around`ed by a SELECT over the rows it returns, named as
+    /// the table (see [`Checking::enforce`]).
+    fn insert_sql(columns: &[&'static str], checks: &str, around: Option<&str>) -> String {
+        let mut sql = match around {
+            Some(base) => format!("WITH {base} AS (INSERT INTO {}", M::TABLE),
+            None => format!("INSERT INTO {}", M::TABLE),
+        };
         if columns.is_empty() {
             sql.push_str(" DEFAULT VALUES");
         } else {
@@ -1976,8 +2626,17 @@ impl<'a, M: Model> Table<'a, M> {
                 marks.join(", ")
             ));
         }
-        sql.push_str(" RETURNING ");
-        sql.push_str(M::COLUMNS);
+        match around {
+            Some(base) => sql.push_str(&format!(
+                " RETURNING *) SELECT {checks}{} FROM {base}",
+                M::COLUMNS
+            )),
+            None => {
+                sql.push_str(" RETURNING ");
+                sql.push_str(checks);
+                sql.push_str(M::COLUMNS);
+            }
+        }
         sql
     }
 
@@ -1986,11 +2645,55 @@ impl<'a, M: Model> Table<'a, M> {
         self.writable()?;
         let (mut columns, mut args) = (Vec::new(), Vec::new());
         M::insert(input, &mut columns, &mut args);
+        // Terms ahead of the row in what the statement returns. Each fails the statement for a
+        // row it refuses, so the row never stands, even if the caller ignores the error and
+        // commits.
+        let (mut checks, mut lead, mut around) = (String::new(), 0, None);
+        if let (Some(scope), Some(column)) = (&self.core.scope, M::SHARD) {
+            // A client limited to a shard key fills it, and fails on another value.
+            let given = columns.contains(&column);
+            if !given {
+                columns.push(column);
+            }
+            args.push(Box::new(scope.clone()));
+            if given {
+                // Immutable throughout, as Citus requires of RETURNING: the cast fails for a
+                // row of another key, and the planner cannot run it early, since the
+                // condition reads the row.
+                let message =
+                    format!("shard key {column} is not the value this client is limited to");
+                checks.push_str(&format!(
+                    "(CASE WHEN {column} = ${} THEN '1' ELSE '{}' END)::int, ",
+                    args.len(),
+                    message.replace('\'', "''")
+                ));
+                lead += 1;
+            }
+        }
+        if let Some(checking) = self.core.checking {
+            // A checking role: the new row must pass its create rule and, being read back, its
+            // read rule over every column, as PostgreSQL requires of RETURNING.
+            let (table, set) = checking.rules(M::NAME, "create")?;
+            around = Some(table.base);
+            if set.read.is_empty() || !set.deny_read.is_empty() {
+                return denied(format!(
+                    "role {:?} may not read back a new {}",
+                    checking.role,
+                    M::NAME
+                ));
+            }
+            let check = format!("({}) AND ({})", set.create, set.read);
+            checks.push_str(&checking.enforce(M::NAME, M::KEY[0], &check));
+            checks.push_str(", ");
+            lead += 1;
+        }
         let exec = self.core.primary();
         let mut rows = exec
-            .rows(&Self::insert_sql(&columns), params(&args), |row| {
-                M::from_row(row, 0)
-            })
+            .rows(
+                &Self::insert_sql(&columns, &checks, around),
+                params(&args),
+                |row| M::from_row(row, lead),
+            )
             .await?;
         rows.pop()
             .ok_or_else(|| Error::Decode("the insert returned no row".into()))
@@ -2009,6 +2712,23 @@ impl<'a, M: Model> Table<'a, M> {
             .await
     }
 
+    /// `(key) IN (…)`: the rows `filter` selects among those the role may read. Its columns
+    /// are unqualified, so a column the readable rows lack would resolve to the write's own
+    /// table: callers refuse a role that has hidden columns on the table.
+    fn visible(
+        checking: Checking,
+        filter: Cond,
+        sql: &mut String,
+        args: &mut Vec<Arg>,
+    ) -> Result<()> {
+        let key = key_list::<M>();
+        let from = checking.readable(M::NAME)?;
+        sql.push_str(&format!("({key}) IN (SELECT {key} FROM {from} WHERE "));
+        filter.render(sql, args, Some(checking))?;
+        sql.push(')');
+        Ok(())
+    }
+
     /// Changes the matching rows and returns them as stored.
     pub async fn update(
         &self,
@@ -2019,8 +2739,35 @@ impl<'a, M: Model> Table<'a, M> {
         if filter.is_empty() {
             return invalid("a condition is required; use Cond::all() to mean every row");
         }
-        let (mut sql, mut args) = (format!("UPDATE {} SET ", M::TABLE), Vec::new());
+        let filter = self.scoped(filter);
+        // A checking role changes only rows it may read and update, never a column it is
+        // denied, and each row must pass its rules afterwards. The rows come back, so it must
+        // be able to read every column of them.
+        let checked = match self.core.checking {
+            Some(checking) => {
+                let (table, rule) = checking.rules(M::NAME, "update")?;
+                Some((checking, rule, table.base))
+            }
+            None => None,
+        };
+        // For a checking role the update is inside a SELECT over the rows it returns, named
+        // as the table, which checks each (see `Checking::enforce`).
+        let mut sql = match checked {
+            Some((_, _, base)) => format!("WITH {base} AS (UPDATE {} SET ", M::TABLE),
+            None => format!("UPDATE {} SET ", M::TABLE),
+        };
+        let mut args = Vec::new();
         for (i, assign) in set.into_iter().enumerate() {
+            if let Some((checking, rule, _)) = checked
+                && rule.deny_update.contains(&assign.column)
+            {
+                return denied(format!(
+                    "role {:?} may not set {} of {}",
+                    checking.role,
+                    assign.column,
+                    M::NAME
+                ));
+            }
             if i > 0 {
                 sql.push_str(", ");
             }
@@ -2037,11 +2784,34 @@ impl<'a, M: Model> Table<'a, M> {
             return invalid("nothing to set");
         }
         sql.push_str(" WHERE ");
-        filter.render(&mut sql, &mut args);
-        sql.push_str(" RETURNING ");
-        sql.push_str(M::COLUMNS);
+        let mut lead = 0;
+        match checked {
+            None => {
+                filter.render(&mut sql, &mut args, None)?;
+                sql.push_str(" RETURNING ");
+                sql.push_str(M::COLUMNS);
+            }
+            Some((checking, rule, base)) => {
+                if !rule.deny_read.is_empty() {
+                    return denied(format!(
+                        "role {:?} may not read back every column of {}",
+                        checking.role,
+                        M::NAME
+                    ));
+                }
+                sql.push_str(&format!("({}) AND ", rule.update));
+                Self::visible(checking, filter, &mut sql, &mut args)?;
+                let check = format!("({}) AND ({})", rule.update_check, rule.read);
+                sql.push_str(&format!(
+                    " RETURNING *) SELECT {}, {} FROM {base}",
+                    checking.enforce(M::NAME, M::KEY[0], &check),
+                    M::COLUMNS
+                ));
+                lead = 1;
+            }
+        }
         let exec = self.core.primary();
-        exec.rows(&sql, params(&args), |row| M::from_row(row, 0))
+        exec.rows(&sql, params(&args), |row| M::from_row(row, lead))
             .await
     }
 
@@ -2051,8 +2821,27 @@ impl<'a, M: Model> Table<'a, M> {
         if filter.is_empty() {
             return invalid("a condition is required; use Cond::all() to mean every row");
         }
+        let filter = self.scoped(filter);
         let (mut sql, mut args) = (format!("DELETE FROM {} WHERE ", M::TABLE), Vec::new());
-        filter.render(&mut sql, &mut args);
+        match self.core.checking {
+            None => filter.render(&mut sql, &mut args, None)?,
+            // A checking role deletes only rows it may read and delete.
+            Some(checking) => {
+                let (_, rule) = checking.rules(M::NAME, "delete")?;
+                // Conditions name columns unqualified: a hidden column, absent from the
+                // readable rows, would resolve to the table being deleted from and reveal its
+                // values through which rows go. So a role with hidden columns may not delete.
+                if !rule.deny_read.is_empty() {
+                    return denied(format!(
+                        "role {:?} may not delete from {}, which hides columns from it",
+                        checking.role,
+                        M::NAME
+                    ));
+                }
+                sql.push_str(&format!("({}) AND ", rule.delete));
+                Self::visible(checking, filter, &mut sql, &mut args)?;
+            }
+        }
         self.core.primary().execute(&sql, params(&args)).await
     }
 
@@ -2068,19 +2857,25 @@ impl<'a, M: Model> Table<'a, M> {
                 "search needs one of the model's index names and a limit above zero, got {index:?} and {limit}"
             ));
         };
+        let limit = i64::from(limit);
+        let mut args: Vec<Param> = vec![&query, &limit];
+        let mut shard = String::new();
+        if let (Some(scope), Some(column)) = (&self.core.scope, M::SHARD) {
+            args.push(scope);
+            shard = format!(" AND {column} = $3");
+        }
         let sql = format!(
-            "SELECT ts_rank('{}', ({}), _udb_q)::float8, {} FROM {}, websearch_to_tsquery({}, $1) _udb_q WHERE ({}) @@ _udb_q ORDER BY 1 DESC, {} LIMIT $2",
+            "SELECT ts_rank('{}', ({}), _udb_q)::float8, {} FROM {}, websearch_to_tsquery({}, $1) _udb_q WHERE ({}) @@ _udb_q{shard} ORDER BY 1 DESC, {} LIMIT $2",
             found.weights,
             found.document,
             M::COLUMNS,
-            M::TABLE,
+            readable::<M>(self.core.checking)?,
             found.config,
             found.document,
             key_list::<M>()
         );
-        let limit = i64::from(limit);
         let exec = self.core.primary();
-        exec.rows(&sql, [&query as Param, &limit], |row| {
+        exec.rows(&sql, args, |row| {
             Ok(Hit {
                 score: row.try_get(0)?,
                 record: M::from_row(row, 1)?,
@@ -2107,17 +2902,18 @@ impl<'a, M: Model> Table<'a, M> {
             Metric::L2 => "<->",
             Metric::InnerProduct => "<#>",
         };
+        let filter = self.scoped(filter);
         let mut args: Vec<Arg> = vec![Box::new(vector)];
         let mut sql = format!(
             "SELECT ({} {operator} $1::vector)::float8, {} FROM {} WHERE {} IS NOT NULL",
             column.name,
             M::COLUMNS,
-            M::TABLE,
+            readable::<M>(self.core.checking)?,
             column.name
         );
         if !filter.is_empty() {
             sql.push_str(" AND ");
-            filter.render(&mut sql, &mut args);
+            filter.render(&mut sql, &mut args, self.core.checking)?;
         }
         args.push(Box::new(i64::from(limit)));
         sql.push_str(&format!(" ORDER BY 1 LIMIT ${}", args.len()));
@@ -2134,11 +2930,14 @@ impl<'a, M: Model> Table<'a, M> {
 
 // ---- relations ----
 
-/// Matches rows whose `local` columns equal the `remote` columns of a row in `table` that
-/// satisfies `cond`; the default `Cond` asks only that such a row exists. Rows with a NULL
-/// remote column are left out, so `not()` of it means "no related row matches".
+/// Matches rows whose `local` columns equal the `remote` columns of a row of `model`, in
+/// `table`, that satisfies `cond`; the default `Cond` asks only that such a row exists. Rows
+/// with a NULL remote column are left out, so `not()` of it means "no related row matches".
+/// For a role whose rules the client applies, the other table is the rows of it the role may
+/// read.
 pub fn related(
     local: &'static str,
+    model: &'static str,
     table: &'static str,
     remote: &'static [&'static str],
     cond: Cond,
@@ -2149,7 +2948,7 @@ pub fn related(
         text(") IN (SELECT "),
         Part::Text(Cow::Owned(remote.join(", "))),
         text(" FROM "),
-        text(table),
+        Part::Table { model, table },
         text(" WHERE "),
         Part::Text(Cow::Owned(remote.join(" IS NOT NULL AND "))),
         text(" IS NOT NULL"),
@@ -2164,8 +2963,8 @@ pub fn related(
 
 /// Fills one relation on every record with a single query: the target rows whose key
 /// columns equal a record's local key, in primary key order. `sql` selects them by one array
-/// per key column. `local` gives `None` when the record's key holds a NULL, which relates it
-/// to nothing.
+/// per key column: the target's `SELECT`, a condition, and an ORDER BY. `local` gives `None`
+/// when the record's key holds a NULL, which relates it to nothing.
 pub async fn load<R, T, K>(
     core: &Core,
     records: &mut [R],
@@ -2186,9 +2985,30 @@ where
         return Ok(());
     }
     let unique: std::collections::HashSet<K> = keys.drain(..).collect();
-    let args = K::columns(unique.into_iter().collect());
+    let mut args = K::columns(unique.into_iter().collect());
+    // A checking role reads what it may of the target, and a client limited to a shard key
+    // reads that key's rows of it.
+    let limit = core.scope.as_ref().zip(T::SHARD);
+    let sql = match (core.checking, limit) {
+        (None, None) => Cow::Borrowed(sql),
+        _ => {
+            let rest = sql.strip_prefix(T::SELECT);
+            let Some((filter, order)) = rest.and_then(|rest| rest.rsplit_once(" ORDER BY ")) else {
+                return Err(Error::Decode(
+                    "a relation's statement is not one this runtime reads".into(),
+                ));
+            };
+            let from = readable::<T>(core.checking)?;
+            let mut built = format!("SELECT {} FROM {from}{filter}", T::COLUMNS);
+            if let Some((scope, column)) = limit {
+                args.push(Box::new(scope.clone()));
+                built.push_str(&format!(" AND {column} = ${}", args.len()));
+            }
+            Cow::Owned(built + " ORDER BY " + order)
+        }
+    };
     let rows: Vec<T> = core
-        .read_rows(T::ROUTED, sql, params(&args), |row| T::from_row(row, 0))
+        .read_rows(T::ROUTED, &sql, params(&args), |row| T::from_row(row, 0))
         .await?;
     let mut found: HashMap<K, Vec<T>> = HashMap::new();
     for row in rows {

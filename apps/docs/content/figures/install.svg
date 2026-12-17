@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" role="img" aria-label="What installs where. The install script puts the udb binary from a GitHub release in ~/.udb/bin. install.sh or cargo install in a checkout puts it in ~/.cargo/bin. The Studio's files stay in the checkout's studio directory, or wherever UDB_STUDIO_DIR points, and bun install runs there on first use. udb generate writes the TypeScript client with its runtime and adapters, and the Go client with its runtime, into your project; you install only the driver.">
+  <defs>
+    <marker id="udb-install-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-primary)"/>
+    </marker>
+  </defs>
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="var(--color-fd-foreground)">
+    <g fill="var(--color-fd-muted-foreground)" font-size="12" font-weight="600" text-anchor="middle">
+      <text x="95" y="18">FROM</text>
+      <text x="345" y="18">BY</text>
+      <text x="740" y="18">LANDS IN</text>
+    </g>
+    <g fill="var(--color-fd-background)" stroke="var(--color-fd-border)" stroke-width="1.500">
+      <rect x="10" y="30" width="170" height="54" rx="12"/>
+      <rect x="10" y="100" width="170" height="54" rx="12"/>
+      <rect x="10" y="170" width="170" height="54" rx="12"/>
+      <rect x="10" y="240" width="170" height="110" rx="12" stroke="var(--color-fd-primary)"/>
+      <rect x="590" y="30" width="300" height="54" rx="12"/>
+      <rect x="590" y="100" width="300" height="54" rx="12"/>
+      <rect x="590" y="170" width="300" height="54" rx="12"/>
+      <rect x="590" y="240" width="300" height="50" rx="12"/>
+      <rect x="590" y="300" width="300" height="50" rx="12"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" marker-end="url(#udb-install-arrow)">
+      <path d="M180 57 H588"/>
+      <path d="M180 127 H588"/>
+      <path d="M180 197 H588"/>
+      <path d="M180 280 C240 280 240 265 588 265"/>
+      <path d="M180 310 C240 310 240 325 588 325"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="95" y="53" font-weight="600">GitHub release</text>
+      <text x="95" y="71" fill="var(--color-fd-muted-foreground)" font-size="12">prebuilt binary</text>
+      <text x="95" y="123" font-weight="600">A checkout</text>
+      <text x="95" y="141" fill="var(--color-fd-muted-foreground)" font-size="12">needs Rust 1.93+</text>
+      <text x="95" y="193" font-weight="600">A checkout's studio/</text>
+      <text x="95" y="211" fill="var(--color-fd-muted-foreground)" font-size="12">needs Bun 1.3+</text>
+      <text x="95" y="290" font-weight="600">udb generate</text>
+      <text x="95" y="308" fill="var(--color-fd-muted-foreground)" font-size="12">reads the generator blocks</text>
+      <text x="740" y="53" font-weight="600">udb in ~/.udb/bin</text>
+      <text x="740" y="71" fill="var(--color-fd-muted-foreground)" font-size="12">UDB_INSTALL changes the prefix</text>
+      <text x="740" y="123" font-weight="600">udb in ~/.cargo/bin</text>
+      <text x="740" y="141" fill="var(--color-fd-muted-foreground)" font-size="12">or target/debug/udb with cargo build</text>
+      <text x="740" y="193" font-weight="600">stays where it is</text>
+      <text x="740" y="211" fill="var(--color-fd-muted-foreground)" font-size="12">bun install there on first udb studio</text>
+      <text x="740" y="261" font-weight="600">TypeScript: client, runtime/, adapters/</text>
+      <text x="740" y="279" fill="var(--color-fd-muted-foreground)" font-size="12">in your project; you install the driver</text>
+      <text x="740" y="321" font-weight="600">Go: unified_db.go, unified_db_runtime.go</text>
+      <text x="740" y="339" fill="var(--color-fd-muted-foreground)" font-size="12">in your module; you go get the driver</text>
+    </g>
+    <g text-anchor="middle" font-size="12">
+      <text x="385" y="50">install.sh from the release</text>
+      <text x="385" y="120">./install.sh · cargo install</text>
+      <text x="385" y="190">UDB_STUDIO_DIR, else the build's checkout</text>
+      <text x="385" y="258">client each run · runtime once</text>
+      <text x="385" y="318">client each run · runtime once</text>
+    </g>
+  </g>
+</svg>

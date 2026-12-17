@@ -11,6 +11,8 @@ of their own, not part of the repository's.
 | `shop` | `clients/typescript/test/action/shop.udb` | one crate over a PostgreSQL and a Redis datasource: actions, the outbox, `drain` |
 | `cache` | `clients/typescript/test/kv/cache.udb` | the Redis client: rows, unique values, indexes, paging, expiry, routines |
 | `routed` | `clients/go/routed/routed.udb` | read routing against a primary and a streaming standby; cluster status |
+| `guarded` | `clients/rust/guarded/guarded.udb` | two datasources: `rules "client"`, where `run_as` alone applies a role's rules to every statement, and `rules "both"`, where PostgreSQL enforces them too; `Numeric`, `Lists`, and keys of a Float, an Interval and five fields |
+| `sharded` | `clients/rust/sharded/sharded.udb` | on Citus: `shard`, a client limited to one shard key; and `rules "client"` on distributed tables |
 | `testkit` | | what the tests share: a database of their own, and `udb push` |
 | `driver-bench` | | the measurement behind the driver choice, in [DRIVERS.md](DRIVERS.md) |
 
@@ -27,7 +29,9 @@ with it. Each test needs a server named by a variable and is skipped, saying so,
 | Variable | Server | Used by |
 | --- | --- | --- |
 | `UDB_PGVECTOR_URL` | PostgreSQL 17 or later with pgvector | `blog` |
-| `UDB_PG_URL` | PostgreSQL 17 or later, as a superuser | `relations`, `shop`, `routed` |
+| `UDB_PG_URL` | PostgreSQL 17 or later, as a superuser | `relations`, `shop`, `routed`, `guarded` |
+| `UDB_CITUS_URL` | PostgreSQL with Citus, as a superuser | `sharded` |
+| `UDB_CITUS_CLUSTER_URL` | a database of a Citus coordinator with worker nodes added, nothing pushed to it | `sharded`, its test on worker nodes. Once it has run, the same database serves the Go and TypeScript tests as `UDB_CITUS_SHARDED_URL` |
 | `UDB_PG_REPLICA_URL` | a streaming standby of `UDB_PG_URL` | `routed` |
 | `UDB_REDIS_URL` | Redis 7 or later; its databases 7 and 8 must be empty | `cache`, `shop` |
 

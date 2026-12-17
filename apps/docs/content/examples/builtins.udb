@@ -1,0 +1,70 @@
+// The built-in calls of the language reference, each in a routine of its own. A routine
+// that names no model goes to every datasource, so this file has one: PostgreSQL here,
+// Redis in `builtins-redis.udb` for the calls a Redis routine takes.
+
+datasource shop {
+  provider "postgresql"
+  version  "17"
+  url      env("SHOP_DATABASE_URL")
+}
+
+generator typescript {
+  output "./typescript"
+}
+
+generator go {
+  output "./go"
+}
+
+fn stamp(): Timestamp {
+  return now()
+}
+
+fn orZero(n: Int): Int {
+  return coalesce(n, 0)
+}
+
+fn nameLength(name: Text): Int {
+  return length(name)
+}
+
+fn slug(name: Text): Text {
+  return lower(name)
+}
+
+fn shout(text: Text): Text {
+  return upper(text)
+}
+
+fn distance(a: Int, b: Int): Int {
+  return abs(a - b)
+}
+
+fn whole(x: Float): Float {
+  return round(x)
+}
+
+fn label(name: Text, sku: Text): Text {
+  return concat(name, " (", sku, ")")
+}
+
+fn initials(name: Text): Text {
+  return substring(name, 0, 2)
+}
+
+fn orderCode(id: Int): Text {
+  return padStart(toHex(id), 8, "0")
+}
+
+fn newToken(): Text {
+  return hex(randomBytes(16))
+}
+
+fn firstByte(data: Bytes): Int {
+  return byteAt(data, 0)
+}
+
+fn unixNow(): Int {
+  return epochSeconds()
+}
+

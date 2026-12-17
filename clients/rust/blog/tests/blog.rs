@@ -30,7 +30,14 @@ fn conditions_number_their_arguments_and_keep_values_out_of_the_text() {
         r#"("views" >= $1 AND ("title" LIKE $2 OR NOT ("id" = ANY($3))))"#
     );
     let raw = Cond::raw(r#""meta" ?? 'tags' AND "views" > ?"#, vec![rt::arg(3_i64)]);
-    assert_eq!(raw.to_sql(), r#""meta" ? 'tags' AND "views" > $1"#);
+    assert_eq!(raw.to_sql(), r#"("meta" ? 'tags' AND "views" > $1)"#);
+    // Text the program wrote stays one condition, whatever it holds: an OR in it cannot
+    // escape what is added beside it, such as a page's key or a shard key.
+    let either = Cond::raw(r#""id" = 1 OR "id" = 2"#, vec![]).and(post::VIEWS.eq(3));
+    assert_eq!(
+        either.to_sql(),
+        r#"(("id" = 1 OR "id" = 2) AND "views" = $1)"#
+    );
     assert_eq!(Cond::default().and(Cond::all()).to_sql(), "TRUE");
     assert!(Cond::default().not().is_empty());
 }

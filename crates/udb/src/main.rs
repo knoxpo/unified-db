@@ -316,16 +316,24 @@ static APP: App = App {
                 "--yes",
                 "With --upgrade-runtime: replace edited ones too, keeping FILE.bak",
             ),
-            ("--out DIR", "Write only a typed Go client into DIR"),
+            (
+                "--out DIR",
+                "Write only one client into DIR, whatever the generator blocks say",
+            ),
+            (
+                "--generator NAME",
+                "With --out: go (the default), rust or typescript",
+            ),
             (
                 "--package NAME",
-                "With --out: the Go package name (default db)",
+                "With --out: the Go package or Rust crate name (default db)",
             ),
         ])
         .examples(&[
             "udb generate schema.udb",
             "udb generate schema.udb --upgrade-runtime",
             "udb generate schema.udb --out ./db --package store",
+            "udb generate schema.udb --out ./store-db --generator rust --package store_db",
         ])
         .notes(&[
             "Generators: go, rust, typescript, mermaid, drawio.",
@@ -658,6 +666,7 @@ fn run(args: &[String]) -> Result<()> {
     let missing = |flag: &str| usage(format!("{flag} needs a value"));
     let (mut url, mut flags, mut words) = (None, Vec::new(), Vec::new());
     let (mut out, mut package, mut tenant) = (None, "db".to_string(), None);
+    let mut generator = None;
     let (mut format, mut wanted, mut only) = (None, None, None);
     let mut port = None;
     let (mut name, mut applied, mut rolled_back) = (None, None, None);
@@ -667,6 +676,7 @@ fn run(args: &[String]) -> Result<()> {
             "--url" => url = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--out" => out = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--package" => package = args.next().ok_or_else(|| missing(arg))?.clone(),
+            "--generator" => generator = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--format" => format = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--diagrams" => wanted = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
             "--tenant" => tenant = Some(args.next().ok_or_else(|| missing(arg))?.clone()),
@@ -788,7 +798,16 @@ fn run(args: &[String]) -> Result<()> {
             let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             let schema = udb_schema::parse_at(&source, Path::new(file))
                 .map_err(|e| format!("{file}:{e}"))?;
-            // --out picks one Go client by hand; otherwise every generator block runs.
+            // --out picks one client by hand; otherwise every generator block runs.
+            let by_hand = generator.unwrap_or_else(|| "go".into());
+            if out.is_none() && by_hand != "go" {
+                return Err(usage("--generator goes with --out"));
+            }
+            if !udb_schema::CLIENT_PROVIDERS.contains(&by_hand.as_str()) {
+                return Err(usage(format!(
+                    "--generator {by_hand}: use go, rust or typescript"
+                )));
+            }
             type Job = (
                 String,
                 PathBuf,
@@ -799,7 +818,7 @@ fn run(args: &[String]) -> Result<()> {
             );
             let jobs: Vec<Job> = match out {
                 Some(out) => vec![(
-                    "go".into(),
+                    by_hand,
                     PathBuf::from(out),
                     package,
                     None,

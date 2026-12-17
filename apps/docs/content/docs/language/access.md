@@ -219,6 +219,16 @@ With `rules "database"` (the default) or `"both"`, `udb push` turns the declarat
 
 A client runs a request as a role inside one transaction: it switches with `SET LOCAL ROLE` and sets every auth value with `set_config('udb.name', value, true)`, so nothing outlives the transaction.
 
+When the schema has a `@@shard` model, the clients set the auth values with `SET LOCAL udb.name = '…'` instead, while `citus.propagate_set_commands` is `local`. On a Citus cluster a statement runs in the workers' own sessions, which a `set_config` on the coordinator does not reach, and Citus carries `SET LOCAL` to them; without it a rule would read no auth value on a worker and match nothing. `SET` takes no arguments, so a value is written into the statement as an escaped string. The role switch is not carried to workers.
+
+A policy on a `@@shard` model reads an auth value without the scalar subquery other models' policies read it through (`NULLIF(current_setting(…), '')` rather than `(SELECT NULLIF(…))`): Citus refuses a subquery in a policy on a distributed table.
+
+With `rules "database"` or `"both"` on a Citus cluster with worker nodes, Citus connects to each worker as the role the transaction switched to, and a statement on a distributed table fails for a role that may not log in (`role "…" is not permitted to log in`). So when the schema has a `@@shard` model, `udb push` makes its roles with `LOGIN`, and gives it to one it made before without; Citus carries both to the workers, and row security then holds on their shards. A schema without a sharded model keeps roles that cannot log in.
+
+Such a role has no password. Where it can log in is what each node's `pg_hba.conf` allows without one (`trust`, `peer`, a client certificate), or what `pg_dist_authinfo` gives the coordinator; a line that asks for a password lets it in nowhere. Check those lines before pushing a sharded schema with roles: a `trust` line open to more than the cluster's own nodes would let anyone on that network connect as the role, with the role's access. `udb push` says so when it gives a role `LOGIN`, and never takes it back, since roles belong to the whole server. With `rules "client"` no database role is made, and none of this applies.
+
+With `rules "client"` or `"both"`, a client checks a row it writes in a `SELECT` around the write, in the same statement (`WITH t AS (INSERT … RETURNING *) SELECT check, … FROM t`), since Citus allows neither a subquery nor a volatile function in the `RETURNING` of a write to a distributed table. Rules applied by the client are tested on Citus with two workers, in the TypeScript, Go and Rust clients. `rules "database"` is tested on one node; on two workers it was run by hand, with a pushed schema and the TypeScript client.
+
 ```ts
 await db.as({ role: "customer", userId: 1 }, async (tx) => {
   await tx.order.findMany();

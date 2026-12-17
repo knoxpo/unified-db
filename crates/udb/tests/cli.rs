@@ -219,3 +219,74 @@ fn explain_shows_what_a_routine_becomes_without_a_database() {
     let (code, _, said) = at(&["explain", "schema.udb", "forget", "--plan"]);
     assert_eq!(code, Some(2), "{said}");
 }
+
+/// `--out` writes one client by hand, whatever the schema's generator blocks say: a Go
+/// package unless `--generator` names another client, and nothing for a name that is none.
+#[test]
+fn generate_out_writes_the_client_generator_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let schema = directory.path().join("schema.udb");
+    std::fs::write(&schema, "model Note {\n  id Int @id\n  body Text\n}\n").unwrap();
+    let (schema, at) = (schema.to_str().unwrap(), |name: &str| {
+        directory.path().join(name)
+    });
+    let out = |name: &str| at(name).to_str().unwrap().to_string();
+
+    let (code, _, stderr) = run(&[
+        "generate",
+        schema,
+        "--out",
+        &out("crate"),
+        "--generator",
+        "rust",
+        "--package",
+        "notes",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let manifest = std::fs::read_to_string(at("crate/Cargo.toml")).unwrap();
+    assert!(manifest.contains("name = \"notes\""), "{manifest}");
+    let module = std::fs::read_to_string(at("crate/src/db.rs")).unwrap();
+    assert!(module.contains("pub struct NoteCreate {"), "{module}");
+    assert!(at("crate/src/runtime.rs").exists());
+
+    let (code, _, stderr) = run(&[
+        "generate",
+        schema,
+        "--out",
+        &out("ts"),
+        "--generator",
+        "typescript",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(at("ts/unified_db.ts").exists());
+
+    // Without --generator it is the Go client, as before.
+    let (code, _, stderr) = run(&[
+        "generate",
+        schema,
+        "--out",
+        &out("go"),
+        "--package",
+        "notes",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(at("go/unified_db.go").exists() && !at("go/Cargo.toml").exists());
+
+    for (args, problem) in [
+        (
+            vec!["--out", "x", "--generator", "mermaid"],
+            "use go, rust or typescript",
+        ),
+        (vec!["--generator", "rust"], "--generator goes with --out"),
+        (
+            vec!["--out", "x", "--generator"],
+            "--generator needs a value",
+        ),
+    ] {
+        let args: Vec<&str> = ["generate", schema].into_iter().chain(args).collect();
+        let (code, _, stderr) = run(&args);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(stderr.contains(problem), "{stderr}");
+        assert!(!directory.path().join("x").exists());
+    }
+}

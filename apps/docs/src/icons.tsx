@@ -1,6 +1,7 @@
 import type * as PageTree from 'fumadocs-core/page-tree';
 import {
   BookOpen,
+  BookText,
   Braces,
   Code,
   Database,
@@ -25,6 +26,7 @@ const folders: Record<string, Icon> = {
   '/docs/postgresql': [Database, '#3b82f6'],
   '/docs/redis': [Zap, '#ef4444'],
   '/docs/cli': [SquareTerminal, '#f59e0b'],
+  '/docs/reference': [BookText, '#ec4899'],
   '/docs/clients': [Code, '#14b8a6'],
 };
 

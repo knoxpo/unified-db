@@ -593,6 +593,8 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
         .collect::<Result<_>>()?;
     // Who enforces the rules: the database (a role switch), the client (checks), or both.
     let at = quoted(schema.datasource().map_or("database", |d| d.rules.name()))?;
+    // Whether a model is spread over Citus nodes: auth values are then set so they reach workers.
+    let spread = schema.models.iter().any(|m| m.shard.is_some());
     // With `auth from Model`: find the row by its key, as the program's own login, and take
     // the role from it unless the caller passes one.
     let resolve = match identity {
@@ -630,8 +632,8 @@ fn access(schema: &Schema, w: &mut String, methods: &mut String) -> Result<()> {
     };
     let _ = writeln!(
         methods,
-        "// As runs fn in one transaction as the role auth names, with auth's values set for that\n// transaction only: the database's rules for the role decide what fn's client sees and\n// changes. Call it on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\treturn asRole(ctx, d.q, nil, false, {at}, []string{{{roles}}}, d.who(ctx, auth), fn)\n}}\n\n\
-         // AsRead is As in a transaction that only reads, as Read runs one: on a standby when the\n// client has one to use, and the server refuses any write in it.{first}\nfunc (d *DB) AsRead(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\tprimary, read := d.readers(ctx)\n\treturn asRole(ctx, primary, read, {lookup}, {at}, []string{{{roles}}}, d.who(ctx, auth), fn)\n}}\n\n\
+        "// As runs fn in one transaction as the role auth names, with auth's values set for that\n// transaction only: the database's rules for the role decide what fn's client sees and\n// changes. Call it on a client over a *sql.DB or *sql.Conn.\nfunc (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\treturn asRole(ctx, d.q, nil, false, {at}, {spread}, []string{{{roles}}}, d.who(ctx, auth), fn)\n}}\n\n\
+         // AsRead is As in a transaction that only reads, as Read runs one: on a standby when the\n// client has one to use, and the server refuses any write in it.{first}\nfunc (d *DB) AsRead(ctx context.Context, auth Auth, fn func(*DB) error) error {{\n\tprimary, read := d.readers(ctx)\n\treturn asRole(ctx, primary, read, {lookup}, {at}, {spread}, []string{{{roles}}}, d.who(ctx, auth), fn)\n}}\n\n\
          // who says which role and settings a request runs as.\nfunc (d *DB) who(ctx context.Context, auth Auth) func(tx *DB) (string, [][2]string, error) {{\n\treturn func(tx *DB) (string, [][2]string, error) {{\n{resolve}\t}}\n}}\n",
         roles = roles.join(", "),
         lookup = identity.is_some(),
@@ -1313,9 +1315,9 @@ mod tests {
             "role := string(row.Kind)",
             "settings = append(settings, [2]string{\"udb.userid\", authText(row.Id)})",
             "if row.OrgId != nil {\n\t\t\tsettings = append(settings, [2]string{\"udb.orgid\", authText(*row.OrgId)})",
-            "return asRole(ctx, d.q, nil, false, \"database\", []string{\"member\", \"owner\"}, d.who(ctx, auth), fn)",
+            "return asRole(ctx, d.q, nil, false, \"database\", false, []string{\"member\", \"owner\"}, d.who(ctx, auth), fn)",
             // The same in a transaction that only reads: the row is looked up on the primary.
-            "primary, read := d.readers(ctx)\n\treturn asRole(ctx, primary, read, true, \"database\", []string{\"member\", \"owner\"}, d.who(ctx, auth), fn)",
+            "primary, read := d.readers(ctx)\n\treturn asRole(ctx, primary, read, true, \"database\", false, []string{\"member\", \"owner\"}, d.who(ctx, auth), fn)",
             "func (d *DB) Read(ctx context.Context, work func(tx *DB) error) error {\n\t_, read := d.readers(ctx)\n\treturn inReadTx(ctx, read, func(tx Querier) error {",
             "var clientRules = map[string]tableRules{}",
         ] {
@@ -1330,7 +1332,7 @@ mod tests {
         schema.client_rules = crate::access::client_rules(&schema).unwrap();
         let models = &generate(&schema, "blog").unwrap()[0].1;
         for expected in [
-            "return asRole(ctx, d.q, nil, false, \"client\", []string{\"member\", \"owner\"},",
+            "return asRole(ctx, d.q, nil, false, \"client\", false, []string{\"member\", \"owner\"},",
             "\t\"User\": {name: \"\\\"public\\\".\\\"User\\\"\", base: \"\\\"User\\\"\", columns: []string{\"\\\"id\\\"\", \"\\\"orgId\\\"\", \"\\\"kind\\\"\"}, roles: map[string]ruleSet{",
             "\t\t\"owner\": {read: \"\", create: \"\", update: \"\", updateCheck: \"\", delete: \"\", denyRead: []string{}, denyUpdate: []string{}},",
             "model: \"User\"}",

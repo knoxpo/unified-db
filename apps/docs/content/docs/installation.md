@@ -1,6 +1,8 @@
 # Installation
 
-The `udb` command is installed from a GitHub release, from npm, or built from a checkout of the repository with Rust. The TypeScript and Go clients are not installed as packages: `udb generate` writes them, with their runtime, into your project.
+The `udb` command is installed from a GitHub release, from npm, or built from a checkout of the repository with Rust. The TypeScript, Go and Rust clients are not installed as packages: `udb generate` writes them, with their runtime, into your project.
+
+::figure install
 
 ## Requirements
 
@@ -12,6 +14,7 @@ The `udb` command is installed from a GitHub release, from npm, or built from a 
 | Node | running a generated TypeScript client on Node | 22.18 or later (the `engines` of the store example) |
 | Bun | `udb studio`; optionally running a TypeScript client | the Studio's README asks for Bun 1.3 or later |
 | Go | building a generated Go client | the store example's `go.mod` declares `go 1.25.0` |
+| Rust (cargo) | building a generated Rust client | edition 2024; built and tested here with 1.93 |
 
 Nothing else is required to check a schema: `udb validate`, `udb format`, `udb explain`, `udb generate` and `udb diagram` never connect to a server.
 
@@ -108,7 +111,7 @@ The workspace has two crates, both version `0.1.1`, edition 2024, licensed `MIT 
 | Crate | Path | What it is |
 | --- | --- | --- |
 | `udb-schema` | `crates/udb-schema` | The schema language: parser, checker, formatter, language server, the TypeScript generator, diagrams. No database driver. |
-| `udb` | `crates/udb` | The library behind the command line, and the `udb` binary: lowering to PostgreSQL, introspection, diff, push, migration files, the Go generators, statistics, the Studio's database side. |
+| `udb` | `crates/udb` | The library behind the command line, and the `udb` binary: lowering to PostgreSQL, introspection, diff, push, migration files, the Go and Rust generators, statistics, the Studio's database side. |
 
 ```toml
 [dependencies]
@@ -136,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`udb::introspect::connect(url)` and `udb::introspect::state(&mut client)` read a live database into the same shape, and `udb::diff::plan(&wanted, &live, prune)` gives the statements between the two. There is no Rust client generator.
+`udb::introspect::connect(url)` and `udb::introspect::state(&mut client)` read a live database into the same shape, and `udb::diff::plan(&wanted, &live, prune)` gives the statements between the two. The generated Rust client is a separate thing: a crate `udb generate` writes into your project ([below](#the-rust-client)); it does not depend on these two.
 
 ## The TypeScript client
 
@@ -243,6 +246,67 @@ go get github.com/jackc/pgx/v5@v5.13.0
 The Go client of a redis datasource also imports only the standard library. `New` takes a value with one method, `Do(ctx, args ...string) (any, error)`, which runs one command and returns its reply; you write it over the Redis library you use. The runtime's header shows one over go-redis.
 
 See [the Go client](/docs/clients/go).
+
+## The Rust client
+
+A `generator rust` block names a directory for a crate and the crate's name:
+
+```udb
+generator rust {
+  kind        "client"
+  output      "./rust/db"
+  package     "store_db"
+  datasources "store, tasks"
+}
+```
+
+`udb generate` writes a crate there:
+
+| File | Written | What it is |
+| --- | --- | --- |
+| `src/lib.rs` | every run | Names the modules below. |
+| `src/<datasource>.rs` | every run | The generated client of one datasource. One Rust crate holds as many datasources as `datasources` names; without it, all of them. |
+| `Cargo.toml` | once | The manifest, with the drivers the crate needs. Yours to edit afterwards. |
+| `src/runtime.rs` | once | The PostgreSQL runtime, when the crate has a PostgreSQL datasource. |
+| `src/runtime_kv.rs` | once | The Redis runtime, when it has a Redis one. |
+
+`package` defaults to `db`. When `rustfmt` is installed, the generated modules are formatted with it.
+
+Nothing is installed by hand: the drivers are dependencies of the generated crate, and cargo fetches them when your program is built. Add the crate to your program by path, with Tokio:
+
+```toml
+[dependencies]
+store_db = { path = "db" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+### PostgreSQL
+
+The client runs on `tokio-postgres` with a `deadpool-postgres` pool. Your program builds the pool, with the runtime's helper or with its own TLS connector, and passes it to `Db::new`:
+
+```rust
+use store_db::runtime as rt;
+use store_db::store::Db;
+
+let db = Db::new(rt::pool(&std::env::var("STORE_DATABASE_URL")?, 16)?);
+```
+
+The generated manifest asks for `tokio-postgres` 0.7 (with its `chrono`, `serde_json` and `uuid` features), `deadpool-postgres` 0.15, `rust_decimal` 1, `chrono` 0.4, `uuid` 1, `serde` 1, `serde_json` 1, `thiserror` 2, `futures-util` 0.3 and `tokio` 1.
+
+### Redis
+
+The client runs on `redis` (redis-rs) 1 with its `tokio-comp` feature, over one multiplexed connection:
+
+```rust
+use store_db::tasks::Db;
+
+let conn = redis::Client::open(url)?.get_multiplexed_async_connection().await?;
+let tasks = Db::new(conn);
+```
+
+Your program needs the `redis` crate itself only to open that connection.
+
+See [the Rust client](/docs/clients/rust), which also says why these drivers.
 
 ## Connection URLs
 

@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 320" role="img" aria-label="Data flow. Schema text is parsed and validated into one Schema in udb-schema. Schema::narrow gives each datasource's part. For PostgreSQL, udb::desired lowers a part to the wanted State and introspect::state reads the live catalogs into the same State; diff::plan turns the difference into SQL statements. For Redis, redis_push::plan compares a part with what udb:meta recorded and gives steps. The generators read the schema model and write clients and diagrams.">
+  <defs>
+    <marker id="udb-flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-primary)"/>
+    </marker>
+  </defs>
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="var(--color-fd-foreground)">
+    <g fill="var(--color-fd-muted-foreground)" font-size="12" font-weight="600">
+      <text x="480" y="18">PostgreSQL · crates/udb</text>
+      <text x="480" y="168">Redis · crates/udb</text>
+      <text x="480" y="238">Generators</text>
+    </g>
+    <g fill="var(--color-fd-background)" stroke="var(--color-fd-border)" stroke-width="1.500">
+      <rect x="10" y="130" width="110" height="64" rx="12"/>
+      <rect x="150" y="125" width="150" height="74" rx="12" stroke="var(--color-fd-primary)"/>
+      <rect x="330" y="85" width="120" height="64" rx="12"/>
+      <rect x="480" y="26" width="180" height="54" rx="12"/>
+      <rect x="480" y="92" width="180" height="54" rx="12"/>
+      <rect x="700" y="55" width="190" height="64" rx="12"/>
+      <rect x="480" y="176" width="180" height="54" rx="12"/>
+      <rect x="700" y="176" width="190" height="54" rx="12"/>
+      <rect x="480" y="246" width="180" height="64" rx="12"/>
+      <rect x="700" y="246" width="190" height="64" rx="12"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" marker-end="url(#udb-flow-arrow)">
+      <path d="M120 162 H148"/>
+      <path d="M300 145 C315 145 315 117 328 117"/>
+      <path d="M450 105 C465 105 465 53 478 53"/>
+      <path d="M450 119 H478"/>
+      <path d="M450 133 C465 133 465 203 478 203"/>
+      <path d="M660 53 C680 53 680 78 698 78"/>
+      <path d="M660 119 C680 119 680 96 698 96"/>
+      <path d="M660 203 H698"/>
+      <path d="M300 185 C390 185 390 278 478 278"/>
+      <path d="M660 278 H698"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="65" y="159" font-weight="600">schema text</text>
+      <text x="65" y="177" fill="var(--color-fd-muted-foreground)" font-size="12">.udb + imports</text>
+      <text x="225" y="152" font-weight="600">Schema</text>
+      <text x="225" y="170" fill="var(--color-fd-muted-foreground)" font-size="12">parse.rs · validate</text>
+      <text x="225" y="186" fill="var(--color-fd-muted-foreground)" font-size="12">caps.rs · Dialect</text>
+      <text x="390" y="114" font-weight="600">narrow(name)</text>
+      <text x="390" y="132" fill="var(--color-fd-muted-foreground)" font-size="12">one datasource</text>
+      <text x="570" y="49" font-weight="600">udb::desired</text>
+      <text x="570" y="67" fill="var(--color-fd-muted-foreground)" font-size="12">State: what it should hold</text>
+      <text x="570" y="115" font-weight="600">introspect::state</text>
+      <text x="570" y="133" fill="var(--color-fd-muted-foreground)" font-size="12">State: the live catalogs</text>
+      <text x="795" y="83" font-weight="600">diff::plan</text>
+      <text x="795" y="101" fill="var(--color-fd-muted-foreground)" font-size="12">SQL, data loss listed apart</text>
+      <text x="570" y="199" font-weight="600">redis_push::plan</text>
+      <text x="570" y="217" fill="var(--color-fd-muted-foreground)" font-size="12">against udb:meta's record</text>
+      <text x="795" y="199" font-weight="600">steps</text>
+      <text x="795" y="217" fill="var(--color-fd-muted-foreground)" font-size="12">each safe to run again</text>
+      <text x="570" y="270" font-weight="600">generate.rs · go.rs</text>
+      <text x="570" y="288" fill="var(--color-fd-muted-foreground)" font-size="12">go_redis.rs · diagram.rs</text>
+      <text x="795" y="270" font-weight="600">clients and diagrams</text>
+      <text x="795" y="288" fill="var(--color-fd-muted-foreground)" font-size="12">no connection made</text>
+    </g>
+  </g>
+</svg>

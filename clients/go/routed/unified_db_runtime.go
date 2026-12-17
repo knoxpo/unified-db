@@ -1,4 +1,4 @@
-// udb:owned 7e6ccbe3c7e4ad9d — written by `udb generate`; this file is yours to edit.
+// udb:owned 576ff75419d29093 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -110,7 +110,10 @@ func InTenant(ctx context.Context, q Querier, tenant string, fn func(*DB) error)
 // When lookup says resolve reads a row, it does so on q, the primary, first and in a
 // transaction of its own: on a standby a role just taken away would go on applying for as
 // long as the standby is behind.
-func asRole(ctx context.Context, q, read Querier, lookup bool, at string, roles []string, resolve func(*DB) (string, [][2]string, error), fn func(*DB) error) error {
+//
+// spread says a model of the schema is spread over Citus nodes: the settings are then set so
+// that they reach the workers (see enterRole).
+func asRole(ctx context.Context, q, read Querier, lookup bool, at string, spread bool, roles []string, resolve func(*DB) (string, [][2]string, error), fn func(*DB) error) error {
 	if _, ok := q.(beginner); !ok {
 		return errors.New("As runs its own transaction: call it on a client over a *sql.DB or *sql.Conn, not inside Tx")
 	}
@@ -120,7 +123,7 @@ func asRole(ctx context.Context, q, read Querier, lookup bool, at string, roles 
 			if err != nil {
 				return err
 			}
-			return enterRole(ctx, tx, at, roles, role, settings, fn)
+			return enterRole(ctx, tx, at, spread, roles, role, settings, fn)
 		})
 	}
 	var role string
@@ -138,12 +141,12 @@ func asRole(ctx context.Context, q, read Querier, lookup bool, at string, roles 
 		return err
 	}
 	return inReadTx(ctx, read, func(tx Querier) error {
-		return enterRole(ctx, tx, at, roles, role, settings, fn)
+		return enterRole(ctx, tx, at, spread, roles, role, settings, fn)
 	})
 }
 
 // enterRole switches tx to role with its settings and runs fn on it.
-func enterRole(ctx context.Context, tx Querier, at string, roles []string, role string, settings [][2]string, fn func(*DB) error) error {
+func enterRole(ctx context.Context, tx Querier, at string, spread bool, roles []string, role string, settings [][2]string, fn func(*DB) error) error {
 	known := false
 	for _, r := range roles {
 		known = known || r == role
@@ -158,8 +161,29 @@ func enterRole(ctx context.Context, tx Querier, at string, roles []string, role 
 			return err
 		}
 	}
-	// Every setting in one statement: one round trip, however many there are.
-	if len(settings) > 0 {
+	if spread && len(settings) > 0 {
+		// With tables spread over Citus nodes, a statement runs in the workers' own sessions,
+		// which a set_config on this one does not reach: the rules would read no auth value
+		// there and match nothing. Citus carries SET LOCAL to them while
+		// citus.propagate_set_commands is 'local'. SET takes no arguments, so each value is
+		// written as a string in which a quote and a backslash stand for themselves. The
+		// role, set before, is not carried.
+		statements := []string{"SET LOCAL citus.propagate_set_commands TO 'local'"}
+		for _, s := range settings {
+			plain := s[0] != "" && strings.Trim(s[0], "abcdefghijklmnopqrstuvwxyz0123456789._") == ""
+			if !plain || strings.ContainsRune(s[1], 0) {
+				return fmt.Errorf("%q cannot name or hold an auth value", s[0])
+			}
+			value := strings.ReplaceAll(strings.ReplaceAll(s[1], `\`, `\\`), "'", "''")
+			statements = append(statements, "SET LOCAL "+s[0]+" = E'"+value+"'")
+		}
+		for _, statement := range append(statements, "SET LOCAL citus.propagate_set_commands TO 'none'") {
+			if err := exec(ctx, tx, statement); err != nil {
+				return err
+			}
+		}
+	} else if len(settings) > 0 {
+		// Every setting in one statement: one round trip, however many there are.
 		calls, args := make([]string, len(settings)), make([]any, 0, 2*len(settings))
 		for i, s := range settings {
 			calls[i] = fmt.Sprintf("set_config($%d, $%d, true)", 2*i+1, 2*i+2)
@@ -1396,7 +1420,7 @@ func (t Table[M, C]) Create(ctx context.Context, input C) (M, error) {
 	// A checking role: the new row must pass its create rule and, being read back, its read
 	// rule over every column, as PostgreSQL requires of RETURNING.
 	var zero M
-	_, set, err := rules(t.role, t.model, "create")
+	table, set, err := rules(t.role, t.model, "create")
 	if err != nil {
 		return zero, err
 	}
@@ -1404,8 +1428,8 @@ func (t Table[M, C]) Create(ctx context.Context, input C) (M, error) {
 		return zero, fmt.Errorf("permission denied: role %q may not read back a new %s", t.role, t.model)
 	}
 	flags := []float64{}
-	check := " RETURNING " + enforce(t.role, t.model, "("+set.create+") AND ("+set.read+")") + ", "
-	rows, err := queryAll(ctx, t.q, t.dests, &flags, sql+check+t.list(), values...)
+	check := enforce(t.role, t.model, t.key[0], "("+set.create+") AND ("+set.read+")")
+	rows, err := queryAll(ctx, t.q, t.dests, &flags, checkedWrite(table.base, sql, check, t.list()), values...)
 	if err == nil && len(rows) != 1 {
 		err = errNoRows
 	}
@@ -1541,7 +1565,7 @@ func (t Table[M, C]) Update(ctx context.Context, where Cond, set ...Assign) ([]M
 	// A checking role changes only rows it may read and update, never a column it is denied,
 	// and each row must pass its rules afterwards. The rows come back, so it must be able to
 	// read every column of them.
-	_, rule, err := rules(t.role, t.model, "update")
+	table, rule, err := rules(t.role, t.model, "update")
 	if err != nil {
 		return nil, err
 	}
@@ -1559,9 +1583,9 @@ func (t Table[M, C]) Update(ctx context.Context, where Cond, set ...Assign) ([]M
 		return nil, err
 	}
 	sql := number("UPDATE "+t.name+" SET "+strings.Join(terms, ", ")+" WHERE ("+rule.update+") AND "+rows.sql, 0)
-	check := " RETURNING " + enforce(t.role, t.model, "("+rule.updateCheck+") AND ("+rule.read+")") + ", "
+	check := enforce(t.role, t.model, t.key[0], "("+rule.updateCheck+") AND ("+rule.read+")")
 	flags := []float64{}
-	found, err := queryAll(ctx, t.q, t.dests, &flags, sql+check+t.list(), append(args, rows.args...)...)
+	found, err := queryAll(ctx, t.q, t.dests, &flags, checkedWrite(table.base, sql, check, t.list()), append(args, rows.args...)...)
 	if err == nil {
 		err = passed(flags, t.model, t.role)
 	}
@@ -1629,11 +1653,16 @@ func (t Table[M, C]) Search(ctx context.Context, index, text string, limit int) 
 	if err != nil {
 		return nil, err
 	}
+	// A client limited by Shard searches that key's rows only, as its other reads do.
+	only, args := "", []any{text}
+	if t.scope != nil {
+		only, args = " AND "+t.scope.column+" = $2", append(args, t.scope.value)
+	}
 	sql := "SELECT ts_rank('" + found.weights + "', (" + found.document + "), _udb_q)::float8, " + t.list() +
 		" FROM " + from + ", websearch_to_tsquery(" + found.config + ", $1) _udb_q WHERE (" + found.document +
-		") @@ _udb_q ORDER BY 1 DESC, " + strings.Join(t.key, ", ") + " LIMIT " + strconv.Itoa(limit)
+		") @@ _udb_q" + only + " ORDER BY 1 DESC, " + strings.Join(t.key, ", ") + " LIMIT " + strconv.Itoa(limit)
 	scores := []float64{}
-	rows, err := queryAll(ctx, t.q, t.dests, &scores, sql, text)
+	rows, err := queryAll(ctx, t.q, t.dests, &scores, sql, args...)
 	hits := make([]Hit[M], len(rows))
 	for i, row := range rows {
 		hits[i] = Hit[M]{Record: row, Score: scores[i]}
@@ -1650,7 +1679,7 @@ func (t Table[M, C]) Nearest(ctx context.Context, column VectorCol, vector Vecto
 	if limit < 1 || vector == nil {
 		return nil, errors.New("nearest needs a vector and a limit above zero")
 	}
-	where, err := t.checked(where)
+	where, err := t.checked(t.scoped(where))
 	if err != nil {
 		return nil, err
 	}
@@ -1840,8 +1869,18 @@ func load[R, T, C any](ctx context.Context, target Table[T, C], records []R, col
 
 // enforce is 1 for a row that passes check; for one that does not, an error PostgreSQL raises
 // while running the statement, so the write never stands, even if the caller ignores the
-// error and commits. The volatile term keeps the planner from evaluating it early.
-func enforce(role, model, check string) string {
+// error and commits. key is a primary key column of the row: the failing branch reads it
+// (num_nulls of it is 0), so the planner cannot work the cast out early and fail a statement
+// that changes no row when check is a constant.
+func enforce(role, model, key, check string) string {
 	message := strings.ReplaceAll(fmt.Sprintf("new row violates the rules of role %s for %s", role, model), "'", "''")
-	return "(CASE WHEN COALESCE(" + check + ", FALSE) THEN 1 ELSE ('" + message + "' || left(pg_catalog.random()::text, 0))::int END)::float8"
+	return "(CASE WHEN COALESCE(" + check + ", FALSE) THEN 1 ELSE ('" + message + "' || pg_catalog.repeat('', pg_catalog.num_nulls(" + key + ")))::int END)::float8"
+}
+
+// checkedWrite is a write with its check as a term of a SELECT over the rows it returns,
+// named as the table, in the same statement, not of the write's own RETURNING: on a
+// distributed table Citus allows neither a subquery, which a rule's condition reads its auth
+// values through, nor anything volatile there.
+func checkedWrite(base, write, check, columns string) string {
+	return "WITH " + base + " AS (" + write + " RETURNING *) SELECT " + check + ", " + columns + " FROM " + base
 }
