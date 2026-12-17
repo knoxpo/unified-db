@@ -46,3 +46,11 @@ model Order {
   @@search(name: "notes", fields: [note])
   @@shard(key: customerId)
 }
+
+// The Go client of this schema, for the same checks on Citus (clients/go/sharded). The
+// TypeScript one, clients/typescript/test/sharded/unified_db.ts, imports the runtime beside
+// the tests and is kept current by a test of crates/udb.
+generator go {
+  output  "../../go/sharded"
+  package "sharded"
+}

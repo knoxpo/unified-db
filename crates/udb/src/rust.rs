@@ -1909,6 +1909,34 @@ mod tests {
         assert!(RUNTIME.contains("scope: self.scope.clone(),"));
     }
 
+    /// The Go and TypeScript clients of the sharded fixture, which their own Citus tests
+    /// run, are what the generators write today, client rules included.
+    #[test]
+    fn the_sharded_fixtures_go_and_typescript_clients_are_current() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let parts = parts("clients/rust/sharded/sharded.udb", &[]);
+        let regenerate = "regenerate: udb generate clients/rust/sharded/sharded.udb";
+        for (name, body) in crate::go::generate(&parts[0], "sharded").unwrap() {
+            // gofmt realigns what is generated: compare without white space.
+            let held = std::fs::read_to_string(root.join("clients/go/sharded").join(name));
+            let bare = |text: &str| text.split_whitespace().collect::<String>();
+            assert!(
+                bare(&held.unwrap_or_default()) == bare(&body),
+                "clients/go/sharded/{name}: {regenerate}"
+            );
+        }
+        let typescript = udb_schema::generate::typescript_at(&parts[0], "../../runtime").unwrap();
+        let held = root.join("clients/typescript/test/sharded/unified_db.ts");
+        assert!(
+            std::fs::read_to_string(held).unwrap_or_default() == typescript,
+            "clients/typescript/test/sharded/unified_db.ts is stale: generate it with a typescript generator block and point its imports at ../../runtime"
+        );
+        assert!(
+            typescript.contains("client_rules"),
+            "the rules travel in the model"
+        );
+    }
+
     /// What the client cannot hold exactly is refused by name, not approximated.
     #[test]
     fn what_the_client_cannot_hold_exactly_is_refused() {

@@ -219,6 +219,10 @@ With `rules "database"` (the default) or `"both"`, `udb push` turns the declarat
 
 A client runs a request as a role inside one transaction: it switches with `SET LOCAL ROLE` and sets every auth value with `set_config('udb.name', value, true)`, so nothing outlives the transaction.
 
+When the schema has a `@@shard` model, the clients set the auth values with `SET LOCAL udb.name = '…'` instead, while `citus.propagate_set_commands` is `local`. On a Citus cluster a statement runs in the workers' own sessions, which a `set_config` on the coordinator does not reach, and Citus carries `SET LOCAL` to them; without it a rule would read no auth value on a worker and match nothing. `SET` takes no arguments, so a value is written into the statement as an escaped string. The role switch is not carried to workers.
+
+With `rules "client"` or `"both"`, a client checks a row it writes in a `SELECT` around the write, in the same statement (`WITH t AS (INSERT … RETURNING *) SELECT check, … FROM t`), since Citus allows neither a subquery nor a volatile function in the `RETURNING` of a write to a distributed table. Rules applied by the client are tested on Citus with two workers, in the TypeScript, Go and Rust clients. `rules "database"` on worker nodes is not.
+
 ```ts
 await db.as({ role: "customer", userId: 1 }, async (tx) => {
   await tx.order.findMany();

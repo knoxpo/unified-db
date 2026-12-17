@@ -1150,7 +1150,7 @@ func (d *DB) OrdersOf(ctx context.Context, customerId int64) ([]Order, error) {
 // transaction only: the database's rules for the role decide what fn's client sees and
 // changes. Call it on a client over a *sql.DB or *sql.Conn.
 func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
-	return asRole(ctx, d.q, nil, false, "database", []string{"customer", "staff", "admin"}, d.who(ctx, auth), fn)
+	return asRole(ctx, d.q, nil, false, "database", false, []string{"customer", "staff", "admin"}, d.who(ctx, auth), fn)
 }
 
 // AsRead is As in a transaction that only reads, as Read runs one: on a standby when the
@@ -1158,7 +1158,7 @@ func (d *DB) As(ctx context.Context, auth Auth, fn func(*DB) error) error {
 // as is read on the primary first: on a standby a role just taken away would still apply.
 func (d *DB) AsRead(ctx context.Context, auth Auth, fn func(*DB) error) error {
 	primary, read := d.readers(ctx)
-	return asRole(ctx, primary, read, true, "database", []string{"customer", "staff", "admin"}, d.who(ctx, auth), fn)
+	return asRole(ctx, primary, read, true, "database", false, []string{"customer", "staff", "admin"}, d.who(ctx, auth), fn)
 }
 
 // who says which role and settings a request runs as.
