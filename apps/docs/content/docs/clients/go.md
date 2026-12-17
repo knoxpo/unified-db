@@ -333,7 +333,7 @@ With `auth { … }` instead, `Auth` holds `Role string` and the auth values; wit
 - On a client inside `Tx`: `As runs its own transaction: call it on a client over a *sql.DB or *sql.Conn, not inside Tx`, because the role would outlast `fn`.
 - With `rules "client"` or `"both"`: a denied operation is an error starting `permission denied:`; a row that fails a rule aborts its statement with `new row violates the rules of role …`; what the client cannot check is refused with `permission denied: this is not checked by the client; run it outside As` (`Raw` conditions, functions, procedures, actions, `Reach…`, `Cluster`). `Create` and `Update` return rows, so the role must be able to read every column; `Delete` is refused on a model that hides columns from the role.
 
-**SQL sent:** in one transaction, the `Customer` row read as the program's own login (`SELECT … FROM "public"."customers" WHERE "id" = $1 LIMIT 1`), `SET LOCAL ROLE "customer"` (not with `rules "client"`), one `SELECT set_config($1, $2, true), …` for the auth values, then the callback's statements. Role and values end with the transaction, so a pooled connection goes back without them.
+**SQL sent:** in one transaction, the `Customer` row read as the program's own login (`SELECT … FROM "public"."customers" WHERE "id" = $1 LIMIT 1`), `SET LOCAL ROLE "customer"` (not with `rules "client"`), one `SELECT set_config($1, $2, true), …` for the auth values (with a `@@shard` model in the schema, one `SET LOCAL udb.NAME = '…'` each instead, which Citus carries to its worker nodes: see [access rules](/docs/language/access#how-rules-are-enforced)), then the callback's statements. Role and values end with the transaction, so a pooled connection goes back without them.
 
 ::tabs client
 

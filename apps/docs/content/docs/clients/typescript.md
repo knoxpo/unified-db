@@ -380,7 +380,7 @@ export type Auth = { userId: rt.IntInput };
 - Called inside a transaction: ``call `as` on the client, not inside a transaction``.
 - With `rules "client"` or `"both"`: a denied operation is `Validation` with `permission denied: …`; a call the client cannot check is refused with ``permission denied: … is not checked by the client; run it outside `as` `` (`queryRaw`, `readRaw`, `executeRaw`, functions, procedures, actions, `traverse`, `reach`, `search`, `patchJson`).
 
-**SQL sent:** `BEGIN ISOLATION LEVEL REPEATABLE READ`; with `auth from Model`, a `SELECT` of the row as the program's own login; then `SET LOCAL ROLE "role"` (not with `rules "client"`) and one `SELECT set_config('udb.NAME', $1, true), …` for the auth values; the callback's statements; `COMMIT` or `ROLLBACK`. The role and the values end with the transaction. With `{ read: true }` and `auth from Model`, the row is read on the primary first, in a transaction of its own.
+**SQL sent:** `BEGIN ISOLATION LEVEL REPEATABLE READ`; with `auth from Model`, a `SELECT` of the row as the program's own login; then `SET LOCAL ROLE "role"` (not with `rules "client"`) and one `SELECT set_config('udb.NAME', $1, true), …` for the auth values (with a `@@shard` model in the schema, one `SET LOCAL udb.NAME = '…'` each instead, which Citus carries to its worker nodes: see [access rules](/docs/language/access#how-rules-are-enforced)); the callback's statements; `COMMIT` or `ROLLBACK`. The role and the values end with the transaction. With `{ read: true }` and `auth from Model`, the row is read on the primary first, in a transaction of its own.
 
 ::tabs client
 

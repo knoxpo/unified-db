@@ -164,15 +164,15 @@ One Go client by hand:
 udb generate examples/store/schema.udb --out ./db --package store --datasource store
 ```
 
-One Rust crate by hand:
-
-```sh
-udb generate schema.udb --out ./store-db --generator rust --package store_db
-```
-
 ```text
 wrote ./db/unified_db.go
 wrote ./db/unified_db_runtime.go
+```
+
+One Rust crate by hand:
+
+```sh
+udb generate examples/store/schema.udb --out ./store-db --generator rust --package store_db --datasource store
 ```
 
 Without `--datasource`, on this schema of three datasources (exit 1):
