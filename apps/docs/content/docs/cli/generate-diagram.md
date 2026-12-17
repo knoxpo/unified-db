@@ -10,7 +10,7 @@ Write the clients the file's generator blocks name.
 
 ```sh
 udb generate [FILE] [--upgrade-runtime [--yes]]
-udb generate [FILE] --out DIR [--package NAME] [--datasource NAME]
+udb generate [FILE] --out DIR [--generator NAME] [--package NAME] [--datasource NAME]
 ```
 
 ### Description
@@ -80,7 +80,7 @@ schema.udb: no generator block; add one, such as generator go { output "./db" },
 
 An existing `.bak` is never overwritten: move the earlier copy away first. Nothing is written through a symbolic link, and nothing outside the output directory.
 
-**One Go client by hand.** `--out` skips the generator blocks and writes one Go client into `DIR`. On a schema with several datasources it needs `--datasource NAME`. There is no such shortcut for TypeScript; add a `generator typescript` block.
+**One client by hand.** `--out` skips the generator blocks and writes one client into `DIR`: a Go one, unless `--generator` names `rust` or `typescript`. A Go client holds one datasource, so on a schema with several it needs `--datasource NAME`.
 
 **Output.** One line per file written: `wrote PATH`, `upgraded PATH`, `replaced (your copy is beside it as .bak) PATH`, or `kept, edited since it was written PATH`. Owned files that are kept as they are print nothing. When `gofmt` is installed, the generated Go file is formatted with it; the code compiles either way.
 
@@ -92,9 +92,10 @@ Connection URLs are never written to a generated file: a client is handed its co
 | --- | --- | --- | --- |
 | `--upgrade-runtime` | | off | Also replace runtime and adapter files nobody edited. |
 | `--yes` | | off | With `--upgrade-runtime`: replace edited ones too, keeping `FILE.bak`. Alone it does nothing. |
-| `--out` | `DIR` | | Ignore the generator blocks and write only a typed Go client into `DIR` (relative to the current directory). |
-| `--package` | `NAME` | `db` | With `--out`: the Go package name. |
-| `--datasource` | `NAME` | | With `--out`: the datasource the Go client holds. Needed when the schema has several. |
+| `--out` | `DIR` | | Ignore the generator blocks and write only one client into `DIR` (relative to the current directory). |
+| `--generator` | `NAME` | `go` | With `--out`: which client, `go`, `rust` or `typescript`. |
+| `--package` | `NAME` | `db` | With `--out`: the Go package or Rust crate name. |
+| `--datasource` | `NAME` | | With `--out`: the datasources the client holds. A Go client holds one, so it is needed when the schema has several. |
 | `-h`, `--help` | | | Show the command's help. |
 
 ### Exit codes
@@ -161,6 +162,12 @@ One Go client by hand:
 
 ```sh
 udb generate examples/store/schema.udb --out ./db --package store --datasource store
+```
+
+One Rust crate by hand:
+
+```sh
+udb generate schema.udb --out ./store-db --generator rust --package store_db
 ```
 
 ```text
