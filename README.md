@@ -101,7 +101,7 @@ follows foreign keys between records and shows the statements it read.
 ## Install and release
 
 Prebuilt `udb` binaries for macOS, Linux and Windows are attached to GitHub releases, with an
-install script, and an npm launcher `@knoxpo/udb` carries the same binaries; `./install.sh`
+install script that fetches them; an npm launcher is prepared for later; `./install.sh`
 builds from this checkout instead. The
 [installation page](https://knoxpo.github.io/unified-db/docs/installation) has each way.
 [docs/releasing.md](docs/releasing.md) says how a release is built, checked and published, and

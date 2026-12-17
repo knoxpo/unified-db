@@ -5,7 +5,7 @@ Every artifact carries the workspace version in `Cargo.toml`. A release produces
 | Channel         | Artifacts                                                                                           |
 | --------------- | --------------------------------------------------------------------------------------------------- |
 | GitHub Releases | `udb-<version>-<target>.tar.gz` (`.zip` for Windows) per platform, `install.sh` and `SHA256SUMS`     |
-| npm             | the `@knoxpo/udb` launcher and five platform packages `@knoxpo/udb-<platform>`                      |
+| npm (later)     | the `@knoxpo/udb` launcher and five platform packages: built and dry-run, published when switched on |
 | crates.io       | `udb-schema` and `udb`: not published yet, see below                                                |
 
 Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
@@ -18,7 +18,7 @@ sources and tests. A project gets a client by installing `udb`.
 
 ## One-time setup
 
-1. **npm.** The `@knoxpo` scope must belong to the publishing account. Add an automation token
+1. **npm, when it is switched on.** Set the repository variable `PUBLISH_NPM` to `true`. The `@knoxpo` scope must belong to the publishing account. Add an automation token
    with publish rights as the `NPM_TOKEN` secret.
 2. **GitHub.** Create a `release` environment under Settings › Environments with required
    reviewers, and store `NPM_TOKEN` there rather than as a repository secret.
@@ -51,7 +51,7 @@ git push origin main v0.1.0
 The tag starts `.github/workflows/release.yml`: `native` builds each target, `assemble` checks
 the tag against the manifests, writes `SHA256SUMS`, installs the Linux archive with
 `install.sh` and dry-runs the npm publish. `publish` waits for approval on the `release`
-environment, then makes a **draft** GitHub release with every asset and publishes the npm
+environment, then makes a **draft** GitHub release with every asset and, when `PUBLISH_NPM` is `true`, publishes the npm
 packages with provenance. Review the draft and publish it: `install.sh` reads
 `releases/latest`, which a draft is not.
 

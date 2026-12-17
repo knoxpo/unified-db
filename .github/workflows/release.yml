@@ -1,14 +1,16 @@
 name: Release
-# Builds udb for every platform on a version tag, then, after approval, publishes the npm
-# packages and makes a draft GitHub release. A manual run builds and dry-runs only, unless it
-# is dispatched on the tag with `publish` set.
+# Builds udb for every platform on a version tag, then makes a draft GitHub release with the
+# archives, install.sh and SHA256SUMS: the install script is how udb is installed. The npm
+# packages are built and dry-run on every release, and published only once the repository
+# variable PUBLISH_NPM is "true". A manual run builds and dry-runs only, unless it is
+# dispatched on the tag with `publish` set.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish to npm and make a draft GitHub release (tag refs only)
+        description: Make a draft GitHub release, and publish to npm when PUBLISH_NPM is "true" (tag refs only)
         type: boolean
         default: false
 permissions:
@@ -111,6 +113,7 @@ jobs:
           version="$(scripts/release.sh check)"
           gh release view "v$version" >/dev/null 2>&1 || gh release create "v$version" dist/release/github/* --draft --generate-notes --title "Unified DB $version" --verify-tag
       - name: Publish to npm
+        if: vars.PUBLISH_NPM == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: scripts/release.sh publish --yes

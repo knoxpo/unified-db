@@ -19,11 +19,11 @@ The project's own recorded test runs were against PostgreSQL 17 and 19 and Redis
 
 ## The `udb` command
 
-There are three ways to get `udb`: a prebuilt binary from a GitHub release, the npm launcher, or a build from a checkout. Releases start at 0.1.0. Until the first one is published, the install script and the npm package have nothing to fetch: build from a checkout.
+The way to install `udb` is the install script, which fetches a prebuilt binary from a GitHub release. Releases start at 0.1.0; until the first one is published the script has nothing to fetch, and `udb` is built from a checkout. An npm launcher is prepared but not published yet.
 
 Prebuilt binaries exist for macOS (Apple silicon and Intel), Linux with glibc (x64 and arm64; built on Ubuntu 24.04, so its glibc or newer) and Windows x64.
 
-### From a release
+### With the install script
 
 ```sh
 curl -fsSL https://github.com/knoxpo/unified-db/releases/latest/download/install.sh | sh
@@ -38,7 +38,9 @@ The script detects the platform, downloads `SHA256SUMS` and the matching archive
 
 On Windows, download `udb-<version>-x86_64-pc-windows-msvc.zip` from the releases page and put `udb.exe` on your `PATH`.
 
-### With npm
+### With npm (not published yet)
+
+The packages below are built and checked on every release but are not on npm yet. Once they are:
 
 In a JavaScript or TypeScript project, add the launcher as a development dependency. It works with npm, pnpm, Yarn and Bun.
 
