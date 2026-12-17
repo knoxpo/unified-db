@@ -19,6 +19,8 @@ generator rust {
 - `datasources` names what the crate holds. Default: every datasource of the schema. Unlike a Go client, one Rust crate holds several, each as its own module.
 - The provider of each datasource decides which client its module is: the SQL client for `postgresql`, the key-value client for `redis`.
 
+Without a `generator` block, `udb generate schema.udb --out ./db --generator rust --package store_db` writes the same crate into `./db`; `--datasource` names what it holds.
+
 `udb generate` writes, for the store example's block above:
 
 ```text
@@ -50,7 +52,7 @@ store_db = { path = "db" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The crate declares edition 2024. It is built and tested here with Rust 1.93; no older compiler was tried.
+The crate declares edition 2024 and its runtime uses `let` chains, which need Rust 1.88. It is built and tested here with Rust 1.93 and compiles with 1.96 and 1.100; no older compiler was tried.
 
 ### Names
 
@@ -69,12 +71,11 @@ Structs carry `serde` renames, so a record serialises with the schema's names.
 `udb generate` refuses a schema it cannot write a compiling, exact client for, with a message that says what to rename or change:
 
 - two names that become one Rust name (`userId` and `user_id`; enum values `in_progress` and `inProgress`);
-- a model, enum or declared type named `Db`, `Auth` or `Standbys`, or a model whose accessor would be `rt`, a keyword, or one of the client's own methods (`new`, `tx`, `read`, `run_as`, `run_as_read`, `route`, `routed`, `cluster`, `drain`, `in_tenant`);
+- a model, enum or declared type named `Db`, `Auth` or `Standbys`, or a model whose accessor would be `rt`, a keyword, or one of the client's own methods (`new`, `tx`, `read`, `run_as`, `run_as_read`, `route`, `routed`, `cluster`, `drain`, `in_tenant`, `shard`);
 - a routine named like one of those or like a model's accessor, or starting with `load_` or `reach_`;
 - a datasource named `runtime`, `runtime_kv`, `lib` or a keyword;
-- a `File` field; a `Decimal` wider than 28 digits; a list of lists, except of a declared type;
-- a primary key, or a relation's key, of a type without equality and a hash (`Float`, `Json`, `Vector`, `Interval`, a declared type), or of more than four fields;
-- roles on a datasource with `rules "client"` or `"both"` (see [not built](#not-built)).
+- a `File` field; a list of lists of lists, except of a declared type;
+- a primary key of a `Json`, a `Vector`, a list or a declared type; a relation over one of those or over a `Float`, which has no hash to match rows by; a key or a relation of more than eight fields.
 
 ## PostgreSQL client
 
@@ -217,7 +218,8 @@ let reached = db.reach_customer_following(&1, 2).await?; // Vec<Customer>, neare
 | `Bool`, `Int`, `Float` | `bool`, `i64`, `f64` |
 | `Text`, `Varchar(n)` | `String` |
 | `Uuid` | `uuid::Uuid` |
-| `Decimal(p, s)` | `runtime::Decimal` (`rust_decimal::Decimal`); `p` at most 28 |
+| `Decimal(p, s)`, `p` at most 28 | `runtime::Decimal` (`rust_decimal::Decimal`) |
+| `Decimal(p, s)`, `p` from 29 to 38 | `runtime::Numeric` |
 | `Bytes` | `Vec<u8>` |
 | `Timestamp`, `Timestamp(p)` | `chrono::DateTime<chrono::Utc>` |
 | `Date` | `chrono::NaiveDate` |
@@ -227,7 +229,12 @@ let reached = db.reach_customer_following(&1, 2).await?; // Vec<Customer>, neare
 | an enum | a generated enum |
 | a declared `type` | a generated struct, stored as JSON |
 | `T[]` | `Vec<T>` |
+| `T[][]` | `runtime::Lists<T>` (a `Vec<Vec<T>>`) |
 | `Vector(n)` | `runtime::Vector` (a `Vec<f32>`) |
+
+`rust_decimal` holds 28 digits, so a wider column is a `Numeric`: the digits as PostgreSQL writes them (`"12.50"`), exact, sent and read in PostgreSQL's binary form without passing through a float or a narrower decimal. `"12.50".parse::<Numeric>()?` makes one and `as_str()` reads it; it does no arithmetic, so compute with a big-number crate of your choice. Two are equal when they are the same number (`12.50` and `12.5`). `NaN` is held; text that is not a number is refused when parsed.
+
+PostgreSQL arrays are rectangular, so a `Lists<T>` whose inner lists differ in length, or are empty, is refused when it is sent, and a stored array that is not of two dimensions is an error when read. No lists at all is the empty array.
 
 ### Transactions
 
@@ -240,6 +247,8 @@ db.tx(|tx| async move {
 ```
 
 `tx` runs the closure in one transaction at `REPEATABLE READ`: committed if it returns `Ok`, rolled back otherwise. The closure is given its own `Db`, on the transaction's connection; use that one inside. `tx` inside a transaction is a savepoint of it. A write conflict is reported, not retried. `rt::Error::other(e)` carries an error of your own out of the closure.
+
+A statement that fails aborts its transaction in PostgreSQL. If the closure swallows that error and returns `Ok`, `tx` still fails, with SQLSTATE `25P02`, and nothing is committed: PostgreSQL would answer the `COMMIT` by rolling back without saying so, so the client asks first, in the same round trip.
 
 If the future running a transaction is dropped while the transaction is open (a timeout, a cancelled request), the transaction is rolled back before its connection serves anyone else.
 
@@ -265,9 +274,38 @@ let orders = db
 let auth = Auth { role: ROLE_READER.into(), user_id: bob.id };
 ```
 
-It runs the closure in one transaction with `SET LOCAL ROLE` and the auth values set for that transaction only, so the database's rules decide what the closure sees and changes. `run_as_read` is the same in a transaction that only reads. Both must be called on the client itself, not inside `tx`. A role the schema does not declare, or with `auth from Model` a key no row has, is refused.
+It runs the closure in one transaction with the auth values set for that transaction only. `run_as_read` is the same in a transaction that only reads. Both must be called on the client itself, not inside `tx`. A role the schema does not declare, or with `auth from Model` a key no row has, is refused.
 
-The Rust client relies on the database for the rules: it is generated only for a datasource with `rules "database"` (the default).
+Who applies the rules is the datasource's [`rules`](/docs/language/access#how-rules-are-enforced):
+
+- `rules "database"` (the default): the transaction runs with `SET LOCAL ROLE`, and PostgreSQL's row security decides what the closure sees and changes.
+- `rules "client"`: the database has no such role and no policy. The client the closure is given holds each model's rules for the role, compiled into the crate by `udb generate`, and applies them to every statement.
+- `rules "both"`: the transaction switches role and the client applies the rules too.
+
+A client that applies the rules:
+
+- reads only the rows and columns the role may read: `find_one`, `find_many`, `find_first`, `find_page`, `count`, `search`, `nearest`, `load_…`, and the other table of a `where_…` condition. A statement naming a column the role may not read fails (SQLSTATE `42703`);
+- updates and deletes only rows the role may read and change, and refuses to set a column it is denied;
+- checks every new or changed row against the rule in the statement that writes it. A row that does not pass fails the statement in PostgreSQL, so it never stands, even if the closure ignores the error;
+- applies the same rules in a `tx` opened inside it;
+- refuses what it cannot check, with `Error::Denied`: a function, procedure, action or graph walk, a `Cond::raw`, the cluster status, and a model no rule names for the role. It also refuses an update that returns a column the role may not read, and a delete on a model that hides a column from the role, since which rows go would tell the hidden values.
+
+A rule that reads another model is refused by `udb generate` under `rules "client"`, as for the other clients; use `"both"` or `"database"` for it.
+
+### Shards
+
+With a `@@shard(key:)` model, the module has `shard`:
+
+```rust
+let one = db.shard(42); // every statement of `one` is customer 42's
+let orders = one.order().find_many(Query::new()).await?;
+```
+
+Reads, updates and deletes of key-sharded models get `key = value`, so Citus sends them to the one node that holds it; `create` fills the key, and fails on another value without the row standing. `find_one`, `search`, `nearest` and `load_…` are limited too. Reference tables are not limited. The limit holds inside `tx`, `read` and `run_as` of the client `shard` gives. The value is typed as the key when every sharded model's key has one type, and is an `rt::Arg` (`rt::arg(value)`) when they differ.
+
+Citus allows only immutable functions in the `RETURNING` of a write to a distributed table, and the check a client applying rules adds to a write is not one: with `rules "client"` or `"both"`, writes to a sharded model inside `run_as` are refused by Citus. Use `rules "database"` for sharded models.
+
+A client not limited by `shard` reads and writes sharded models like any other; unlike the TypeScript client it does not warn about a query that does not pin the key.
 
 ### Functions, procedures and actions
 
@@ -316,6 +354,7 @@ Every call returns `runtime::Result<T>`; nothing panics on a database error.
 | `Database` | PostgreSQL refused or failed the statement, or the connection did. `error.sql_state()` gives the SQLSTATE (`Some("23505")` for a unique violation); the message is the server's. |
 | `Pool` | No connection could be taken from the pool. |
 | `Invalid` | The client refused the call before anything was sent: an update without a condition, a write to a mirror, `run_as` inside `tx`. |
+| `Denied` | Inside `run_as` with rules the client applies: the role's rules refuse the call, or the client cannot check it. |
 | `Decode` | A statement returned something the client cannot read. |
 | `Action` | A queued Redis write could not be made; PostgreSQL is committed. |
 | `Drain` | A drain could not make every queued write; they stay queued. |
@@ -388,32 +427,30 @@ The drivers were picked from a measurement, recorded with its program in `client
 
 ### Against the Go client
 
-`examples/store/bench.sh` sends the same statements through the generated Go client (pgx through `database/sql`) and the generated Rust client, each with 16 connections. On 2026-12-17, on an Apple M5 Max against PostgreSQL 19 in Docker on the same machine:
+`examples/store/bench.sh` sends the same statements through the generated Go client (pgx through `database/sql`) and the generated Rust client, each with 16 connections. On 2026-12-18, on an Apple M5 Max against PostgreSQL 19 in Docker on the same machine:
 
 | Operation | Tasks | Go ops/s | Rust ops/s | Rust p99 µs (Go) |
 | --- | --- | --- | --- | --- |
-| read one row by key | 1 | 5962 | 6529 | 193 (254) |
-| read 100 rows | 1 | 2575 | 3671 | 744 (853) |
-| update one row, returning it | 1 | 3365 | 3563 | 400 (557) |
-| insert one row, returning it | 1 | 3861 | 3953 | 346 (353) |
-| transaction: read, then update | 1 | 1140 | 1160 | 1015 (1292) |
-| read one row by key | 32 | 36895 | 45020 | 1263 (2505) |
-| read 100 rows | 32 | 7069 | 12625 | 4660 (12390) |
-| update one row, returning it | 32 | 20438 | 21600 | 3013 (4442) |
-| insert one row, returning it | 32 | 25506 | 27851 | 2660 (3533) |
-| transaction: read, then update | 32 | 7590 | 9082 | 5519 (11472) |
+| read one row by key | 1 | 5911 | 6656 | 236 (323) |
+| read 100 rows | 1 | 2505 | 3630 | 781 (955) |
+| update one row, returning it | 1 | 3539 | 3639 | 364 (377) |
+| insert one row, returning it | 1 | 3825 | 4026 | 357 (349) |
+| transaction: read, then update | 1 | 1250 | 1254 | 988 (1231) |
+| read one row by key | 32 | 34445 | 40216 | 1567 (2655) |
+| read 100 rows | 32 | 6629 | 11666 | 4896 (13272) |
+| update one row, returning it | 32 | 17283 | 20017 | 3008 (5635) |
+| insert one row, returning it | 32 | 22365 | 25162 | 2328 (4388) |
+| transaction: read, then update | 32 | 6915 | 7974 | 6364 (13094) |
 
-The Rust row for reading by key is `find_one`; through `find_first` with a condition, as the Go client reads it, it was 6371 and 44228. Writes are bounded by the server; reads of many rows show the decoding. One run on one machine: read it as an order of size, not a promise.
+The Rust row for reading by key is `find_one`; through `find_first` with a condition, as the Go client reads it, it was 6621 and 40470. Writes are bounded by the server; reads of many rows show the decoding. One run on one machine: read it as an order of size, not a promise.
 
 ## Tests
 
-The crates in `clients/rust` are generated from the repository's test schemas and tested against real servers in Docker: PostgreSQL with pgvector, a primary with a streaming standby, and Redis. The tests cover tables, conditions, both kinds of paging, batches, roles, search, vectors, graph walks, relations, transactions and savepoints, rollback of a dropped transaction, prepared statement reuse, actions and the outbox, read routing, cluster status and the Redis client. `clients/rust/README.md` says how to run them. `examples/store/rust` is the store example's program in Rust; it prints the same lines as the TypeScript and Go ones.
+The crates in `clients/rust` are generated from the repository's test schemas and tested against real servers in Docker: PostgreSQL with pgvector, a primary with a streaming standby, Citus, and Redis. The tests cover tables, conditions, both kinds of paging, batches, roles, rules applied by the client, a client limited to a shard key, search, vectors, graph walks, relations, wide decimals, lists of lists, transactions and savepoints, rollback of a dropped transaction, prepared statement reuse, actions and the outbox, read routing, cluster status and the Redis client. `rules "both"` is generated and unit-tested but has not been run against a server: its two halves, the role switch and the client's checks, each have. `clients/rust/README.md` says how to run them. `examples/store/rust` is the store example's program in Rust; it prints the same lines as the TypeScript and Go ones.
 
 ## Not built
 
-- **Rules applied by the client.** With `rules "client"` or `"both"` the TypeScript and Go clients apply the access rules to each statement inside `as`. The Rust client does not, and `udb generate` refuses such a datasource with roles rather than leave the rules unapplied.
-- **`shard`.** There is no client limited to one shard key. `@@shard` models are read and written like any other; put the key in the condition yourself.
 - **Aggregates, `include` in the query, nested writes, `upsert`, JSON patches**: as in Go, not built.
-- **A list of lists**, except of a declared type; **`Decimal` wider than 28 digits**.
-- **`udb generate --out`** writes a Go client only; a Rust client needs a `generator` block.
+- **A warning for a query on a sharded model that does not pin its key**, which the TypeScript client gives: not built; use `shard`.
+- **A list of lists of lists**, except of a declared type; a `Float` in a relation's key; a key of more than eight fields.
 - **Redis:** `Date`, `Time`, `Interval`, `Decimal`, `Vector` and declared types as column types, as in Go.

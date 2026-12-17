@@ -372,6 +372,12 @@ pub struct Auth {
 
 const ROLES: &[&str] = &["reader"];
 
+/// The schema's access rules as `run_as` applies them.
+const RULES: rt::Rules = rt::Rules {
+    at: rt::RulesAt::Database,
+    tables: &[],
+};
+
 /// The client: one table per model, over a pool of connections. Cloning it is cheap and
 /// shares the pool.
 #[derive(Clone)]
@@ -492,8 +498,9 @@ impl Db {
     }
 
     /// Runs `work` in one transaction as the role `auth` names, with its values set for that
-    /// transaction only: the database's rules for the role decide what the client `work` is
-    /// given sees and changes. Call it on the client itself, not inside `tx`.
+    /// transaction only: the database's rules for the role decide what the client `work`
+    /// is given sees and changes.
+    /// Call it on the client itself, not inside `tx`.
     pub async fn run_as<T, Fut>(&self, auth: Auth, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>
     where
         Fut: ::std::future::Future<Output = rt::Result<T>>,
@@ -502,6 +509,7 @@ impl Db {
             .run_as(
                 false,
                 false,
+                RULES,
                 ROLES,
                 |tx| Self::who(tx, auth),
                 |core| work(Db { core }),
@@ -523,6 +531,7 @@ impl Db {
             .run_as(
                 true,
                 false,
+                RULES,
                 ROLES,
                 |tx| Self::who(tx, auth),
                 |core| work(Db { core }),
@@ -542,11 +551,23 @@ impl Db {
 /// Matches User records with a related Post that satisfies `cond`; the default `Cond`
 /// asks only that one exists. `where_user_posts(cond).not()` matches those with none.
 pub fn where_user_posts(cond: rt::Cond) -> rt::Cond {
-    rt::related("\"id\"", "\"public\".\"posts\"", &["\"author_id\""], cond)
+    rt::related(
+        "\"id\"",
+        "Post",
+        "\"public\".\"posts\"",
+        &["\"author_id\""],
+        cond,
+    )
 }
 
 /// Matches Post records with a related User that satisfies `cond`; the default `Cond`
 /// asks only that one exists. `where_post_author(cond).not()` matches those with none.
 pub fn where_post_author(cond: rt::Cond) -> rt::Cond {
-    rt::related("\"author_id\"", "\"public\".\"users\"", &["\"id\""], cond)
+    rt::related(
+        "\"author_id\"",
+        "User",
+        "\"public\".\"users\"",
+        &["\"id\""],
+        cond,
+    )
 }

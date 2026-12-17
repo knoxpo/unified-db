@@ -1150,6 +1150,12 @@ pub struct Auth {
 
 const ROLES: &[&str] = &["customer", "staff", "admin"];
 
+/// The schema's access rules as `run_as` applies them.
+const RULES: rt::Rules = rt::Rules {
+    at: rt::RulesAt::Database,
+    tables: &[],
+};
+
 /// The client: one table per model, over a pool of connections. Cloning it is cheap and
 /// shares the pool.
 #[derive(Clone)]
@@ -1651,8 +1657,9 @@ impl Db {
     }
 
     /// Runs `work` in one transaction as the role `auth` names, with its values set for that
-    /// transaction only: the database's rules for the role decide what the client `work` is
-    /// given sees and changes. Call it on the client itself, not inside `tx`.
+    /// transaction only: the database's rules for the role decide what the client `work`
+    /// is given sees and changes.
+    /// Call it on the client itself, not inside `tx`.
     pub async fn run_as<T, Fut>(&self, auth: Auth, work: impl FnOnce(Db) -> Fut) -> rt::Result<T>
     where
         Fut: ::std::future::Future<Output = rt::Result<T>>,
@@ -1661,6 +1668,7 @@ impl Db {
             .run_as(
                 false,
                 true,
+                RULES,
                 ROLES,
                 |tx| Self::who(tx, auth),
                 |core| work(Db { core }),
@@ -1684,6 +1692,7 @@ impl Db {
             .run_as(
                 true,
                 true,
+                RULES,
                 ROLES,
                 |tx| Self::who(tx, auth),
                 |core| work(Db { core }),
@@ -1709,6 +1718,7 @@ impl Db {
 pub fn where_customer_orders(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"id\"",
+        "Order",
         "\"public\".\"orders\"",
         &["\"customer_id\""],
         cond,
@@ -1720,6 +1730,7 @@ pub fn where_customer_orders(cond: rt::Cond) -> rt::Cond {
 pub fn where_customer_reviews(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"id\"",
+        "Review",
         "\"public\".\"reviews\"",
         &["\"customer_id\""],
         cond,
@@ -1731,6 +1742,7 @@ pub fn where_customer_reviews(cond: rt::Cond) -> rt::Cond {
 pub fn where_category_parent(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"parent_id\"",
+        "Category",
         "\"public\".\"categories\"",
         &["\"id\""],
         cond,
@@ -1742,6 +1754,7 @@ pub fn where_category_parent(cond: rt::Cond) -> rt::Cond {
 pub fn where_category_children(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"id\"",
+        "Category",
         "\"public\".\"categories\"",
         &["\"parent_id\""],
         cond,
@@ -1753,6 +1766,7 @@ pub fn where_category_children(cond: rt::Cond) -> rt::Cond {
 pub fn where_category_products(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"id\"",
+        "Product",
         "\"public\".\"products\"",
         &["\"category_id\""],
         cond,
@@ -1764,6 +1778,7 @@ pub fn where_category_products(cond: rt::Cond) -> rt::Cond {
 pub fn where_product_category(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"category_id\"",
+        "Category",
         "\"public\".\"categories\"",
         &["\"id\""],
         cond,
@@ -1775,6 +1790,7 @@ pub fn where_product_category(cond: rt::Cond) -> rt::Cond {
 pub fn where_product_items(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"id\"",
+        "OrderItem",
         "\"public\".\"order_items\"",
         &["\"product_id\""],
         cond,
@@ -1786,6 +1802,7 @@ pub fn where_product_items(cond: rt::Cond) -> rt::Cond {
 pub fn where_product_reviews(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"id\"",
+        "Review",
         "\"public\".\"reviews\"",
         &["\"product_id\""],
         cond,
@@ -1797,6 +1814,7 @@ pub fn where_product_reviews(cond: rt::Cond) -> rt::Cond {
 pub fn where_order_customer(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"customer_id\"",
+        "Customer",
         "\"public\".\"customers\"",
         &["\"id\""],
         cond,
@@ -1808,6 +1826,7 @@ pub fn where_order_customer(cond: rt::Cond) -> rt::Cond {
 pub fn where_order_items(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"id\"",
+        "OrderItem",
         "\"public\".\"order_items\"",
         &["\"order_id\""],
         cond,
@@ -1817,7 +1836,13 @@ pub fn where_order_items(cond: rt::Cond) -> rt::Cond {
 /// Matches OrderItem records with a related Order that satisfies `cond`; the default `Cond`
 /// asks only that one exists. `where_order_item_order(cond).not()` matches those with none.
 pub fn where_order_item_order(cond: rt::Cond) -> rt::Cond {
-    rt::related("\"order_id\"", "\"public\".\"orders\"", &["\"id\""], cond)
+    rt::related(
+        "\"order_id\"",
+        "Order",
+        "\"public\".\"orders\"",
+        &["\"id\""],
+        cond,
+    )
 }
 
 /// Matches OrderItem records with a related Product that satisfies `cond`; the default `Cond`
@@ -1825,6 +1850,7 @@ pub fn where_order_item_order(cond: rt::Cond) -> rt::Cond {
 pub fn where_order_item_product(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"product_id\"",
+        "Product",
         "\"public\".\"products\"",
         &["\"id\""],
         cond,
@@ -1836,6 +1862,7 @@ pub fn where_order_item_product(cond: rt::Cond) -> rt::Cond {
 pub fn where_review_product(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"product_id\"",
+        "Product",
         "\"public\".\"products\"",
         &["\"id\""],
         cond,
@@ -1847,6 +1874,7 @@ pub fn where_review_product(cond: rt::Cond) -> rt::Cond {
 pub fn where_review_customer(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"customer_id\"",
+        "Customer",
         "\"public\".\"customers\"",
         &["\"id\""],
         cond,

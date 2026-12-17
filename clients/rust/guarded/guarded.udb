@@ -1,0 +1,87 @@
+// Fixture for the Rust client's own checks: access rules the client applies itself
+// (rules "client", so the database has no roles and no policies), and a Decimal too wide
+// for rust_decimal. Its tests are in tests/.
+
+datasource db {
+  provider "postgresql"
+  rules    "client"
+}
+
+generator rust {
+  output  "./"
+  package "guarded"
+}
+
+role reader
+role auditor
+
+auth {
+  userId Int
+}
+
+model Author {
+  id    Int    @id
+  name  Text
+  posts Post[]
+
+  @@allow(read, reader, where: id == auth.userId)
+  @@map("authors")
+}
+
+model Post {
+  id       Int    @id
+  authorId Int    @map("author_id")
+  title    Text
+  views    Int    @default(0) @deny(update, reader) @deny(read, auditor)
+  author   Author @relation(fields: [authorId], references: [id])
+
+  @@allow([read, update], reader, where: authorId == auth.userId)
+  @@allow(create, reader, check: authorId == auth.userId)
+  @@allow([read, delete], auditor)
+  @@map("posts")
+}
+
+// No rule names it: no role reaches it. Its columns hold more digits than 28.
+model Ledger {
+  id      Decimal(38, 0) @id
+  amount  Decimal(38, 10)
+  rate    Decimal(30, 4)?
+  history Decimal(38, 10)[]
+
+  @@map("ledger")
+}
+
+// Lists of lists, a Float key and an Interval.
+model Reading {
+  at     Float    @id
+  span   Interval
+  grid   Int[][]
+  labels Text[][]
+
+  @@map("readings")
+}
+
+// A key of five fields, and a relation over it.
+model Slot {
+  a     Int
+  b     Int
+  c     Int
+  d     Text
+  e     Interval
+  marks Mark[]
+
+  @@id([a, b, c, d, e])
+  @@map("slots")
+}
+
+model Mark {
+  id   Int      @id
+  a    Int
+  b    Int
+  c    Int
+  d    Text
+  e    Interval
+  slot Slot     @relation(fields: [a, b, c, d, e], references: [a, b, c, d, e])
+
+  @@map("marks")
+}

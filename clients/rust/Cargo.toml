@@ -2,5 +2,5 @@
 # driver benchmark. A workspace of its own: not part of the repository's, so the udb build
 # does not carry these dependencies.
 [workspace]
-members = ["testkit", "blog", "relations", "shop", "cache", "routed", "driver-bench"]
+members = ["testkit", "blog", "relations", "shop", "cache", "routed", "guarded", "sharded", "driver-bench"]
 resolver = "3"

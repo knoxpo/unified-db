@@ -384,19 +384,37 @@ impl Db {
 /// Matches Person records with a related Person that satisfies `cond`; the default `Cond`
 /// asks only that one exists. `where_person_manager(cond).not()` matches those with none.
 pub fn where_person_manager(cond: rt::Cond) -> rt::Cond {
-    rt::related("\"manager_id\"", "\"public\".\"people\"", &["\"id\""], cond)
+    rt::related(
+        "\"manager_id\"",
+        "Person",
+        "\"public\".\"people\"",
+        &["\"id\""],
+        cond,
+    )
 }
 
 /// Matches Person records with a related Person that satisfies `cond`; the default `Cond`
 /// asks only that one exists. `where_person_reports(cond).not()` matches those with none.
 pub fn where_person_reports(cond: rt::Cond) -> rt::Cond {
-    rt::related("\"id\"", "\"public\".\"people\"", &["\"manager_id\""], cond)
+    rt::related(
+        "\"id\"",
+        "Person",
+        "\"public\".\"people\"",
+        &["\"manager_id\""],
+        cond,
+    )
 }
 
 /// Matches Person records with a related Seat that satisfies `cond`; the default `Cond`
 /// asks only that one exists. `where_person_seats(cond).not()` matches those with none.
 pub fn where_person_seats(cond: rt::Cond) -> rt::Cond {
-    rt::related("\"id\"", "\"public\".\"seats\"", &["\"person_id\""], cond)
+    rt::related(
+        "\"id\"",
+        "Seat",
+        "\"public\".\"seats\"",
+        &["\"person_id\""],
+        cond,
+    )
 }
 
 /// Matches Room records with a related Seat that satisfies `cond`; the default `Cond`
@@ -404,6 +422,7 @@ pub fn where_person_seats(cond: rt::Cond) -> rt::Cond {
 pub fn where_room_seats(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"building\", \"number\"",
+        "Seat",
         "\"public\".\"seats\"",
         &["\"building\"", "\"number\""],
         cond,
@@ -415,6 +434,7 @@ pub fn where_room_seats(cond: rt::Cond) -> rt::Cond {
 pub fn where_seat_room(cond: rt::Cond) -> rt::Cond {
     rt::related(
         "\"building\", \"number\"",
+        "Room",
         "\"public\".\"rooms\"",
         &["\"building\"", "\"number\""],
         cond,
@@ -424,5 +444,11 @@ pub fn where_seat_room(cond: rt::Cond) -> rt::Cond {
 /// Matches Seat records with a related Person that satisfies `cond`; the default `Cond`
 /// asks only that one exists. `where_seat_person(cond).not()` matches those with none.
 pub fn where_seat_person(cond: rt::Cond) -> rt::Cond {
-    rt::related("\"person_id\"", "\"public\".\"people\"", &["\"id\""], cond)
+    rt::related(
+        "\"person_id\"",
+        "Person",
+        "\"public\".\"people\"",
+        &["\"id\""],
+        cond,
+    )
 }

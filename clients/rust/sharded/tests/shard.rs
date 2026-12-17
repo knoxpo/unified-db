@@ -1,0 +1,129 @@
+//! `shard` in the generated Rust client, against a real Citus server named by UDB_CITUS_URL:
+//! a client limited to one shard key value reads and writes that key's rows only, on every
+//! path, and leaves reference tables alone.
+use sharded::runtime::{self as rt, Cond, Query};
+use sharded::*;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_limited_to_a_shard_key_reaches_only_its_rows() -> rt::Result<()> {
+    let Some(url) = testkit::scratch("UDB_CITUS_URL", "sharded").await else {
+        return Ok(());
+    };
+    // Citus turns TLS on with a certificate it signs itself, which udb does not trust: this
+    // test's server is local, so it is spoken to without.
+    let url = format!(
+        "{url}{}sslmode=disable",
+        if url.contains('?') { '&' } else { '?' }
+    );
+    let pool = rt::pool(&url, 4)?;
+    // A new database has no Citus yet; the push spreads the tables with it.
+    pool.get()
+        .await?
+        .batch_execute("CREATE EXTENSION citus")
+        .await?;
+    let schema = testkit::repo("clients/rust/sharded/sharded.udb");
+    testkit::run_udb(&["push", &schema, "--url", &url], &[]);
+    let db = Db::new(pool.clone());
+
+    db.country().create(CountryCreate::new("in")).await?;
+    db.country().create(CountryCreate::new("nl")).await?;
+    db.customer()
+        .create(CustomerCreate::new(1_i64, "Ann"))
+        .await?;
+    db.customer()
+        .create(CustomerCreate::new(2_i64, "Bob"))
+        .await?;
+    for (customer, id, note) in [
+        (1_i64, 1_i64, "red kettle"),
+        (1, 2, "blue kettle"),
+        (2, 1, "red lamp"),
+    ] {
+        db.order()
+            .create(OrderCreate::new(customer, id, "in", note))
+            .await?;
+    }
+
+    let one = db.shard(1);
+    // Reads: by query, by key, by page, counted, searched, and through relations.
+    let orders = one
+        .order()
+        .find_many(Query::new().order_by(order::ID.asc()))
+        .await?;
+    assert_eq!(
+        orders
+            .iter()
+            .map(|o| (o.customer_id, o.id))
+            .collect::<Vec<_>>(),
+        [(1, 1), (1, 2)]
+    );
+    assert!(one.order().find_one(&(1, 1)).await?.is_some());
+    assert!(
+        one.order().find_one(&(2, 1)).await?.is_none(),
+        "another key's row by key"
+    );
+    assert_eq!(
+        one.order()
+            .find_page(Cond::default(), None, 10)
+            .await?
+            .rows
+            .len(),
+        2
+    );
+    assert_eq!(one.order().count(order::NOTE.contains("red")).await?, 1);
+    assert_eq!(one.order().search("notes", "red", 10).await?.len(), 1);
+    assert_eq!(db.order().search("notes", "red", 10).await?.len(), 2);
+    assert_eq!(one.customer().count(Cond::default()).await?, 1);
+    let mut customers = db
+        .customer()
+        .find_many(Query::new().order_by(customer::ID.asc()))
+        .await?;
+    one.load_customer_orders(&mut customers).await?;
+    assert_eq!(
+        customers.iter().map(|c| c.orders.len()).collect::<Vec<_>>(),
+        [2, 0]
+    );
+    // Reference tables are not limited.
+    assert_eq!(one.country().count(Cond::default()).await?, 2);
+
+    // Create fills the key, and fails on another value without the row standing.
+    let made = one
+        .order()
+        .create(OrderCreate::new(1_i64, 3_i64, "nl", "green kettle"))
+        .await?;
+    assert_eq!(made.customer_id, 1);
+    let other = one
+        .order()
+        .create(OrderCreate::new(2_i64, 9_i64, "nl", "stray"))
+        .await;
+    assert!(
+        other
+            .unwrap_err()
+            .to_string()
+            .contains("is not the value this client is limited to")
+    );
+    assert_eq!(
+        db.order().count(order::ID.eq(9)).await?,
+        0,
+        "a refused row stood"
+    );
+
+    // Updates and deletes touch the key's rows only, also inside a transaction.
+    let changed = one
+        .order()
+        .update(Cond::all(), [order::COUNTRY.set("nl")])
+        .await?;
+    assert_eq!(changed.len(), 3);
+    assert_eq!(
+        db.order().count(order::COUNTRY.eq("in")).await?,
+        1,
+        "the other key's row"
+    );
+    let gone = one
+        .tx(|tx| async move { tx.order().delete(order::NOTE.contains("kettle")).await })
+        .await?;
+    assert_eq!(gone, 3);
+    assert_eq!(one.order().count(Cond::default()).await?, 0);
+    assert_eq!(db.order().count(Cond::default()).await?, 1);
+    assert_eq!(db.shard(2).order().count(Cond::default()).await?, 1);
+    Ok(())
+}

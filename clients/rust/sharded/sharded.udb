@@ -1,0 +1,34 @@
+// Fixture for the Rust client's `shard`: tables Citus spreads over its nodes by a key, and
+// a reference table every node holds. Its test is in tests/ and needs a Citus server.
+
+generator rust {
+  output  "./"
+  package "sharded"
+}
+
+model Country {
+  code Text @id
+
+  @@shard(reference)
+}
+
+model Customer {
+  id     Int     @id
+  name   Text
+  orders Order[]
+
+  @@shard(key: id)
+}
+
+model Order {
+  customerId Int      @map("customer_id")
+  id         Int
+  country    Text
+  note       Text
+  customer   Customer @relation(fields: [customerId], references: [id])
+  land       Country  @relation(fields: [country], references: [code])
+
+  @@id([customerId, id])
+  @@search(name: "notes", fields: [note])
+  @@shard(key: customerId)
+}
