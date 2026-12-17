@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 license = "UNLICENSED"
+repository = "https://github.com/knoxpo/unified-db"
+homepage = "https://knoxpo.github.io/unified-db/"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive", "rc"] }

@@ -98,6 +98,15 @@ the `udb` process. A record is inserted, edited or deleted one at a time by its 
 key; anything wider goes through the console, as written, and is not undone. A graph view
 follows foreign keys between records and shows the statements it read.
 
+## Install and release
+
+Prebuilt `udb` binaries for macOS, Linux and Windows are attached to GitHub releases, with an
+install script, and an npm launcher `@knoxpo/udb` carries the same binaries; `./install.sh`
+builds from this checkout instead. The
+[installation page](https://knoxpo.github.io/unified-db/docs/installation) has each way.
+[docs/releasing.md](docs/releasing.md) says how a release is built, checked and published, and
+why the crates are not on crates.io yet. No release has been published so far.
+
 ## Documentation site
 
 [apps/docs](apps/docs) is the documentation site: Markdown pages in `apps/docs/content/docs`,

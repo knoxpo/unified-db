@@ -91,7 +91,7 @@ A datasource's `version` lists the major versions it may be applied to; a server
 
 - Experimental: formats, commands and generated code may change.
 - Clients are generated for TypeScript and Go only. There is no Rust client.
-- The Rust crates `udb` and `udb-schema` are not published; they are used from a checkout.
+- The Rust crates `udb` and `udb-schema` are not on crates.io; they are used by git or from a checkout.
 - Migration files (`udb migrate`) cover PostgreSQL only, and refuse `@@tenant`, range-partitioned and `@@shard` models: those go through `udb push`.
 - There is no `udb pull` (database to schema file) and there are no down migrations.
 - A push to several datasources is not one transaction: each datasource has its own, in the order the schema declares them, and a later one failing leaves the earlier ones applied.

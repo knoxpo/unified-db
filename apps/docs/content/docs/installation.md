@@ -1,12 +1,12 @@
 # Installation
 
-The `udb` command is built from a checkout of the repository with Rust. The TypeScript and Go clients are not installed as packages: `udb generate` writes them, with their runtime, into your project.
+The `udb` command is installed from a GitHub release, from npm, or built from a checkout of the repository with Rust. The TypeScript and Go clients are not installed as packages: `udb generate` writes them, with their runtime, into your project.
 
 ## Requirements
 
 | What | Needed for | Version |
 | --- | --- | --- |
-| Rust (cargo) | building `udb` | 1.93 or later (`rust-version` of the workspace) |
+| Rust (cargo) | building `udb` from a checkout | 1.93 or later (`rust-version` of the workspace) |
 | PostgreSQL | a `postgresql` datasource | 17 or later; an older server is refused |
 | Redis | a `redis` datasource | 7 or later with Redis Functions; a Redis Cluster is refused |
 | Node | running a generated TypeScript client on Node | 22.18 or later (the `engines` of the store example) |
@@ -19,9 +19,41 @@ The project's own recorded test runs were against PostgreSQL 17 and 19 and Redis
 
 ## The `udb` command
 
-There are no prebuilt binaries and no published crate. Clone the repository and install from the checkout.
+There are three ways to get `udb`: a prebuilt binary from a GitHub release, the npm launcher, or a build from a checkout. Releases start at 0.1.0. Until the first one is published, the install script and the npm package have nothing to fetch: build from a checkout.
 
-### With install.sh
+Prebuilt binaries exist for macOS (Apple silicon and Intel), Linux with glibc (x64 and arm64; built on Ubuntu 24.04, so its glibc or newer) and Windows x64.
+
+### From a release
+
+```sh
+curl -fsSL https://github.com/knoxpo/unified-db/releases/latest/download/install.sh | sh
+```
+
+The script detects the platform, downloads `SHA256SUMS` and the matching archive, verifies the checksum and installs `udb` into `~/.udb/bin`. It tells you when that directory is not on `PATH`.
+
+| Variable | Meaning |
+| --- | --- |
+| `UDB_VERSION` | the release to install, for example `0.1.0`; the latest when unset |
+| `UDB_INSTALL` | the install prefix; the binary goes to its `bin/`. `~/.udb` when unset |
+
+On Windows, download `udb-<version>-x86_64-pc-windows-msvc.zip` from the releases page and put `udb.exe` on your `PATH`.
+
+### With npm
+
+In a JavaScript or TypeScript project, add the launcher as a development dependency. It works with npm, pnpm, Yarn and Bun.
+
+```sh
+npm install --save-dev @knoxpo/udb
+npx udb --version
+```
+
+`@knoxpo/udb` is a small Node script (Node 20 or later). The binary comes from an optional dependency for your platform, named `@knoxpo/udb-<platform>`, for example `@knoxpo/udb-darwin-arm64`. If optional dependencies were skipped, `udb` exits with a message that names the package it expected.
+
+### From a checkout
+
+Clone the repository; this needs Rust. The script here is `install.sh` at the repository root, not the release installer above.
+
+#### With install.sh
 
 ```sh
 ./install.sh             # udb only
@@ -34,7 +66,7 @@ Run it again after pulling or changing `crates/`: an older `udb` rejects newer s
 
 With `--editors` it also runs `editors/zed/dev-install.sh` and `editors/vscode/dev-install.sh`. See [editors](/docs/editors).
 
-### With cargo
+#### With cargo
 
 ```sh
 cargo install --locked --path crates/udb --bin udb
@@ -65,11 +97,11 @@ Start a new shell afterwards. See [lsp, completions and help](/docs/cli/lsp-comp
 
 ### The Studio's files
 
-`udb studio` runs the web interface in the `studio/` directory with Bun. The binary looks for that directory in `UDB_STUDIO_DIR`, else in `studio/` of the checkout it was built from, so keep the checkout, or point `UDB_STUDIO_DIR` at a copy of `studio/`. On first use it runs `bun install --frozen-lockfile` there. See [studio](/docs/cli/studio).
+`udb studio` runs the web interface in the `studio/` directory with Bun. The binary looks for that directory in `UDB_STUDIO_DIR`, else in `studio/` of the checkout it was built from. A binary from a release or from npm has no such checkout: clone the repository and point `UDB_STUDIO_DIR` at its `studio/` directory. On first use it runs `bun install --frozen-lockfile` there. See [studio](/docs/cli/studio).
 
 ## The Rust crates
 
-The workspace has two crates, both version `0.1.0`, edition 2024, license field `UNLICENSED`. Neither is published to a registry: depend on them by path (or by git) from a checkout.
+The workspace has two crates, both version `0.1.0`, edition 2024, license field `UNLICENSED`. Neither is on crates.io (the name `udb` there belongs to an unrelated project): depend on them by git, or by path from a checkout.
 
 | Crate | Path | What it is |
 | --- | --- | --- |

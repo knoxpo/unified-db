@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Builds, checks and publishes the release artifacts. Everything lands in dist/release/.
+#
+#   scripts/release.sh check             every manifest agrees on one version; prints it
+#   scripts/release.sh native            this host's udb archive and npm platform package
+#                                        (UDB_TARGET picks another installed Rust target)
+#   scripts/release.sh npm               the @knoxpo/udb launcher tarball
+#   scripts/release.sh sums              install.sh and SHA256SUMS beside the archives
+#   scripts/release.sh smoke             install the host archive with install.sh and run it
+#   scripts/release.sh publish [--yes]   the npm packages; a dry run without --yes
+#   scripts/release.sh crates [--yes]    udb-schema, then udb, to crates.io; a dry run without --yes
+#
+# Needs: cargo, node with npm, tar; on Windows, Git Bash with 7z.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+out="$root/dist/release"
+scope="@knoxpo"
+
+version() {
+  sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml"
+}
+
+# target triple -> npm platform name, os, cpu, libc
+platform() {
+  case "$1" in
+    aarch64-apple-darwin) echo "darwin-arm64 darwin arm64 -" ;;
+    x86_64-apple-darwin) echo "darwin-x64 darwin x64 -" ;;
+    aarch64-unknown-linux-gnu) echo "linux-arm64-gnu linux arm64 glibc" ;;
+    x86_64-unknown-linux-gnu) echo "linux-x64-gnu linux x64 glibc" ;;
+    x86_64-pc-windows-msvc) echo "win32-x64 win32 x64 -" ;;
+    *) echo "release: no release platform for target $1" >&2; exit 1 ;;
+  esac
+}
+
+check() {
+  local v; v=$(version)
+  [ -n "$v" ] || { echo "release: no [workspace.package] version in Cargo.toml" >&2; exit 1; }
+  # The launcher and each platform package it names carry the workspace version.
+  node -e '
+    const m = require(process.argv[1]), v = process.argv[2];
+    const all = { "npm/cli version": m.version, ...m.optionalDependencies };
+    const bad = Object.entries(all).filter(([, x]) => x !== v);
+    if (bad.length) { console.error("release: versions disagree with Cargo.toml " + v + ":\n" + bad.map(([k, x]) => "  " + x + "  " + k).join("\n")); process.exit(1); }
+  ' "$root/npm/cli/package.json" "$v"
+  echo "$v"
+}
+
+native() {
+  local v target exe="" name os cpu libc
+  v=$(check)
+  target=${UDB_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}
+  read -r name os cpu libc <<<"$(platform "$target")"
+  [ "$os" = win32 ] && exe=".exe"
+  cargo build --release --locked -p udb --bin udb --target "$target"
+  local bin="$root/target/$target/release/udb$exe"
+  mkdir -p "$out/github" "$out/npm"
+  if [ "$os" = win32 ]; then
+    rm -f "$out/github/udb-$v-$target.zip"
+    (cd "$(dirname "$bin")" && 7z a -bso0 "$out/github/udb-$v-$target.zip" "udb$exe")
+  else
+    tar -czf "$out/github/udb-$v-$target.tar.gz" -C "$(dirname "$bin")" udb
+  fi
+  local pkg="$out/npm/udb-$name"
+  rm -rf "$pkg" && mkdir -p "$pkg"
+  cp "$bin" "$pkg/"
+  echo "The udb binary for $name. Install $scope/udb instead: it picks this package for your platform." >"$pkg/README.md"
+  node -e '
+    const [file, name, v, os, cpu, libc, exe] = process.argv.slice(1);
+    require("fs").writeFileSync(file, JSON.stringify({
+      name, version: v,
+      description: "The udb binary for " + os + " " + cpu + ".",
+      license: "UNLICENSED",
+      repository: { type: "git", url: "git+https://github.com/knoxpo/unified-db.git" },
+      os: [os], cpu: [cpu], ...(libc === "-" ? {} : { libc: [libc] }),
+      files: ["udb" + exe, "README.md"],
+      publishConfig: { access: "public" },
+    }, null, 2) + "\n");
+  ' "$pkg/package.json" "$scope/udb-$name" "$v" "$os" "$cpu" "$libc" "$exe"
+  (cd "$pkg" && npm pack --silent --pack-destination "$out/npm" >/dev/null)
+  rm -rf "$pkg"
+  echo "built $target: $(ls "$out/github" | grep -- "-$target\.")"
+}
+
+launcher() {
+  check >/dev/null
+  mkdir -p "$out/npm"
+  (cd "$root/npm/cli" && npm pack --silent --pack-destination "$out/npm" >/dev/null)
+  echo "packed $(ls "$out/npm" | grep -v -- '-\(darwin\|linux\|win32\)-')"
+}
+
+sums() {
+  cp "$root/scripts/install.sh" "$out/github/install.sh"
+  (cd "$out/github" && rm -f SHA256SUMS && for f in *; do
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$f"; else shasum -a 256 "$f"; fi
+  done >"$out/SHA256SUMS.tmp" && mv "$out/SHA256SUMS.tmp" SHA256SUMS)
+  cat "$out/github/SHA256SUMS"
+}
+
+smoke() {
+  local v prefix; v=$(check); prefix=$(mktemp -d)
+  UDB_BASE_URL="file://$out/github" UDB_VERSION="$v" UDB_INSTALL="$prefix" sh "$out/github/install.sh"
+  [ "$("$prefix/bin/udb" --version)" = "udb $v" ] || { echo "release: installed udb is not $v" >&2; exit 1; }
+  rm -rf "$prefix"
+}
+
+publish() {
+  local dry="--dry-run" v; v=$(check)
+  [ "${1:-}" = "--yes" ] && dry=""
+  # A pre-release version goes to the `next` tag.
+  local tag=latest; case "$v" in *-*) tag=next ;; esac
+  # In the release workflow a real publish is signed with the run's identity.
+  local provenance=""
+  if [ -z "$dry" ] && [ -n "${GITHUB_ACTIONS:-}" ]; then provenance="--provenance"; fi
+  # Platform packages first, so the launcher's optional dependencies resolve once it is out.
+  for tarball in "$out"/npm/knoxpo-udb-*-"$v".tgz "$out/npm/knoxpo-udb-$v.tgz"; do
+    [ -f "$tarball" ] || { echo "release: missing $tarball" >&2; exit 1; }
+    npm publish "$tarball" --access public --tag "$tag" $dry $provenance
+  done
+}
+
+# Not part of the release workflow yet: docs/releasing.md lists what stands in the way.
+crates() {
+  local dry="--dry-run"
+  [ "${1:-}" = "--yes" ] && dry=""
+  # udb depends on udb-schema: cargo publishes the workspace in dependency order.
+  (cd "$root" && cargo publish --workspace --locked $dry)
+}
+
+case "${1:-}" in
+  check) check ;;
+  native) native ;;
+  npm) launcher ;;
+  sums) sums ;;
+  smoke) smoke ;;
+  publish) publish "${2:-}" ;;
+  crates) crates "${2:-}" ;;
+  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

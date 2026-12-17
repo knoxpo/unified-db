@@ -1,0 +1,116 @@
+name: Release
+# Builds udb for every platform on a version tag, then, after approval, publishes the npm
+# packages and makes a draft GitHub release. A manual run builds and dry-runs only, unless it
+# is dispatched on the tag with `publish` set.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to npm and make a draft GitHub release (tag refs only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Both macOS targets build on the Intel pool; cross-compiling aarch64 there is enough.
+          - { os: macos-15-intel, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    env:
+      UDB_TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.93 with the target
+        run: rustup toolchain install 1.93 --profile minimal --target ${{ matrix.target }} && rustup default 1.93
+      - name: Build the release archive and the npm platform package
+        run: scripts/release.sh native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/release
+          if-no-files-found: error
+
+  assemble:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - name: Check the tag matches every manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "v$(scripts/release.sh check)" = "$GITHUB_REF_NAME"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: native-*
+          path: dist/release
+          merge-multiple: true
+      - name: Pack the launcher
+        run: scripts/release.sh npm
+      - name: Write SHA256SUMS
+        run: scripts/release.sh sums
+      - name: Install the archive like a user and run it
+        run: scripts/release.sh smoke
+      - name: Dry-run the npm publish
+        run: scripts/release.sh publish
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release
+          path: dist/release
+          if-no-files-found: error
+
+  publish:
+    needs: assemble
+    # Only a version tag publishes; a manual run must also be dispatched on that tag.
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-24.04
+    # Required reviewers on this environment make every publish wait for approval.
+    environment: release
+    permissions:
+      contents: write
+      # npm provenance.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release
+          path: dist/release
+      - name: Create a draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(scripts/release.sh check)"
+          gh release view "v$version" >/dev/null 2>&1 || gh release create "v$version" dist/release/github/* --draft --generate-notes --title "Unified DB $version" --verify-tag
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: scripts/release.sh publish --yes

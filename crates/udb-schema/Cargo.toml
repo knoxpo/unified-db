@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The .udb schema language: parser, schema model, checks, client generators and language server"
 
 [dependencies]
 sqlparser = { workspace = true, features = ["visitor"] }

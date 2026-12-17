@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "The udb command line: .udb schema files on PostgreSQL and Redis"
 
 [[bin]]
@@ -11,7 +13,7 @@ name = "udb"
 path = "src/main.rs"
 
 [dependencies]
-udb-schema = { path = "../udb-schema" }
+udb-schema = { path = "../udb-schema", version = "0.1.0" }
 postgres = "0.19"
 tokio-postgres-rustls = "0.13"
 rustls.workspace = true
