@@ -1308,7 +1308,7 @@ function Studio() {
                 ? "Connection unavailable"
                 : `Connected · ${sources.length} datasource${sources.length === 1 ? "" : "s"}`}
           </div>
-          <span>Experimental · v0.1.0</span>
+          <span>Experimental · v0.1.1</span>
         </div>
       </ResizablePanel>
       <ResizableHandle

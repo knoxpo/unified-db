@@ -73,5 +73,5 @@ npm install
 npx @vscode/vsce package --allow-missing-repository
 ```
 
-This writes `unified-db-schema-0.1.0.vsix`. Install it locally with
-`code --install-extension unified-db-schema-0.1.0.vsix`.
+This writes `unified-db-schema-0.1.1.vsix`. Install it locally with
+`code --install-extension unified-db-schema-0.1.1.vsix`.

@@ -103,7 +103,7 @@ Start a new shell afterwards. See [lsp, completions and help](/docs/cli/lsp-comp
 
 ## The Rust crates
 
-The workspace has two crates, both version `0.1.0`, edition 2024, licensed `MIT OR Apache-2.0`. Neither is on crates.io (the name `udb` there belongs to an unrelated project): depend on them by git, or by path from a checkout.
+The workspace has two crates, both version `0.1.1`, edition 2024, licensed `MIT OR Apache-2.0`. Neither is on crates.io (the name `udb` there belongs to an unrelated project): depend on them by git, or by path from a checkout.
 
 | Crate | Path | What it is |
 | --- | --- | --- |

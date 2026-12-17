@@ -1,6 +1,6 @@
 id = "unified-db-schema"
 name = "Unified DB Schema"
-version = "0.1.0"
+version = "0.1.1"
 schema_version = 1
 authors = ["Unified DB contributors"]
 description = "Highlighting, completion, diagnostics and formatting for Unified DB schema files (.udb)."

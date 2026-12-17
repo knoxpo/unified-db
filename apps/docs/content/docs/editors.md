@@ -40,7 +40,7 @@ By hand:
 cd editors/vscode
 npm install
 npx @vscode/vsce package --allow-missing-repository
-code --install-extension unified-db-schema-0.1.0.vsix
+code --install-extension unified-db-schema-0.1.1.vsix
 ```
 
 The extension finds the server in this order:

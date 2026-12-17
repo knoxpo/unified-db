@@ -122,7 +122,7 @@ udb -V
 ```
 
 ```text
-udb 0.1.0
+udb 0.1.1
 ```
 
 ### Colour
