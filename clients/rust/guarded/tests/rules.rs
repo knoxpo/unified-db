@@ -2,8 +2,8 @@
 //! by UDB_PG_URL. The schema (../guarded.udb) says rules "client": the push makes no
 //! database role and no policy, so everything refused here is refused by the client's own
 //! statements, and what it cannot check it refuses outright.
+use guarded::db::*;
 use guarded::runtime::{self as rt, Cond, Query};
-use guarded::*;
 
 fn auth(role: &str, user_id: i64) -> Auth {
     Auth {
@@ -23,7 +23,7 @@ async fn run_as_applies_the_roles_rules_to_every_statement() -> rt::Result<()> {
         return Ok(());
     };
     let schema = testkit::repo("clients/rust/guarded/guarded.udb");
-    testkit::run_udb(&["push", &schema, "--url", &url], &[]);
+    testkit::run_udb(&["push", &schema, "--datasource", "db", "--url", &url], &[]);
     let pool = rt::pool(&url, 4)?;
     let db = Db::new(pool.clone());
     // The database itself guards nothing: this database has no policy and no table with row

@@ -1,8 +1,8 @@
 //! Values the generated Rust client holds in types of its own, against a real PostgreSQL
 //! named by UDB_PG_URL: Decimal columns of more than 28 digits, of which every digit comes
 //! back; lists of lists; and keys that are a Float, an Interval, or five fields.
+use guarded::db::*;
 use guarded::runtime::{self as rt, Interval, Lists, Numeric, Query};
-use guarded::*;
 
 fn n(text: &str) -> Numeric {
     text.parse().expect("a decimal number")
@@ -14,7 +14,7 @@ async fn wide_decimals_keep_every_digit() -> rt::Result<()> {
         return Ok(());
     };
     let schema = testkit::repo("clients/rust/guarded/guarded.udb");
-    testkit::run_udb(&["push", &schema, "--url", &url], &[]);
+    testkit::run_udb(&["push", &schema, "--datasource", "db", "--url", &url], &[]);
     let db = Db::new(rt::pool(&url, 2)?);
 
     // What is sent, and what PostgreSQL writes for it at the column's scale.
@@ -114,7 +114,7 @@ async fn lists_of_lists_and_wide_keys_round_trip() -> rt::Result<()> {
         return Ok(());
     };
     let schema = testkit::repo("clients/rust/guarded/guarded.udb");
-    testkit::run_udb(&["push", &schema, "--url", &url], &[]);
+    testkit::run_udb(&["push", &schema, "--datasource", "db", "--url", &url], &[]);
     let pool = rt::pool(&url, 2)?;
     let db = Db::new(pool.clone());
     let hour = Interval {

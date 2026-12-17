@@ -3,5 +3,4 @@
 
 pub mod db;
 pub mod runtime;
-
-pub use db::*;
+pub mod strict;
