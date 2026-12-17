@@ -105,7 +105,7 @@ install script that fetches them; an npm launcher is prepared for later; `./inst
 builds from this checkout instead. The
 [installation page](https://unified-orm.knoxpo.com/docs/installation) has each way.
 [docs/releasing.md](docs/releasing.md) says how a release is built, checked and published, and
-why the crates are not on crates.io yet. No release has been published so far.
+why the crates are not on crates.io yet.
 
 ## Documentation site
 

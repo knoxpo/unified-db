@@ -19,7 +19,7 @@ The project's own recorded test runs were against PostgreSQL 17 and 19 and Redis
 
 ## The `udb` command
 
-The way to install `udb` is the install script, which fetches a prebuilt binary from a GitHub release. Releases start at 0.1.0; until the first one is published the script has nothing to fetch, and `udb` is built from a checkout. An npm launcher is prepared but not published yet.
+The way to install `udb` is the install script, which fetches a prebuilt binary from the latest GitHub release. An npm launcher is prepared but not published yet. `udb` can also be built from a checkout.
 
 Prebuilt binaries exist for macOS (Apple silicon and Intel), Linux with glibc (x64 and arm64; built on Ubuntu 24.04, so its glibc or newer) and Windows x64.
 

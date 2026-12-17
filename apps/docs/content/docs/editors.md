@@ -2,7 +2,7 @@
 
 VS Code and Zed get syntax highlighting from their extension and everything else from one language server, `udb lsp`, which is built into the `udb` binary. The server checks files with the parser `udb validate` uses and formats with the code `udb format` uses, so an editor cannot disagree with the command line.
 
-Experimental, like the rest. The extensions are not published; they are installed from a checkout.
+Experimental, like the rest. The extensions are not on the VS Code Marketplace, Open VSX or the Zed extension registry yet. From the release after 0.1.0 on, the VS Code extension is attached to each GitHub release as a `.vsix` (install it with `code --install-extension FILE.vsix`); otherwise both are installed from a checkout.
 
 ## What is in `editors/`
 

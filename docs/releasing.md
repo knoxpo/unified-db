@@ -4,7 +4,9 @@ Every artifact carries the workspace version in `Cargo.toml`. A release produces
 
 | Channel         | Artifacts                                                                                           |
 | --------------- | --------------------------------------------------------------------------------------------------- |
-| GitHub Releases | `udb-<version>-<target>.tar.gz` (`.zip` for Windows) per platform, `install.sh` and `SHA256SUMS`     |
+| GitHub Releases | `udb-<version>-<target>.tar.gz` (`.zip` for Windows) per platform, the `.vsix`, `install.sh` and `SHA256SUMS` |
+| VS Code Marketplace and Open VSX (later) | `knoxpo.unified-db-schema`: packaged on every release, published when switched on |
+| Zed extension registry (later) | `unified-db-schema`, built by Zed from this repository |
 | npm (later)     | the `@knoxpo/udb` launcher and five platform packages: built and dry-run, published when switched on |
 | crates.io       | `udb-schema` and `udb`: not published yet, see below                                                |
 
@@ -76,3 +78,39 @@ because three things must be settled first:
 `udb studio` serves the web interface from `studio/` of the checkout the binary was built in,
 or from `UDB_STUDIO_DIR`. A released binary has neither: clone the repository and set
 `UDB_STUDIO_DIR` to its `studio` directory.
+
+## Editor extensions
+
+`scripts/release.sh editors` packages `editors/vscode` as `unified-db-schema-<version>.vsix`;
+`check` refuses a release whose `editors/vscode/package.json` or `editors/zed/extension.toml`
+version differs from `Cargo.toml`. The `.vsix` is attached to the GitHub release. Both
+extensions run `udb lsp`, so `udb` must be on `PATH` (or set `unifiedDb.serverPath`).
+
+To publish the extension from the release workflow, once:
+
+1. **VS Code Marketplace.** Create the `knoxpo` publisher at
+   marketplace.visualstudio.com/manage. Store an Azure DevOps token with the Marketplace ›
+   Manage scope, made by the account that owns the publisher, as `VSCE_PAT` in the `release`
+   environment.
+2. **Open VSX.** Sign in at open-vsx.org, create the `knoxpo` namespace
+   (`npx ovsx create-namespace knoxpo`) and store the token as `OVSX_PAT`.
+3. Set the repository variable `PUBLISH_EDITORS` to `true`.
+
+Neither registry has a dry run; `scripts/release.sh extensions` without `--yes` lists what the
+package holds. A publisher, a namespace and a published version cannot be taken back.
+
+**Zed.** Zed builds extensions from source, so its registry takes a pull request, not an
+upload: fork `zed-industries/extensions`, add this repository as the submodule
+`extensions/unified-db-schema`, and add to `extensions.toml`:
+
+```toml
+[unified-db-schema]
+submodule = "extensions/unified-db-schema"
+path = "editors/zed"
+version = "0.1.0"
+```
+
+The registry requires a license file with an accepted open-source license in `editors/zed`.
+The project has none (`UNLICENSED`), so this waits on the license question. `extension.toml`
+names the grammar by repository and commit; `editors/zed/dev-install.sh` keeps that commit
+current.

@@ -4,15 +4,15 @@ version = "0.1.0"
 schema_version = 1
 authors = ["Unified DB contributors"]
 description = "Highlighting, completion, diagnostics and formatting for Unified DB schema files (.udb)."
-# OWNER MUST SET before publishing: the public repository that holds this extension.
-repository = "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
+# The public repository that holds this extension.
+repository = "https://github.com/knoxpo/unified-db"
 
-# OWNER MUST SET: Zed fetches the grammar from a git repository at a commit. For local use,
+# Zed fetches the grammar from a git repository at a commit. For local use,
 # point `repository` at this checkout (file:///absolute/path/to/unified-db) and `rev` at a
 # commit that contains editors/tree-sitter-udb. See editors/README.md.
 [grammars.udb]
-repository = "file:///Users/nayanhathiwala/Developer/Web/unified-db-projects/unified-db"
-rev = "b8350c7c12b00be33c4a2ebb7c6f3180d032922d"
+repository = "https://github.com/knoxpo/unified-db"
+rev = "b32916657cf55805639f105f0737e27a0ef58927"
 path = "editors/tree-sitter-udb"
 
 [language_servers.unified-db-schema]

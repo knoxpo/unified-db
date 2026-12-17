@@ -9,6 +9,8 @@
 #   scripts/release.sh smoke             install the host archive with install.sh and run it
 #   scripts/release.sh publish [--yes]   the npm packages; a dry run without --yes
 #   scripts/release.sh crates [--yes]    udb-schema, then udb, to crates.io; a dry run without --yes
+#   scripts/release.sh editors            the VS Code extension as a .vsix
+#   scripts/release.sh extensions [--yes] the .vsix to the VS Code Marketplace and Open VSX
 #
 # Needs: cargo, node with npm, tar; on Windows, Git Bash with 7z.
 set -euo pipefail
@@ -42,6 +44,9 @@ check() {
     const bad = Object.entries(all).filter(([, x]) => x !== v);
     if (bad.length) { console.error("release: versions disagree with Cargo.toml " + v + ":\n" + bad.map(([k, x]) => "  " + x + "  " + k).join("\n")); process.exit(1); }
   ' "$root/npm/cli/package.json" "$v"
+  local e; for e in "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$root/editors/vscode/package.json")" "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/editors/zed/extension.toml")"; do
+    [ "$e" = "$v" ] || { echo "release: an editor extension is at $e, not $v" >&2; exit 1; }
+  done
   echo "$v"
 }
 
@@ -88,8 +93,34 @@ launcher() {
   echo "packed $(ls "$out/npm" | grep -v -- '-\(darwin\|linux\|win32\)-')"
 }
 
+
+# The VS Code extension as a .vsix, for the GitHub release, the Marketplace and Open VSX.
+editors() {
+  check >/dev/null
+  rm -rf "$out/vscode" && mkdir -p "$out/vscode"
+  (cd "$root/editors/vscode" && npm ci --no-audit --no-fund >/dev/null &&
+    npx --yes @vscode/vsce package -o "$out/vscode/" >/dev/null)
+  echo "packaged $(ls "$out/vscode")"
+}
+
+# Publishes the .vsix to the VS Code Marketplace (VSCE_PAT) and Open VSX (OVSX_PAT). Neither
+# registry has a dry run: without --yes this only shows what the package holds.
+extensions() {
+  local vsix; vsix=$(ls "$out"/vscode/*.vsix)
+  if [ "${1:-}" != "--yes" ]; then
+    npx --yes @vscode/vsce ls --packagePath "$vsix" 2>/dev/null | grep -v '^node_modules/' || true
+    echo "would publish $(basename "$vsix") to the VS Code Marketplace and Open VSX"
+    return
+  fi
+  [ -n "${VSCE_PAT:-}" ] || { echo "release: set VSCE_PAT to publish to the VS Code Marketplace" >&2; exit 1; }
+  [ -n "${OVSX_PAT:-}" ] || { echo "release: set OVSX_PAT to publish to Open VSX" >&2; exit 1; }
+  npx --yes @vscode/vsce publish --skip-duplicate --packagePath "$vsix"
+  npx --yes ovsx publish --skip-duplicate "$vsix"
+}
+
 sums() {
-  cp "$root/scripts/install.sh" "$out/github/install.sh"
+  cp -f "$root/scripts/install.sh" "$out/github/install.sh"
+  if ls "$out"/vscode/*.vsix >/dev/null 2>&1; then cp -f "$out"/vscode/*.vsix "$out/github/"; fi
   (cd "$out/github" && rm -f SHA256SUMS && for f in *; do
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$f"; else shasum -a 256 "$f"; fi
   done >"$out/SHA256SUMS.tmp" && mv "$out/SHA256SUMS.tmp" SHA256SUMS)
@@ -134,5 +165,7 @@ case "${1:-}" in
   smoke) smoke ;;
   publish) publish "${2:-}" ;;
   crates) crates "${2:-}" ;;
-  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  editors) editors ;;
+  extensions) extensions "${2:-}" ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

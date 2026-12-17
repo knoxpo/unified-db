@@ -3,12 +3,12 @@
   "displayName": "Unified DB Schema",
   "description": "Syntax highlighting and language server client for Unified DB schema files (.udb).",
   "version": "0.1.0",
-  "private": true,
-  "publisher": "REPLACE-WITH-PUBLISHER-ID",
+  "publisher": "knoxpo",
   "license": "UNLICENSED",
   "repository": {
     "type": "git",
-    "url": "https://example.invalid/REPLACE-WITH-REPOSITORY-URL"
+    "url": "https://github.com/knoxpo/unified-db.git",
+    "directory": "editors/vscode"
   },
   "engines": {
     "vscode": "^1.82.0"
