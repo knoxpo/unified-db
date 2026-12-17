@@ -9,6 +9,8 @@
 3. **Plan the difference** as a list of SQL statements, with a list of the changes that can lose data.
 4. **Run the plan** in one transaction, one statement at a time, and insert one row into `public._udb_migrations` in the same transaction.
 
+::figure push
+
 Nothing is remembered between pushes except what is in the database. A push compares the file with the live catalogs every time, so a push of an unchanged file plans nothing and prints `already up to date`.
 
 ```sh

@@ -6,9 +6,15 @@ The block itself (standbys, slots, synchronous commit, server and database param
 
 ## udb cluster check
 
-```text
-udb cluster check [FILE]
+Compare each server's replication with the schema's cluster block.
+
+### Synopsis
+
+```sh
+udb cluster check [FILE] [--datasource NAME] [--url URL]
 ```
+
+### Description
 
 For each PostgreSQL datasource that has a `cluster` block:
 
@@ -17,21 +23,9 @@ For each PostgreSQL datasource that has a `cluster` block:
 3. Prints the reading, one line per item, with `DRIFT: …` on a line that differs and `restart needed` on a parameter that waits for a restart.
 4. For each declared standby that has a `url env("NAME")` whose variable is set, connects to it and checks that it is a standby, and that it streams through the slot the schema gives it.
 
-Nothing is changed: no parameter, no slot, no publication.
+Nothing is changed: no parameter, no slot, no publication. A datasource without a `cluster` block is skipped; a schema with none prints nothing and exits 0. `udb cluster` with no subcommand prints its help.
 
-A datasource without a `cluster` block is skipped. A schema with none prints nothing and exits 0.
-
-### Flags
-
-| Flag | Meaning |
-| --- | --- |
-| `--datasource NAME` | Only that PostgreSQL datasource. |
-| `--url URL` | The connection URL of the primary. With several PostgreSQL datasources it needs `--datasource`. |
-| `-h`, `--help` | Show help. |
-
-### Output
-
-Each line is a label and what the server reports:
+Each line of the reading is a label and what the server reports:
 
 | Label | Text |
 | --- | --- |
@@ -44,35 +38,50 @@ Each line is a label and what the server reports:
 
 No address is read or printed: not a client address, not a connection string. Names and states are the server's text; control characters are removed before printing.
 
-### What counts as a difference
+**What counts as a difference.** A declared standby, slot, parameter, publication or subscription that is not as the schema says, and a declared standby that cannot be reached at its URL, is not a standby, or streams through another slot. Two kinds of finding are shown but do not fail the check: something live that the schema does not declare (an extra slot or publication), and a parameter that is written and waits for a restart.
 
-A declared standby, slot, parameter, publication or subscription that is not as the schema says, and a declared standby that cannot be reached at its URL, is not a standby, or streams through another slot.
-
-Two kinds of finding are shown but do not fail the check:
-
-- something live that the schema does not declare (an extra slot or publication);
-- a parameter that is written and waits for a restart.
-
-When anything differs the command ends with the list and exits 1:
-
-```text
-the cluster does not match the schema:
-  standby replica1: not connected
-```
-
-(The line above shows the shape; the text of each difference comes from the reading.)
+When anything differs the command ends with `the cluster does not match the schema:` and one indented line per difference, then exits 1.
 
 If the connected role may not read replication statistics, standbys cannot be checked, and the reading says so: grant the role `pg_monitor`.
 
-### Exit
+### Flags
 
-`0` when every declared part matches. `1` when anything differs, the schema is invalid or has no PostgreSQL datasource, or a primary cannot be reached. `2` for a usage error.
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--datasource` | `NAME` | every PostgreSQL datasource | Only that datasource. |
+| `--url` | `URL` | from the environment | The connection URL of the primary. With several PostgreSQL datasources it needs `--datasource`. |
+| `-h`, `--help` | | | Show the command's help. |
 
-That makes it usable as a gate in a deploy pipeline or as an alert:
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every declared part matches, or no datasource has a `cluster` block. |
+| `1` | Anything differs, the schema is invalid or has no PostgreSQL datasource, or a primary cannot be reached. |
+| `2` | Usage error. |
+
+That makes it usable as a gate in a deploy pipeline or as an alert.
+
+### Examples
+
+`examples/store` declares no `cluster` block, so the check prints nothing and exits 0:
+
+```sh
+udb cluster check examples/store/schema.udb
+```
+
+As a pipeline gate:
 
 ```sh
 udb cluster check schema.udb || echo "replication differs from the schema"
 ```
+
+No reading of a server with a `cluster` block was captured for this page: it needs a primary with standbys.
+
+### See also
+
+- [The cluster block](/docs/language/cluster)
+- [`udb push`](/docs/cli/diff-push#udb-push), [`udb migrate deploy`](/docs/cli/migrate#udb-migrate-deploy), [`udb stats`](/docs/cli/info-stats#udb-stats)
 
 ## The cluster block in push, diff and migrate deploy
 

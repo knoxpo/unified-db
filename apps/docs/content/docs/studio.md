@@ -29,17 +29,14 @@ The schema file is read before anything starts, so a mistake in it is reported i
 
 ## How it is built
 
-```text
-browser ── POST /api/request, /api/stats ──▶ server.ts (Bun, 127.0.0.1)
-                                                  │ one JSON line per request
-                                                  ▼
-                                      udb _studio-session FILE (Rust)
-                                                  │
-                                      PostgreSQL / Redis connections
-```
+::figure studio-components
 
 - `studio/server.ts` builds the page in memory at start and serves it. It forwards a fixed list of actions (`sources`, `catalog`, `browse`, `query`, `insert`, `update`, `delete`, `graph`, `diagrams`) and the statistics request, and nothing else.
 - `studio/bridge.ts` runs `udb _studio-session FILE`, a hidden command, and exchanges one line of JSON per request, one at a time. Two such processes run: one for the page's requests and one for statistics, so a long statement does not stall the charts. A process that fails, or takes more than two minutes on one request, is stopped and replaced. More than 32 requests waiting on one process are refused as busy.
+
+One page request, end to end:
+
+::figure studio-request
 - All database work is in `crates/udb/src/studio.rs`. It opens a connection to a datasource on first use and again after one breaks. A PostgreSQL server older than 17, or of a major version the datasource's `version` does not list, is refused there; a Redis server's version is not checked.
 
 ## Views

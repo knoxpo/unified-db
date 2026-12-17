@@ -2,7 +2,49 @@
 
 `udb generate` writes a typed TypeScript or Go client into your project, together with the runtime it runs on. Nothing is installed: the generated file is rewritten on every run, and the runtime and adapter files are written once and then belong to the project.
 
-This page covers what both clients share. The full API of each is on its own page: [TypeScript](/docs/clients/typescript) and [Go](/docs/clients/go). A Rust client is not built.
+This page covers what both clients share. Each client has a reference page with one entry per method: its signature, options, return value, errors, the SQL it sends and an example: [TypeScript](/docs/clients/typescript) and [Go](/docs/clients/go). A Rust client is not built.
+
+## API index
+
+The same operation in both clients. A dash means the client has no such entry.
+
+| Operation | TypeScript | Go |
+| --- | --- | --- |
+| Open a PostgreSQL client | [`createClient`](/docs/clients/typescript#createclient-postgresql) | [`New`](/docs/clients/go#new) |
+| Open a Redis client | [`createClient`](/docs/clients/typescript#createclient-redis) | [`New`](/docs/clients/go#new-redis) |
+| Open every datasource together | [`createClient`](/docs/clients/typescript#createclient-several-datasources) | — |
+| Rows by condition | [`findMany`](/docs/clients/typescript#findmany) | [`FindMany`](/docs/clients/go#findmany) |
+| First row | [`findFirst`](/docs/clients/typescript#findfirst) | [`FindFirst`](/docs/clients/go#findfirst) |
+| One row by unique key | [`findUnique`](/docs/clients/typescript#findunique) | — (use `FindFirst`) |
+| Count | [`count`](/docs/clients/typescript#count) | [`Count`](/docs/clients/go#count) |
+| Aggregates | [`aggregate`](/docs/clients/typescript#aggregate), [`groupBy`](/docs/clients/typescript#groupby) | — |
+| Insert | [`create`](/docs/clients/typescript#create), [`createMany`](/docs/clients/typescript#createmany) | [`Create`](/docs/clients/go#create) |
+| Update | [`update`](/docs/clients/typescript#update), [`updateMany`](/docs/clients/typescript#updatemany) | [`Update`](/docs/clients/go#update) |
+| Insert or update | [`upsert`](/docs/clients/typescript#upsert) | — |
+| Delete | [`delete`](/docs/clients/typescript#delete), [`deleteMany`](/docs/clients/typescript#deletemany) | [`Delete`](/docs/clients/go#delete) |
+| Conditions | [`where`](/docs/clients/typescript#conditions-where) | [`Cond`](/docs/clients/go#cond), [`Col[T]`](/docs/clients/go#colt), [`TextCol`](/docs/clients/go#textcol) |
+| Relations | [`include`](/docs/clients/typescript#include), [nested writes](/docs/clients/typescript#nested-writes) | [`Load…`](/docs/clients/go#loadmodelfield), [`Where…`](/docs/clients/go#wheremodelfield) |
+| Full-text search | [`search`](/docs/clients/typescript#search) | [`Search`](/docs/clients/go#search) |
+| Vector similarity | [`nearest`](/docs/clients/typescript#nearest) | [`Nearest`](/docs/clients/go#nearest) |
+| JSON patch | [`patchJson`](/docs/clients/typescript#patchjson) | — |
+| Graph reach | [`reach.FIELD`](/docs/clients/typescript#reachfield), [`traverse`](/docs/clients/typescript#traverse) | [`Reach…`](/docs/clients/go#reachmodelfield) |
+| Transaction | [`transaction`](/docs/clients/typescript#transaction) | [`Tx`](/docs/clients/go#tx) |
+| Read-only transaction | [`read`](/docs/clients/typescript#read) | [`Read`](/docs/clients/go#read) |
+| Run as an auth identity | [`as`](/docs/clients/typescript#as) | [`As`](/docs/clients/go#as), [`AsRead`](/docs/clients/go#asread) |
+| Functions, procedures | [functions](/docs/clients/typescript#functions), [procedures](/docs/clients/typescript#procedures) | [functions](/docs/clients/go#functions), [procedures](/docs/clients/go#procedures) |
+| Actions | [actions](/docs/clients/typescript#actions) | [actions](/docs/clients/go#actions) |
+| Make queued Redis writes | [`orm.drain`](/docs/clients/typescript#ormdrain) | [`Drain`](/docs/clients/go#drain) |
+| Raw SQL | [`orm.queryRaw`](/docs/clients/typescript#ormqueryraw), [`readRaw`](/docs/clients/typescript#ormreadraw), [`executeRaw`](/docs/clients/typescript#ormexecuteraw) | [`Raw`](/docs/clients/go#raw) conditions |
+| Tenants | `tenant` option of [`createClient`](/docs/clients/typescript#createclient-postgresql) | [`InTenant`](/docs/clients/go#intenant) |
+| Shards | [`shard`](/docs/clients/typescript#shard) | [`Shard`](/docs/clients/go#shard) |
+| Read routing | `standbys` option, [`orm.routed`](/docs/clients/typescript#ormrouted) | [`Route`](/docs/clients/go#route), [`Routed`](/docs/clients/go#routed) |
+| Cluster status | [`cluster.status`](/docs/clients/typescript#clusterstatus) | [`Cluster`](/docs/clients/go#cluster) |
+| Errors | [`UnifiedDbError`](/docs/clients/typescript#unifieddberror) | [`SQLState`](/docs/clients/go#sqlstate), [`ActionError`](/docs/clients/go#actionerror) |
+| Redis: read a row | [`get`](/docs/clients/typescript#get), [`findUnique`](/docs/clients/typescript#findunique-redis) | [`Get`](/docs/clients/go#get) |
+| Redis: write a row | [`set`](/docs/clients/typescript#set), [`create`](/docs/clients/typescript#create-redis), [`update`](/docs/clients/typescript#update-redis) | [`Set`](/docs/clients/go#set), [`Create`](/docs/clients/go#create-redis), [`Update`](/docs/clients/go#update-redis) |
+| Redis: query | [`findMany`](/docs/clients/typescript#findmany-redis), [`findPage`](/docs/clients/typescript#findpage), [`count`](/docs/clients/typescript#count-redis) | [`Find`](/docs/clients/go#find), [`FindPage`](/docs/clients/go#findpage), [`Count`](/docs/clients/go#count-redis) |
+| Redis: delete | [`delete`](/docs/clients/typescript#delete-redis) | [`Delete`](/docs/clients/go#delete-redis) |
+| Redis: expiry | [`ttl`](/docs/clients/typescript#ttl), [`expire`](/docs/clients/typescript#expire) | [`Expire`](/docs/clients/go#expire) |
 
 ## Generator blocks
 

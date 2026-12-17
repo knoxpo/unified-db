@@ -4,6 +4,8 @@ Unified DB (UDB) is an experimental schema language and command line, `udb`, ove
 
 It is not a production-ready release. Formats, commands and generated code may change without a migration path.
 
+::figure overview
+
 ## What it is
 
 - **A schema language.** A `.udb` file declares `datasource` blocks (which servers), `model` blocks (tables in PostgreSQL, hashes in Redis), enums and JSON shapes, roles and access rules, and logic written as `fn`: functions, procedures, triggers and actions. See [the language](/docs/language).

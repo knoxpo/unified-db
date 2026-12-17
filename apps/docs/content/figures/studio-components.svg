@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 330" role="img" aria-label="udb studio starts a Bun server, server.ts, on 127.0.0.1. The browser posts to it at /api/request and /api/stats. The server runs two udb _studio-session processes, one for requests and one for statistics, and sends each one line of JSON per request. Only those processes read the connection URLs from the environment and connect to PostgreSQL and Redis. The browser and the Bun server see a variable's name and whether it is set, never its value.">
+  <defs>
+    <marker id="udb-studio-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-primary)"/>
+    </marker>
+  </defs>
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="var(--color-fd-foreground)">
+    <rect x="530" y="10" width="360" height="310" rx="14" fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" stroke-dasharray="6 5"/>
+    <text x="545" y="30" fill="var(--color-fd-primary)" font-size="12" font-weight="600">connection URLs exist only here</text>
+    <g fill="var(--color-fd-background)" stroke="var(--color-fd-border)" stroke-width="1.500">
+      <rect x="10" y="140" width="110" height="70" rx="12"/>
+      <rect x="220" y="20" width="200" height="54" rx="12"/>
+      <rect x="240" y="140" width="160" height="70" rx="12" stroke="var(--color-fd-primary)"/>
+      <rect x="550" y="45" width="320" height="34" rx="10"/>
+      <rect x="550" y="110" width="170" height="64" rx="12"/>
+      <rect x="550" y="220" width="170" height="64" rx="12"/>
+      <rect x="770" y="110" width="100" height="64" rx="12"/>
+      <rect x="770" y="220" width="100" height="64" rx="12"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500">
+      <path d="M320 74 V138" marker-end="url(#udb-studio-arrow)"/>
+      <path d="M122 175 H238" marker-start="url(#udb-studio-arrow)" marker-end="url(#udb-studio-arrow)"/>
+      <path d="M402 162 C475 162 475 142 548 142" marker-start="url(#udb-studio-arrow)" marker-end="url(#udb-studio-arrow)"/>
+      <path d="M402 188 C475 188 475 252 548 252" marker-start="url(#udb-studio-arrow)" marker-end="url(#udb-studio-arrow)"/>
+      <path d="M720 135 H768" marker-end="url(#udb-studio-arrow)"/>
+      <path d="M720 150 C745 150 745 240 768 240" marker-end="url(#udb-studio-arrow)"/>
+      <path d="M720 245 C745 245 745 160 768 155" marker-end="url(#udb-studio-arrow)"/>
+      <path d="M720 262 H768" marker-end="url(#udb-studio-arrow)"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="65" y="171" font-weight="600">Browser</text>
+      <text x="65" y="189" fill="var(--color-fd-muted-foreground)" font-size="12">React page</text>
+      <text x="320" y="43" font-weight="600">udb studio FILE</text>
+      <text x="320" y="61" fill="var(--color-fd-muted-foreground)" font-size="12">reads the schema, runs Bun</text>
+      <text x="320" y="171" font-weight="600">server.ts</text>
+      <text x="320" y="189" fill="var(--color-fd-muted-foreground)" font-size="12">Bun · 127.0.0.1:5555</text>
+      <text x="710" y="67" font-size="12">environment: url env("NAME") of each datasource</text>
+      <text x="635" y="137" font-weight="600">udb _studio-session</text>
+      <text x="635" y="155" fill="var(--color-fd-muted-foreground)" font-size="12">page requests</text>
+      <text x="635" y="247" font-weight="600">udb _studio-session</text>
+      <text x="635" y="265" fill="var(--color-fd-muted-foreground)" font-size="12">statistics</text>
+      <text x="820" y="146" font-weight="600">PostgreSQL</text>
+      <text x="820" y="256" font-weight="600">Redis</text>
+    </g>
+    <g text-anchor="middle" font-size="11" fill="var(--color-fd-muted-foreground)">
+      <text x="180" y="152">/api/request</text>
+      <text x="180" y="166">/api/stats</text>
+      <text x="180" y="192">POST, own</text>
+      <text x="180" y="206">Host, Origin</text>
+      <text x="65" y="232">gets a variable's</text>
+      <text x="65" y="246">name and whether</text>
+      <text x="65" y="260">it is set, never</text>
+      <text x="65" y="274">its value</text>
+      <text x="364" y="110">bun server.ts</text>
+      <text x="476" y="222">one JSON line</text>
+      <text x="476" y="236">per request</text>
+    </g>
+  </g>
+</svg>

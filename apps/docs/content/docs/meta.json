@@ -12,6 +12,11 @@
       ]
     },
     {
+      "title": "Reference",
+      "description": "Every block, attribute, call and statement of the language",
+      "sections": [{ "title": "Language reference", "pages": ["reference"] }]
+    },
+    {
       "title": "CLI",
       "description": "Every udb command and flag",
       "sections": [{ "title": "Command line", "pages": ["cli"] }]

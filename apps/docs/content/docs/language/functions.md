@@ -30,6 +30,8 @@ fn auditStock(new: Product?, old: Product?) {
 
 It is not SQL. Names are the file's model and field names, values are checked against the schema, and a mistake is an error when the schema is read. `udb explain FILE ROUTINE` shows what a routine becomes without connecting to anything ([CLI reference](/docs/cli)).
 
+Every call, statement and attribute named on this page has its own entry, with its signature and the PL/pgSQL, Lua and client code an example becomes, in the [functions reference](/docs/reference/functions).
+
 ## Declarations
 
 | Written | Is | Run by |
@@ -202,25 +204,7 @@ Operators bind in this order, loosest first: `||`, then `&&`, then the compariso
 
 ### Built-in calls
 
-All fifteen. An argument may be `null` wherever a type is named.
-
-| Call | Result | Meaning | Redis |
-| --- | --- | --- | --- |
-| `now()` | `Timestamp` | the current time | yes |
-| `coalesce(a, b, …)` | the type of the first value that is not `null` | the first argument that is not null. Two or more arguments, all of one type | yes |
-| `length(text)` | `Int` | the number of characters | yes |
-| `lower(text)` | `Text` | lower case | no |
-| `upper(text)` | `Text` | upper case | no |
-| `abs(number)` | the argument's type | absolute value | yes |
-| `round(number)` | the argument's type | rounded | no |
-| `concat(text, …)` | `Text` | the texts joined. One or more arguments | yes |
-| `substring(text, start, length)` | `Text` | `length` characters from `start`, counted from 0 | no |
-| `padStart(text, width, fill)` | `Text` | `text` padded on the left with `fill` to `width` characters | no |
-| `toHex(int)` | `Text` | the integer in hexadecimal | no |
-| `hex(bytes)` | `Text` | the bytes in hexadecimal | no |
-| `byteAt(bytes, index)` | `Int` | the byte at `index` | no |
-| `randomBytes(n)` | `Bytes` | `n` random bytes, from PostgreSQL's `pgcrypto` | no |
-| `epochSeconds()` | `Int` | whole seconds since 1970 | yes |
+Fifteen, each with its own entry: [`now`](/docs/reference/functions#now), [`coalesce`](/docs/reference/functions#coalesce), [`length`](/docs/reference/functions#length), [`lower`](/docs/reference/functions#lower), [`upper`](/docs/reference/functions#upper), [`abs`](/docs/reference/functions#abs), [`round`](/docs/reference/functions#round), [`concat`](/docs/reference/functions#concat), [`substring`](/docs/reference/functions#substring), [`padStart`](/docs/reference/functions#padstart), [`toHex`](/docs/reference/functions#tohex), [`hex`](/docs/reference/functions#hex), [`byteAt`](/docs/reference/functions#byteat), [`randomBytes`](/docs/reference/functions#randombytes), [`epochSeconds`](/docs/reference/functions#epochseconds). An argument may be `null` wherever a type is named. Six of them run on Redis: `now`, `coalesce`, `length`, `abs`, `concat`, `epochSeconds`.
 
 ### Queries
 
@@ -332,56 +316,7 @@ A routine that names no model, such as an identifier generator, belongs to no da
 
 ## Keyword forms
 
-The same routines can be written with four keywords and SQL-like statements. These older forms still parse and mean the same; the language server marks them deprecated. `udb format` keeps a routine's text exactly as written.
-
-```udb
-function orderTotal(orderId: Int): Int {
-  let total = sum(OrderItem.qty * OrderItem.unitPrice where OrderItem.orderId == orderId)
-  if (total == null) {
-    return 0
-  }
-  return total
-}
-
-procedure restock(productId: Int, amount: Int) {
-  if (amount <= 0) {
-    raise "restock amount must be positive"
-  }
-  update Product set { stock: stock + amount } where id == productId
-}
-
-trigger auditStock after update on Product when (old.stock != new.stock) {
-  insert StockEvent { productId: new.id, delta: new.stock - old.stock }
-}
-```
-
-| Function form | Keyword form |
-| --- | --- |
-| `fn f(…): T` | `function f(…): T` |
-| `fn p(…)`, `@procedure fn p(…)` | `procedure p(…)` |
-| `@trigger(after, [update], on: M, when: c) fn t(new: M?, old: M?)` | `trigger t after update on M when (c)`; `new` and `old` are built-in names |
-| `@action fn a(…): R`, `@action(in: s)` | `action a(…): R`, `action a(…) in s` |
-| `findOne(M, rows)` | `one(M where c)` |
-| `each(findMany(M, rows), (r) => { … })` | `for (r in M where c) { … }` |
-| `chunk(n, findMany(M, rows), (r) => { … })` | `for (r in M where c chunk n) { … }` |
-| `insert(M, { … })` | `insert M { … }` |
-| `update(M, rows, { … })` | `update M set { … } where c` |
-| `delete(M, rows)` | `delete M where c` |
-| `raise("m")` | `raise "m"` |
-| `count(M, rows)`, `exists(M, rows)` | `count(M where c)`, `exists(M where c)` |
-| `sum(M, rows, (r) => r.a * r.b)` | `sum(M.a * M.b where c)` |
-| `afterCommit(() => set(M, { … }))` | `set M { … }` in an `action` |
-| `return findMany(M, rows)` | `return all(M where c)` |
-
-In a keyword-form `where`, and in the values of `update … set`, a bare name is a variable when one is declared and otherwise a field of the queried model; `Model.field` is always the field. A condition that uses no field of its model is refused, so `where id == id` cannot silently match every row:
-
-```text
-schema.udb:2:39: the condition uses no field of `A`; write `A.field` for a field that shares a variable's name
-```
-
-`batch` has no keyword form.
-
-Reserved words, which cannot name a routine, parameter or variable: `let`, `if`, `else`, `for`, `in`, `return`, `raise`, `insert`, `update`, `delete`, `set`, `where`, `new`, `old`, `null`, `true`, `false`, `one`, `auth`.
+The same routines can be written with four keywords and SQL-like statements: `function`, `procedure`, `trigger`, `action`. These older forms still parse and mean the same; the language server marks them deprecated. Every form and its function equivalent, and the reserved words, are in [Keyword forms](/docs/reference/keyword-forms).
 
 ## What is refused
 

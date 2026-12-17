@@ -2,9 +2,11 @@
 
 `udb outbox` shows, and makes, the Redis writes that actions queued in PostgreSQL. `status` only reads; `drain` makes the writes in Redis and removes them from the queue.
 
-```text
+```sh
 udb outbox drain|status [FILE]
 ```
+
+`udb outbox` with no subcommand prints its help.
 
 ## Background
 
@@ -16,46 +18,83 @@ Each queued write carries a version. The function library a push loads into Redi
 
 Both subcommands cover the PostgreSQL datasources whose actions write Redis; other datasources are skipped. A database the schema was never pushed to has no outbox table and prints `no outbox: push the schema first`.
 
-## Shared flags
-
-| Flag | Meaning |
-| --- | --- |
-| `--datasource NAME` | Only that PostgreSQL datasource's outbox. |
-| `--url URL` | The PostgreSQL connection URL. The Redis URL always comes from the Redis datasource's `url env("NAME")`. |
-| `-h`, `--help` | Show help. |
+The examples below ran on `examples/store` after three calls of its `signIn` action, with the Redis server stopped and then started again.
 
 ## udb outbox status
 
-```text
+Show how many redis writes wait in the outbox, and the ones that failed.
+
+### Synopsis
+
+```sh
 udb outbox status [FILE]
 ```
 
-Prints how many writes wait and how long the oldest has waited, then the writes that were tried and failed (at most 20): the model, the number of attempts and the last error.
+### Description
 
-```text
-3 writes wait, the oldest queued 42s ago
-failed 2 times: SessionCache: …
+Prints how many writes wait and how long the oldest has waited, then the writes that were tried and failed (at most 20): the number of attempts, the model and the last error. It connects to PostgreSQL only and reads.
+
+### Flags
+
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--datasource` | `NAME` | every PostgreSQL datasource | Only that datasource's outbox. |
+| `--url` | `URL` | from the environment | The PostgreSQL connection URL. |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The status was printed, whatever it shows. |
+| `1` | The schema is invalid or PostgreSQL cannot be reached. |
+| `2` | Usage error. |
+
+### Examples
+
+```sh
+udb outbox status examples/store/schema.udb
 ```
 
-With an empty outbox:
+Three writes queued, none tried yet:
 
 ```text
+-- datasource store
+3 writes wait, the oldest queued 0s ago
+```
+
+After a drain while Redis was down:
+
+```text
+-- datasource store
+3 writes wait, the oldest queued 1s ago
+failed 1 times: SessionCache: Redis: Connection refused (os error 61)
+failed 1 times: SessionCache: Redis: Connection refused (os error 61)
+failed 1 times: SessionCache: Redis: Connection refused (os error 61)
+```
+
+An empty outbox:
+
+```text
+-- datasource store
 0 writes wait
 ```
 
-It connects to PostgreSQL only, reads, and exits `0` whatever it finds.
+### See also
+
+- [`udb outbox drain`](#udb-outbox-drain)
 
 ## udb outbox drain
 
-```text
+Make the redis writes that committed actions queued.
+
+### Synopsis
+
+```sh
 udb outbox drain [FILE] [--watch]
 ```
 
-Makes the queued writes.
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--watch` | off | Keep draining, once a second, until stopped. |
+### Description
 
 For each PostgreSQL datasource with an outbox:
 
@@ -66,49 +105,67 @@ For each PostgreSQL datasource with an outbox:
 
 One drain runs at a time for a database: it holds an advisory lock for each transaction, and another drain waits for it for up to five seconds.
 
+When a write could not be made, a single drain ends with an error and exits 1. Nothing is lost: the write is still queued, and `udb outbox status` shows it with its error. Run `drain` again once the cause is fixed.
+
+With `--watch` the command does not exit: it drains, sleeps one second, and drains again, until it is stopped (Ctrl-C). `made N writes` is printed only for a round that made or failed something. A failed write is reported on standard error each round and the loop continues. Run it as a long-lived process beside the application to make what clients leave behind without waiting for the next action.
+
+`drain` needs the PostgreSQL URL of each datasource with an outbox, and the URL of every Redis datasource a queued write names. A missing variable fails that write, which stays queued. `--url` sets the PostgreSQL URL only.
+
+### Flags
+
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--watch` | | off | Keep draining, once a second, until stopped. |
+| `--datasource` | `NAME` | every PostgreSQL datasource | Only that datasource's outbox. |
+| `--url` | `URL` | from the environment | The PostgreSQL connection URL. |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every queued write was made, or there were none. |
+| `1` | A write could not be made (without `--watch`), the schema is invalid, or PostgreSQL cannot be reached. |
+| `2` | Usage error. |
+
+### Examples
+
+With Redis down (exit 1):
+
+```sh
+udb outbox drain examples/store/schema.udb
+```
+
 ```text
+-- datasource store
+made 0 writes
+queued redis writes: 3 could not be made and stay queued; the first: Redis: Connection refused (os error 61)
+```
+
+Once Redis is back:
+
+```text
+-- datasource store
 made 3 writes
 ```
 
-When a write could not be made, a single drain ends with an error and exits 1:
+With `TASKS_REDIS_URL` unset and one write queued (exit 1):
 
 ```text
-made 2 writes
-queued redis writes: 1 could not be made and stay queued; the first: …
+-- datasource store
+made 0 writes
+queued redis writes: 1 could not be made and stay queued; the first: datasource `tasks` reads the URL from TASKS_REDIS_URL, which is not set
 ```
 
-Nothing is lost: the write is still queued, and `udb outbox status` shows it with its error. Run `drain` again once the cause is fixed.
-
-### `--watch`
-
-With `--watch` the command does not exit: it drains, sleeps one second, and drains again, until it is stopped (Ctrl-C). `made N writes` is printed only for a round that made or failed something. A failed write is reported on standard error each round and the loop continues.
+As a long-lived process:
 
 ```sh
 udb outbox drain schema.udb --watch
 ```
 
-Run it as a long-lived process beside the application to make what clients leave behind without waiting for the next action.
+### See also
 
-### Environment
-
-`drain` needs the PostgreSQL URL of each datasource with an outbox, and the URL of every Redis datasource a queued write names. A missing variable fails that write, which stays queued:
-
-```text
-datasource `tasks` reads the URL from TASKS_REDIS_URL, which is not set
-```
-
-### Exit
-
-`0` when every queued write was made, or there were none. `1` when a write could not be made (without `--watch`), the schema is invalid, or PostgreSQL cannot be reached. `2` for a usage error.
-
-## Examples
-
-```sh
-udb outbox status schema.udb
-udb outbox drain schema.udb
-udb outbox drain schema.udb --watch
-udb outbox status schema.udb --datasource store
-```
+- [`udb outbox status`](#udb-outbox-status), [`udb explain`](/docs/cli/explain) (an action's Redis half), [actions](/docs/language/outbox)
 
 ## Limits
 

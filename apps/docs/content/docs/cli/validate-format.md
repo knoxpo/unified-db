@@ -4,9 +4,15 @@
 
 ## udb validate
 
-```text
-udb validate [FILE]
+Check a schema file for its datasources without connecting.
+
+### Synopsis
+
+```sh
+udb validate [FILE] [--datasource NAME]
 ```
+
+### Description
 
 Reads the file and everything it imports, and checks it:
 
@@ -17,16 +23,28 @@ Reads the file and everything it imports, and checks it:
 
 Nothing is connected to and nothing is written. The variable a `url env("NAME")` names does not have to be set.
 
+It prints one line per PostgreSQL datasource, with the number of tables, then one per Redis datasource. With several PostgreSQL datasources each line is headed `-- datasource NAME`. A schema with no `datasource` block is one PostgreSQL database.
+
+A mistake is printed as `FILE:LINE:COLUMN: message`. The language server ([`udb lsp`](/docs/cli/lsp-completions#udb-lsp)) uses the same parser, so an editor and `validate` cannot disagree.
+
+`validate` does not connect, so it cannot tell whether a server has what the schema needs (an extension, a version). [`udb diff`](/docs/cli/diff-push#udb-diff) connects and reports that.
+
 ### Flags
 
-| Flag | Meaning |
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--datasource` | `NAME` | every datasource | Report only that datasource. The whole schema is still checked. A name the schema does not declare is an error. |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
 | --- | --- |
-| `--datasource NAME` | Report only that datasource. The whole schema is still checked. A name the schema does not declare is an error. |
-| `-h`, `--help` | Show the command's help. |
+| `0` | The schema is valid for every datasource. |
+| `1` | It is not, the file cannot be read, or `--datasource` names no datasource of the schema. |
+| `2` | Usage error, including no schema file to use. |
 
-### Output
-
-One line per PostgreSQL datasource, with the number of tables, then one per Redis datasource. With several PostgreSQL datasources each line is headed `-- datasource NAME`.
+### Examples
 
 ```sh
 udb validate examples/store/schema.udb
@@ -48,39 +66,69 @@ udb validate examples/store/schema.udb --datasource tasks
 examples/store/schema.udb: datasource tasks: valid for Redis, 4 models stored as keys
 ```
 
-A schema with no `datasource` block is one PostgreSQL database:
-
-```text
-schema.udb: valid for PostgreSQL, 1 tables
+```sh
+udb validate examples/store/schema.udb --datasource nope    # exit 1
 ```
 
-### Errors
+```text
+examples/store/schema.udb: the schema declares no datasource `nope`
+```
 
-A mistake is printed as `FILE:LINE:COLUMN: message` and the command exits 1.
+A file with an unknown type (exit 1):
 
 ```text
 bad.udb:2:3: unknown type `Intt`
 ```
 
-### Exit
+With no file named, in a directory holding `schema.udb` with no `datasource` block (the first line goes to standard error):
 
-`0` when the schema is valid for every datasource, `1` when it is not or the file cannot be read, `2` for a usage error.
+```text
+schema: schema.udb
+schema.udb: valid for PostgreSQL, 1 tables
+```
 
-The language server ([`udb lsp`](/docs/cli/lsp-completions#udb-lsp)) uses the same parser, so an editor and `validate` cannot disagree.
+### See also
+
+- [`udb format`](#udb-format), [`udb diff`](/docs/cli/diff-push#udb-diff)
+- [The schema file](/docs/cli#the-schema-file)
 
 ## udb format
 
-```text
+Rewrite a schema file with standard spacing.
+
+### Synopsis
+
+```sh
 udb format [FILE]
 ```
 
+### Description
+
 Rewrites the file in place: one declaration per line, two-space indentation, at most one blank line between neighbours, and the names, types and attributes of neighbouring fields aligned in columns. Comments and the order of declarations are kept.
 
-Only spacing changes. The file is parsed before and after; a layout that would parse to a different schema is not written. A file that does not parse is an error, exits 1, and is left as it is.
+Only spacing changes. The file is checked before it is written, and a layout that would parse to a different schema is not written. A file with an error (a syntax error, or an unknown type) is reported as `validate` reports it, and is left as it is.
 
 Only the named file is rewritten, not the files it imports. Run it on each.
 
-Before:
+`format` prints nothing on success. There is no check-only mode: it always writes.
+
+### Flags
+
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The file was written. |
+| `1` | It has an error, or cannot be read or written. |
+| `2` | Usage error. |
+
+### Examples
+
+A file laid out by hand:
 
 ```udb
 model   A {
@@ -94,7 +142,11 @@ model   A {
 }
 ```
 
-After `udb format schema.udb`:
+```sh
+udb format schema.udb
+```
+
+prints nothing, and the file becomes:
 
 ```udb
 model A {
@@ -106,19 +158,17 @@ model A {
 }
 ```
 
-### Flags
+On a file with an error (exit 1, file unchanged):
 
-| Flag | Meaning |
-| --- | --- |
-| `-h`, `--help` | Show the command's help. |
+```text
+bad.udb:2:3: unknown type `Intt`
+```
 
-`format` prints nothing on success. There is no check-only mode: it always writes.
+### See also
 
-### Exit
-
-`0` when the file was written, `1` when it does not parse or cannot be read or written, `2` for a usage error.
+- [`udb validate`](#udb-validate)
+- [`udb lsp`](/docs/cli/lsp-completions#udb-lsp): editors format with the same code.
 
 ## Limits
 
 - A schema file, and each file it imports, is at most 1 MiB.
-- `validate` does not connect, so it cannot tell whether a server has what the schema needs (an extension, a version). [`udb diff`](/docs/cli/diff-push#udb-diff) connects and reports that.

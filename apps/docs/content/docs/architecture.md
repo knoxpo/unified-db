@@ -23,6 +23,8 @@ Unified DB is experimental. What is described here is what the code does today; 
 
 For PostgreSQL the apply step works on a second, lower shape. `udb::desired` lowers a part of the schema to a `State` (schemas, enum types, tables, functions, roles and policies); `introspect::state` reads the live database into the same `State`; `diff::plan` turns the difference into a list of SQL statements, with what would lose data listed apart. Redis has no catalog to introspect, so a push compares the schema with what the last push recorded in the hash `udb:meta`.
 
+::figure dataflow
+
 ## Crate layout
 
 Two crates in one Cargo workspace, Rust 1.93 or later, `unsafe` forbidden. `udb-schema` makes no connection; `udb` holds everything that talks to a server.

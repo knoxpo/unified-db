@@ -4,7 +4,9 @@ Write a first schema, check it, push it to PostgreSQL and Redis, generate a clie
 
 You need `udb` on your `PATH` ([installation](/docs/installation)), a PostgreSQL 17 server and a Redis 8 server.
 
-## Start the servers
+::figure walkthrough
+
+## Before you start
 
 Any PostgreSQL 17 or later and Redis 7 or later will do. With Docker:
 
@@ -13,16 +15,14 @@ docker run -d --name shop-pg -e POSTGRES_PASSWORD=example -p 127.0.0.1:55481:543
 docker run -d --name shop-redis -p 127.0.0.1:55482:6379 redis:8
 ```
 
-## Set the URLs
-
-Connection URLs come from the environment. The schema names the variables; nothing writes the URLs to a file.
+The schema names the environment variables its URLs are read from; nothing writes a URL to a file.
 
 ```sh
 export STORE_DATABASE_URL=postgres://postgres:example@127.0.0.1:55481/postgres
 export TASKS_REDIS_URL=redis://127.0.0.1:55482
 ```
 
-## Write the schema
+## 1. Write the schema
 
 Make a directory and save this as `schema.udb`. A command that is given no file uses `schema.udb` (or `udb/schema.udb`) of the directory it runs in.
 
@@ -101,14 +101,9 @@ generator go {
 }
 ```
 
-What is in it:
+Two datasources ([datasources](/docs/language/datasources)); two related tables in PostgreSQL and one model in Redis, a hash per row that expires 300 seconds after its last write ([models](/docs/language/models)); a procedure compiled to PL/pgSQL ([functions](/docs/language/functions)); and two `generator` blocks. Keep only the generator you want.
 
-- Two `datasource` blocks. Each model says where it lives with `in store` or `in tasks`. `version` lists the major versions the datasource may be applied to. See [datasources](/docs/language/datasources).
-- Two tables in PostgreSQL with a relation, indexes and a check, and one model in Redis, stored as one hash per row and removed 300 seconds after its last write. See [models](/docs/language/models).
-- A procedure, written in the schema language and compiled to PL/pgSQL. See [functions](/docs/language/functions).
-- Two `generator` blocks: a TypeScript client of both datasources, and a Go client of `store`. Keep only the one you want.
-
-## Validate
+## 2. Validate
 
 `validate` checks the file for every datasource and connects to nothing.
 
@@ -124,11 +119,9 @@ schema.udb: datasource tasks: valid for Redis, 1 models stored as keys
 
 The first line, on standard error, says which file was found. A mistake is reported with its position and the command exits 1.
 
-`udb format` rewrites the file with standard spacing, keeping comments.
+## 3. Push
 
-## Diff
-
-`diff` connects, compares, and prints what a push would run. It changes nothing.
+First see the plan. `diff` connects, compares, and prints what a push would run; it changes nothing.
 
 ```sh
 udb diff
@@ -172,7 +165,7 @@ ALTER TABLE "public"."products" ADD CONSTRAINT "products_category_id_fkey" FOREI
 
 The Redis datasource has steps, not SQL: Redis has no catalog, so a push loads a function library into the server and records the models in the hash `udb:meta`.
 
-## Push
+Then run it:
 
 ```sh
 udb push
@@ -203,9 +196,7 @@ this push can lose data; pass --accept-data-loss to run it:
 
 Nothing was changed. `udb push --accept-data-loss` runs it. See [diff and push](/docs/cli/diff-push).
 
-To keep changes as reviewed SQL files instead, use [migrate](/docs/cli/migrate): `udb migrate dev --name init` writes `migrations/store/<timestamp>_init/migration.sql` and applies it.
-
-## Generate
+## 4. Generate
 
 ```sh
 udb generate
@@ -226,9 +217,9 @@ wrote store/unified_db.go
 wrote store/unified_db_runtime.go
 ```
 
-The `unified_db*` files are generated and replaced on every run. `runtime/`, `adapters/` and `unified_db_runtime.go` are written once and are then your project's code. Generation reads only the schema file; it does not connect.
+Generation reads only the schema file. The `unified_db*` files are replaced on every run; the runtime and adapters are written once and are then yours ([installation](/docs/installation#the-typescript-client)).
 
-## Call the client
+## 5. Call the client
 
 ::tabs client
 
@@ -365,51 +356,10 @@ M8 bolt 15
 
 See [clients](/docs/clients) for the whole API of each.
 
-## Look at what was made
-
-`explain` reads the schema file alone and shows what a routine becomes:
-
-```sh
-udb explain restock
-```
-
-```text
-procedure restock(productId: Int, amount: Int)    datasource store (postgresql)
-  call  CALL public."restock"($1, $2)
-  cost  1 round trip, 1 statement; all of it commits or none
-  if (…)
-    raise "restock amount must be positive"
-        fails the call and rolls its transaction back
-  update Product … where …
-      reads "products" by its condition: PostgreSQL plans it when it runs
-      writes "products"
-  emitted
-    | CREATE OR REPLACE PROCEDURE "public"."restock"("_v_productId" bigint, "_v_amount" bigint) LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $udb$
-    ...
-```
-
-`stats` reads what each server reports about itself:
-
-```sh
-udb stats
-```
-
-```text
-datasource store
-  server            PostgreSQL 17.10
-  uptime            0m
-  database          postgres (7.5 MiB)
-  connections       1 of 100 (1 active, 0 idle, 0 idle in transaction)
-  ...
-datasource tasks
-  server            Redis 8.12.2 (master)
-  ...
-```
-
-`udb studio` opens a local web interface on both datasources (needs Bun; see [studio](/docs/cli/studio)).
-
 ## Next
 
+- `udb explain restock` shows what the procedure became; `udb stats` shows what each server reports; `udb studio` opens a local web interface on both datasources ([studio](/docs/studio)).
+- `udb migrate dev --name init` keeps changes as reviewed SQL files instead of pushing them ([migrate](/docs/cli/migrate)).
 - The full example: `examples/store` in the repository runs two PostgreSQL servers and a Redis server from one schema, with access rules, triggers, actions, search, vectors and a graph.
 - [CLI reference](/docs/cli): every command and flag.
 - [The language](/docs/language): [models](/docs/language/models), [access rules](/docs/language/access), [functions](/docs/language/functions).

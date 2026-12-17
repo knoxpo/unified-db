@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 470" role="img" aria-label="An action with a Redis write. The client runs the action in one PostgreSQL transaction; the set or delete inserts one row into _udb_outbox, which commits with the rest. The client then drains: in a transaction holding the outbox's advisory lock it reads up to a hundred rows in version order, makes each by one FCALL of the Redis datasource's library, which applies it only if its version is newer than the row's, and deletes the outbox row with the older writes of the same key. A write that fails stays queued with its error, for the next drain or udb outbox drain.">
+  <defs>
+    <marker id="udb-outbox-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-primary)"/>
+    </marker>
+    <marker id="udb-outbox-reply" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-muted-foreground)"/>
+    </marker>
+  </defs>
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="var(--color-fd-foreground)">
+    <g fill="none" stroke="var(--color-fd-border)" stroke-width="1.500" stroke-dasharray="4 4">
+      <path d="M200 50 V460"/>
+      <path d="M500 50 V460"/>
+      <path d="M800 50 V460"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-border)" stroke-width="1">
+      <path d="M10 185 H890"/>
+    </g>
+    <g font-weight="600">
+      <text x="14" y="80">Action</text>
+      <text x="14" y="212">Drain</text>
+    </g>
+    <g fill="var(--color-fd-background)" stroke="var(--color-fd-border)" stroke-width="1.500">
+      <rect x="120" y="10" width="160" height="40" rx="10" stroke="var(--color-fd-primary)"/>
+      <rect x="430" y="10" width="140" height="40" rx="10"/>
+      <rect x="740" y="10" width="120" height="40" rx="10"/>
+      <rect x="510" y="100" width="260" height="44" rx="8"/>
+      <rect x="560" y="305" width="320" height="44" rx="8"/>
+      <rect x="510" y="400" width="370" height="44" rx="8"/>
+    </g>
+    <g text-anchor="middle" font-weight="600">
+      <text x="200" y="35">Generated client</text>
+      <text x="500" y="35">PostgreSQL</text>
+      <text x="800" y="35">Redis</text>
+    </g>
+    <g fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" marker-end="url(#udb-outbox-arrow)">
+      <path d="M200 80 H498"/>
+      <path d="M200 215 H498"/>
+      <path d="M200 280 H798"/>
+      <path d="M200 375 H498"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-muted-foreground)" stroke-width="1.500" stroke-dasharray="5 4" marker-end="url(#udb-outbox-reply)">
+      <path d="M500 165 H202"/>
+      <path d="M500 245 H202"/>
+    </g>
+    <g text-anchor="middle" font-size="12">
+      <text x="350" y="73">BEGIN; SELECT public."signIn"(…); COMMIT</text>
+      <text x="640" y="119">set / delete of a Redis model:</text>
+      <text x="640" y="136">INSERT one row into _udb_outbox</text>
+      <text x="350" y="158" fill="var(--color-fd-muted-foreground)">committed: tables and outbox row together</text>
+      <text x="350" y="208">lock the outbox (pg_advisory_xact_lock)</text>
+      <text x="350" y="238" fill="var(--color-fd-muted-foreground)">up to 100 rows, by version</text>
+      <text x="500" y="273">FCALL udb_SOURCE_apply  model  {op, v}  values</text>
+      <text x="720" y="324">applied only if v is newer</text>
+      <text x="720" y="341">than the version the row holds</text>
+      <text x="350" y="368">DELETE the row and older writes of its key</text>
+      <text x="695" y="419">a failed FCALL: attempts + 1, error kept, stays queued</text>
+      <text x="695" y="436">for the next drain, or udb outbox drain</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,31 @@
+// The built-in calls a Redis routine takes, as `builtins.udb` writes them.
+
+datasource cache {
+  provider "redis"
+  version  "8"
+  url      env("CACHE_REDIS_URL")
+}
+
+fn stamp(): Timestamp {
+  return now()
+}
+
+fn orZero(n: Int): Int {
+  return coalesce(n, 0)
+}
+
+fn nameLength(name: Text): Int {
+  return length(name)
+}
+
+fn distance(a: Int, b: Int): Int {
+  return abs(a - b)
+}
+
+fn label(name: Text, sku: Text): Text {
+  return concat(name, " (", sku, ")")
+}
+
+fn unixNow(): Int {
+  return epochSeconds()
+}

@@ -2,6 +2,8 @@
 
 The `udb` command is installed from a GitHub release, from npm, or built from a checkout of the repository with Rust. The TypeScript and Go clients are not installed as packages: `udb generate` writes them, with their runtime, into your project.
 
+::figure install
+
 ## Requirements
 
 | What | Needed for | Version |

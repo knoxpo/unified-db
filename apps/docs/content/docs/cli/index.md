@@ -12,27 +12,36 @@ udb <command> [options]
 
 ## Commands
 
-| Command | What it does | Connects |
+Every command, with the summary `udb help` prints for it. Each entry gives the synopsis, the flags, the exit codes and examples captured from real runs against `examples/store`.
+
+| Command | Summary | Connects |
 | --- | --- | --- |
-| [`validate [FILE]`](/docs/cli/validate-format#udb-validate) | Check a schema file for its datasources | no |
-| [`format [FILE]`](/docs/cli/validate-format#udb-format) | Rewrite a schema file with standard spacing | no |
-| [`diff [FILE]`](/docs/cli/diff-push#udb-diff) | Print what push would run | reads |
-| [`push [FILE]`](/docs/cli/diff-push#udb-push) | Make each datasource match the file | writes |
-| [`migrate dev\|deploy\|status\|resolve\|reset [FILE]`](/docs/cli/migrate) | Write and apply migration files kept beside the file | writes (`status` reads) |
-| [`partitions [FILE]`](/docs/cli/partitions-tenants-advise#udb-partitions) | Make the range partitions the date now needs | writes |
-| [`tenants`](/docs/cli/partitions-tenants-advise#udb-tenants) | List the tenants: schemas `t_<tenant>` | reads |
-| [`advise [FILE]`](/docs/cli/partitions-tenants-advise#udb-advise) | Propose partitions and tenant schemas | reads, when a URL is set |
-| [`cluster check [FILE]`](/docs/cli/cluster) | Compare each server's replication with the schema's `cluster` block | reads |
-| [`outbox drain\|status [FILE]`](/docs/cli/outbox) | Make, or show, the Redis writes that actions queued in PostgreSQL | `drain` writes, `status` reads |
-| [`explain [FILE] [ROUTINE]`](/docs/cli/explain) | Show what a routine becomes | no |
-| [`info`](/docs/cli/info-stats#udb-info) | Show the PostgreSQL server version and whether `vector` is available | reads |
-| [`stats [FILE]`](/docs/cli/info-stats#udb-stats) | Show what each datasource's server reports about itself | reads |
-| [`studio [FILE]`](/docs/cli/studio) | Open the web Studio on every datasource | reads and writes, as you use it |
-| [`generate [FILE]`](/docs/cli/generate-diagram#udb-generate) | Write the clients and diagrams the file's `generator` blocks name | no |
-| [`diagram [FILE]`](/docs/cli/generate-diagram#udb-diagram) | Write diagrams of the schema into a directory | no |
-| [`lsp`](/docs/cli/lsp-completions#udb-lsp) | Serve the Language Server Protocol on stdin and stdout | no |
-| [`completions bash\|zsh\|fish`](/docs/cli/lsp-completions#udb-completions) | Print a shell completion script | no |
-| [`help [command]`](/docs/cli/lsp-completions#udb-help) | Show help for a command | no |
+| [`udb validate`](/docs/cli/validate-format#udb-validate) | Check a schema file for its datasources without connecting | no |
+| [`udb format`](/docs/cli/validate-format#udb-format) | Rewrite a schema file with standard spacing | no |
+| [`udb explain`](/docs/cli/explain#udb-explain) | Show what a routine becomes: its call, its statements, the text pushed | no |
+| [`udb generate`](/docs/cli/generate-diagram#udb-generate) | Write the clients the file's generator blocks name | no |
+| [`udb diagram`](/docs/cli/generate-diagram#udb-diagram) | Write diagrams of the schema into a directory | no |
+| [`udb diff`](/docs/cli/diff-push#udb-diff) | Print the SQL that push would run | reads |
+| [`udb push`](/docs/cli/diff-push#udb-push) | Make the database match the file, one transaction per datasource | writes |
+| [`udb migrate dev`](/docs/cli/migrate#udb-migrate-dev) | Write the migration that takes the files to the schema, and apply it | writes |
+| [`udb migrate deploy`](/docs/cli/migrate#udb-migrate-deploy) | Apply the migration files not yet applied | writes |
+| [`udb migrate status`](/docs/cli/migrate#udb-migrate-status) | List the migrations: applied, pending or changed | reads |
+| [`udb migrate resolve`](/docs/cli/migrate#udb-migrate-resolve) | Record a migration as applied, or forget that it was | writes the history |
+| [`udb migrate reset`](/docs/cli/migrate#udb-migrate-reset) | Drop everything in the database and apply every migration | writes |
+| [`udb partitions`](/docs/cli/partitions-tenants-advise#udb-partitions) | Make the range partitions the date now needs | writes |
+| [`udb tenants`](/docs/cli/partitions-tenants-advise#udb-tenants) | List the tenants: schemas `t_<tenant>` made by `push --tenant` | reads |
+| [`udb advise`](/docs/cli/partitions-tenants-advise#udb-advise) | Propose partitions and tenant schemas | reads, when a URL is set |
+| [`udb cluster check`](/docs/cli/cluster#udb-cluster-check) | Compare each server's replication with the schema's `cluster` block | reads |
+| [`udb outbox status`](/docs/cli/outbox#udb-outbox-status) | Show how many Redis writes wait in the outbox, and the ones that failed | reads |
+| [`udb outbox drain`](/docs/cli/outbox#udb-outbox-drain) | Make the Redis writes that committed actions queued | writes |
+| [`udb info`](/docs/cli/info-stats#udb-info) | Show the server version and optional capabilities | reads |
+| [`udb stats`](/docs/cli/info-stats#udb-stats) | Show what each datasource's server reports about itself | reads |
+| [`udb studio`](/docs/cli/studio#udb-studio) | Open the web Studio on every datasource of the schema | reads and writes, as you use it |
+| [`udb lsp`](/docs/cli/lsp-completions#udb-lsp) | Serve the Language Server Protocol on stdin and stdout | no |
+| [`udb completions`](/docs/cli/lsp-completions#udb-completions) | Print a shell completion script | no |
+| [`udb help`](/docs/cli/lsp-completions#udb-help) | Show help for a command | no |
+
+`udb _studio-session FILE` also exists: a hidden command the Studio's web server starts to answer its requests. It is not for use by hand and is left out of help and completions.
 
 ## The schema file
 

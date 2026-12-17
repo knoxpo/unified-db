@@ -4,10 +4,16 @@
 
 ## udb generate
 
-```text
+Write the clients the file's generator blocks name.
+
+### Synopsis
+
+```sh
 udb generate [FILE] [--upgrade-runtime [--yes]]
 udb generate [FILE] --out DIR [--package NAME] [--datasource NAME]
 ```
+
+### Description
 
 Runs every `generator` block of the schema file, in order.
 
@@ -34,8 +40,6 @@ generator drawio {
 }
 ```
 
-### Generators
-
 | Generator | Writes | Options it reads |
 | --- | --- | --- |
 | `typescript` | A typed client: `unified_db.ts` for one datasource; for several, `unified_db_<datasource>.ts` each and a `unified_db.ts` that opens them together. Plus the runtime and adapters, once. | `output`, `adapters`, `datasources` |
@@ -55,26 +59,7 @@ A schema with no `generator` block is an error unless `--out` is given:
 schema.udb: no generator block; add one, such as generator go { output "./db" }, or pass --out
 ```
 
-See [clients](/docs/clients) for what the generated code offers.
-
-### Flags
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--upgrade-runtime` | off | Also replace the runtime and adapter files that nobody edited. |
-| `--yes` | off | With `--upgrade-runtime`: replace the edited ones too, keeping each edited copy beside it as `FILE.bak`. Alone it does nothing. |
-| `--out DIR` | | Ignore the generator blocks and write only a typed Go client into `DIR` (relative to the current directory). |
-| `--package NAME` | `db` | With `--out`: the Go package name. |
-| `--datasource NAME` | | With `--out`: the datasource the Go client holds. Needed when the schema has several. |
-| `-h`, `--help` | | Show the command's help. |
-
-### Two kinds of file
-
-**Generated files** (`unified_db*.ts`, `unified_db.go`, `*.mmd`, `schema.drawio`) are rewritten on every run. Each starts with an `@generated` marker in its first line. A file at one of those paths that does not carry the marker is not replaced: the command stops before writing anything.
-
-```text
-db/unified_db.ts exists and was not generated; refusing to replace it
-```
+**Generated files** (`unified_db*.ts`, `unified_db.go`, `*.mmd`, `schema.drawio`) are rewritten on every run. Each starts with an `@generated` marker in its first line. A file at one of those paths that does not carry the marker is not replaced: the command stops before writing anything, with `PATH exists and was not generated; refusing to replace it`.
 
 **Owned files** are the runtime and the adapters: `runtime/*.ts`, `adapters/*.ts`, `unified_db_runtime.go`. They are written when missing and then left alone: they are your project's code, to edit as you like. No client package is installed. Each starts with a header that records a hash of the body as it was written:
 
@@ -83,9 +68,7 @@ db/unified_db.ts exists and was not generated; refusing to replace it
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 ```
 
-### Upgrading the runtime
-
-After updating `udb`, the generated client may need a newer runtime than the one in the project. `--upgrade-runtime` compares each owned file with the header's hash:
+**Upgrading the runtime.** After updating `udb`, the generated client may need a newer runtime than the one in the project. `--upgrade-runtime` compares each owned file with the header's hash:
 
 | The file | Without `--upgrade-runtime` | With it | With it and `--yes` |
 | --- | --- | --- | --- |
@@ -94,31 +77,88 @@ After updating `udb`, the generated client may need a newer runtime than the one
 | already matches the new version | kept | kept | kept |
 | was edited | kept | kept, and reported | replaced; the edited copy is saved as `FILE.bak` |
 
-```sh
-udb generate schema.udb --upgrade-runtime
-```
-
-```text
-kept, edited since it was written db/runtime/orm.ts
-rerun with --upgrade-runtime --yes to replace the edited files too
-```
-
-```sh
-udb generate schema.udb --upgrade-runtime --yes
-```
-
-```text
-replaced (your copy is beside it as .bak) db/runtime/orm.ts
-```
-
 An existing `.bak` is never overwritten: move the earlier copy away first. Nothing is written through a symbolic link, and nothing outside the output directory.
 
-### One Go client by hand
+**One Go client by hand.** `--out` skips the generator blocks and writes one Go client into `DIR`. On a schema with several datasources it needs `--datasource NAME`. There is no such shortcut for TypeScript; add a `generator typescript` block.
 
-`--out` skips the generator blocks and writes one Go client:
+**Output.** One line per file written: `wrote PATH`, `upgraded PATH`, `replaced (your copy is beside it as .bak) PATH`, or `kept, edited since it was written PATH`. Owned files that are kept as they are print nothing. When `gofmt` is installed, the generated Go file is formatted with it; the code compiles either way.
+
+Connection URLs are never written to a generated file: a client is handed its connection by your program. Generation does not connect, so it does not check that the database matches; push the schema before running the client. See [clients](/docs/clients) for what the generated code offers.
+
+### Flags
+
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--upgrade-runtime` | | off | Also replace runtime and adapter files nobody edited. |
+| `--yes` | | off | With `--upgrade-runtime`: replace edited ones too, keeping `FILE.bak`. Alone it does nothing. |
+| `--out` | `DIR` | | Ignore the generator blocks and write only a typed Go client into `DIR` (relative to the current directory). |
+| `--package` | `NAME` | `db` | With `--out`: the Go package name. |
+| `--datasource` | `NAME` | | With `--out`: the datasource the Go client holds. Needed when the schema has several. |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Every generator ran. |
+| `1` | The schema is invalid, there is no generator block (and no `--out`), a generator's options are wrong, names collide in the client language, or a file that was not generated is in the way. |
+| `2` | Usage error. |
+
+### Examples
 
 ```sh
-udb generate schema.udb --out ./db --package store
+udb generate examples/store/schema.udb
+```
+
+```text
+wrote examples/store/typescript/unified_db_store.ts
+wrote examples/store/typescript/unified_db_identity.ts
+wrote examples/store/typescript/unified_db_tasks.ts
+wrote examples/store/typescript/unified_db.ts
+wrote examples/store/typescript/runtime/values.ts
+wrote examples/store/typescript/runtime/orm.ts
+wrote examples/store/typescript/runtime/postgres.ts
+wrote examples/store/typescript/runtime/kv.ts
+wrote examples/store/typescript/adapters/node-postgres.ts
+wrote examples/store/typescript/adapters/bun.ts
+wrote examples/store/typescript/adapters/node-redis.ts
+wrote examples/store/go/store/unified_db.go
+wrote examples/store/go/store/unified_db_runtime.go
+wrote examples/store/diagrams/er.mmd
+wrote examples/store/diagrams/class.mmd
+wrote examples/store/diagrams/usecase.mmd
+wrote examples/store/diagrams/sequence-Customer.mmd
+wrote examples/store/diagrams/sequence-Product.mmd
+wrote examples/store/diagrams/sequence-Order.mmd
+wrote examples/store/diagrams/sequence-Review.mmd
+wrote examples/store/diagrams/schema.drawio
+```
+
+Run again with `--upgrade-runtime` and nothing edited: the generated files are rewritten, and the owned files, already current, print nothing.
+
+```sh
+udb generate examples/store/schema.udb --upgrade-runtime
+```
+
+```text
+wrote examples/store/typescript/unified_db_store.ts
+wrote examples/store/typescript/unified_db_identity.ts
+wrote examples/store/typescript/unified_db_tasks.ts
+wrote examples/store/typescript/unified_db.ts
+wrote examples/store/go/store/unified_db.go
+wrote examples/store/diagrams/er.mmd
+wrote examples/store/diagrams/class.mmd
+wrote examples/store/diagrams/usecase.mmd
+wrote examples/store/diagrams/sequence-Customer.mmd
+wrote examples/store/diagrams/sequence-Product.mmd
+wrote examples/store/diagrams/sequence-Order.mmd
+wrote examples/store/diagrams/sequence-Review.mmd
+wrote examples/store/diagrams/schema.drawio
+```
+
+One Go client by hand:
+
+```sh
 udb generate examples/store/schema.udb --out ./db --package store --datasource store
 ```
 
@@ -127,56 +167,30 @@ wrote ./db/unified_db.go
 wrote ./db/unified_db_runtime.go
 ```
 
-On a schema with several datasources, leaving `--datasource` out fails with ``the go client holds one datasource; name it with `datasources "NAME"` ``: with `--out`, name it with `--datasource NAME`.
-
-There is no such shortcut for TypeScript; add a `generator typescript` block.
-
-### Output
-
-One line per file written: `wrote PATH`, `upgraded PATH`, `replaced (your copy is beside it as .bak) PATH`, or `kept, edited since it was written PATH`. Owned files that are kept as they are print nothing.
+Without `--datasource`, on this schema of three datasources (exit 1):
 
 ```text
-wrote db/unified_db_store.ts
-wrote db/unified_db_tasks.ts
-wrote db/unified_db.ts
-wrote db/runtime/values.ts
-wrote db/runtime/orm.ts
-wrote db/runtime/postgres.ts
-wrote db/runtime/kv.ts
-wrote db/adapters/node-postgres.ts
-wrote db/adapters/node-redis.ts
+examples/store/schema.udb: the go client holds one datasource; name it with `datasources "NAME"`
 ```
 
-When `gofmt` is installed, the generated Go file is formatted with it; the code compiles either way.
+### See also
 
-### What is not written
-
-Connection URLs are never written to a generated file: a client is handed its connection by your program. Generation does not connect, so it does not check that the database matches; push the schema before running the client.
-
-### Exit
-
-`0` when every generator ran. `1` when the schema is invalid, there is no generator block (and no `--out`), a generator's options are wrong, names collide in the client language, or a file that was not generated is in the way. `2` for a usage error.
+- [Clients](/docs/clients)
+- [`udb diagram`](#udb-diagram)
 
 ## udb diagram
 
-```text
+Write diagrams of the schema into DIR.
+
+### Synopsis
+
+```sh
 udb diagram [FILE] --format mermaid|drawio --out DIR [--diagrams LIST]
 ```
 
-Writes diagrams of the schema into `DIR`. A `generator mermaid` or `generator drawio` block does the same from `udb generate`.
+### Description
 
-### Flags
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--format FORMAT` | required | `mermaid` (one `.mmd` file per diagram) or `drawio` (`schema.drawio`, one page per diagram). |
-| `--out DIR` | required | The directory to write into, relative to the current directory. Created if missing. |
-| `--diagrams LIST` | all four | Which to draw: `er`, `class`, `usecase`, `sequence`, comma separated. |
-| `-h`, `--help` | | Show the command's help. |
-
-Leaving out `--format` or `--out` is a usage error (exit 2).
-
-### Diagrams
+Writes diagrams of the schema into `DIR`, which is created if missing. A `generator mermaid` or `generator drawio` block does the same from `udb generate`.
 
 | Name | Mermaid file | What it draws |
 | --- | --- | --- |
@@ -187,7 +201,28 @@ Leaving out `--format` or `--out` is a usage error (exit 2).
 
 The diagrams draw the whole schema, every datasource. They show the schema file, not a live database.
 
-### Example
+The files carry the `@generated` marker and follow the same rule as generated clients: a file at that path without the marker is not replaced. Schema text never becomes markup in a diagram: names and conditions are escaped.
+
+When the schema has nothing for the diagrams asked for, the command prints `FILE: nothing to draw` and writes nothing.
+
+### Flags
+
+| Flag | Value | Default | Meaning |
+| --- | --- | --- | --- |
+| `--format` | `FORMAT` | required | `mermaid` (one `.mmd` file each) or `drawio` (`schema.drawio`, a page each). |
+| `--out` | `DIR` | required | Directory to write into, relative to the current directory. |
+| `--diagrams` | `LIST` | all | `er`, `class`, `usecase`, `sequence`; comma separated. |
+| `-h`, `--help` | | | Show the command's help. |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The diagrams were written. |
+| `1` | The schema is invalid, the format or a diagram name is unknown, or a file that was not generated is in the way. |
+| `2` | Usage error, including `--format` or `--out` left out. |
+
+### Examples
 
 ```sh
 udb diagram examples/store/schema.udb --format mermaid --out docs
@@ -204,17 +239,30 @@ wrote docs/sequence-Review.mmd
 ```
 
 ```sh
-udb diagram schema.udb --format drawio --out docs --diagrams er,class
+udb diagram examples/store/schema.udb --format drawio --out docs --diagrams er,class
 ```
 
 ```text
 wrote docs/schema.drawio
 ```
 
-The files carry the `@generated` marker and follow the same rule as generated clients: a file at that path without the marker is not replaced. Schema text never becomes markup in a diagram: names and conditions are escaped.
+```sh
+udb diagram examples/store/schema.udb --out docs        # exit 2
+```
 
-When the schema has nothing for the diagrams asked for, the command prints `FILE: nothing to draw` and writes nothing.
+```text
+error: diagram needs --format and --out
+  run `udb --help` for usage
+```
 
-### Exit
+```sh
+udb diagram examples/store/schema.udb --format svg --out docs    # exit 1
+```
 
-`0` when the diagrams were written. `1` when the schema is invalid, the format or a diagram name is unknown, or a file that was not generated is in the way. `2` for a usage error.
+```text
+examples/store/schema.udb: unknown format `svg`; use mermaid or drawio
+```
+
+### See also
+
+- [`udb generate`](#udb-generate), with a `generator mermaid` or `generator drawio` block

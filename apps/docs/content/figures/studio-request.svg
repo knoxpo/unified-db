@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 360" role="img" aria-label="One request. The browser posts an action to /api/request. server.ts checks the Host, the Origin, the content type and that the action is on its list, then writes one JSON line with a request id to the udb _studio-session process. The session connects on first use, refusing a server version the datasource does not list, runs the query, and writes one JSON line back, which the server returns to the browser.">
+  <defs>
+    <marker id="udb-sreq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-primary)"/>
+    </marker>
+    <marker id="udb-sreq-reply" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="var(--color-fd-muted-foreground)"/>
+    </marker>
+  </defs>
+  <g font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="var(--color-fd-foreground)">
+    <g fill="none" stroke="var(--color-fd-border)" stroke-width="1.500" stroke-dasharray="4 4">
+      <path d="M100 50 V350"/>
+      <path d="M340 50 V350"/>
+      <path d="M600 50 V350"/>
+      <path d="M810 50 V350"/>
+    </g>
+    <g fill="var(--color-fd-background)" stroke="var(--color-fd-border)" stroke-width="1.500">
+      <rect x="40" y="10" width="120" height="40" rx="10"/>
+      <rect x="270" y="10" width="140" height="40" rx="10"/>
+      <rect x="510" y="10" width="180" height="40" rx="10" stroke="var(--color-fd-primary)"/>
+      <rect x="750" y="10" width="120" height="40" rx="10"/>
+      <rect x="350" y="100" width="210" height="44" rx="8"/>
+      <rect x="610" y="185" width="230" height="44" rx="8"/>
+    </g>
+    <g text-anchor="middle" font-weight="600">
+      <text x="100" y="35">Browser</text>
+      <text x="340" y="35">server.ts</text>
+      <text x="600" y="35">udb _studio-session</text>
+      <text x="810" y="35">PostgreSQL</text>
+    </g>
+    <g fill="none" stroke="var(--color-fd-primary)" stroke-width="1.500" marker-end="url(#udb-sreq-arrow)">
+      <path d="M100 85 H338"/>
+      <path d="M340 165 H598"/>
+      <path d="M600 250 H808"/>
+    </g>
+    <g fill="none" stroke="var(--color-fd-muted-foreground)" stroke-width="1.500" stroke-dasharray="5 4" marker-end="url(#udb-sreq-reply)">
+      <path d="M810 280 H602"/>
+      <path d="M600 310 H342"/>
+      <path d="M340 335 H102"/>
+    </g>
+    <g text-anchor="middle" font-size="12">
+      <text x="220" y="78">POST /api/request {action: "browse", …}</text>
+      <text x="455" y="119">own Host and Origin? JSON?</text>
+      <text x="455" y="136">an action on the list?</text>
+      <text x="470" y="158">one line: the request and a request_id</text>
+      <text x="725" y="204">first use: connect, and refuse</text>
+      <text x="725" y="221">a version the datasource does not list</text>
+      <text x="705" y="243">SELECT … one page</text>
+      <text x="705" y="273" fill="var(--color-fd-muted-foreground)">rows as text</text>
+      <text x="470" y="303" fill="var(--color-fd-muted-foreground)">one line: the result</text>
+      <text x="220" y="328" fill="var(--color-fd-muted-foreground)">JSON response</text>
+    </g>
+  </g>
+</svg>
