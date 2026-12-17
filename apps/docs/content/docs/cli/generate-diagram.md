@@ -44,6 +44,7 @@ generator drawio {
 | --- | --- | --- |
 | `typescript` | A typed client: `unified_db.ts` for one datasource; for several, `unified_db_<datasource>.ts` each and a `unified_db.ts` that opens them together. Plus the runtime and adapters, once. | `output`, `adapters`, `datasources` |
 | `go` | A typed client of one datasource, PostgreSQL or Redis: `unified_db.go`. Plus `unified_db_runtime.go`, once. | `output`, `package` (default `db`), `datasources` |
+| `rust` | A crate: `src/lib.rs` and one module per datasource, PostgreSQL or Redis. Plus `Cargo.toml` and the runtime modules, once. | `output`, `package` (the crate name, default `db`), `datasources` |
 | `mermaid` | One `.mmd` file per diagram. | `output`, `diagrams` |
 | `drawio` | `schema.drawio`, one page per diagram. | `output`, `diagrams` |
 

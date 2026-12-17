@@ -10,7 +10,7 @@ It is not a production-ready release. Formats, commands and generated code may c
 
 - **A schema language.** A `.udb` file declares `datasource` blocks (which servers), `model` blocks (tables in PostgreSQL, hashes in Redis), enums and JSON shapes, roles and access rules, and logic written as `fn`: functions, procedures, triggers and actions. See [the language](/docs/language).
 - **A command line.** `udb` reads the file and does the work: validate, diff, push, migration files, partitions, client generation, statistics and a local Studio. See [the CLI reference](/docs/cli).
-- **Generated clients.** `udb generate` writes a typed client for TypeScript or Go into your project, together with the runtime it runs on. No client package is installed. See [clients](/docs/clients).
+- **Generated clients.** `udb generate` writes a typed client for TypeScript, Go or Rust into your project, together with the runtime it runs on. No client package is installed. See [clients](/docs/clients).
 
 There is no server of its own and no query engine: the data lives in PostgreSQL and Redis, and the generated clients talk to them with ordinary drivers.
 
@@ -92,7 +92,7 @@ A datasource's `version` lists the major versions it may be applied to; a server
 ## Limits
 
 - Experimental: formats, commands and generated code may change.
-- Clients are generated for TypeScript and Go only. There is no Rust client.
+- Clients are generated for TypeScript, Go and Rust only. The three do not offer the same things: see the [feature table](/docs/clients#feature-table).
 - The Rust crates `udb` and `udb-schema` are not on crates.io; they are used by git or from a checkout.
 - Migration files (`udb migrate`) cover PostgreSQL only, and refuse `@@tenant`, range-partitioned and `@@shard` models: those go through `udb push`.
 - There is no `udb pull` (database to schema file) and there are no down migrations.
@@ -103,7 +103,7 @@ A datasource's `version` lists the major versions it may be applied to; a server
 
 ## Where to go next
 
-- [Installation](/docs/installation): the `udb` command, the Rust crates, and how the TypeScript and Go clients get into a project.
+- [Installation](/docs/installation): the `udb` command, the Rust crates, and how the TypeScript, Go and Rust clients get into a project.
 - [Getting started](/docs/getting-started): a first schema, pushed and called from a client.
 - [CLI reference](/docs/cli): every command and flag.
 - [The language](/docs/language): datasources, models, access rules, functions.

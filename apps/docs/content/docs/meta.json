@@ -23,7 +23,7 @@
     },
     {
       "title": "Clients",
-      "description": "The generated TypeScript and Go clients",
+      "description": "The generated TypeScript, Go and Rust clients",
       "sections": [{ "title": "API reference", "pages": ["clients"] }]
     }
   ]
