@@ -1,0 +1,86 @@
+/// A person.
+model User {
+  id          String       @id @default(uuid()) @db.Uuid
+  email       String       @unique @db.VarChar(320)
+  handle      String       @unique(map: "users_handle_unique")
+  role        Role         @default(MEMBER)
+  name        String       @default("")
+  age         Int?         @db.SmallInt
+  visits      Int          @default(0)
+  points      BigInt       @default(0)
+  score       Float        @default(0) @db.Real
+  ratio       Float        @default(1.5)
+  balance     Decimal      @default(0) @db.Decimal(12, 2)
+  active      Boolean      @default(true)
+  avatar      Bytes?
+  settings    Json         @default("{}")
+  tags        String[]
+  seenAt      DateTime     @default(now()) @db.Timestamptz(6)
+  bornOn      DateTime?    @db.Date
+  wakeAt      DateTime?    @db.Time(0)
+  localAt     DateTime?    @db.Timestamp(3)
+  /// When the row was made.
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @default(now()) @updatedAt @map("updated_at")
+  managerId   String?      @map("manager_id") @db.Uuid
+  manager     User?        @relation("management", fields: [managerId], references: [id])
+  reports     User[]       @relation("management")
+  posts       Post[]
+  memberships Membership[]
+  profile     Profile?
+
+  @@index([role, createdAt])
+  @@map("users")
+}
+
+model Profile {
+  userId String @id @map("user_id") @db.Uuid
+  bio    String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("profiles")
+}
+
+model Team {
+  orgId   String       @map("org_id")
+  id      Int
+  name    String
+  members Membership[]
+
+  @@id([orgId, id])
+  @@unique([orgId, name])
+  @@map("teams")
+}
+
+model Membership {
+  orgId  String @map("org_id")
+  teamId Int    @map("team_id")
+  userId String @map("user_id") @db.Uuid
+  team   Team   @relation(fields: [orgId, teamId], references: [orgId, id], onDelete: Cascade, onUpdate: NoAction)
+  user   User   @relation(fields: [userId], references: [id])
+
+  @@id([orgId, teamId, userId])
+}
+
+model Post {
+  id          Int                      @id @default(autoincrement())
+  number      Int                      @default(dbgenerated("nextval('post_number_seq'::regclass)"))
+  slug        String                   @default(dbgenerated("'p_'::text || md5((random())::text)"))
+  authorId    String                   @map("author_id") @db.Uuid
+  title       String
+  body        String
+  status      Status                   @default(open)
+  labels      String[]
+  data        Json                     @default("{}")
+  publishedAt DateTime?                @map("published_at")
+  search      Unsupported("tsvector")? @default(dbgenerated("to_tsvector('simple'::regconfig, ((title || ' '::text) || body))")) @map("search_document")
+  author      User                     @relation(fields: [authorId], references: [id], onDelete: Restrict)
+
+  @@unique([authorId, slug], map: "posts_one_slug")
+  @@index([labels], type: Gin)
+  @@index([data(ops: JsonbPathOps)], map: "posts_data_path", type: Gin)
+  @@index([search], map: "posts_search", type: Gin)
+  @@index([authorId], map: "posts_published", where: raw("(published_at IS NOT NULL)"))
+  @@index([status], type: Hash)
+  @@map("posts")
+}

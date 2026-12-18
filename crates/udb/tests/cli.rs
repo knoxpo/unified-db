@@ -46,6 +46,7 @@ fn root_help_lists_every_command() {
             "studio",
             "generate",
             "diagram",
+            "import",
             "completions",
             "help",
         ] {
@@ -289,4 +290,66 @@ fn generate_out_writes_the_client_generator_names() {
         assert!(stderr.contains(problem), "{stderr}");
         assert!(!directory.path().join("x").exists());
     }
+}
+
+#[test]
+fn import_prisma_converts_the_files_named_or_writes_nothing() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prisma");
+    let (schema, domain) = (
+        format!("{fixtures}/schema.prisma"),
+        format!("{fixtures}/domain.prisma"),
+    );
+    let (code, stdout, stderr) = run(&["import", "prisma", &schema, &domain]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.starts_with(
+        "// Converted from Prisma by `udb import prisma schema.prisma domain.prisma`."
+    ));
+    udb_schema::parse(&stdout).unwrap();
+    // Notes, at their place in the Prisma file, go to standard error.
+    assert!(
+        stderr.contains("domain.prisma:") && stderr.contains("note: `Membership.team`: onUpdate"),
+        "{stderr}"
+    );
+    // --out writes the same text.
+    let directory = tempfile::tempdir().unwrap();
+    let out = directory.path().join("schema.udb");
+    let out = out.to_str().unwrap();
+    let (code, written, _) = run(&["import", "prisma", &schema, &domain, "--out", out]);
+    assert_eq!((code, written.as_str()), (Some(0), ""));
+    assert_eq!(std::fs::read_to_string(out).unwrap(), stdout);
+    // The importer validates what it wrote: `udb validate` agrees.
+    let (code, said, stderr) = run(&["validate", out]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(said.contains("valid for PostgreSQL, 5 tables"), "{said}");
+
+    // A refused construct: every refusal as file:line:col, exit 1, nothing written.
+    let refused = directory.path().join("bad.prisma");
+    std::fs::write(
+        &refused,
+        "model A {\n  id Int @id\n  b  Decimal\n  @@fulltext([b])\n}\n",
+    )
+    .unwrap();
+    let refused = refused.to_str().unwrap();
+    let target = directory.path().join("never.udb");
+    let target = target.to_str().unwrap();
+    let (code, stdout, stderr) = run(&["import", "prisma", refused, "--out", target]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{refused}:3:6: `Decimal`")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("{refused}:4:3: @@fulltext")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("2 constructs refused; nothing was written"),
+        "{stderr}"
+    );
+    assert!(!std::path::Path::new(target).exists());
+
+    // Without files it is a wrong command line; its help is there without a database.
+    let (code, _, stderr) = run(&["import", "prisma"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(help(&["help", "import", "prisma"]).contains("--out FILE"));
 }

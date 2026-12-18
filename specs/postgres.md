@@ -28,6 +28,7 @@ udb studio FILE [--port PORT] [--open]    the web Studio on every datasource
 udb generate FILE          every client and diagram the file's generator blocks name
 udb generate FILE --out DIR [--package NAME]    one Go client, by hand
 udb diagram FILE --format mermaid|drawio --out DIR [--diagrams LIST]
+udb import prisma FILE... [--out FILE]    a Prisma schema as a udb schema (see Moving from Prisma)
 udb help [COMMAND]         the full help of a command; also COMMAND --help
 udb completions bash|zsh|fish    a shell completion script
 ```
@@ -143,6 +144,91 @@ by `udb partitions` outside the files, and a shadow database has no Citus worker
 `push` for those. There are no down migrations. Two migrations cannot be written within one
 second. Nothing stops a `push` to a database that has migration files; `migrate dev` then
 reports the difference. A shadow database on another server (`--shadow-url`) is not built.
+
+## Moving from Prisma
+
+```
+udb import prisma schema.prisma [domain.prisma …] [--out schema.udb]
+```
+
+`udb import prisma` converts the files of a Prisma schema (a multi-file schema is every
+file named) into one udb schema, so a Prisma and PostgreSQL project can keep its database
+and move to udb. It reads the files alone and connects to nothing. Without `--out` the
+schema goes to standard output. Notes go to standard error, each at its place in a Prisma
+file, for what converts but behaves differently. A construct udb cannot hold as Prisma's
+migrations made it is refused, every one as `file:line:col: message`; then nothing is
+written and the command exits 1. The text produced is parsed and formatted by udb before it
+is written; a schema it refuses would be a bug in the importer.
+
+| Prisma | udb |
+| --- | --- |
+| `datasource` with provider `"postgresql"` | no datasource block: the schema targets one PostgreSQL |
+| `generator`, `previewFeatures` | dropped |
+| `enum` | `enum` |
+| `model`, `@@map("t")`, `@@schema("s")` | `model`, `@@map("t")`, `@@namespace("s")` |
+| `String`, `@db.Text` / `@db.VarChar(n)` / `@db.Uuid` | `Text` / `Varchar(n)` / `Uuid` |
+| `Boolean` | `Bool` |
+| `Int`, `@db.Integer` / `@db.SmallInt` | `Int @db(Int32)` / `Int @db(Int16)` |
+| `BigInt` | `Int` |
+| `Float`, `@db.DoublePrecision` / `@db.Real` | `Float` / `Float @db(Float32)` |
+| `Decimal @db.Decimal(p, s)`, `p` ≤ 38 | `Decimal(p, s)` |
+| `DateTime` | `Timestamp(3) @db(NoTimeZone)`, Prisma's `timestamp(3)` |
+| `@db.Timestamptz(p)` / `@db.Timestamp(p)` | `Timestamp(p)` / `Timestamp(p) @db(NoTimeZone)`; `p` = 6 is plain `Timestamp` |
+| `@db.Date`, `@db.Time(p)` | `Date`, `Time(p)` (6: `Time`) |
+| `Json`, `Bytes` | `Json` (jsonb), `Bytes` |
+| `T[]`, `T?` | `T[]`, `T?` |
+| `Unsupported("t")? @default(dbgenerated("SQL"))` | `@@generated(column: …, type: "t", sql: "SQL")`; an `@@index` naming it indexes `expressions: ["column"]` |
+| `@id`, `@@id([a, b])` | `@id`, `@@id([a, b])` (the key's name is `<table>_pkey` in both) |
+| `@unique`, `@@unique([a, b])` | the same; with a `map:` other than `<table>_<columns>_key`, or a `where:`, `@@index([…], name: "map", unique: true)` |
+| `@map`, `@updatedAt` | `@map`, `@updatedAt` |
+| `@default(autoincrement())`, `now()`, a literal | the same; a `Json` literal is `sql: "'…'::jsonb"`, a `Decimal` one `sql: "…"` |
+| `@default(uuid())` | `uuid()` on a `Uuid` field, `sql: "gen_random_uuid()::text"` on a text one |
+| `@default(cuid())`, `nanoid()`, `ulid()` | no default, and a note: Prisma's client made the value, so a create gives it |
+| `@default(dbgenerated("nextval('s'::regclass)"))` on an `Int` | `@default(sequence: "s")` |
+| `@default(dbgenerated("SQL"))` | `@default(sql: "SQL")` |
+| `@relation(name?, fields, references, onDelete?)` | `@relation("name"?, fields:, references:, onDelete:)`; without `onDelete`, Prisma's own: `Restrict` when required, `SetNull` when optional |
+| `onUpdate` | dropped, with a note when it is not `Cascade`: udb restricts updates of a referenced key |
+| back-references (`Post[]`, `Profile?`) | the same |
+| `@@index([f], map?, type?, where: raw("SQL"))` | `@@index([f], name: "map", type: Gin \| Hash \| Gist \| Brin, where: "SQL")`; a name equal to `<table>_<columns>_idx` is left out, `BTree` is the default |
+| `@@index([f(ops: JsonbPathOps)], type: Gin)` | `ops: [f: "jsonb_path_ops"]`: Prisma's class in PostgreSQL's spelling |
+| `///` comments | `///` comments |
+
+Refused, with the reason at the place:
+
+- a datasource provider other than `"postgresql"`, and `relationMode = "prisma"` (the database
+  then has no foreign keys); `view` and composite `type` blocks;
+- `@map` on an enum value, `@@map` or `@@schema` on an enum: udb names an enum's type and
+  values as written, in `public`;
+- `@ignore` and `@@ignore`; a model without `@id` or `@@id`;
+- native types udb has no storage for (`@db.Char`, `@db.Xml`, `@db.Inet`, `@db.Money`,
+  `@db.Timetz`, `@db.Oid`, …), `@db.VarChar` without a length, `@db.Decimal` without
+  precision, `Decimal` without `@db.Decimal` (Prisma's `decimal(65,30)`; udb's precision is at
+  most 38), `@db.Json` (udb's `Json` is jsonb);
+- `Unsupported(…)` without `@default(dbgenerated("SQL"))`, a required one (a generated column
+  may be null), and a second one in a model (udb takes one `@@generated` per model);
+- list defaults (`@default([])`), `uuid(7)`, `dbgenerated()` without its text, a sequence on a
+  field that is not `Int`, string defaults on `DateTime` and `Bytes` fields;
+- `onDelete: NoAction` and `SetDefault`; a foreign key `map:` other than
+  `<table>_<columns>_fkey`, which is udb's name for it;
+- an implicit many-to-many relation (two list fields, no join model): Prisma keeps its rows in
+  a table of its own, so declare the join model;
+- `sort: Desc` and `length:` on an index field, `type: SpGist`, `clustered`, `@@fulltext`, a
+  `where:` that is not `raw("SQL")`;
+- a name Prisma derives that is longer than PostgreSQL's 63 bytes: the database holds a
+  shortened one, so give it `map:` with that name.
+
+Limits. Prisma Migrate creates a list column without `NOT NULL`, and udb's `T[]` is `NOT
+NULL`: against such a column a push sets `NOT NULL`, which fails while a row holds NULL, and
+each list field gets a note. `@updatedAt` is set by a trigger on update; Prisma's client also
+set it on create, so a required one without a default gets a note. A `timestamptz(6)` column
+is `Timestamp` in udb, which a plan compares with PostgreSQL's spelling `timestamp with time
+zone` and so reports as a type change; an index with a `type`, `ops` or `where` is compared
+by the comment udb keeps on it, which Prisma's has not, so a plan drops and makes it again
+under its name. Recording those as they are is adoption's work, which this command does not do.
+`crates/udb/tests/prisma.rs` applies the SQL Prisma Migrate writes for
+`crates/udb/tests/fixtures/prisma` and checks that the converted schema plans no table or
+column to create or drop there, and that pushing it leaves every column type, index and
+constraint as Prisma made it.
 
 ## Statistics
 

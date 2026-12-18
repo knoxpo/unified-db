@@ -14,6 +14,7 @@ mod model;
 pub mod owned;
 mod parse;
 mod print;
+pub mod prisma;
 pub mod raw_sql;
 pub mod redis;
 

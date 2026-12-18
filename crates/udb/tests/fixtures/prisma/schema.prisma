@@ -1,0 +1,21 @@
+// A Prisma schema in two files, as `prisma migrate` would apply it: migration.sql beside it.
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// What a member may do.
+enum Role {
+  ADMIN
+  MEMBER
+}
+
+enum Status {
+  open
+  done
+}
