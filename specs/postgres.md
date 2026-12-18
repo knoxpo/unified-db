@@ -251,7 +251,7 @@ db.Routed()                                                // Route{Target, Stan
 
 | Call | Goes to |
 | --- | --- |
-| a model read outside a transaction: TypeScript `findMany`, `findFirst`, `findUnique`, `count`, `aggregate`, `groupBy`, includes, `traverse`, `search`, `nearest`; Go `FindMany`, `FindFirst`, `Count` | a standby |
+| a model read outside a transaction: TypeScript `findMany`, `findFirst`, `findUnique`, `count`, `aggregate`, `groupBy`, includes, `traverse`, `search`, `nearest`; Go `FindMany`, `FindFirst`, `Count`, `Aggregate`, `GroupBy` | a standby |
 | a `function` proven to only read (no write, no procedure, only functions that themselves only read, no `MemoryOnly` model) | a standby |
 | a transaction that only reads: TypeScript `db.read(…)` and `db.as(…, …, { read: true })`; Go `db.Read` and `db.AsRead` | a standby |
 | any other function, a `procedure`, an `action`, every write | the primary |
@@ -689,8 +689,11 @@ in `crates/udb/tests/cli.rs`.
   release accepts them.
 - Vector fields in the editor grammars, and `@@vectorIndex` completion.
 - MySQL. CockroachDB is untested.
-- In the Go client: nested writes (use `Tx`), conditions inside JSON (use `Raw`), ordering
-  or limiting the records a loader returns per parent, and aggregates other than `Count`.
+- In the Go client: nested writes in an update (connect, disconnect or delete of related
+  records; use `Tx`), nested writes on a client limited by `Shard`, conditions on list or
+  free `Json` members of a declared type and JSON paths outside a declared type (use `Raw`),
+  aggregates over columns other than numbers and times, `Having` in `Aggregate` (only
+  `GroupBy` takes it), and ordering or limiting the records a loader returns per parent.
 - Owned runtime files do not receive fixes by themselves: `udb generate --upgrade-runtime`
   brings unedited ones up to date, and an edited one only with `--yes`.
 - Formatting inside routine bodies.
@@ -742,11 +745,37 @@ formats them when it is installed.
   error's SQLSTATE on either driver. `db.Read(ctx, func(tx *DB) error)` runs a transaction
   that only reads, and `db.AsRead` one as a role (see Cluster, read routing).
 - Each model has a struct, a `…Create` input and a `Table` with `Create`, `FindMany`,
-  `FindFirst`, `Count`, `Update`, `Delete`, `Search` and `Nearest`. In the create input a
+  `FindFirst`, `Count`, `Aggregate`, `GroupBy`, `Update`, `Delete`, `Search` and `Nearest`. In the create input a
   defaulted or nullable column is nil-able; nil leaves the column to the database. A nullable
   column with a default therefore cannot be created as NULL.
 - Conditions are typed per column (`PostCols.Views.Gte(5).And(…)`); values always travel as
   arguments. `Update` and `Delete` refuse the empty condition; `All()` means every row.
+- Each column's type in `…Cols` carries what PostgreSQL serves for it. `Int` and `Float`
+  columns are `NumCol`, `Decimal` `DecimalCol`, `Timestamp` and `Date` `TimeCol`: they make
+  aggregates (`Sum`, `Avg`, `Min`, `Max`; a time column `Min` and `Max`), each an `Agg[T]`.
+  `db.Post.Aggregate(ctx, where, aggs...)` reads them in one statement as `Totals` (`Count`
+  always, each aggregate by `agg.Of(totals)`, nil for NULL: over no rows, or only NULLs).
+  `db.Post.GroupBy(ctx, GroupQuery{By, Aggregates, Where, Having, OrderBy, Limit, Offset})`
+  returns one `Grouped[Post]` per group: `Key` is a `Post` with the `By` columns filled,
+  `Count` and the aggregates as in `Totals`. `Having` is a condition over aggregates
+  (`sum.Gt(4)`, `CountRows().Gte(2)`), `OrderBy` may name an aggregate (`sum.Desc()`), and
+  groups come in `By` order otherwise. A sum of an `Int` column is read back as an `int64`
+  (`sum(…)::bigint`): one beyond it is an error (SQLSTATE 22003), never rounded. `Avg` of a
+  number is a `float64`; a `Decimal`'s aggregates stay `Decimal`. `GroupBy` refuses an empty
+  `By` and a column of another model.
+- A `T[]` column stored as a PostgreSQL array is a `ListCol[E]`: `Has(v)` (`col @> $1`),
+  `HasSome(vs)` (`&&`), `HasEvery(vs)` (`@>`) and `IsEmpty()` (`col = '{}'`), the operators a
+  GIN index on the column serves. `HasSome` of none matches nothing, `HasEvery` of none every
+  list; a NULL list matches none of them. A list of lists stays a plain `Col`; a list of a
+  declared type is one JSON value.
+- A `Json` column, or one of a declared type or a list of one, is a `JSONCol` with
+  `Contains(json.RawMessage)`: jsonb containment, `col @> $1::jsonb`. A declared type's column
+  also has `Member`, its members as typed operands: `PostCols.Meta.Member.Minutes().Gte(2)` is
+  `("meta"->>'minutes')::bigint >= $1`. `Int` members read as `bigint`, `Float` as `float8`,
+  `Bool` as `boolean`, `Text` and enums as text; a nested type is a further `Member` method
+  (`Member.Home().Lat()`). A member that is absent or JSON null is NULL. Lists and free `Json`
+  members have no member condition, as in the TypeScript client. Members compare and order;
+  they cannot be set or grouped by.
 - Each traversal field (`following Customer[] @edge(Follows.followee)` on Customer) adds
   `ReachCustomerFollowing(ctx, key, hops)`. An edge between two models allows `hops` 0 or 1.
 - Each relation field is a field on the model struct (`*Target` or `[]Target`) that queries
@@ -757,6 +786,16 @@ formats them when it is installed.
   `cond` exists (any related record, for the zero `Cond`). It nests through further relations.
   `Not(...)` of it means no related record matches; a record whose own key is NULL matches
   neither form.
+- A create input also has a field per relation. A to-one relation whose key the model holds
+  is a `*ToOne[TargetCreate]`: `Connect` a condition exactly one existing record must match,
+  or `Create` one to make first (with its own nested writes); its key fills the new record's
+  key fields. A list back-reference is a `[]TargetCreate`, a to-one back-reference a
+  `*TargetCreate`: created after the record, their key fields filled from it. All of it runs
+  in one transaction, or a savepoint inside `Tx`: everything is written or nothing. Inside
+  `As` with client-checked rules each record passes the role's rules. The record returned has
+  its relation fields empty (`Load…` fills them). A client limited by `Shard` refuses nested
+  writes. Key fields given beside a relation input are overwritten, as the TypeScript client
+  does.
 - Types: `Int` `int64`, `Uuid` `string`, `Timestamp` and `Date` `time.Time`, `Decimal`
   `Decimal` (PostgreSQL's text, such as `"12.50"`, never a float), `Time` `TimeOfDay`
   (`"15:04:05.999999"`), `Interval` `Interval` (PostgreSQL's text), `Json`

@@ -394,6 +394,7 @@ switches have no syntax.
   declared type a struct or interface, but only the database refuses a value of the
   wrong shape. The TypeScript client filters on Bool, Int, Float, Text and enum members,
   also through nested types: `where: { contact: { member: { home: { lat: { gte: 48.5 } } } } }`.
+  An `Int` member compares as a 64-bit integer, a `Float` member as double precision.
   List and free `Json` members have no member filter.
 - **Storage.** A collection is durable unless it says `@@storage(MemoryOnly)`. A push
   changes the policy of an existing table with `ALTER TABLE … SET LOGGED` or `UNLOGGED`.
@@ -1215,7 +1216,13 @@ Per declared `type`: an interface. Per model: an interface, and a delegate with
 models), `reach` (traversal fields), `search` (models with a search index), `nearest`
 (vector fields) and `patchJson`. Conditions cover comparisons, `in` and `notIn`, null
 tests, text matching, `AND`/`OR`/`NOT`, and relation conditions `some`, `every`, `none`,
-`is`, `isNot`. Nested writes are `create`, `connect`, `disconnect` and `delete` inside
+`is`, `isNot`. A list of scalars, stored as a PostgreSQL array, also takes `has` (`@>` one
+value), `hasSome` (`&&`), `hasEvery` (`@>`) and `isEmpty` (`= '{}'`, or `<>` for `false`),
+the operators a GIN index serves; `hasSome: []` matches nothing, `hasEvery: []` every
+list, and a null list none of them. A list of lists, or of a declared type, has none.
+`groupBy` takes `having`, shaped as its results: `count`, and `sum`, `avg`, `min`, `max` by
+field, each a value or comparison operators, with `AND`, `OR` and `NOT`
+(`having: { sum: { views: { gt: 10 } }, count: { gte: 2 } }`). `aggregate` takes none. Nested writes are `create`, `connect`, `disconnect` and `delete` inside
 `data`. The `Orm` class offers the same operations by model and field name for code that
 has no generated types, taking the schema model JSON, with `select` and raw SQL
 (`queryRaw`, `executeRaw`).
@@ -1235,7 +1242,8 @@ Known costs, marked in the code:
 - `createMany` sends one `INSERT` per record.
 - `updateMany`/`deleteMany` with a relation condition first read the matching
   primary keys.
-- A cursor pages by primary key only. `groupBy` has no `HAVING`.
+- A cursor pages by primary key only. `groupBy` orders groups by its `by` fields and takes
+  no `orderBy`, `take` or `skip`.
 - `upsert` is a lookup followed by a create or an update in one transaction.
 
 | Schema type | Read as | Written as |

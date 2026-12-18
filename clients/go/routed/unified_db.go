@@ -106,8 +106,8 @@ type Standbys struct {
 }
 
 // Route gives the client standbys to read from. Table reads outside a transaction (FindMany,
-// FindFirst, Count), and functions that only read, then go to one of them in turn; everything
-// else stays on the primary. A client never reads from a standby anything older than its own
+// FindFirst, Count, Aggregate, GroupBy), and functions that only read, then go to one of them
+// in turn; everything else stays on the primary. A client never reads from a standby anything older than its own
 // last write, nor one further behind than the schema's lag for it. It checks first that the
 // client's own connection is the primary and each standby is one, and refuses otherwise.
 func (d *DB) Route(ctx context.Context, s Standbys) error {
