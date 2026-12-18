@@ -202,6 +202,9 @@ pub(crate) fn check_model(schema: &Schema, source: &str, m: &Model) -> Result<()
     if let Some((field, _)) = m.scalars().find(|(_, s)| s.db.is_some()) {
         return Err(no(&format!("`{field}`: @db")));
     }
+    if !m.generated.is_empty() {
+        return Err(no("@@generated"));
+    }
     if let Some((field, _)) = m.scalars().find(|(_, s)| s.updated_at) {
         return Err(no(&format!("`{field}`: @updatedAt")));
     }

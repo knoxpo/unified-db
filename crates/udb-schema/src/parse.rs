@@ -961,6 +961,7 @@ fn build_model(
         indexes: Vec::new(),
         json_indexes: Vec::new(),
         vector_indexes: Vec::new(),
+        generated: Vec::new(),
         search: Vec::new(),
         checks: Vec::new(),
         edge: None,
@@ -1348,6 +1349,11 @@ fn build_model(
                 });
             }
             "check" => model.checks.push(string(args.need("expression")?)?),
+            "generated" => model.generated.push(Generated {
+                column: string(args.need("column")?)?,
+                ty: string(args.need("type")?)?,
+                sql: string(args.need("sql")?)?,
+            }),
             "map" => model.table = string(args.need("name")?)?,
             "namespace" => model.namespace = string(args.need("name")?)?,
             "was" => model.was = Some(string(args.need("name")?)?),

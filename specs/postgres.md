@@ -428,6 +428,7 @@ Source: `crates/udb/src/studio.rs`.
 | `@@check` | `CHECK`, text passed as written |
 | `@@jsonIndex` | index on `JSON_VALUE(column, path RETURNING type)` |
 | `@@search` | GIN index on a weighted `tsvector` expression; with `stored: "column"`, a `tsvector GENERATED ALWAYS AS (…) STORED` column of that name (its expression also its comment) and a GIN index on it |
+| `@@generated` | `name type GENERATED ALWAYS AS (sql) STORED`, the text also the column's comment, which a push compares; a changed expression is `SET EXPRESSION` |
 | `Vector(n)` | `vector(n)` of the pgvector extension, which the push creates |
 | `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | HNSW index with the metric's operator class, `WHERE (…)` with `where` |
 | `@@namespace` | schema |

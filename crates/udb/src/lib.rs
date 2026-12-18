@@ -831,6 +831,19 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
             generated: false,
         });
     }
+    // `@@generated`: columns the database computes and the model does not expose.
+    for g in &model.generated {
+        table.columns.push(Column {
+            name: g.column.clone(),
+            ty: g.ty.clone(),
+            nullable: true,
+            default: Some(g.sql.clone()),
+            was: None,
+            noted: true,
+            sequence: None,
+            generated: true,
+        });
+    }
     // `@@search(stored: …)`: the weighted document as a stored generated column. PostgreSQL
     // rewrites the expression, so its text travels as the column's comment.
     for search in &model.search {

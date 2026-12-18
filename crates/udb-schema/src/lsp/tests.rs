@@ -83,6 +83,7 @@ model Ledger {
   @@index([tags], type: Gin, ops: [tags: "array_ops"], where: "code <> ''")
   @@index(expressions: ["lower(code)"], name: "ledger_code_ci")
   @@search(name: "ledger_text", fields: [code], stored: "ledger_doc")
+  @@generated(column: "ledger_words", type: "tsvector", sql: "to_tsvector('simple', code)")
 }
 role reader
 auth {

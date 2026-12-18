@@ -615,7 +615,14 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 27] = [
+const ATTRIBUTES: [Attribute; 28] = [
+    attribute(
+        "generated",
+        true,
+        "generated(column: \"$1\", type: \"$2\", sql: \"$3\")",
+        &["column", "type", "sql"],
+        "A stored generated column the database computes from this model's columns and the model does not expose, such as a `tsvector` for full-text search.",
+    ),
     attribute(
         "updatedAt",
         false,

@@ -3896,3 +3896,27 @@ fn sql_blocks_keep_their_text_and_name_what_they_make() {
             .contains("starts with CREATE")
     );
 }
+
+#[test]
+fn generated_columns_are_named_typed_and_checked() {
+    let source = "model Task {\n  id Int @id\n  title Text\n  body Text\n  @@generated(column: \"search_document\", type: \"tsvector\", sql: \"to_tsvector('simple', title || ' ' || body)\")\n  @@index(expressions: [\"search_document\"], name: \"task_search\", type: Gin)\n}\n";
+    let s = parse(source).unwrap();
+    assert_eq!(s.model("Task").unwrap().generated[0].ty, "tsvector");
+    assert_eq!(parse(&print(&s)).unwrap(), s);
+    for (from, to, message) in [
+        (
+            "column: \"search_document\"",
+            "column: \"title\"",
+            "needs a new column name",
+        ),
+        (
+            "type: \"tsvector\"",
+            "type: \"TSVECTOR; DROP\"",
+            "needs a new column name",
+        ),
+        ("title || ' ' || body", "nope", "unknown column `nope`"),
+    ] {
+        let err = parse(&source.replace(from, to)).unwrap_err().to_string();
+        assert!(err.contains(message), "{to}: {err}");
+    }
+}

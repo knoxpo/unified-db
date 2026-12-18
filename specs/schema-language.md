@@ -283,6 +283,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […], …)` | full-text index over `Text` fields; query-time arguments below |
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |
 | `@@check("age >= 0")` | a condition every row satisfies: one SQL expression over the model's own column names; repeatable |
+| `@@generated(column: "name", type: "tsvector", sql: "to_tsvector('simple', title)")` | a stored generated column the database computes from the model's own columns (the SQL checked like `@@check`) and the model does not expose; `type` as PostgreSQL's `format_type` spells it; an `@@index(expressions: ["name"], …)` may index it; PostgreSQL only |
 | `@@storage(MemoryOnly)` | an `UNLOGGED` table on PostgreSQL (default durable; see `specs/postgres.md`) |
 | `@@partition(range: f, every: day \| month \| year, ahead: n, keep: n)`, `(list: f, values: [g: ["v", …]])`, `(hash: f, count: n)` | the collection is stored in pieces by one field; PostgreSQL only (see Partitions) |
 | `@@tenant` | one copy of the collection per tenant; PostgreSQL only (see Tenants) |

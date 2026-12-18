@@ -2094,3 +2094,32 @@ sql $$ CREATE TRIGGER tasks_key BEFORE INSERT ON tasks FOR EACH ROW EXECUTE FUNC
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn generated_columns_push_index_and_then_plan_nothing() {
+    let Some((mut client, drop)) = database("generated_columns") else {
+        return;
+    };
+    let source = "model Task {
+  id    Int  @id
+  key   Text
+  title Text
+  @@map(\"tasks\")
+  @@generated(column: \"search_document\", type: \"tsvector\", sql: \"to_tsvector('simple', key || ' ' || title)\")
+  @@index(expressions: [\"search_document\"], name: \"tasks_search\", type: Gin)
+}";
+    push(&mut client, &state(source));
+    client
+        .batch_execute("INSERT INTO tasks VALUES (1, 'PL-1', 'fix bolt'), (2, 'PL-2', 'paint')")
+        .unwrap();
+    let id: i64 = client
+        .query_one(
+            "SELECT id FROM tasks WHERE search_document @@ to_tsquery('simple', 'bolt')",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(id, 1);
+    std::mem::drop(client);
+    drop();
+}

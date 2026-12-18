@@ -434,6 +434,10 @@ pub struct Model {
     /// Nearest-neighbor indexes over `Vector` fields. PostgreSQL only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vector_indexes: Vec<VectorIndex>,
+    /// `@@generated(column: …, type: …, sql: …)`: stored generated columns the database keeps
+    /// and the model does not expose. PostgreSQL only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated: Vec<Generated>,
     pub search: Vec<Search>,
     pub edge: Option<Edge>,
     /// Fields such as `following Customer[] @edge(Follows.followee)`: the records one
@@ -1580,9 +1584,28 @@ impl Schema {
             check_expression(check, &columns)
                 .map_err(|e| at(&format!("@@check `{check}`: {e}")))?;
         }
+        // A generated column is computed from the model's own columns, never from another
+        // generated one; an index may name it.
+        let stored = m.search.iter().filter_map(|s| s.stored.clone());
+        let mut kept: Vec<String> = columns.iter().cloned().chain(stored).collect();
+        for g in &m.generated {
+            let ty_ok = !g.ty.is_empty()
+                && g.ty.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b" _(),[]".contains(&b)
+                });
+            if !valid_name(&g.column) || kept.contains(&g.column) || !ty_ok {
+                return Err(at(&format!(
+                    "@@generated `{}` needs a new column name and a type as PostgreSQL spells it, such as \"tsvector\"",
+                    g.column
+                )));
+            }
+            check_expression(&g.sql, &columns)
+                .map_err(|e| at(&format!("@@generated `{}`: {e}", g.column)))?;
+            kept.push(g.column.clone());
+        }
         for i in &m.indexes {
             for e in i.expressions.iter().chain(&i.predicate) {
-                check_expression(e, &columns)
+                check_expression(e, &kept)
                     .map_err(|err| at(&format!("index `{}`: `{e}` {err}", i.name)))?;
             }
         }
@@ -2026,4 +2049,14 @@ fn check_expression(sql: &str, columns: &[String]) -> std::result::Result<(), St
         ControlFlow::Break(message) => Err(message),
         ControlFlow::Continue(()) => Ok(()),
     }
+}
+
+/// One `@@generated` column: its name, its PostgreSQL type as `format_type` spells it, and
+/// the SQL expression over the model's own columns that computes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Generated {
+    pub column: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub sql: String,
 }

@@ -399,6 +399,14 @@ pub fn print(schema: &Schema) -> String {
             settings(&mut attr, &s.settings);
             attrs.push(attr + ")");
         }
+        for g in &m.generated {
+            attrs.push(format!(
+                "@@generated(column: {}, type: {}, sql: {})",
+                quote(&g.column),
+                quote(&g.ty),
+                quote(&g.sql)
+            ));
+        }
         if m.table != m.name {
             attrs.push(format!("@@map({})", quote(&m.table)));
         }
