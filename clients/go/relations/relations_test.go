@@ -154,3 +154,63 @@ func TestRelationsLoadInOneQueryEachAndFilterAcrossTables(t *testing.T) {
 		t.Fatalf("reports %+v %+v", big[0].Reports, big[2].Reports)
 	}
 }
+
+// A nested create fills key fields across a composite key (a room's building and number)
+// and a nullable one (a manager), in both directions, and a self relation.
+func TestNestedCreatesFillCompositeAndNullableKeys(t *testing.T) {
+	url := os.Getenv("UDB_PG_RELATIONS_URL")
+	if url == "" {
+		t.Skip("set UDB_PG_RELATIONS_URL")
+	}
+	ctx := context.Background()
+	db := New(open(t, url))
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, clear := range []func() (int64, error){
+		func() (int64, error) { return db.Seat.Delete(ctx, All()) },
+		func() (int64, error) { return db.Room.Delete(ctx, All()) },
+		func() (int64, error) { return db.Person.Delete(ctx, All()) },
+	} {
+		_, err := clear()
+		must(err)
+	}
+	// A room and its seats: each seat gets the room's building and number.
+	_, err := db.Room.Create(ctx, RoomCreate{Building: "east", Number: 7, Name: "Lab", Seats: []SeatCreate{{Id: 1}, {Id: 2}}})
+	must(err)
+	// A manager created first, with a report of her own, and a seat connected by the room.
+	bob, err := db.Person.Create(ctx, PersonCreate{Id: 2, Name: "Bob",
+		Manager: &ToOne[PersonCreate]{Create: &PersonCreate{Id: 1, Name: "Ann", Reports: []PersonCreate{{Id: 3, Name: "Cy"}}}},
+		Seats:   []SeatCreate{{Id: 3, Room: &ToOne[RoomCreate]{Connect: RoomCols.Building.Eq("east").And(RoomCols.Number.Eq(7))}}},
+	})
+	must(err)
+	if bob.ManagerId == nil || *bob.ManagerId != 1 {
+		t.Fatalf("bob's manager %v", bob.ManagerId)
+	}
+	people, err := db.Person.FindMany(ctx, Query{OrderBy: []OrderBy{PersonCols.Id.Asc()}})
+	must(err)
+	managers := map[int64]*int64{}
+	for _, p := range people {
+		managers[p.Id] = p.ManagerId
+	}
+	if len(people) != 3 || managers[1] != nil || *managers[2] != 1 || *managers[3] != 1 {
+		t.Fatalf("people %+v", people)
+	}
+	seats, err := db.Seat.FindMany(ctx, Query{OrderBy: []OrderBy{SeatCols.Id.Asc()}})
+	must(err)
+	type at struct {
+		building string
+		number   int64
+		person   *int64
+	}
+	var got []at
+	for _, s := range seats {
+		got = append(got, at{s.Building, s.Number, s.PersonId})
+	}
+	if want := []at{{"east", 7, nil}, {"east", 7, nil}, {"east", 7, ptr(int64(2))}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("seats %+v", got)
+	}
+}
