@@ -20,6 +20,26 @@ type PostMeta struct {
 	Featured *bool    `json:"featured,omitempty"`
 }
 
+// PostMetaMembers are the members of a PostMeta inside a JSON column, for conditions.
+type PostMetaMembers struct{ p jsonPath }
+
+// Minutes is the member `minutes`; absent or null, it is NULL.
+func (m PostMetaMembers) Minutes() Operand[int64] {
+	return member[int64](m.p, "minutes", "bigint")
+}
+
+// Featured is the member `featured`; absent or null, it is NULL.
+func (m PostMetaMembers) Featured() Operand[bool] {
+	return member[bool](m.p, "featured", "boolean")
+}
+
+// PostMetaCol is a column holding a PostMeta: Contains, and conditions on its members through
+// Member, such as Member.Minutes().
+type PostMetaCol struct {
+	JSONCol[PostMeta]
+	Member PostMetaMembers
+}
+
 type User struct {
 	Id        string    `json:"id"`
 	Email     string    `json:"email"`
@@ -37,6 +57,8 @@ type UserCreate struct {
 	Name      string
 	Role      *Role
 	CreatedAt *time.Time
+	// Posts, when set, are created after this record, pointing at it.
+	Posts []PostCreate
 }
 
 // UserCols are User's columns, for conditions, ordering and updates.
@@ -45,13 +67,13 @@ var UserCols = struct {
 	Email     TextCol
 	Name      TextCol
 	Role      Col[Role]
-	CreatedAt Col[time.Time]
+	CreatedAt TimeCol
 }{
-	Id:        Col[string]{"\"id\""},
-	Email:     TextCol{Col[string]{"\"email\""}},
-	Name:      TextCol{Col[string]{"\"name\""}},
-	Role:      Col[Role]{"\"role\""},
-	CreatedAt: Col[time.Time]{"\"created_at\""},
+	Id:        col[string]("\"id\""),
+	Email:     textCol("\"email\""),
+	Name:      textCol("\"name\""),
+	Role:      col[Role]("\"role\""),
+	CreatedAt: timeCol("\"created_at\""),
 }
 
 func destsUser(m *User) []any {
@@ -93,25 +115,28 @@ type PostCreate struct {
 	Views     *int64
 	Meta      PostMeta
 	Embedding Vector
+	// Author, when set, connects or creates the User this record points at, and fills
+	// its key fields.
+	Author *ToOne[UserCreate]
 }
 
 // PostCols are Post's columns, for conditions, ordering and updates.
 var PostCols = struct {
-	Id        Col[int64]
+	Id        NumCol[int64]
 	AuthorId  Col[string]
 	Title     TextCol
 	Body      TextCol
-	Views     Col[int64]
-	Meta      Col[PostMeta]
+	Views     NumCol[int64]
+	Meta      PostMetaCol
 	Embedding VectorCol
 }{
-	Id:        Col[int64]{"\"id\""},
-	AuthorId:  Col[string]{"\"author_id\""},
-	Title:     TextCol{Col[string]{"\"title\""}},
-	Body:      TextCol{Col[string]{"\"body\""}},
-	Views:     Col[int64]{"\"views\""},
-	Meta:      Col[PostMeta]{"\"meta\""},
-	Embedding: VectorCol{Col[Vector]{"\"embedding\""}},
+	Id:        numCol[int64]("\"id\""),
+	AuthorId:  col[string]("\"author_id\""),
+	Title:     textCol("\"title\""),
+	Body:      textCol("\"body\""),
+	Views:     numCol[int64]("\"views\""),
+	Meta:      PostMetaCol{jsonCol[PostMeta]("\"meta\""), PostMetaMembers{jsonPath("\"meta\"")}},
+	Embedding: vectorCol("\"embedding\""),
 }
 
 func destsPost(m *Post) []any {
@@ -145,8 +170,8 @@ var FollowsCols = struct {
 	FollowerId Col[string]
 	FolloweeId Col[string]
 }{
-	FollowerId: Col[string]{"\"follower\""},
-	FolloweeId: Col[string]{"\"followee\""},
+	FollowerId: col[string]("\"follower\""),
+	FolloweeId: col[string]("\"followee\""),
 }
 
 func destsFollows(m *Follows) []any {
@@ -172,10 +197,10 @@ type FeedCacheCreate struct {
 // FeedCacheCols are FeedCache's columns, for conditions, ordering and updates.
 var FeedCacheCols = struct {
 	UserId  Col[string]
-	PostIds Col[[]int64]
+	PostIds ListCol[int64]
 }{
-	UserId:  Col[string]{"\"user_id\""},
-	PostIds: Col[[]int64]{"\"post_ids\""},
+	UserId:  col[string]("\"user_id\""),
+	PostIds: listCol[int64]("\"post_ids\""),
 }
 
 func destsFeedCache(m *FeedCache) []any {
@@ -227,8 +252,8 @@ var clientRules = map[string]tableRules{}
 func New(q Querier) *DB {
 	return &DB{
 		q:         q,
-		User:      Table[User, UserCreate]{q: q, name: "\"public\".\"users\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsUser, insert: insertUser, search: map[string]searchIndex{}, model: "User"},
-		Post:      Table[Post, PostCreate]{q: q, name: "\"public\".\"posts\"", columns: []string{"\"id\"", "\"author_id\"", "\"title\"", "\"body\"", "\"views\"", "\"meta\"", "\"embedding\""}, key: []string{"\"id\""}, dests: destsPost, insert: insertPost, search: map[string]searchIndex{"post_text": {document: "setweight(to_tsvector('english', coalesce(\"body\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"title\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Post"},
+		User:      Table[User, UserCreate]{q: q, name: "\"public\".\"users\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsUser, insert: insertUser, search: map[string]searchIndex{}, model: "User", nested: nestedUser, deep: createUser},
+		Post:      Table[Post, PostCreate]{q: q, name: "\"public\".\"posts\"", columns: []string{"\"id\"", "\"author_id\"", "\"title\"", "\"body\"", "\"views\"", "\"meta\"", "\"embedding\""}, key: []string{"\"id\""}, dests: destsPost, insert: insertPost, search: map[string]searchIndex{"post_text": {document: "setweight(to_tsvector('english', coalesce(\"body\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"title\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Post", nested: nestedPost, deep: createPost},
 		Follows:   Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}, model: "Follows"},
 		FeedCache: Table[FeedCache, FeedCacheCreate]{q: q, name: "\"public\".\"feed_cache\"", columns: []string{"\"user_id\"", "\"post_ids\""}, key: []string{"\"user_id\""}, dests: destsFeedCache, insert: insertFeedCache, search: map[string]searchIndex{}, model: "FeedCache"},
 	}
@@ -285,6 +310,30 @@ func WhereUserPosts(cond Cond) Cond {
 	return related([]string{"\"id\""}, "Post", "\"public\".\"posts\"", []string{"\"author_id\""}, cond)
 }
 
+// nestedUser says a UserCreate also writes related records.
+func nestedUser(in UserCreate) bool {
+	return len(in.Posts) > 0
+}
+
+// createUser writes a UserCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createUser(ctx context.Context, d *DB, in UserCreate) (User, error) {
+	var zero User
+	rel0 := in.Posts
+	in.Posts = nil
+	row, err := d.User.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel0 {
+		child.AuthorId = row.Id
+		if _, err := d.Post.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
+}
+
 // ReachUserFollowing returns the User records within `hops` steps (at most 8) of the
 // User with this primary key, walking Follows edges towards `followee`, nearest first.
 func (d *DB) ReachUserFollowing(ctx context.Context, key0 string, hops int) ([]User, error) {
@@ -325,6 +374,30 @@ func (d *DB) LoadPostAuthor(ctx context.Context, records []Post) error {
 // Cond asks only that one exists. Not(WherePostAuthor(cond)) matches those with none.
 func WherePostAuthor(cond Cond) Cond {
 	return related([]string{"\"author_id\""}, "User", "\"public\".\"users\"", []string{"\"id\""}, cond)
+}
+
+// nestedPost says a PostCreate also writes related records.
+func nestedPost(in PostCreate) bool {
+	return in.Author != nil
+}
+
+// createPost writes a PostCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createPost(ctx context.Context, d *DB, in PostCreate) (Post, error) {
+	var zero Post
+	if in.Author != nil {
+		parent, err := toOne(ctx, d.User, in.Author)
+		if err != nil {
+			return zero, err
+		}
+		in.AuthorId = parent.Id
+		in.Author = nil
+	}
+	row, err := d.Post.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	return row, nil
 }
 
 // As runs fn in one transaction as the role auth names, with auth's values set for that

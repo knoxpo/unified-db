@@ -7,7 +7,21 @@ use udb_schema::{Arity, Model, Schema, Shard, Type};
 pub const MARKER: &str = "// @generated";
 const RUNTIME: &str = include_str!("runtime.go");
 /// Names the runtime declares; a model, enum or type with one of them would not compile.
-const RESERVED: [&str; 24] = [
+const RESERVED: [&str; 38] = [
+    "Operand",
+    "Column",
+    "NumCol",
+    "DecimalCol",
+    "TimeCol",
+    "ListCol",
+    "JSONCol",
+    "Agg",
+    "Aggregate",
+    "CountRows",
+    "Totals",
+    "GroupQuery",
+    "Grouped",
+    "ToOne",
     "DB",
     "New",
     "Querier",
@@ -94,6 +108,213 @@ fn scanner(ty: &Type) -> Option<&'static str> {
 fn optional(ty: &Type) -> Result<String> {
     let (name, nilable) = column_type(ty)?;
     Ok(if nilable { name } else { format!("*{name}") })
+}
+
+/// The type of a column in `…Cols` and the Go expression that makes it, from the column's
+/// quoted SQL name: each type gets the conditions and aggregates PostgreSQL serves for it.
+fn column_kind(ty: &Type, column: &str) -> Result<(String, String)> {
+    let base = column_type(ty)?.0;
+    Ok(match ty {
+        Type::Text | Type::Varchar(_) => ("TextCol".into(), format!("textCol({column})")),
+        Type::Vector(_) => ("VectorCol".into(), format!("vectorCol({column})")),
+        Type::Int | Type::Float => (
+            format!("NumCol[{base}]"),
+            format!("numCol[{base}]({column})"),
+        ),
+        Type::Decimal { .. } => ("DecimalCol".into(), format!("decimalCol({column})")),
+        Type::Timestamp | Type::TimestampP(_) | Type::Date => {
+            ("TimeCol".into(), format!("timeCol({column})"))
+        }
+        Type::Json => (
+            format!("JSONCol[{base}]"),
+            format!("jsonCol[{base}]({column})"),
+        ),
+        // A declared type: containment, and its members through Member.
+        Type::Composite(name) => {
+            let name = exported(name);
+            (
+                format!("{name}Col"),
+                format!(
+                    "{name}Col{{jsonCol[{name}]({column}), {name}Members{{jsonPath({column})}}}}"
+                ),
+            )
+        }
+        // A list of a declared type is one JSON value; any other list a PostgreSQL array.
+        Type::Array(_) if scanner(ty) == Some("scanJSON") => (
+            format!("JSONCol[{base}]"),
+            format!("jsonCol[{base}]({column})"),
+        ),
+        Type::Array(inner) if !matches!(**inner, Type::Array(_)) => {
+            let element = column_type(inner)?.0;
+            (
+                format!("ListCol[{element}]"),
+                format!("listCol[{element}]({column})"),
+            )
+        }
+        _ => (format!("Col[{base}]"), format!("col[{base}]({column})")),
+    })
+}
+
+/// Per declared type: `…Members`, its members inside a JSON column as operands of
+/// conditions, read as the member's type the way PostgreSQL's `->>` and a cast read them,
+/// and `…Col`, a column holding it. Lists and free `Json` members have no member condition.
+fn members(t: &udb_schema::TypeDef, w: &mut String) -> Result<()> {
+    let name = exported(&t.name);
+    for made in [format!("{name}Col"), format!("{name}Members")] {
+        if RESERVED.contains(&made.as_str()) {
+            return Err(format!(
+                "type {}: the Go client names a type {made} itself; rename the type",
+                t.name
+            ));
+        }
+    }
+    let (mut methods, mut example) = (String::new(), None);
+    for f in &t.fields {
+        let (go, key) = (exported(&f.name), quoted(&f.name)?);
+        if matches!(
+            f.ty,
+            Type::Bool | Type::Int | Type::Float | Type::Text | Type::Enum(_) | Type::Composite(_)
+        ) {
+            example.get_or_insert_with(|| go.clone());
+        }
+        let cast = match &f.ty {
+            Type::Bool => "boolean",
+            Type::Int => "bigint",
+            Type::Float => "float8",
+            Type::Text | Type::Enum(_) => "",
+            Type::Composite(inner) => {
+                let inner = exported(inner);
+                let _ = writeln!(
+                    methods,
+                    "// {go} is the {inner} at `{}`; absent, its members are NULL.\nfunc (m {name}Members) {go}() {inner}Members {{\n\treturn {inner}Members{{m.p.object({key})}}\n}}\n",
+                    f.name
+                );
+                continue;
+            }
+            _ => continue,
+        };
+        let ty = column_type(&f.ty)?.0;
+        let _ = writeln!(
+            methods,
+            "// {go} is the member `{}`; absent or null, it is NULL.\nfunc (m {name}Members) {go}() Operand[{ty}] {{\n\treturn member[{ty}](m.p, {key}, {})\n}}\n",
+            f.name,
+            quoted(cast)?
+        );
+    }
+    let _ = writeln!(
+        w,
+        "// {name}Members are the members of a {name} inside a JSON column, for conditions.\ntype {name}Members struct{{ p jsonPath }}\n\n{methods}// {name}Col is a column holding a {name}: Contains, and conditions on its members through\n// Member{}.\ntype {name}Col struct {{\n\tJSONCol[{name}]\n\tMember {name}Members\n}}\n",
+        example.map_or(String::new(), |go| format!(", such as Member.{go}()"))
+    );
+    Ok(())
+}
+
+/// For each relation a create may write: a field on `…Create`, and `nested…` and `create…`,
+/// which write a to-one parent first (connected or created), then the row, then the records
+/// that point at it, filling the key fields of each from the other. False when the model has
+/// no relation.
+fn nested_writes(
+    schema: &Schema,
+    m: &Model,
+    create: &mut String,
+    methods: &mut String,
+) -> Result<bool> {
+    let name = exported(&m.name);
+    // Whether a field is a pointer on the create input, and on the record.
+    let pointer = |model: &Model, field: &str, input: bool| -> Result<bool> {
+        let s = model
+            .scalar(field)
+            .ok_or_else(|| format!("{}.{field}: refers to an undeclared field", model.name))?;
+        let optional = optional(&s.ty)?.starts_with('*');
+        Ok(optional && (s.nullable || (input && s.default.is_some())))
+    };
+    // `dst = src` between a create input's field and a record's.
+    let assign = |dst: String, dst_ptr: bool, src: String, src_ptr: bool, what: &str| match (
+        dst_ptr, src_ptr,
+    ) {
+        (true, false) => format!("\t{dst} = refTo({src})\n"),
+        (false, true) => format!(
+            "\tif {src} == nil {{\n\t\treturn zero, errors.New({})\n\t}}\n\t{dst} = *{src}\n",
+            quoted(&format!("{what}: the key it points at is NULL")).unwrap_or_default()
+        ),
+        _ => format!("\t{dst} = {src}\n"),
+    };
+    let (mut any, mut parents, mut take, mut children) =
+        (Vec::new(), String::new(), String::new(), String::new());
+    for (i, (field, r)) in m.relations().enumerate() {
+        let missing = || format!("{}.{field}: refers to an undeclared field", m.name);
+        let target = schema.model(&r.model).ok_or_else(missing)?;
+        let (go, other) = (exported(field), exported(&target.name));
+        let what = format!("{}.{field}", m.name);
+        if r.owns_key() {
+            let _ = writeln!(
+                create,
+                "\t// {go}, when set, connects or creates the {other} this record points at, and fills\n\t// its key fields.\n\t{go} *ToOne[{other}Create]"
+            );
+            let _ = write!(
+                parents,
+                "\tif in.{go} != nil {{\n\t\tparent, err := toOne(ctx, d.{other}, in.{go})\n\t\tif err != nil {{\n\t\t\treturn zero, err\n\t\t}}\n"
+            );
+            for (local, remote) in r.fields.iter().zip(&r.references) {
+                let line = assign(
+                    format!("in.{}", exported(local)),
+                    pointer(m, local, true)?,
+                    format!("parent.{}", exported(remote)),
+                    pointer(target, remote, false)?,
+                    &what,
+                );
+                parents += &line;
+            }
+            let _ = writeln!(parents, "\t\tin.{go} = nil\n\t}}");
+            any.push(format!("in.{go} != nil"));
+            continue;
+        }
+        let (_, owner) = schema.owner(m, r).ok_or_else(missing)?;
+        let many = r.arity == Arity::Many;
+        let var = format!("rel{i}");
+        let _ = writeln!(
+            create,
+            "\t// {go}, when set, are created after this record, pointing at it.\n\t{go} {}{other}Create",
+            if many { "[]" } else { "*" }
+        );
+        let _ = writeln!(take, "\t{var} := in.{go}\n\tin.{go} = nil");
+        let mut fill = String::new();
+        for (local, remote) in owner.references.iter().zip(&owner.fields) {
+            fill += &assign(
+                format!("child.{}", exported(remote)),
+                pointer(target, remote, true)?,
+                format!("row.{}", exported(local)),
+                pointer(m, local, false)?,
+                &what,
+            );
+        }
+        let (head, check) = match many {
+            true => (
+                format!("\tfor _, child := range {var} {{\n"),
+                format!("len(in.{go}) > 0"),
+            ),
+            false => (
+                format!("\tif {var} != nil {{\n\t\tchild := *{var}\n"),
+                format!("in.{go} != nil"),
+            ),
+        };
+        let _ = write!(
+            children,
+            "{head}{}\t\tif _, err := d.{other}.Create(ctx, child); err != nil {{\n\t\t\treturn zero, err\n\t\t}}\n\t}}\n",
+            fill
+        );
+        any.push(check);
+    }
+    if any.is_empty() {
+        return Ok(false);
+    }
+    let _ = writeln!(
+        methods,
+        "// nested{name} says a {name}Create also writes related records.\nfunc nested{name}(in {name}Create) bool {{\n\treturn {}\n}}\n\n\
+         // create{name} writes a {name}Create with its related records, inside the transaction\n// Create opened: a to-one parent first, then the row, then the records that point at it.\nfunc create{name}(ctx context.Context, d *DB, in {name}Create) ({name}, error) {{\n\tvar zero {name}\n{parents}{take}\trow, err := d.{name}.Create(ctx, in)\n\tif err != nil {{\n\t\treturn zero, err\n\t}}\n{children}\treturn row, nil\n}}\n",
+        any.join(" || ")
+    );
+    Ok(true)
 }
 
 /// How SQL names a model's table. A tenant table has no schema: the connection's search path,
@@ -717,6 +938,9 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             t.fields.len()
         );
     }
+    for t in &schema.types {
+        members(t, &mut w)?;
+    }
     let mut tables = String::new();
     let mut fields = String::new();
     let mut methods = String::new();
@@ -739,17 +963,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
                 None => write!(dests, "&m.{go}, "),
             };
             columns.push(column.clone());
-            let (col, value) = match &s.ty {
-                Type::Text | Type::Varchar(_) => (
-                    "TextCol".to_string(),
-                    format!("TextCol{{Col[string]{{{column}}}}}"),
-                ),
-                Type::Vector(_) => (
-                    "VectorCol".to_string(),
-                    format!("VectorCol{{Col[Vector]{{{column}}}}}"),
-                ),
-                _ => (format!("Col[{base}]"), format!("Col[{base}]{{{column}}}")),
-            };
+            let (col, value) = column_kind(&s.ty, &column).map_err(context)?;
             let _ = writeln!(cols, "\t{go} {col}");
             let _ = writeln!(col_values, "\t{go}: {value},");
             if s.nullable || s.default.is_some() {
@@ -771,6 +985,7 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
             }
         }
         relations(schema, m, &mut record, &mut methods)?;
+        let nested = nested_writes(schema, m, &mut create, &mut methods)?;
         let _ = writeln!(w, "type {name} struct {{\n{record}}}\n");
         let _ = writeln!(
             w,
@@ -816,12 +1031,16 @@ fn models(schema: &Schema, package: &str) -> Result<String> {
         let _ = writeln!(fields, "\t{name} Table[{name}, {name}Create]");
         let _ = writeln!(
             tables,
-            "\t\t{name}: Table[{name}, {name}Create]{{q: q, name: {}, columns: []string{{{}}}, key: []string{{{}}}, dests: dests{name}, insert: insert{name}, search: map[string]searchIndex{{{}}}, model: {}{}}},",
+            "\t\t{name}: Table[{name}, {name}Create]{{q: q, name: {}, columns: []string{{{}}}, key: []string{{{}}}, dests: dests{name}, insert: insert{name}, search: map[string]searchIndex{{{}}}, model: {}{}{}}},",
             quoted(&table_ref(m))?,
             columns.join(", "),
             key.join(", "),
             search.trim_end_matches(", "),
             quoted(&m.name)?,
+            match nested {
+                true => format!(", nested: nested{name}, deep: create{name}"),
+                false => String::new(),
+            },
             // A mirror is read here and written where it is published.
             match schema.mirrors.contains(&m.name) {
                 true => ", mirror: true",
@@ -1119,6 +1338,84 @@ mod tests {
         let runtime = include_str!("runtime.go");
         assert_eq!(runtime.matches("= t.scoped(").count(), 4);
         assert!(runtime.contains("this client is limited to"));
+    }
+
+    /// Each column gets the conditions and aggregates PostgreSQL serves for its type: numbers
+    /// and times aggregate, a PostgreSQL array has the array operators, a list of a declared
+    /// type is JSON, and a declared type's scalar members are read with the cast of their
+    /// type. Every relation a create may write is a field of the create input.
+    #[test]
+    fn columns_are_typed_for_their_conditions_and_creates_write_relations() {
+        let source = "enum Kind {\n  a\n  b\n}\ntype Geo {\n  lat Float\n  tags Text[]\n  free Json?\n}\n\
+            type Card {\n  rank Int\n  kind Kind?\n  ok Bool\n  name Text\n  home Geo?\n  spots Geo[]\n}\n\
+            model Org {\n  id Int @id\n  people Person[]\n  boss Person? @relation(\"boss\")\n}\n\
+            model Person {\n  id Int @id\n  orgId Int\n  bossOf Int? @unique\n  price Decimal(10, 2)\n  born Date\n  at Timestamp\n  \
+            tags Text[]\n  grid Int[][]\n  card Card\n  spots Geo[]\n  doc Json\n  org Org @relation(fields: [orgId], references: [id])\n  \
+            led Org? @relation(\"boss\", fields: [bossOf], references: [id])\n}";
+        let go = &generate(&udb_schema::parse(source).unwrap(), "app").unwrap()[0].1;
+        for expected in [
+            "\tId NumCol[int64]\n",
+            "\tPrice DecimalCol\n",
+            "\tBorn TimeCol\n",
+            "\tAt TimeCol\n",
+            "\tTags ListCol[string]\n",
+            "\tGrid Col[[][]int64]\n",
+            "\tCard CardCol\n",
+            "\tSpots JSONCol[[]Geo]\n",
+            "\tDoc JSONCol[json.RawMessage]\n",
+            "Card: CardCol{jsonCol[Card](\"\\\"card\\\"\"), CardMembers{jsonPath(\"\\\"card\\\"\")}},",
+            "return member[int64](m.p, \"rank\", \"bigint\")",
+            "return member[Kind](m.p, \"kind\", \"\")",
+            "return member[bool](m.p, \"ok\", \"boolean\")",
+            "return member[string](m.p, \"name\", \"\")",
+            "return member[float64](m.p, \"lat\", \"float8\")",
+            "func (m CardMembers) Home() GeoMembers {\n\treturn GeoMembers{m.p.object(\"home\")}",
+            // A to-one parent, children, and a back-reference to one child.
+            "\tOrg *ToOne[OrgCreate]\n",
+            "\tPeople []PersonCreate\n",
+            "\tBoss *PersonCreate\n",
+            "in.OrgId = parent.Id",
+            "in.BossOf = refTo(parent.Id)",
+            "child.OrgId = row.Id",
+            "child.BossOf = refTo(row.Id)",
+            "return len(in.People) > 0 || in.Boss != nil",
+            "nested: nestedPerson, deep: createPerson}",
+        ] {
+            assert!(go.contains(expected), "{expected}\n{go}");
+        }
+        // Lists and free Json members have no member condition.
+        for absent in [
+            "func (m GeoMembers) Tags(",
+            "func (m GeoMembers) Free(",
+            "func (m CardMembers) Spots(",
+        ] {
+            assert!(!go.contains(absent), "{absent}");
+        }
+        // A model without relations writes plainly.
+        let plain = &generate(
+            &udb_schema::parse("model T {\n  id Int @id\n}").unwrap(),
+            "app",
+        )
+        .unwrap()[0]
+            .1;
+        assert!(!plain.contains("nested:") && !plain.contains("func createT("));
+        // A declared type whose column type would be one of the runtime's is refused.
+        let clash = "type List {\n  a Int\n}\nmodel T {\n  id Int @id\n  l List\n}";
+        let error = generate(&udb_schema::parse(clash).unwrap(), "app").unwrap_err();
+        assert!(error.contains("ListCol"), "{error}");
+        // The runtime aggregates and filters through arguments only, and refuses what it
+        // cannot check or scope.
+        let runtime = include_str!("runtime.go");
+        for expected in [
+            "return agg[T](\"sum(\" + c.name + \")::bigint\")",
+            "c.name + \" @> \" + mark + \"::jsonb\", args: []any{doc}",
+            "HAVING \" + number(having.sql, len(where.args))",
+            "having, err := t.checked(request.Having)",
+            "nested writes are not built for a client limited by Shard",
+            "inner.checkedAs(t.role)",
+        ] {
+            assert!(runtime.contains(expected), "{expected}");
+        }
     }
 
     /// Between two models a traversal is one step, and a reached record whose key equals the

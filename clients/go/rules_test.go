@@ -135,6 +135,41 @@ func TestAsAppliesClientCheckedRules(t *testing.T) {
 	if n, err := db.Post.Count(ctx, ours); err != nil || n != 2 {
 		t.Fatalf("posts after a refused delete: %d, %v", n, err)
 	}
+	// Aggregates and groups count only the rows the role may read, and never a hidden column.
+	must(as(ann.Id, func(tx *DB) error {
+		totals, err := tx.Post.Aggregate(ctx, ours, PostCols.Id.Max())
+		if err != nil || totals.Count != 1 || *PostCols.Id.Max().Of(totals) != 9101 {
+			t.Fatalf("reader aggregates %+v, %v", totals, err)
+		}
+		groups, err := tx.Post.GroupBy(ctx, GroupQuery{By: []Column{PostCols.AuthorId}, Where: ours})
+		if err != nil || len(groups) != 1 || groups[0].Key.AuthorId != ann.Id {
+			t.Fatalf("reader groups %+v, %v", groups, err)
+		}
+		return nil
+	}))
+	refused(asRoleNamed(ann.Id, "auditor", func(tx *DB) error {
+		_, err := tx.Post.Aggregate(ctx, ours, PostCols.Views.Sum())
+		return err
+	}), `"views" does not exist`)
+	refused(as(ann.Id, func(tx *DB) error {
+		_, err := tx.Post.GroupBy(ctx, GroupQuery{By: []Column{PostCols.AuthorId}, Where: ours, Having: Raw("count(*) > ?", 0)})
+		return err
+	}), "not checked by the client")
+	// A nested create applies the same rules to every record it writes: connecting Bob makes
+	// a post the reader may not create, and nothing is written.
+	refused(as(ann.Id, func(tx *DB) error {
+		_, err := tx.Post.Create(ctx, PostCreate{Id: 9105, Title: "x", Body: "x", Meta: PostMeta{Tags: []string{}, Minutes: 1},
+			Author: &ToOne[UserCreate]{Connect: UserCols.Id.Eq(ann.Id)}})
+		if err != nil {
+			return err
+		}
+		_, err = tx.Post.Create(ctx, PostCreate{Id: 9106, Title: "x", Body: "x", Meta: PostMeta{Tags: []string{}, Minutes: 1},
+			Author: &ToOne[UserCreate]{Connect: UserCols.Id.Eq(bob.Id)}})
+		return err
+	}), "connect: 0 User records match")
+	if n, err := db.Post.Count(ctx, PostCols.Id.In(9105, 9106)); err != nil || n != 0 {
+		t.Fatalf("nested creates inside a refused As stood: %d, %v", n, err)
+	}
 	// What the client cannot see into is refused.
 	refused(as(ann.Id, func(tx *DB) error {
 		_, err := tx.Post.FindMany(ctx, Query{Where: Raw(`"id" = ?`, 9102)})

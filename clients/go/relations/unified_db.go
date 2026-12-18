@@ -22,17 +22,24 @@ type PersonCreate struct {
 	Id        int64
 	Name      string
 	ManagerId *int64
+	// Manager, when set, connects or creates the Person this record points at, and fills
+	// its key fields.
+	Manager *ToOne[PersonCreate]
+	// Reports, when set, are created after this record, pointing at it.
+	Reports []PersonCreate
+	// Seats, when set, are created after this record, pointing at it.
+	Seats []SeatCreate
 }
 
 // PersonCols are Person's columns, for conditions, ordering and updates.
 var PersonCols = struct {
-	Id        Col[int64]
+	Id        NumCol[int64]
 	Name      TextCol
-	ManagerId Col[int64]
+	ManagerId NumCol[int64]
 }{
-	Id:        Col[int64]{"\"id\""},
-	Name:      TextCol{Col[string]{"\"name\""}},
-	ManagerId: Col[int64]{"\"manager_id\""},
+	Id:        numCol[int64]("\"id\""),
+	Name:      textCol("\"name\""),
+	ManagerId: numCol[int64]("\"manager_id\""),
 }
 
 func destsPerson(m *Person) []any {
@@ -60,17 +67,19 @@ type RoomCreate struct {
 	Building string
 	Number   int64
 	Name     string
+	// Seats, when set, are created after this record, pointing at it.
+	Seats []SeatCreate
 }
 
 // RoomCols are Room's columns, for conditions, ordering and updates.
 var RoomCols = struct {
 	Building TextCol
-	Number   Col[int64]
+	Number   NumCol[int64]
 	Name     TextCol
 }{
-	Building: TextCol{Col[string]{"\"building\""}},
-	Number:   Col[int64]{"\"number\""},
-	Name:     TextCol{Col[string]{"\"name\""}},
+	Building: textCol("\"building\""),
+	Number:   numCol[int64]("\"number\""),
+	Name:     textCol("\"name\""),
 }
 
 func destsRoom(m *Room) []any {
@@ -99,19 +108,25 @@ type SeatCreate struct {
 	Building string
 	Number   int64
 	PersonId *int64
+	// Room, when set, connects or creates the Room this record points at, and fills
+	// its key fields.
+	Room *ToOne[RoomCreate]
+	// Person, when set, connects or creates the Person this record points at, and fills
+	// its key fields.
+	Person *ToOne[PersonCreate]
 }
 
 // SeatCols are Seat's columns, for conditions, ordering and updates.
 var SeatCols = struct {
-	Id       Col[int64]
+	Id       NumCol[int64]
 	Building TextCol
-	Number   Col[int64]
-	PersonId Col[int64]
+	Number   NumCol[int64]
+	PersonId NumCol[int64]
 }{
-	Id:       Col[int64]{"\"id\""},
-	Building: TextCol{Col[string]{"\"building\""}},
-	Number:   Col[int64]{"\"number\""},
-	PersonId: Col[int64]{"\"person_id\""},
+	Id:       numCol[int64]("\"id\""),
+	Building: textCol("\"building\""),
+	Number:   numCol[int64]("\"number\""),
+	PersonId: numCol[int64]("\"person_id\""),
 }
 
 func destsSeat(m *Seat) []any {
@@ -152,9 +167,9 @@ var clientRules = map[string]tableRules{}
 func New(q Querier) *DB {
 	return &DB{
 		q:      q,
-		Person: Table[Person, PersonCreate]{q: q, name: "\"public\".\"people\"", columns: []string{"\"id\"", "\"name\"", "\"manager_id\""}, key: []string{"\"id\""}, dests: destsPerson, insert: insertPerson, search: map[string]searchIndex{}, model: "Person"},
-		Room:   Table[Room, RoomCreate]{q: q, name: "\"public\".\"rooms\"", columns: []string{"\"building\"", "\"number\"", "\"name\""}, key: []string{"\"building\"", "\"number\""}, dests: destsRoom, insert: insertRoom, search: map[string]searchIndex{}, model: "Room"},
-		Seat:   Table[Seat, SeatCreate]{q: q, name: "\"public\".\"seats\"", columns: []string{"\"id\"", "\"building\"", "\"number\"", "\"person_id\""}, key: []string{"\"id\""}, dests: destsSeat, insert: insertSeat, search: map[string]searchIndex{}, model: "Seat"},
+		Person: Table[Person, PersonCreate]{q: q, name: "\"public\".\"people\"", columns: []string{"\"id\"", "\"name\"", "\"manager_id\""}, key: []string{"\"id\""}, dests: destsPerson, insert: insertPerson, search: map[string]searchIndex{}, model: "Person", nested: nestedPerson, deep: createPerson},
+		Room:   Table[Room, RoomCreate]{q: q, name: "\"public\".\"rooms\"", columns: []string{"\"building\"", "\"number\"", "\"name\""}, key: []string{"\"building\"", "\"number\""}, dests: destsRoom, insert: insertRoom, search: map[string]searchIndex{}, model: "Room", nested: nestedRoom, deep: createRoom},
+		Seat:   Table[Seat, SeatCreate]{q: q, name: "\"public\".\"seats\"", columns: []string{"\"id\"", "\"building\"", "\"number\"", "\"person_id\""}, key: []string{"\"id\""}, dests: destsSeat, insert: insertSeat, search: map[string]searchIndex{}, model: "Seat", nested: nestedSeat, deep: createSeat},
 	}
 }
 
@@ -254,6 +269,46 @@ func WherePersonSeats(cond Cond) Cond {
 	return related([]string{"\"id\""}, "Seat", "\"public\".\"seats\"", []string{"\"person_id\""}, cond)
 }
 
+// nestedPerson says a PersonCreate also writes related records.
+func nestedPerson(in PersonCreate) bool {
+	return in.Manager != nil || len(in.Reports) > 0 || len(in.Seats) > 0
+}
+
+// createPerson writes a PersonCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createPerson(ctx context.Context, d *DB, in PersonCreate) (Person, error) {
+	var zero Person
+	if in.Manager != nil {
+		parent, err := toOne(ctx, d.Person, in.Manager)
+		if err != nil {
+			return zero, err
+		}
+		in.ManagerId = refTo(parent.Id)
+		in.Manager = nil
+	}
+	rel1 := in.Reports
+	in.Reports = nil
+	rel2 := in.Seats
+	in.Seats = nil
+	row, err := d.Person.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel1 {
+		child.ManagerId = refTo(row.Id)
+		if _, err := d.Person.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	for _, child := range rel2 {
+		child.PersonId = refTo(row.Id)
+		if _, err := d.Seat.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
+}
+
 // LoadRoomSeats fills Seats with the Seat records of every record, in one query.
 func (d *DB) LoadRoomSeats(ctx context.Context, records []Room) error {
 	return load(ctx, d.Seat, records, []string{"\"building\"", "\"number\""},
@@ -270,6 +325,31 @@ func (d *DB) LoadRoomSeats(ctx context.Context, records []Room) error {
 // Cond asks only that one exists. Not(WhereRoomSeats(cond)) matches those with none.
 func WhereRoomSeats(cond Cond) Cond {
 	return related([]string{"\"building\"", "\"number\""}, "Seat", "\"public\".\"seats\"", []string{"\"building\"", "\"number\""}, cond)
+}
+
+// nestedRoom says a RoomCreate also writes related records.
+func nestedRoom(in RoomCreate) bool {
+	return len(in.Seats) > 0
+}
+
+// createRoom writes a RoomCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createRoom(ctx context.Context, d *DB, in RoomCreate) (Room, error) {
+	var zero Room
+	rel0 := in.Seats
+	in.Seats = nil
+	row, err := d.Room.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel0 {
+		child.Building = row.Building
+		child.Number = row.Number
+		if _, err := d.Seat.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
 }
 
 // LoadSeatRoom fills Room with the Room of every record, in one query.
@@ -309,4 +389,37 @@ func (d *DB) LoadSeatPerson(ctx context.Context, records []Seat) error {
 // Cond asks only that one exists. Not(WhereSeatPerson(cond)) matches those with none.
 func WhereSeatPerson(cond Cond) Cond {
 	return related([]string{"\"person_id\""}, "Person", "\"public\".\"people\"", []string{"\"id\""}, cond)
+}
+
+// nestedSeat says a SeatCreate also writes related records.
+func nestedSeat(in SeatCreate) bool {
+	return in.Room != nil || in.Person != nil
+}
+
+// createSeat writes a SeatCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createSeat(ctx context.Context, d *DB, in SeatCreate) (Seat, error) {
+	var zero Seat
+	if in.Room != nil {
+		parent, err := toOne(ctx, d.Room, in.Room)
+		if err != nil {
+			return zero, err
+		}
+		in.Building = parent.Building
+		in.Number = parent.Number
+		in.Room = nil
+	}
+	if in.Person != nil {
+		parent, err := toOne(ctx, d.Person, in.Person)
+		if err != nil {
+			return zero, err
+		}
+		in.PersonId = refTo(parent.Id)
+		in.Person = nil
+	}
+	row, err := d.Seat.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	return row, nil
 }

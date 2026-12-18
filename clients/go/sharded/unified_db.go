@@ -18,7 +18,7 @@ type CountryCreate struct {
 var CountryCols = struct {
 	Code TextCol
 }{
-	Code: TextCol{Col[string]{"\"code\""}},
+	Code: textCol("\"code\""),
 }
 
 func destsCountry(m *Country) []any {
@@ -41,15 +41,17 @@ type Customer struct {
 type CustomerCreate struct {
 	Id   int64
 	Name string
+	// Orders, when set, are created after this record, pointing at it.
+	Orders []OrderCreate
 }
 
 // CustomerCols are Customer's columns, for conditions, ordering and updates.
 var CustomerCols = struct {
-	Id   Col[int64]
+	Id   NumCol[int64]
 	Name TextCol
 }{
-	Id:   Col[int64]{"\"id\""},
-	Name: TextCol{Col[string]{"\"name\""}},
+	Id:   numCol[int64]("\"id\""),
+	Name: textCol("\"name\""),
 }
 
 func destsCustomer(m *Customer) []any {
@@ -78,19 +80,25 @@ type OrderCreate struct {
 	Id         int64
 	Country    string
 	Note       string
+	// Customer, when set, connects or creates the Customer this record points at, and fills
+	// its key fields.
+	Customer *ToOne[CustomerCreate]
+	// Land, when set, connects or creates the Country this record points at, and fills
+	// its key fields.
+	Land *ToOne[CountryCreate]
 }
 
 // OrderCols are Order's columns, for conditions, ordering and updates.
 var OrderCols = struct {
-	CustomerId Col[int64]
-	Id         Col[int64]
+	CustomerId NumCol[int64]
+	Id         NumCol[int64]
 	Country    TextCol
 	Note       TextCol
 }{
-	CustomerId: Col[int64]{"\"customer_id\""},
-	Id:         Col[int64]{"\"id\""},
-	Country:    TextCol{Col[string]{"\"country\""}},
-	Note:       TextCol{Col[string]{"\"note\""}},
+	CustomerId: numCol[int64]("\"customer_id\""),
+	Id:         numCol[int64]("\"id\""),
+	Country:    textCol("\"country\""),
+	Note:       textCol("\"note\""),
 }
 
 func destsOrder(m *Order) []any {
@@ -151,8 +159,8 @@ func New(q Querier) *DB {
 	return &DB{
 		q:        q,
 		Country:  Table[Country, CountryCreate]{q: q, name: "\"public\".\"Country\"", columns: []string{"\"code\""}, key: []string{"\"code\""}, dests: destsCountry, insert: insertCountry, search: map[string]searchIndex{}, model: "Country"},
-		Customer: Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"Customer\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}, model: "Customer"},
-		Order:    Table[Order, OrderCreate]{q: q, name: "\"public\".\"Order\"", columns: []string{"\"customer_id\"", "\"id\"", "\"country\"", "\"note\""}, key: []string{"\"customer_id\"", "\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{"notes": {document: "setweight(to_tsvector('simple', coalesce(\"note\", '')), 'A')", config: "'simple'", weights: "{0,0,0,1}"}}, model: "Order"},
+		Customer: Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"Customer\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}, model: "Customer", nested: nestedCustomer, deep: createCustomer},
+		Order:    Table[Order, OrderCreate]{q: q, name: "\"public\".\"Order\"", columns: []string{"\"customer_id\"", "\"id\"", "\"country\"", "\"note\""}, key: []string{"\"customer_id\"", "\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{"notes": {document: "setweight(to_tsvector('simple', coalesce(\"note\", '')), 'A')", config: "'simple'", weights: "{0,0,0,1}"}}, model: "Order", nested: nestedOrder, deep: createOrder},
 	}
 }
 
@@ -217,6 +225,30 @@ func WhereCustomerOrders(cond Cond) Cond {
 	return related([]string{"\"id\""}, "Order", "\"public\".\"Order\"", []string{"\"customer_id\""}, cond)
 }
 
+// nestedCustomer says a CustomerCreate also writes related records.
+func nestedCustomer(in CustomerCreate) bool {
+	return len(in.Orders) > 0
+}
+
+// createCustomer writes a CustomerCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createCustomer(ctx context.Context, d *DB, in CustomerCreate) (Customer, error) {
+	var zero Customer
+	rel0 := in.Orders
+	in.Orders = nil
+	row, err := d.Customer.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel0 {
+		child.CustomerId = row.Id
+		if _, err := d.Order.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
+}
+
 // LoadOrderCustomer fills Customer with the Customer of every record, in one query.
 func (d *DB) LoadOrderCustomer(ctx context.Context, records []Order) error {
 	return load(ctx, d.Customer, records, []string{"\"id\""},
@@ -251,6 +283,38 @@ func (d *DB) LoadOrderLand(ctx context.Context, records []Order) error {
 // Cond asks only that one exists. Not(WhereOrderLand(cond)) matches those with none.
 func WhereOrderLand(cond Cond) Cond {
 	return related([]string{"\"country\""}, "Country", "\"public\".\"Country\"", []string{"\"code\""}, cond)
+}
+
+// nestedOrder says a OrderCreate also writes related records.
+func nestedOrder(in OrderCreate) bool {
+	return in.Customer != nil || in.Land != nil
+}
+
+// createOrder writes a OrderCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createOrder(ctx context.Context, d *DB, in OrderCreate) (Order, error) {
+	var zero Order
+	if in.Customer != nil {
+		parent, err := toOne(ctx, d.Customer, in.Customer)
+		if err != nil {
+			return zero, err
+		}
+		in.CustomerId = parent.Id
+		in.Customer = nil
+	}
+	if in.Land != nil {
+		parent, err := toOne(ctx, d.Country, in.Land)
+		if err != nil {
+			return zero, err
+		}
+		in.Country = parent.Code
+		in.Land = nil
+	}
+	row, err := d.Order.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	return row, nil
 }
 
 // As runs fn in one transaction as the role auth names, with auth's values set for that

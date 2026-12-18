@@ -19,11 +19,11 @@ type NoteCreate struct {
 
 // NoteCols are Note's columns, for conditions, ordering and updates.
 var NoteCols = struct {
-	Id   Col[int64]
+	Id   NumCol[int64]
 	Body TextCol
 }{
-	Id:   Col[int64]{"\"id\""},
-	Body: TextCol{Col[string]{"\"body\""}},
+	Id:   numCol[int64]("\"id\""),
+	Body: textCol("\"body\""),
 }
 
 func destsNote(m *Note) []any {

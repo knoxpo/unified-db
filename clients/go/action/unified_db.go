@@ -30,15 +30,15 @@ type CustomerCreate struct {
 
 // CustomerCols are Customer's columns, for conditions, ordering and updates.
 var CustomerCols = struct {
-	Id     Col[int64]
+	Id     NumCol[int64]
 	Name   TextCol
 	Tier   Col[Tier]
-	Joined Col[time.Time]
+	Joined TimeCol
 }{
-	Id:     Col[int64]{"\"id\""},
-	Name:   TextCol{Col[string]{"\"name\""}},
-	Tier:   Col[Tier]{"\"tier\""},
-	Joined: Col[time.Time]{"\"joined\""},
+	Id:     numCol[int64]("\"id\""),
+	Name:   textCol("\"name\""),
+	Tier:   col[Tier]("\"tier\""),
+	Joined: timeCol("\"joined\""),
 }
 
 func destsCustomer(m *Customer) []any {
@@ -68,13 +68,13 @@ type OrderCreate struct {
 
 // OrderCols are Order's columns, for conditions, ordering and updates.
 var OrderCols = struct {
-	Id         Col[int64]
-	CustomerId Col[int64]
-	Total      Col[float64]
+	Id         NumCol[int64]
+	CustomerId NumCol[int64]
+	Total      NumCol[float64]
 }{
-	Id:         Col[int64]{"\"id\""},
-	CustomerId: Col[int64]{"\"customer_id\""},
-	Total:      Col[float64]{"\"total\""},
+	Id:         numCol[int64]("\"id\""),
+	CustomerId: numCol[int64]("\"customer_id\""),
+	Total:      numCol[float64]("\"total\""),
 }
 
 func destsOrder(m *Order) []any {

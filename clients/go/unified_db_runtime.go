@@ -1,4 +1,4 @@
-// udb:owned 27c3963c9bca8722 — written by `udb generate`; this file is yours to edit.
+// udb:owned 4f3114c292259ed4 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // The runtime every generated Go client runs on: typed tables, conditions and queries over
 // database/sql, so the package imports only the standard library. Pick any PostgreSQL driver
@@ -1164,23 +1164,24 @@ func number(sql string, before int) string {
 	return out.String()
 }
 
-// Col is a column holding T. A nullable column still compares against T; see IsNull.
-type Col[T any] struct{ name string }
+// Operand is a value a condition compares: a column, a member inside a JSON column, or an
+// aggregate. A nullable one still compares against T; see IsNull.
+type Operand[T any] struct{ name string }
 
-func (c Col[T]) cmp(op string, v T) Cond {
+func (c Operand[T]) cmp(op string, v T) Cond {
 	return Cond{sql: c.name + " " + op + " " + mark, args: []any{v}}
 }
-func (c Col[T]) Eq(v T) Cond   { return c.cmp("=", v) }
-func (c Col[T]) Ne(v T) Cond   { return c.cmp("<>", v) }
-func (c Col[T]) Lt(v T) Cond   { return c.cmp("<", v) }
-func (c Col[T]) Lte(v T) Cond  { return c.cmp("<=", v) }
-func (c Col[T]) Gt(v T) Cond   { return c.cmp(">", v) }
-func (c Col[T]) Gte(v T) Cond  { return c.cmp(">=", v) }
-func (c Col[T]) IsNull() Cond  { return Cond{sql: c.name + " IS NULL"} }
-func (c Col[T]) NotNull() Cond { return Cond{sql: c.name + " IS NOT NULL"} }
+func (c Operand[T]) Eq(v T) Cond   { return c.cmp("=", v) }
+func (c Operand[T]) Ne(v T) Cond   { return c.cmp("<>", v) }
+func (c Operand[T]) Lt(v T) Cond   { return c.cmp("<", v) }
+func (c Operand[T]) Lte(v T) Cond  { return c.cmp("<=", v) }
+func (c Operand[T]) Gt(v T) Cond   { return c.cmp(">", v) }
+func (c Operand[T]) Gte(v T) Cond  { return c.cmp(">=", v) }
+func (c Operand[T]) IsNull() Cond  { return Cond{sql: c.name + " IS NULL"} }
+func (c Operand[T]) NotNull() Cond { return Cond{sql: c.name + " IS NOT NULL"} }
 
 // In matches any of the values; with none it matches nothing.
-func (c Col[T]) In(values ...T) Cond {
+func (c Operand[T]) In(values ...T) Cond {
 	if len(values) == 0 {
 		return Cond{sql: "FALSE"}
 	}
@@ -1194,8 +1195,18 @@ func (c Col[T]) In(values ...T) Cond {
 // OrderBy is one ORDER BY term.
 type OrderBy struct{ sql string }
 
-func (c Col[T]) Asc() OrderBy  { return OrderBy{c.name + " ASC"} }
-func (c Col[T]) Desc() OrderBy { return OrderBy{c.name + " DESC"} }
+func (c Operand[T]) Asc() OrderBy  { return OrderBy{c.name + " ASC"} }
+func (c Operand[T]) Desc() OrderBy { return OrderBy{c.name + " DESC"} }
+
+// Col is a column holding T: it compares, orders, groups and is set in an Update.
+type Col[T any] struct{ Operand[T] }
+
+func col[T any](name string) Col[T] { return Col[T]{Operand[T]{name}} }
+
+// Column is a column to group by: any of a model's Cols.
+type Column interface{ column() string }
+
+func (c Col[T]) column() string { return c.name }
 
 // Assign sets one column in an Update.
 type Assign struct {
@@ -1209,6 +1220,8 @@ func (c Col[T]) SetNull() Assign { return Assign{sql: c.name + " = NULL"} }
 // TextCol adds text matching. The pattern characters % and _ in the value match themselves.
 type TextCol struct{ Col[string] }
 
+func textCol(name string) TextCol { return TextCol{col[string](name)} }
+
 var likeEscape = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 func (c TextCol) like(op, before, value, after string) Cond {
@@ -1218,6 +1231,151 @@ func (c TextCol) Contains(s string) Cond     { return c.like("LIKE", "%", s, "%"
 func (c TextCol) HasPrefix(s string) Cond    { return c.like("LIKE", "", s, "%") }
 func (c TextCol) HasSuffix(s string) Cond    { return c.like("LIKE", "%", s, "") }
 func (c TextCol) ContainsFold(s string) Cond { return c.like("ILIKE", "%", s, "%") }
+
+// NumCol is an Int (int64) or Float (float64) column, which also aggregates.
+type NumCol[T int64 | float64] struct{ Col[T] }
+
+func numCol[T int64 | float64](name string) NumCol[T] { return NumCol[T]{col[T](name)} }
+
+// Sum adds the column up. A sum of an Int column is read back as an integer; one beyond
+// int64 is an error (SQLSTATE 22003), never a rounded value.
+func (c NumCol[T]) Sum() Agg[T] {
+	var zero T
+	if _, integer := any(zero).(int64); integer {
+		return agg[T]("sum(" + c.name + ")::bigint")
+	}
+	return agg[T]("sum(" + c.name + ")")
+}
+
+// Avg is the mean, as a float64.
+func (c NumCol[T]) Avg() Agg[float64] { return agg[float64]("avg(" + c.name + ")::float8") }
+func (c NumCol[T]) Min() Agg[T]       { return agg[T]("min(" + c.name + ")") }
+func (c NumCol[T]) Max() Agg[T]       { return agg[T]("max(" + c.name + ")") }
+
+// DecimalCol is a Decimal column; its aggregates stay exact.
+type DecimalCol struct{ Col[Decimal] }
+
+func decimalCol(name string) DecimalCol { return DecimalCol{col[Decimal](name)} }
+func (c DecimalCol) Sum() Agg[Decimal]  { return agg[Decimal]("sum(" + c.name + ")") }
+func (c DecimalCol) Avg() Agg[Decimal]  { return agg[Decimal]("avg(" + c.name + ")") }
+func (c DecimalCol) Min() Agg[Decimal]  { return agg[Decimal]("min(" + c.name + ")") }
+func (c DecimalCol) Max() Agg[Decimal]  { return agg[Decimal]("max(" + c.name + ")") }
+
+// TimeCol is a Timestamp or Date column, which also has a least and a greatest value.
+type TimeCol struct{ Col[time.Time] }
+
+func timeCol(name string) TimeCol     { return TimeCol{col[time.Time](name)} }
+func (c TimeCol) Min() Agg[time.Time] { return agg[time.Time]("min(" + c.name + ")") }
+func (c TimeCol) Max() Agg[time.Time] { return agg[time.Time]("max(" + c.name + ")") }
+
+// ListCol is a T[] column stored as a PostgreSQL array, E its element. Its conditions are
+// the array operators a GIN index on the column serves. A NULL list matches none of them.
+type ListCol[E any] struct{ Col[[]E] }
+
+func listCol[E any](name string) ListCol[E] { return ListCol[E]{col[[]E](name)} }
+
+func (c ListCol[E]) op(op string, values []E) Cond {
+	if values == nil {
+		values = []E{}
+	}
+	return Cond{sql: c.name + " " + op + " " + mark, args: []any{values}}
+}
+
+// Has matches lists that hold v.
+func (c ListCol[E]) Has(v E) Cond { return c.op("@>", []E{v}) }
+
+// HasSome matches lists that hold at least one of values; with none it matches nothing.
+func (c ListCol[E]) HasSome(values []E) Cond { return c.op("&&", values) }
+
+// HasEvery matches lists that hold every one of values; with none it matches every list.
+func (c ListCol[E]) HasEvery(values []E) Cond { return c.op("@>", values) }
+
+// IsEmpty matches empty lists.
+func (c ListCol[E]) IsEmpty() Cond { return Cond{sql: c.name + " = '{}'"} }
+
+// JSONCol is a Json column or one of a declared type, T its Go type.
+type JSONCol[T any] struct{ Col[T] }
+
+func jsonCol[T any](name string) JSONCol[T] { return JSONCol[T]{col[T](name)} }
+
+// Contains matches values that contain doc, by PostgreSQL's jsonb containment (@>): an
+// object holds at least doc's keys with matching values, an array at least doc's
+// elements. A GIN index on the column serves it.
+func (c JSONCol[T]) Contains(doc json.RawMessage) Cond {
+	return Cond{sql: c.name + " @> " + mark + "::jsonb", args: []any{doc}}
+}
+
+// jsonPath is a JSON object inside a column, as SQL: the column, or a member of an object
+// within it.
+type jsonPath string
+
+func jsonKey(key string) string { return "'" + strings.ReplaceAll(key, "'", "''") + "'" }
+
+// object is the object at key.
+func (p jsonPath) object(key string) jsonPath { return jsonPath(string(p) + "->" + jsonKey(key)) }
+
+// member is the value at key read as cast ("" for text), for conditions. A member that is
+// absent or JSON null is NULL.
+func member[T any](p jsonPath, key, cast string) Operand[T] {
+	name := "(" + string(p) + "->>" + jsonKey(key) + ")"
+	if cast != "" {
+		name += "::" + cast
+	}
+	return Operand[T]{name}
+}
+
+// Agg is an aggregate over the rows of a query or of each group: CountRows, or Sum, Avg,
+// Min or Max of a column. It compares in Having, orders groups, and reads its value back
+// from Totals with Of.
+type Agg[T any] struct{ Operand[T] }
+
+func agg[T any](sql string) Agg[T] { return Agg[T]{Operand[T]{sql}} }
+
+// Aggregate is any Agg, as Aggregate and GroupBy take them.
+type Aggregate interface{ target() (string, any) }
+
+// target is the aggregate's SQL and a place to scan its value into.
+func (a Agg[T]) target() (string, any) { return a.name, new(*T) }
+
+// CountRows counts the rows; GroupBy and Aggregate report it as Count, but Having and
+// OrderBy name it with this.
+func CountRows() Agg[int64] { return agg[int64]("count(*)") }
+
+// Totals are the aggregates of a query or a group: Count rows, and each Agg asked for.
+type Totals struct {
+	Count  int64
+	values map[string]any
+}
+
+// Of is the aggregate's value: nil when the database gave NULL (no rows, or only NULLs)
+// or when the aggregate was not asked for.
+func (a Agg[T]) Of(t Totals) *T {
+	found, _ := t.values[a.name].(**T)
+	if found == nil {
+		return nil
+	}
+	return *found
+}
+
+// GroupQuery groups a model's rows by columns. Where selects rows before grouping, Having
+// groups after it, over aggregates. Groups come in the order of OrderBy, by default
+// that of the By columns. Limit 0 means no limit.
+type GroupQuery struct {
+	By         []Column
+	Aggregates []Aggregate
+	Where      Cond
+	Having     Cond
+	OrderBy    []OrderBy
+	Limit      int
+	Offset     int
+}
+
+// Grouped is one group: Key holds its By columns (the others are zero) and Totals its
+// aggregates.
+type Grouped[M any] struct {
+	Key M
+	Totals
+}
 
 // Vector is a pgvector value. It travels as the text pgvector reads, `[1,2.5,3]`.
 type Vector []float32
@@ -1268,6 +1426,8 @@ func (v *Vector) Scan(src any) error {
 // VectorCol is a Vector(n) column.
 type VectorCol struct{ Col[Vector] }
 
+func vectorCol(name string) VectorCol { return VectorCol{col[Vector](name)} }
+
 // Metric is a vector distance.
 type Metric string
 
@@ -1317,8 +1477,12 @@ type Table[M any, C any] struct {
 	key     []string
 	dests   func(*M) []any
 	insert  func(C) ([]string, []any)
-	search  map[string]searchIndex
-	scope   *scope
+	// nested says an input also writes related records, which deep writes around the row
+	// itself, on a client in one transaction; nil for a model without relations to write.
+	nested func(C) bool
+	deep   func(context.Context, *DB, C) (M, error)
+	search map[string]searchIndex
+	scope  *scope
 	// model names the table in clientRules; role, set inside As with client-checked rules,
 	// is the role whose rules every statement applies.
 	model string
@@ -1379,10 +1543,30 @@ func queryAll[M any](ctx context.Context, q Querier, dests func(*M) []any, lead 
 }
 
 // Create inserts one row and returns it as stored, with the database's defaults filled in.
+// An input that also writes related records (a to-one parent to connect or create first,
+// children to create after) writes them all in one transaction, or in a savepoint inside
+// Tx: all of them, or none. The relation fields of the row returned stay empty; Load fills
+// them.
 func (t Table[M, C]) Create(ctx context.Context, input C) (M, error) {
 	if t.mirror {
 		var none M
 		return none, t.readOnly()
+	}
+	if t.nested != nil && t.nested(input) {
+		var out M
+		if t.scope != nil {
+			return out, errors.New("nested writes are not built for a client limited by Shard: create each record in Tx")
+		}
+		err := inTx(ctx, t.q, func(tx Querier) error {
+			inner := New(tx)
+			if t.role != "" {
+				inner.checkedAs(t.role)
+			}
+			var err error
+			out, err = t.deep(ctx, inner, input)
+			return err
+		})
+		return out, err
 	}
 	columns, values := t.insert(input)
 	if t.scope != nil {
@@ -1533,6 +1717,153 @@ func (t Table[M, C]) Count(ctx context.Context, where Cond) (int64, error) {
 	}
 	return *n, nil
 }
+
+// Aggregate computes aggregates over the rows where matches, in one statement: Count is
+// always there; read each Agg with Of. Over no rows, every Agg but CountRows is nil.
+func (t Table[M, C]) Aggregate(ctx context.Context, where Cond, aggregates ...Aggregate) (Totals, error) {
+	groups, err := t.group(ctx, GroupQuery{Aggregates: aggregates, Where: where})
+	if err == nil && len(groups) != 1 {
+		err = errNoRows
+	}
+	if err != nil {
+		return Totals{}, err
+	}
+	return groups[0].Totals, nil
+}
+
+// GroupBy returns one Grouped per distinct combination of the By columns among the rows
+// Where matches, kept by Having. Values only ever travel as arguments.
+func (t Table[M, C]) GroupBy(ctx context.Context, query GroupQuery) ([]Grouped[M], error) {
+	if len(query.By) == 0 {
+		return nil, errors.New("GroupBy needs a column in By; Aggregate computes over all rows")
+	}
+	return t.group(ctx, query)
+}
+
+func (t Table[M, C]) group(ctx context.Context, request GroupQuery) ([]Grouped[M], error) {
+	if request.Limit < 0 || request.Offset < 0 {
+		return nil, errors.New("limit and offset cannot be negative")
+	}
+	// Each By column is read into the field of M that holds it.
+	at := make([]int, len(request.By))
+	keys := make([]string, len(request.By))
+	for i, by := range request.By {
+		if by == nil {
+			return nil, errors.New("GroupBy: a nil column in By")
+		}
+		keys[i] = by.column()
+		if at[i] = slices.Index(t.columns, keys[i]); at[i] < 0 {
+			return nil, fmt.Errorf("%s is not a column of %s", keys[i], t.model)
+		}
+	}
+	outputs := append(append([]string{}, keys...), "count(*)")
+	for _, a := range request.Aggregates {
+		if a == nil {
+			return nil, errors.New("a nil aggregate")
+		}
+		name, _ := a.target()
+		outputs = append(outputs, name)
+	}
+	where, err := t.checked(t.scoped(request.Where))
+	if err != nil {
+		return nil, err
+	}
+	having, err := t.checked(request.Having)
+	if err != nil {
+		return nil, err
+	}
+	from, err := t.from()
+	if err != nil {
+		return nil, err
+	}
+	sql := "SELECT " + strings.Join(outputs, ", ") + " FROM " + from
+	if where.sql != "" {
+		sql += " WHERE " + number(where.sql, 0)
+	}
+	if len(keys) > 0 {
+		sql += " GROUP BY " + strings.Join(keys, ", ")
+	}
+	if having.sql != "" {
+		sql += " HAVING " + number(having.sql, len(where.args))
+	}
+	order := make([]string, len(request.OrderBy))
+	for i, o := range request.OrderBy {
+		order[i] = o.sql
+	}
+	if len(order) == 0 {
+		order = keys
+	}
+	if len(order) > 0 {
+		sql += " ORDER BY " + strings.Join(order, ", ")
+	}
+	if request.Limit > 0 {
+		sql += " LIMIT " + strconv.Itoa(request.Limit)
+	}
+	if request.Offset > 0 {
+		sql += " OFFSET " + strconv.Itoa(request.Offset)
+	}
+	var out []Grouped[M]
+	err = t.reads(ctx, func(q Querier) error {
+		out = nil
+		rows, err := query(ctx, q, sql, append(append([]any{}, where.args...), having.args...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var g Grouped[M]
+			all := t.dests(&g.Key)
+			targets := make([]any, 0, len(outputs))
+			for _, i := range at {
+				targets = append(targets, all[i])
+			}
+			targets = append(targets, &g.Count)
+			g.values = map[string]any{}
+			for _, a := range request.Aggregates {
+				name, dest := a.target()
+				g.values[name] = dest
+				targets = append(targets, dest)
+			}
+			if err := rows.Scan(targets...); err != nil {
+				return err
+			}
+			out = append(out, g)
+		}
+		return errors.Join(rows.Err(), rows.Close())
+	})
+	return out, err
+}
+
+// ToOne is a to-one relation in a create input: the record the new one points at, whose key
+// fills the new record's key fields. Give one of the two.
+type ToOne[C any] struct {
+	// Connect finds an existing record; exactly one must match.
+	Connect Cond
+	// Create makes it first, with its own nested writes.
+	Create *C
+}
+
+// toOne finds or creates the record a ToOne names.
+func toOne[M, C any](ctx context.Context, t Table[M, C], link *ToOne[C]) (M, error) {
+	var zero M
+	switch {
+	case link.Create != nil && link.Connect.sql == "":
+		return t.Create(ctx, *link.Create)
+	case link.Create == nil && link.Connect.sql != "":
+		found, err := t.FindMany(ctx, Query{Where: link.Connect, Limit: 2})
+		if err != nil {
+			return zero, err
+		}
+		if len(found) != 1 {
+			return zero, fmt.Errorf("connect: %d %s records match, not exactly one", len(found), t.model)
+		}
+		return found[0], nil
+	}
+	return zero, fmt.Errorf("a to-one relation to %s takes Connect or Create, one of them", t.model)
+}
+
+// refTo is a pointer to a copy of v.
+func refTo[T any](v T) *T { return &v }
 
 // errNoRows is sql.ErrNoRows, named here because statements are held in variables called sql.
 var errNoRows = sql.ErrNoRows

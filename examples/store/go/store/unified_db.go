@@ -84,6 +84,56 @@ func (v *Specs) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// AddressMembers are the members of a Address inside a JSON column, for conditions.
+type AddressMembers struct{ p jsonPath }
+
+// Street is the member `street`; absent or null, it is NULL.
+func (m AddressMembers) Street() Operand[string] {
+	return member[string](m.p, "street", "")
+}
+
+// City is the member `city`; absent or null, it is NULL.
+func (m AddressMembers) City() Operand[string] {
+	return member[string](m.p, "city", "")
+}
+
+// Country is the member `country`; absent or null, it is NULL.
+func (m AddressMembers) Country() Operand[string] {
+	return member[string](m.p, "country", "")
+}
+
+// Zip is the member `zip`; absent or null, it is NULL.
+func (m AddressMembers) Zip() Operand[string] {
+	return member[string](m.p, "zip", "")
+}
+
+// AddressCol is a column holding a Address: Contains, and conditions on its members through
+// Member, such as Member.Street().
+type AddressCol struct {
+	JSONCol[Address]
+	Member AddressMembers
+}
+
+// SpecsMembers are the members of a Specs inside a JSON column, for conditions.
+type SpecsMembers struct{ p jsonPath }
+
+// WeightG is the member `weightG`; absent or null, it is NULL.
+func (m SpecsMembers) WeightG() Operand[int64] {
+	return member[int64](m.p, "weightG", "bigint")
+}
+
+// Color is the member `color`; absent or null, it is NULL.
+func (m SpecsMembers) Color() Operand[string] {
+	return member[string](m.p, "color", "")
+}
+
+// SpecsCol is a column holding a Specs: Contains, and conditions on its members through
+// Member, such as Member.WeightG().
+type SpecsCol struct {
+	JSONCol[Specs]
+	Member SpecsMembers
+}
+
 type Customer struct {
 	Id        int64        `json:"id"`
 	Email     string       `json:"email"`
@@ -107,25 +157,29 @@ type CustomerCreate struct {
 	Tier      *Tier
 	Address   Address
 	CreatedAt *time.Time
+	// Orders, when set, are created after this record, pointing at it.
+	Orders []OrderCreate
+	// Reviews, when set, are created after this record, pointing at it.
+	Reviews []ReviewCreate
 }
 
 // CustomerCols are Customer's columns, for conditions, ordering and updates.
 var CustomerCols = struct {
-	Id        Col[int64]
+	Id        NumCol[int64]
 	Email     TextCol
 	Name      TextCol
 	Role      Col[CustomerRole]
 	Tier      Col[Tier]
-	Address   Col[Address]
-	CreatedAt Col[time.Time]
+	Address   AddressCol
+	CreatedAt TimeCol
 }{
-	Id:        Col[int64]{"\"id\""},
-	Email:     TextCol{Col[string]{"\"email\""}},
-	Name:      TextCol{Col[string]{"\"name\""}},
-	Role:      Col[CustomerRole]{"\"role\""},
-	Tier:      Col[Tier]{"\"tier\""},
-	Address:   Col[Address]{"\"address\""},
-	CreatedAt: Col[time.Time]{"\"created_at\""},
+	Id:        numCol[int64]("\"id\""),
+	Email:     textCol("\"email\""),
+	Name:      textCol("\"name\""),
+	Role:      col[CustomerRole]("\"role\""),
+	Tier:      col[Tier]("\"tier\""),
+	Address:   AddressCol{jsonCol[Address]("\"address\""), AddressMembers{jsonPath("\"address\"")}},
+	CreatedAt: timeCol("\"created_at\""),
 }
 
 func destsCustomer(m *Customer) []any {
@@ -163,17 +217,24 @@ type CategoryCreate struct {
 	Id       int64
 	Name     string
 	ParentId *int64
+	// Parent, when set, connects or creates the Category this record points at, and fills
+	// its key fields.
+	Parent *ToOne[CategoryCreate]
+	// Children, when set, are created after this record, pointing at it.
+	Children []CategoryCreate
+	// Products, when set, are created after this record, pointing at it.
+	Products []ProductCreate
 }
 
 // CategoryCols are Category's columns, for conditions, ordering and updates.
 var CategoryCols = struct {
-	Id       Col[int64]
+	Id       NumCol[int64]
 	Name     TextCol
-	ParentId Col[int64]
+	ParentId NumCol[int64]
 }{
-	Id:       Col[int64]{"\"id\""},
-	Name:     TextCol{Col[string]{"\"name\""}},
-	ParentId: Col[int64]{"\"parent_id\""},
+	Id:       numCol[int64]("\"id\""),
+	Name:     textCol("\"name\""),
+	ParentId: numCol[int64]("\"parent_id\""),
 }
 
 func destsCategory(m *Category) []any {
@@ -221,33 +282,40 @@ type ProductCreate struct {
 	Specs       Specs
 	Embedding   Vector
 	UpdatedAt   *time.Time
+	// Category, when set, connects or creates the Category this record points at, and fills
+	// its key fields.
+	Category *ToOne[CategoryCreate]
+	// Items, when set, are created after this record, pointing at it.
+	Items []OrderItemCreate
+	// Reviews, when set, are created after this record, pointing at it.
+	Reviews []ReviewCreate
 }
 
 // ProductCols are Product's columns, for conditions, ordering and updates.
 var ProductCols = struct {
-	Id          Col[int64]
-	CategoryId  Col[int64]
+	Id          NumCol[int64]
+	CategoryId  NumCol[int64]
 	Sku         TextCol
 	Name        TextCol
 	Description TextCol
-	Price       Col[int64]
-	Stock       Col[int64]
-	Cost        Col[int64]
-	Specs       Col[Specs]
+	Price       NumCol[int64]
+	Stock       NumCol[int64]
+	Cost        NumCol[int64]
+	Specs       SpecsCol
 	Embedding   VectorCol
-	UpdatedAt   Col[time.Time]
+	UpdatedAt   TimeCol
 }{
-	Id:          Col[int64]{"\"id\""},
-	CategoryId:  Col[int64]{"\"category_id\""},
-	Sku:         TextCol{Col[string]{"\"sku\""}},
-	Name:        TextCol{Col[string]{"\"name\""}},
-	Description: TextCol{Col[string]{"\"description\""}},
-	Price:       Col[int64]{"\"price\""},
-	Stock:       Col[int64]{"\"stock\""},
-	Cost:        Col[int64]{"\"cost\""},
-	Specs:       Col[Specs]{"\"specs\""},
-	Embedding:   VectorCol{Col[Vector]{"\"embedding\""}},
-	UpdatedAt:   Col[time.Time]{"\"updated_at\""},
+	Id:          numCol[int64]("\"id\""),
+	CategoryId:  numCol[int64]("\"category_id\""),
+	Sku:         textCol("\"sku\""),
+	Name:        textCol("\"name\""),
+	Description: textCol("\"description\""),
+	Price:       numCol[int64]("\"price\""),
+	Stock:       numCol[int64]("\"stock\""),
+	Cost:        numCol[int64]("\"cost\""),
+	Specs:       SpecsCol{jsonCol[Specs]("\"specs\""), SpecsMembers{jsonPath("\"specs\"")}},
+	Embedding:   vectorCol("\"embedding\""),
+	UpdatedAt:   timeCol("\"updated_at\""),
 }
 
 func destsProduct(m *Product) []any {
@@ -289,23 +357,28 @@ type OrderCreate struct {
 	Total      *int64
 	Ref        *string
 	PlacedAt   *time.Time
+	// Customer, when set, connects or creates the Customer this record points at, and fills
+	// its key fields.
+	Customer *ToOne[CustomerCreate]
+	// Items, when set, are created after this record, pointing at it.
+	Items []OrderItemCreate
 }
 
 // OrderCols are Order's columns, for conditions, ordering and updates.
 var OrderCols = struct {
-	Id         Col[int64]
-	CustomerId Col[int64]
+	Id         NumCol[int64]
+	CustomerId NumCol[int64]
 	Status     Col[OrderStatus]
-	Total      Col[int64]
+	Total      NumCol[int64]
 	Ref        TextCol
-	PlacedAt   Col[time.Time]
+	PlacedAt   TimeCol
 }{
-	Id:         Col[int64]{"\"id\""},
-	CustomerId: Col[int64]{"\"customer_id\""},
-	Status:     Col[OrderStatus]{"\"status\""},
-	Total:      Col[int64]{"\"total\""},
-	Ref:        TextCol{Col[string]{"\"ref\""}},
-	PlacedAt:   Col[time.Time]{"\"placed_at\""},
+	Id:         numCol[int64]("\"id\""),
+	CustomerId: numCol[int64]("\"customer_id\""),
+	Status:     col[OrderStatus]("\"status\""),
+	Total:      numCol[int64]("\"total\""),
+	Ref:        textCol("\"ref\""),
+	PlacedAt:   timeCol("\"placed_at\""),
 }
 
 func destsOrder(m *Order) []any {
@@ -346,19 +419,25 @@ type OrderItemCreate struct {
 	ProductId int64
 	Qty       int64
 	UnitPrice int64
+	// Order, when set, connects or creates the Order this record points at, and fills
+	// its key fields.
+	Order *ToOne[OrderCreate]
+	// Product, when set, connects or creates the Product this record points at, and fills
+	// its key fields.
+	Product *ToOne[ProductCreate]
 }
 
 // OrderItemCols are OrderItem's columns, for conditions, ordering and updates.
 var OrderItemCols = struct {
-	OrderId   Col[int64]
-	ProductId Col[int64]
-	Qty       Col[int64]
-	UnitPrice Col[int64]
+	OrderId   NumCol[int64]
+	ProductId NumCol[int64]
+	Qty       NumCol[int64]
+	UnitPrice NumCol[int64]
 }{
-	OrderId:   Col[int64]{"\"order_id\""},
-	ProductId: Col[int64]{"\"product_id\""},
-	Qty:       Col[int64]{"\"qty\""},
-	UnitPrice: Col[int64]{"\"unit_price\""},
+	OrderId:   numCol[int64]("\"order_id\""),
+	ProductId: numCol[int64]("\"product_id\""),
+	Qty:       numCol[int64]("\"qty\""),
+	UnitPrice: numCol[int64]("\"unit_price\""),
 }
 
 func destsOrderItem(m *OrderItem) []any {
@@ -389,21 +468,27 @@ type ReviewCreate struct {
 	CustomerId int64
 	Rating     int64
 	Body       string
+	// Product, when set, connects or creates the Product this record points at, and fills
+	// its key fields.
+	Product *ToOne[ProductCreate]
+	// Customer, when set, connects or creates the Customer this record points at, and fills
+	// its key fields.
+	Customer *ToOne[CustomerCreate]
 }
 
 // ReviewCols are Review's columns, for conditions, ordering and updates.
 var ReviewCols = struct {
-	Id         Col[int64]
-	ProductId  Col[int64]
-	CustomerId Col[int64]
-	Rating     Col[int64]
+	Id         NumCol[int64]
+	ProductId  NumCol[int64]
+	CustomerId NumCol[int64]
+	Rating     NumCol[int64]
 	Body       TextCol
 }{
-	Id:         Col[int64]{"\"id\""},
-	ProductId:  Col[int64]{"\"product_id\""},
-	CustomerId: Col[int64]{"\"customer_id\""},
-	Rating:     Col[int64]{"\"rating\""},
-	Body:       TextCol{Col[string]{"\"body\""}},
+	Id:         numCol[int64]("\"id\""),
+	ProductId:  numCol[int64]("\"product_id\""),
+	CustomerId: numCol[int64]("\"customer_id\""),
+	Rating:     numCol[int64]("\"rating\""),
+	Body:       textCol("\"body\""),
 }
 
 func destsReview(m *Review) []any {
@@ -428,11 +513,11 @@ type SupplierCreate struct {
 
 // SupplierCols are Supplier's columns, for conditions, ordering and updates.
 var SupplierCols = struct {
-	Id   Col[int64]
+	Id   NumCol[int64]
 	Name TextCol
 }{
-	Id:   Col[int64]{"\"id\""},
-	Name: TextCol{Col[string]{"\"name\""}},
+	Id:   numCol[int64]("\"id\""),
+	Name: textCol("\"name\""),
 }
 
 func destsSupplier(m *Supplier) []any {
@@ -459,13 +544,13 @@ type FollowsCreate struct {
 
 // FollowsCols are Follows's columns, for conditions, ordering and updates.
 var FollowsCols = struct {
-	FollowerId Col[int64]
-	FolloweeId Col[int64]
-	Since      Col[time.Time]
+	FollowerId NumCol[int64]
+	FolloweeId NumCol[int64]
+	Since      TimeCol
 }{
-	FollowerId: Col[int64]{"\"follower\""},
-	FolloweeId: Col[int64]{"\"followee\""},
-	Since:      Col[time.Time]{"\"since\""},
+	FollowerId: numCol[int64]("\"follower\""),
+	FolloweeId: numCol[int64]("\"followee\""),
+	Since:      timeCol("\"since\""),
 }
 
 func destsFollows(m *Follows) []any {
@@ -495,13 +580,13 @@ type WishesCreate struct {
 
 // WishesCols are Wishes's columns, for conditions, ordering and updates.
 var WishesCols = struct {
-	CustomerId Col[int64]
-	ProductId  Col[int64]
-	AddedAt    Col[time.Time]
+	CustomerId NumCol[int64]
+	ProductId  NumCol[int64]
+	AddedAt    TimeCol
 }{
-	CustomerId: Col[int64]{"\"customer_id\""},
-	ProductId:  Col[int64]{"\"product_id\""},
-	AddedAt:    Col[time.Time]{"\"added_at\""},
+	CustomerId: numCol[int64]("\"customer_id\""),
+	ProductId:  numCol[int64]("\"product_id\""),
+	AddedAt:    timeCol("\"added_at\""),
 }
 
 func destsWishes(m *Wishes) []any {
@@ -529,11 +614,11 @@ type PairsCreate struct {
 
 // PairsCols are Pairs's columns, for conditions, ordering and updates.
 var PairsCols = struct {
-	BaseId  Col[int64]
-	AddOnId Col[int64]
+	BaseId  NumCol[int64]
+	AddOnId NumCol[int64]
 }{
-	BaseId:  Col[int64]{"\"base_id\""},
-	AddOnId: Col[int64]{"\"add_on_id\""},
+	BaseId:  numCol[int64]("\"base_id\""),
+	AddOnId: numCol[int64]("\"add_on_id\""),
 }
 
 func destsPairs(m *Pairs) []any {
@@ -560,13 +645,13 @@ type SuppliesCreate struct {
 
 // SuppliesCols are Supplies's columns, for conditions, ordering and updates.
 var SuppliesCols = struct {
-	SupplierId Col[int64]
-	ProductId  Col[int64]
-	LeadDays   Col[int64]
+	SupplierId NumCol[int64]
+	ProductId  NumCol[int64]
+	LeadDays   NumCol[int64]
 }{
-	SupplierId: Col[int64]{"\"supplier_id\""},
-	ProductId:  Col[int64]{"\"product_id\""},
-	LeadDays:   Col[int64]{"\"lead_days\""},
+	SupplierId: numCol[int64]("\"supplier_id\""),
+	ProductId:  numCol[int64]("\"product_id\""),
+	LeadDays:   numCol[int64]("\"lead_days\""),
 }
 
 func destsSupplies(m *Supplies) []any {
@@ -596,14 +681,14 @@ type StockEventCreate struct {
 // StockEventCols are StockEvent's columns, for conditions, ordering and updates.
 var StockEventCols = struct {
 	Id        Col[string]
-	ProductId Col[int64]
-	Delta     Col[int64]
-	At        Col[time.Time]
+	ProductId NumCol[int64]
+	Delta     NumCol[int64]
+	At        TimeCol
 }{
-	Id:        Col[string]{"\"id\""},
-	ProductId: Col[int64]{"\"product_id\""},
-	Delta:     Col[int64]{"\"delta\""},
-	At:        Col[time.Time]{"\"at\""},
+	Id:        col[string]("\"id\""),
+	ProductId: numCol[int64]("\"product_id\""),
+	Delta:     numCol[int64]("\"delta\""),
+	At:        timeCol("\"at\""),
 }
 
 func destsStockEvent(m *StockEvent) []any {
@@ -678,12 +763,12 @@ var clientRules = map[string]tableRules{}
 func New(q Querier) *DB {
 	return &DB{
 		q:          q,
-		Customer:   Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}, model: "Customer"},
-		Category:   Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}, model: "Category"},
-		Product:    Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Product"},
-		Order:      Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}, model: "Order"},
-		OrderItem:  Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}, model: "OrderItem"},
-		Review:     Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}, model: "Review"},
+		Customer:   Table[Customer, CustomerCreate]{q: q, name: "\"public\".\"customers\"", columns: []string{"\"id\"", "\"email\"", "\"name\"", "\"role\"", "\"tier\"", "\"address\"", "\"created_at\""}, key: []string{"\"id\""}, dests: destsCustomer, insert: insertCustomer, search: map[string]searchIndex{}, model: "Customer", nested: nestedCustomer, deep: createCustomer},
+		Category:   Table[Category, CategoryCreate]{q: q, name: "\"public\".\"categories\"", columns: []string{"\"id\"", "\"name\"", "\"parent_id\""}, key: []string{"\"id\""}, dests: destsCategory, insert: insertCategory, search: map[string]searchIndex{}, model: "Category", nested: nestedCategory, deep: createCategory},
+		Product:    Table[Product, ProductCreate]{q: q, name: "\"public\".\"products\"", columns: []string{"\"id\"", "\"category_id\"", "\"sku\"", "\"name\"", "\"description\"", "\"price\"", "\"stock\"", "\"cost\"", "\"specs\"", "\"embedding\"", "\"updated_at\""}, key: []string{"\"id\""}, dests: destsProduct, insert: insertProduct, search: map[string]searchIndex{"product_text": {document: "setweight(to_tsvector('english', coalesce(\"description\", '')), 'B') || setweight(to_tsvector('english', coalesce(\"name\", '')), 'A')", config: "'english'", weights: "{0,0,0.5,1}"}}, model: "Product", nested: nestedProduct, deep: createProduct},
+		Order:      Table[Order, OrderCreate]{q: q, name: "\"public\".\"orders\"", columns: []string{"\"id\"", "\"customer_id\"", "\"status\"", "\"total\"", "\"ref\"", "\"placed_at\""}, key: []string{"\"id\""}, dests: destsOrder, insert: insertOrder, search: map[string]searchIndex{}, model: "Order", nested: nestedOrder, deep: createOrder},
+		OrderItem:  Table[OrderItem, OrderItemCreate]{q: q, name: "\"public\".\"order_items\"", columns: []string{"\"order_id\"", "\"product_id\"", "\"qty\"", "\"unit_price\""}, key: []string{"\"order_id\"", "\"product_id\""}, dests: destsOrderItem, insert: insertOrderItem, search: map[string]searchIndex{}, model: "OrderItem", nested: nestedOrderItem, deep: createOrderItem},
+		Review:     Table[Review, ReviewCreate]{q: q, name: "\"public\".\"reviews\"", columns: []string{"\"id\"", "\"product_id\"", "\"customer_id\"", "\"rating\"", "\"body\""}, key: []string{"\"id\""}, dests: destsReview, insert: insertReview, search: map[string]searchIndex{}, model: "Review", nested: nestedReview, deep: createReview},
 		Supplier:   Table[Supplier, SupplierCreate]{q: q, name: "\"public\".\"suppliers\"", columns: []string{"\"id\"", "\"name\""}, key: []string{"\"id\""}, dests: destsSupplier, insert: insertSupplier, search: map[string]searchIndex{}, model: "Supplier"},
 		Follows:    Table[Follows, FollowsCreate]{q: q, name: "\"public\".\"follows\"", columns: []string{"\"follower\"", "\"followee\"", "\"since\""}, key: []string{"\"follower\"", "\"followee\""}, dests: destsFollows, insert: insertFollows, search: map[string]searchIndex{}, model: "Follows"},
 		Wishes:     Table[Wishes, WishesCreate]{q: q, name: "\"public\".\"wishes\"", columns: []string{"\"customer_id\"", "\"product_id\"", "\"added_at\""}, key: []string{"\"customer_id\"", "\"product_id\""}, dests: destsWishes, insert: insertWishes, search: map[string]searchIndex{}, model: "Wishes"},
@@ -760,6 +845,38 @@ func (d *DB) LoadCustomerReviews(ctx context.Context, records []Customer) error 
 // Cond asks only that one exists. Not(WhereCustomerReviews(cond)) matches those with none.
 func WhereCustomerReviews(cond Cond) Cond {
 	return related([]string{"\"id\""}, "Review", "\"public\".\"reviews\"", []string{"\"customer_id\""}, cond)
+}
+
+// nestedCustomer says a CustomerCreate also writes related records.
+func nestedCustomer(in CustomerCreate) bool {
+	return len(in.Orders) > 0 || len(in.Reviews) > 0
+}
+
+// createCustomer writes a CustomerCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createCustomer(ctx context.Context, d *DB, in CustomerCreate) (Customer, error) {
+	var zero Customer
+	rel0 := in.Orders
+	in.Orders = nil
+	rel1 := in.Reviews
+	in.Reviews = nil
+	row, err := d.Customer.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel0 {
+		child.CustomerId = row.Id
+		if _, err := d.Order.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	for _, child := range rel1 {
+		child.CustomerId = row.Id
+		if _, err := d.Review.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
 }
 
 // ReachCustomerFollowing returns the Customer records within `hops` steps (at most 8) of the
@@ -858,6 +975,46 @@ func WhereCategoryProducts(cond Cond) Cond {
 	return related([]string{"\"id\""}, "Product", "\"public\".\"products\"", []string{"\"category_id\""}, cond)
 }
 
+// nestedCategory says a CategoryCreate also writes related records.
+func nestedCategory(in CategoryCreate) bool {
+	return in.Parent != nil || len(in.Children) > 0 || len(in.Products) > 0
+}
+
+// createCategory writes a CategoryCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createCategory(ctx context.Context, d *DB, in CategoryCreate) (Category, error) {
+	var zero Category
+	if in.Parent != nil {
+		parent, err := toOne(ctx, d.Category, in.Parent)
+		if err != nil {
+			return zero, err
+		}
+		in.ParentId = refTo(parent.Id)
+		in.Parent = nil
+	}
+	rel1 := in.Children
+	in.Children = nil
+	rel2 := in.Products
+	in.Products = nil
+	row, err := d.Category.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel1 {
+		child.ParentId = refTo(row.Id)
+		if _, err := d.Category.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	for _, child := range rel2 {
+		child.CategoryId = row.Id
+		if _, err := d.Product.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
+}
+
 // LoadProductCategory fills Category with the Category of every record, in one query.
 func (d *DB) LoadProductCategory(ctx context.Context, records []Product) error {
 	return load(ctx, d.Category, records, []string{"\"id\""},
@@ -910,6 +1067,46 @@ func (d *DB) LoadProductReviews(ctx context.Context, records []Product) error {
 // Cond asks only that one exists. Not(WhereProductReviews(cond)) matches those with none.
 func WhereProductReviews(cond Cond) Cond {
 	return related([]string{"\"id\""}, "Review", "\"public\".\"reviews\"", []string{"\"product_id\""}, cond)
+}
+
+// nestedProduct says a ProductCreate also writes related records.
+func nestedProduct(in ProductCreate) bool {
+	return in.Category != nil || len(in.Items) > 0 || len(in.Reviews) > 0
+}
+
+// createProduct writes a ProductCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createProduct(ctx context.Context, d *DB, in ProductCreate) (Product, error) {
+	var zero Product
+	if in.Category != nil {
+		parent, err := toOne(ctx, d.Category, in.Category)
+		if err != nil {
+			return zero, err
+		}
+		in.CategoryId = parent.Id
+		in.Category = nil
+	}
+	rel1 := in.Items
+	in.Items = nil
+	rel2 := in.Reviews
+	in.Reviews = nil
+	row, err := d.Product.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel1 {
+		child.ProductId = row.Id
+		if _, err := d.OrderItem.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	for _, child := range rel2 {
+		child.ProductId = row.Id
+		if _, err := d.Review.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
 }
 
 // ReachProductWishedBy returns the Customer records within `hops` steps (at most 1) of the
@@ -996,6 +1193,38 @@ func WhereOrderItems(cond Cond) Cond {
 	return related([]string{"\"id\""}, "OrderItem", "\"public\".\"order_items\"", []string{"\"order_id\""}, cond)
 }
 
+// nestedOrder says a OrderCreate also writes related records.
+func nestedOrder(in OrderCreate) bool {
+	return in.Customer != nil || len(in.Items) > 0
+}
+
+// createOrder writes a OrderCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createOrder(ctx context.Context, d *DB, in OrderCreate) (Order, error) {
+	var zero Order
+	if in.Customer != nil {
+		parent, err := toOne(ctx, d.Customer, in.Customer)
+		if err != nil {
+			return zero, err
+		}
+		in.CustomerId = parent.Id
+		in.Customer = nil
+	}
+	rel1 := in.Items
+	in.Items = nil
+	row, err := d.Order.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	for _, child := range rel1 {
+		child.OrderId = row.Id
+		if _, err := d.OrderItem.Create(ctx, child); err != nil {
+			return zero, err
+		}
+	}
+	return row, nil
+}
+
 // LoadOrderItemOrder fills Order with the Order of every record, in one query.
 func (d *DB) LoadOrderItemOrder(ctx context.Context, records []OrderItem) error {
 	return load(ctx, d.Order, records, []string{"\"id\""},
@@ -1032,6 +1261,38 @@ func WhereOrderItemProduct(cond Cond) Cond {
 	return related([]string{"\"product_id\""}, "Product", "\"public\".\"products\"", []string{"\"id\""}, cond)
 }
 
+// nestedOrderItem says a OrderItemCreate also writes related records.
+func nestedOrderItem(in OrderItemCreate) bool {
+	return in.Order != nil || in.Product != nil
+}
+
+// createOrderItem writes a OrderItemCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createOrderItem(ctx context.Context, d *DB, in OrderItemCreate) (OrderItem, error) {
+	var zero OrderItem
+	if in.Order != nil {
+		parent, err := toOne(ctx, d.Order, in.Order)
+		if err != nil {
+			return zero, err
+		}
+		in.OrderId = parent.Id
+		in.Order = nil
+	}
+	if in.Product != nil {
+		parent, err := toOne(ctx, d.Product, in.Product)
+		if err != nil {
+			return zero, err
+		}
+		in.ProductId = parent.Id
+		in.Product = nil
+	}
+	row, err := d.OrderItem.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	return row, nil
+}
+
 // LoadReviewProduct fills Product with the Product of every record, in one query.
 func (d *DB) LoadReviewProduct(ctx context.Context, records []Review) error {
 	return load(ctx, d.Product, records, []string{"\"id\""},
@@ -1066,6 +1327,38 @@ func (d *DB) LoadReviewCustomer(ctx context.Context, records []Review) error {
 // Cond asks only that one exists. Not(WhereReviewCustomer(cond)) matches those with none.
 func WhereReviewCustomer(cond Cond) Cond {
 	return related([]string{"\"customer_id\""}, "Customer", "\"public\".\"customers\"", []string{"\"id\""}, cond)
+}
+
+// nestedReview says a ReviewCreate also writes related records.
+func nestedReview(in ReviewCreate) bool {
+	return in.Product != nil || in.Customer != nil
+}
+
+// createReview writes a ReviewCreate with its related records, inside the transaction
+// Create opened: a to-one parent first, then the row, then the records that point at it.
+func createReview(ctx context.Context, d *DB, in ReviewCreate) (Review, error) {
+	var zero Review
+	if in.Product != nil {
+		parent, err := toOne(ctx, d.Product, in.Product)
+		if err != nil {
+			return zero, err
+		}
+		in.ProductId = parent.Id
+		in.Product = nil
+	}
+	if in.Customer != nil {
+		parent, err := toOne(ctx, d.Customer, in.Customer)
+		if err != nil {
+			return zero, err
+		}
+		in.CustomerId = parent.Id
+		in.Customer = nil
+	}
+	row, err := d.Review.Create(ctx, in)
+	if err != nil {
+		return zero, err
+	}
+	return row, nil
 }
 
 // ReachSupplierSupplies returns the Product records within `hops` steps (at most 1) of the
