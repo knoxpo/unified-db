@@ -3849,3 +3849,50 @@ fn updated_at_marks_a_timestamp_and_prints_back() {
         "{err}"
     );
 }
+
+#[test]
+fn a_stored_search_names_a_new_column_and_prints_back() {
+    let source = "model Task {\n  id Int @id\n  title Text\n  body Text?\n  @@search(name: \"task_text\", fields: [title: 2.0, body], stored: \"search_document\")\n}\n";
+    let s = parse(source).unwrap();
+    assert_eq!(
+        s.model("Task").unwrap().search[0].stored.as_deref(),
+        Some("search_document")
+    );
+    assert_eq!(parse(&print(&s)).unwrap(), s);
+    let clash = source.replace("stored: \"search_document\"", "stored: \"title\"");
+    let err = parse(&clash).unwrap_err().to_string();
+    assert!(err.contains("`stored` names a new column"), "{err}");
+}
+
+#[test]
+fn sql_blocks_keep_their_text_and_name_what_they_make() {
+    let source = "model Task {\n  id Int @id\n  key Text\n  @@map(\"tasks\")\n}\n\nsql $$\nCREATE OR REPLACE FUNCTION next_key(prefix text) RETURNS text LANGUAGE plpgsql AS $body$\nBEGIN\n  RETURN prefix || '-' || (SELECT count(*) + 1 FROM tasks);\nEND $body$\n$$\n\nsql $t$ CREATE TRIGGER tasks_key BEFORE INSERT ON tasks FOR EACH ROW EXECUTE FUNCTION set_key() $t$\n";
+    let s = parse(source).unwrap();
+    assert_eq!(s.sql.len(), 2);
+    assert_eq!(
+        (s.sql[0].kind, s.sql[0].name.as_str()),
+        (RawKind::Function, "next_key")
+    );
+    assert!(s.sql[0].text.contains("$body$\nBEGIN\n  RETURN prefix"));
+    assert_eq!(s.sql[1].table, Some((None, "tasks".into())));
+    assert_eq!(parse(&print(&s)).unwrap(), s);
+    // Positions after a block that spans lines still point at the right line.
+    let err = parse(&format!("{source}\nmodel Bad {{\n  id Nope @id\n}}\n")).unwrap_err();
+    assert_eq!(err.line, 17, "{err}");
+    let twice = format!(
+        "{source}\nsql $$ CREATE OR REPLACE FUNCTION next_key() RETURNS int AS $b$ SELECT 1 $b$ $$\n"
+    );
+    assert!(
+        parse(&twice)
+            .unwrap_err()
+            .to_string()
+            .contains("made twice")
+    );
+    let not_create = "sql $$ DROP TABLE tasks $$\n";
+    assert!(
+        parse(not_create)
+            .unwrap_err()
+            .to_string()
+            .contains("starts with CREATE")
+    );
+}

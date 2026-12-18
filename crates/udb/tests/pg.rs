@@ -1999,3 +1999,98 @@ fn updated_at_is_set_by_the_database_on_every_update() {
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn a_stored_search_document_is_a_generated_column_with_its_index() {
+    let Some((mut client, drop)) = database("stored_search") else {
+        return;
+    };
+    let source = "model Task {
+  id    Int   @id
+  title Text
+  body  Text?
+  @@map(\"tasks\")
+  @@search(name: \"tasks_text\", fields: [title: 2.0, body], stored: \"search_document\")
+}";
+    push(&mut client, &state(source));
+    client
+        .batch_execute(
+            "INSERT INTO tasks (id, title, body) VALUES (1, 'Fix the bolt', NULL), (2, 'Paint', 'a bolt')",
+        )
+        .unwrap();
+    let found: Vec<i64> = client
+        .query(
+            "SELECT id FROM tasks WHERE search_document @@ websearch_to_tsquery('simple', 'bolt') \
+             ORDER BY ts_rank('{0.5,0.5,0.5,1}', search_document, websearch_to_tsquery('simple', 'bolt')) DESC, id",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    // The title weighs more than the body.
+    assert_eq!(found, [1, 2]);
+    // Changing the fields changes the expression in place; then nothing is left to plan.
+    let plan = push(
+        &mut client,
+        &state(&source.replace("fields: [title: 2.0, body]", "fields: [title]")),
+    );
+    assert!(
+        plan.statements.iter().any(|s| s.contains("SET EXPRESSION")),
+        "{:?}",
+        plan.statements
+    );
+    std::mem::drop(client);
+    drop();
+}
+
+#[test]
+fn sql_blocks_push_as_written_and_are_replaced_when_changed() {
+    let Some((mut client, drop)) = database("sql_blocks") else {
+        return;
+    };
+    let source = "model Task {
+  id  Int  @id
+  key Text?
+  @@map(\"tasks\")
+}
+
+sql $$
+CREATE OR REPLACE FUNCTION set_key() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+  -- Dynamic SQL, which the routine language does not have.
+  EXECUTE format('SELECT %L || %s', 'T-', NEW.id) INTO NEW.key;
+  RETURN NEW;
+END $body$
+$$
+
+sql $$ CREATE TRIGGER tasks_key BEFORE INSERT ON tasks FOR EACH ROW EXECUTE FUNCTION set_key() $$
+";
+    push(&mut client, &state(source));
+    client
+        .batch_execute("INSERT INTO tasks (id) VALUES (7)")
+        .unwrap();
+    let key: String = client
+        .query_one("SELECT key FROM tasks", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(key, "T-7");
+    // A changed body is replaced in place, and the trigger left alone.
+    let changed = source.replace("'T-'", "'K-'");
+    let plan = push(&mut client, &state(&changed));
+    assert!(
+        plan.statements.iter().all(|s| !s.contains("TRIGGER")),
+        "{:?}",
+        plan.statements
+    );
+    client
+        .batch_execute("INSERT INTO tasks (id) VALUES (8)")
+        .unwrap();
+    let key: String = client
+        .query_one("SELECT key FROM tasks WHERE id = 8", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(key, "K-8");
+    std::mem::drop(client);
+    drop();
+}

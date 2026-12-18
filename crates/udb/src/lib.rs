@@ -98,6 +98,9 @@ pub struct Function {
     pub early: bool,
     /// Desired only: tables whose row type it declares, which must exist when it is made.
     pub rows: Vec<Name>,
+    /// Desired only: from a `sql` block, whose parameter types are not read here, so its
+    /// comment is set through the one function of that name the server has.
+    pub raw: bool,
 }
 impl Function {
     /// The comment that marks a function as managed and records what it was made from.
@@ -143,6 +146,8 @@ pub struct Column {
     /// Desired only: the sequence a `@default(autoincrement())` or `sequence:` default draws
     /// from, with its start and step; created before the column and owned by it.
     pub sequence: Option<(Name, i64, i64)>,
+    /// `GENERATED ALWAYS AS (default) STORED`: the default is the column's expression.
+    pub generated: bool,
 }
 /// The comment that carries a column default PostgreSQL would rewrite.
 pub const NOTED_DEFAULT: &str = "udb:default ";
@@ -467,15 +472,27 @@ fn index_def(model: &Model, i: &udb_schema::Index) -> Result<String> {
     Ok(def)
 }
 
-/// `@@search` as a GIN expression index. Field weights become the classes A to D in
-/// descending order; a query passes the real weights to `ts_rank`.
+/// `@@search` as a GIN index: over the weighted expression, or over the stored column that
+/// holds it. Field weights become the classes A to D in descending order; a query passes the
+/// real weights to `ts_rank`.
 fn search_def(model: &Model, search: &Search) -> Result<String> {
-    Ok(format!("USING gin (({}))", search_parts(model, search)?.1))
+    Ok(match &search.stored {
+        Some(column) => format!("USING gin ({})", ident(column)),
+        None => format!("USING gin (({}))", search_parts(model, search)?.1),
+    })
 }
 
-/// The text search configuration as a literal, the indexed `tsvector` expression, and the
-/// distinct field weights in descending order (classes A to D).
+/// The text search configuration as a literal, the document a query matches (the stored
+/// column, or the weighted `tsvector` expression), and the distinct field weights in
+/// descending order (classes A to D).
 pub(crate) fn search_parts(model: &Model, search: &Search) -> Result<(String, String, Vec<f64>)> {
+    let (config, expression, weights) = search_expression(model, search)?;
+    let document = search.stored.as_ref().map_or(expression, |c| ident(c));
+    Ok((config, document, weights))
+}
+
+/// `search_parts`, with the weighted `tsvector` expression always.
+fn search_expression(model: &Model, search: &Search) -> Result<(String, String, Vec<f64>)> {
     let what = format!("@@search {} on {}", search.name, model.name);
     if (search.k1, search.b) != (1.2, 0.75) {
         return Err(format!(
@@ -811,7 +828,24 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
             default,
             was: scalar.was.clone(),
             sequence,
+            generated: false,
         });
+    }
+    // `@@search(stored: …)`: the weighted document as a stored generated column. PostgreSQL
+    // rewrites the expression, so its text travels as the column's comment.
+    for search in &model.search {
+        if let Some(column) = &search.stored {
+            table.columns.push(Column {
+                name: column.clone(),
+                ty: "tsvector".into(),
+                nullable: true,
+                default: Some(search_expression(model, search)?.1),
+                was: None,
+                noted: true,
+                sequence: None,
+                generated: true,
+            });
+        }
     }
     let mut foreign_key = |own: Vec<String>, parent: &Model, parent_columns, action| {
         let key = ForeignKey {
@@ -1061,8 +1095,49 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
             create: compiled.create,
             early: schema.models.iter().any(default_of),
             rows: compiled.rows,
+            raw: false,
         };
         state.functions.insert(routine.name.clone(), function);
+    }
+    // `sql` blocks, as written. A function or procedure joins the managed ones by name; a
+    // trigger, its table's.
+    for raw in &schema.sql {
+        match raw.kind {
+            udb_schema::RawKind::Trigger => {
+                let (namespace, table) = raw.table.clone().unwrap_or_default();
+                let on = (namespace.unwrap_or_else(|| "public".into()), table);
+                let table = state.tables.get_mut(&on).ok_or_else(|| {
+                    format!(
+                        "sql trigger {}: no table {} in the schema",
+                        raw.name,
+                        qualified(&on)
+                    )
+                })?;
+                table
+                    .triggers
+                    .insert(raw.name.clone(), (hash(&raw.text), raw.text.clone()));
+            }
+            kind => {
+                if state.functions.contains_key(&raw.name) {
+                    return Err(format!("{}: made twice", raw.name));
+                }
+                let function = Function {
+                    kind: if kind == udb_schema::RawKind::Procedure {
+                        'p'
+                    } else {
+                        'f'
+                    },
+                    args: String::new(),
+                    signature: hash(&raw.header),
+                    definition: hash(&raw.text),
+                    create: raw.text.clone(),
+                    early: false,
+                    rows: Vec::new(),
+                    raw: true,
+                };
+                state.functions.insert(raw.name.clone(), function);
+            }
+        }
     }
     // `@updatedAt`: one trigger per table sets every such column to now() before an update.
     for model in &placed.models {
@@ -1112,6 +1187,7 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
             create,
             early: false,
             rows: Vec::new(),
+            raw: false,
         };
         state.functions.insert(name, function);
     }

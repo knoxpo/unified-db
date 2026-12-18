@@ -393,6 +393,9 @@ pub fn print(schema: &Schema) -> String {
                 let words: Vec<String> = s.stop_words.iter().map(|w| quote(w)).collect();
                 let _ = write!(attr, ", stopWords: [{}]", words.join(", "));
             }
+            if let Some(column) = &s.stored {
+                let _ = write!(attr, ", stored: {}", quote(column));
+            }
             settings(&mut attr, &s.settings);
             attrs.push(attr + ")");
         }
@@ -491,6 +494,10 @@ pub fn print(schema: &Schema) -> String {
     for routine in &schema.routines {
         out += &crate::logic::routine_text(routine);
         out.push('\n');
+    }
+    for raw in &schema.sql {
+        let tag = crate::raw_sql::tag(&raw.text);
+        let _ = writeln!(out, "sql {tag}\n{}\n{tag}\n", raw.text);
     }
     for g in &schema.generators {
         let _ = writeln!(out, "generator {} {{", g.name);

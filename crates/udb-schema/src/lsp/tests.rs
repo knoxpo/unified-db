@@ -82,6 +82,7 @@ model Ledger {
   touched Timestamp @updatedAt
   @@index([tags], type: Gin, ops: [tags: "array_ops"], where: "code <> ''")
   @@index(expressions: ["lower(code)"], name: "ledger_code_ci")
+  @@search(name: "ledger_text", fields: [code], stored: "ledger_doc")
 }
 role reader
 auth {

@@ -104,6 +104,37 @@ fn tokenize(source: &str) -> Result<Vec<(Tok, Pos)>> {
             }
             i += 1;
             out.push((Tok::Str(text), pos));
+        } else if c == '$' {
+            // `$tag$ … $tag$`: text kept exactly as written, over any number of lines, as
+            // PostgreSQL quotes a body.
+            let mut j = i + 1;
+            while chars
+                .get(j)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                j += 1;
+            }
+            if chars.get(j) != Some(&'$') {
+                return at(pos, "`$` starts a `$tag$ … $tag$` text");
+            }
+            let tag = &chars[i..=j];
+            let body = j + 1;
+            let Some(end) = (body..chars.len()).find(|&k| chars[k..].starts_with(tag)) else {
+                return at(
+                    pos,
+                    format!("{} is not closed", tag.iter().collect::<String>()),
+                );
+            };
+            let text: String = chars[body..end].iter().collect();
+            for ch in &chars[i..end + tag.len()] {
+                match ch {
+                    '\n' => (line, col) = (line + 1, 1),
+                    _ => col += 1,
+                }
+            }
+            i = end + tag.len();
+            out.push((Tok::Str(text), pos));
+            continue;
         } else if c == '@' && chars.get(i + 1) == Some(&'@') {
             i += 2;
             out.push((Tok::AtAt, pos));
@@ -1312,6 +1343,7 @@ fn build_model(
                         Some(other) => return at(other.pos, "stopWords is a list of strings"),
                         None => BTreeSet::new(),
                     },
+                    stored: args.named("stored").map(string).transpose()?,
                     settings: search_settings(&mut args)?,
                 });
             }
@@ -1622,6 +1654,7 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     };
     let (mut enums, mut raw_models, mut raw_types) = (Vec::new(), Vec::new(), Vec::new());
     let (mut routine_starts, mut generators) = (Vec::new(), Vec::new());
+    let mut raw_sql = Vec::new();
     let (mut policy_starts, mut roles, mut raw_auth) = (Vec::new(), Vec::new(), None);
     let mut raw_identity: Option<RawIdentity> = None;
     let mut datasources: Vec<Datasource> = Vec::new();
@@ -1720,6 +1753,16 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
                         break;
                     }
                 }
+            }
+            "sql" => {
+                let text_pos = parser.pos();
+                let Some(Tok::Str(text)) = parser.peek().cloned() else {
+                    return at(text_pos, "expected `$$ CREATE … $$` after `sql`");
+                };
+                parser.i += 1;
+                let read = crate::raw_sql::read(&text)
+                    .or_else(|e| at(text_pos, format!("sql block: {e}")))?;
+                raw_sql.push((text_pos, read));
             }
             "generator" => {
                 let name = parser.ident()?;
@@ -2393,6 +2436,31 @@ fn parse_unit(source: &str, file: &str, imports: &mut Imports) -> Result<Unit> {
     origin.extend(starts.keys().map(|name| (name.clone(), file.to_string())));
     known.extend(own);
     schema.routines = known;
+    // `sql` blocks: PostgreSQL only, one per object, and not the name of a routine.
+    let postgres = schema
+        .datasources
+        .iter()
+        .filter(|d| d.provider == Provider::Postgresql)
+        .count();
+    let mut made = BTreeSet::new();
+    for (pos, raw) in &raw_sql {
+        if !schema.datasources.is_empty() && postgres != 1 {
+            return at(
+                *pos,
+                "a `sql` block needs exactly one postgresql datasource to go to",
+            );
+        }
+        let key = match raw.kind {
+            crate::RawKind::Trigger => format!("trigger {} on {:?}", raw.name, raw.table),
+            _ => raw.name.clone(),
+        };
+        let routine = raw.kind != crate::RawKind::Trigger
+            && schema.routines.iter().any(|r| r.name == raw.name);
+        if routine || !made.insert(key) {
+            return at(*pos, format!("`{}` is made twice", raw.name));
+        }
+    }
+    schema.sql = raw_sql.into_iter().map(|(_, raw)| raw).collect();
     // A `batch` is independent of the triggers its writes fire only if none of them writes
     // what it reads; that needs every routine, so it is checked here, at the routine.
     crate::batch::triggers(&schema).or_else(|(routine, message)| {

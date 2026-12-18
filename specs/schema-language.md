@@ -340,6 +340,10 @@ PostgreSQL, a `CHECK` on the column).
 
 ### Search settings
 
+`stored: "column"` keeps the weighted document in a stored generated `tsvector` column of
+that name, not a field of the model, and indexes it; clients search by the column, and SQL
+written by hand can match it (`column @@ websearch_to_tsquery(…)`). PostgreSQL only.
+
 Further `@@search` arguments set how search requests use the index. The language parses
 all of them. PostgreSQL takes `facets` and refuses the others, as it refuses `k1`, `b` and
 `stopWords` (see `specs/postgres.md`).
@@ -459,8 +463,41 @@ insert or `new` with delete, or that queries a model; an unused variable; a name
 twice; a keyword as a name.
 
 Not in the language: exceptions and handlers, loops other than over rows and Int ranges, dynamic SQL, raw
-SQL, overloads, statement-level triggers. Semantics are PostgreSQL's, including null
+SQL (see SQL blocks), overloads, statement-level triggers. Semantics are PostgreSQL's, including null
 handling and integer division.
+
+### SQL blocks
+
+What the language cannot say (dynamic SQL, recursive queries, sequences, exception
+handlers, statement-level triggers) is written in PostgreSQL's own language inside a `sql`
+block, quoted as PostgreSQL quotes a body, `$tag$ … $tag$`:
+
+```
+sql $$
+CREATE OR REPLACE FUNCTION set_key() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+  EXECUTE format('SELECT %L || %s', 'T-', NEW.id) INTO NEW.key;
+  RETURN NEW;
+END $body$
+$$
+
+sql $$ CREATE TRIGGER tasks_key BEFORE INSERT ON tasks FOR EACH ROW EXECUTE FUNCTION set_key() $$
+```
+
+- A block holds exactly one `CREATE OR REPLACE FUNCTION`, `CREATE OR REPLACE PROCEDURE` or
+  `CREATE [CONSTRAINT] TRIGGER … ON table` statement; anything else, or a second statement,
+  is refused at the block. A function or procedure is made in `public`; a trigger's table is
+  a table of the schema. A body is written `AS $x$ … $x$`: a SQL-standard `BEGIN ATOMIC`
+  body, with its semicolons, is refused.
+- Only the header is read, to name the object. PostgreSQL checks the rest at push, and the
+  language server shows nothing inside the text.
+- A push manages it like a routine: a changed body is replaced in place, a changed header
+  (parameters, result) drops the function first, a removed block drops it. The comment of
+  a function is set through the server's one function of that name, so overloads are refused
+  by the push. Changing a function that a trigger outside the schema depends on fails.
+- PostgreSQL only, and only in a schema with at most one `postgresql` datasource. Blocks in
+  imported files are not read yet. `udb explain` does not list them.
+- The text is kept exactly as written; `udb format` does not touch it.
 
 Formatting keeps a routine's text exactly as written, comments included.
 

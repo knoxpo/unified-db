@@ -1521,6 +1521,7 @@ mod tests {
             was: None,
             noted: false,
             sequence: None,
+            generated: false,
         };
         let orders = Table {
             columns: vec![column("id"), column("placed at"), column("we\"ird")],

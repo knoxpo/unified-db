@@ -14,6 +14,7 @@ mod model;
 pub mod owned;
 mod parse;
 mod print;
+pub mod raw_sql;
 pub mod redis;
 
 pub use ir::*;
@@ -21,6 +22,7 @@ pub use lsp::{format, format_at};
 pub use model::*;
 pub use parse::{MAX_SOURCE_BYTES, builtin, default_index_name, parse, parse_at, parse_file};
 pub use print::{print, type_name};
+pub use raw_sql::{RawKind, RawSql};
 
 #[cfg(test)]
 mod tests;

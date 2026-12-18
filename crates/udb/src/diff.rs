@@ -22,8 +22,10 @@ fn column_sql(column: &crate::Column) -> String {
     if !column.nullable {
         sql.push_str(" NOT NULL");
     }
-    if let Some(default) = &column.default {
-        sql.push_str(&format!(" DEFAULT {default}"));
+    match (&column.default, column.generated) {
+        (Some(expr), true) => sql.push_str(&format!(" GENERATED ALWAYS AS ({expr}) STORED")),
+        (Some(default), false) => sql.push_str(&format!(" DEFAULT {default}")),
+        (None, _) => {}
     }
     sql
 }
@@ -95,15 +97,22 @@ fn make_function(live: &State, name: &str, function: &crate::Function) -> Vec<St
     } else {
         "FUNCTION"
     };
-    vec![
-        function.create.clone(),
-        format!(
-            "COMMENT ON {kind} {}({}) IS {}",
-            qualified(&("public".to_string(), name.to_string())),
+    let qualified_name = qualified(&("public".to_string(), name.to_string()));
+    let comment = match function.raw {
+        // The server names the one function of that name with its parameter types; a second
+        // of the same name makes `::regproc` fail, and the push with it.
+        true => format!(
+            "DO $udb$ BEGIN EXECUTE format('COMMENT ON {kind} %s IS %L', {}::regproc::regprocedure, {}); END $udb$",
+            literal(&qualified_name),
+            literal(&function.comment())
+        ),
+        false => format!(
+            "COMMENT ON {kind} {qualified_name}({}) IS {}",
             function.args,
             literal(&function.comment())
         ),
-    ]
+    };
+    vec![function.create.clone(), comment]
 }
 
 fn rename_in(names: &mut [String], old: &str, new: &str) {
@@ -507,6 +516,18 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
                 sql.extend(default_after(&on, column));
                 continue;
             };
+            // A column becomes or stops being generated only by being made again.
+            if old.generated != column.generated {
+                plan.destructive
+                    .push(format!("remake column {}.{}", name.1, column.name));
+                sql.push(format!("ALTER TABLE {on} DROP COLUMN {quoted}"));
+                sql.push(format!(
+                    "ALTER TABLE {on} ADD COLUMN {}",
+                    column_sql(column)
+                ));
+                sql.extend(default_after(&on, column));
+                continue;
+            }
             if old.ty != column.ty {
                 // ponytail: every type change needs consent, even a widening one; tell
                 // widening casts apart when that gets in the way.
@@ -529,6 +550,9 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
             if normal(&old.default) != normal(&column.default) {
                 sql.extend(default_before(column));
                 sql.push(match &column.default {
+                    Some(expr) if column.generated => {
+                        format!("ALTER TABLE {on} ALTER COLUMN {quoted} SET EXPRESSION AS ({expr})")
+                    }
                     Some(default) => {
                         format!("ALTER TABLE {on} ALTER COLUMN {quoted} SET DEFAULT {default}")
                     }

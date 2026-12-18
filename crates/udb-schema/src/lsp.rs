@@ -789,6 +789,7 @@ const ATTRIBUTES: [Attribute; 27] = [
             "b",
             "analyzer",
             "stopWords",
+            "stored",
             "facets",
             "sort",
             "rank",

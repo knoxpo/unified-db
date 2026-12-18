@@ -427,7 +427,7 @@ Source: `crates/udb/src/studio.rs`.
 | `@unique`, `@@unique`, `@@index` | unique and plain indexes; with `type`, `ops`, `where` or `expressions`, `CREATE INDEX … USING method (…) WHERE (…)`, its definition kept as the index's comment |
 | `@@check` | `CHECK`, text passed as written |
 | `@@jsonIndex` | index on `JSON_VALUE(column, path RETURNING type)` |
-| `@@search` | GIN index on a weighted `tsvector` expression |
+| `@@search` | GIN index on a weighted `tsvector` expression; with `stored: "column"`, a `tsvector GENERATED ALWAYS AS (…) STORED` column of that name (its expression also its comment) and a GIN index on it |
 | `Vector(n)` | `vector(n)` of the pgvector extension, which the push creates |
 | `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | HNSW index with the metric's operator class, `WHERE (…)` with `where` |
 | `@@namespace` | schema |

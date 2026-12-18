@@ -105,7 +105,7 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
                 THEN '\"' || et.typname || '\"' || CASE WHEN t.typcategory = 'A' THEN '[]' ELSE '' END \
                 ELSE format_type(a.atttypid, a.atttypmod) END, \
            a.attnotnull, pg_get_expr(d.adbin, d.adrelid), c.relpersistence = 'u', \
-           col_description(c.oid, a.attnum) \
+           col_description(c.oid, a.attnum), coalesce(a.attgenerated = 's', false) \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
          LEFT JOIN pg_type t ON t.oid = a.atttypid \
@@ -131,6 +131,7 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
                 default: written.or(default),
                 was: None,
                 sequence: None,
+                generated: row.get(8),
             });
         }
     }

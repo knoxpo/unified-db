@@ -473,13 +473,18 @@ ${skipStart}ORDER BY r.depth, ${key.map((c) => `t.${c}`).join(", ")}`;
     const name = index.analyzer.replace(/_v\d+$/, "");
     const config = `'${(name === "unicode" ? "simple" : name).replaceAll("'", "''")}'`;
     const weights: number[] = [...new Set<number>(index.fields.map((f: [string, number]) => f[1]))].sort((a, b) => b - a);
-    const document = index.fields
-      .map(([field, weight]: [string, number]) =>
-        `setweight(to_tsvector(${config}, coalesce(${this.columns(model, [field])[0]}, '')), '${"ABCD"[weights.indexOf(weight)]}')`)
-      .join(" || ");
+    // A stored document is its column; otherwise the expression itself.
+    const document = index.stored
+      ? `t.${ident(index.stored)}`
+      : index.fields
+          .map(([field, weight]: [string, number]) =>
+            `setweight(to_tsvector(${config}, coalesce(${this.columns(model, [field])[0]}, '')), '${"ABCD"[weights.indexOf(weight)]}')`)
+          .join(" || ");
     // ts_rank takes weights in D, C, B, A order, each at most 1.
     const scale = ["A", "B", "C", "D"].map((_, i) => (weights[i] ?? 0) / weights[0]).reverse();
-    const sql = `SELECT ts_rank('{${scale.join(",")}}', (${document}), q)::float8 AS "__score", t.*
+    // The model's own columns: a stored document is not one of its fields.
+    const own = model.fields.filter((f: any) => "Scalar" in f.kind).map((f: any) => `t.${ident(f.kind.Scalar.column)}`);
+    const sql = `SELECT ts_rank('{${scale.join(",")}}', (${document}), q)::float8 AS "__score", ${own.join(", ")}
 FROM ${this.table(model)} t, websearch_to_tsquery(${config}, $1) q
 WHERE (${document}) @@ q${args.only ? ` AND t.${this.columns(model, [args.only.field])[0]} = $3` : ""}
 ORDER BY 1 DESC, ${this.columns(model, model.primary_key).join(", ")} LIMIT $2`;

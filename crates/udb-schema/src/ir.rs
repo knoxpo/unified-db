@@ -136,6 +136,10 @@ pub struct Schema {
     /// Functions, procedures and triggers. A backend compiles them; clients do not read them.
     #[serde(default, skip_serializing)]
     pub routines: Vec<crate::logic::Routine>,
+    /// `sql $$ CREATE … $$` blocks: functions, procedures and triggers in PostgreSQL's own
+    /// language, pushed as written. PostgreSQL only; clients do not read them.
+    #[serde(default, skip_serializing)]
+    pub sql: Vec<crate::raw_sql::RawSql>,
     /// In one datasource's part (see `narrow`): the redis models its actions write, which
     /// live in another datasource. Never parsed or embedded.
     #[serde(skip)]
@@ -699,6 +703,10 @@ pub struct Search {
     pub b: f64,
     pub analyzer: String,
     pub stop_words: BTreeSet<String>,
+    /// `stored: "column"`: the weighted document is a stored generated `tsvector` column of
+    /// that name, indexed and searched by name. PostgreSQL only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<String>,
     /// How structured search requests use the index, naming fields. The language sets
     /// facets, typo tolerance on or off, prefix mode, ranking, distinct, snippets, the
     /// default limit, highlight and sort; anything else stays as the database has it.
@@ -1433,6 +1441,14 @@ impl Schema {
             {
                 return Err(at(&format!(
                     "search index `{}` needs a unique name, Text fields and positive weights",
+                    s.name
+                )));
+            }
+            if let Some(column) = &s.stored
+                && (!valid_name(column) || m.scalars().any(|(_, f)| &f.column == column))
+            {
+                return Err(at(&format!(
+                    "search index `{}`: `stored` names a new column, not `{column}`",
                     s.name
                 )));
             }
