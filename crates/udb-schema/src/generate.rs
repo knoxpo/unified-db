@@ -329,10 +329,11 @@ fn ts_field(scalar: &Scalar, input: bool) -> String {
 /// the runtime reads a plain object as a set of operators.
 fn ts_filter(scalar: &Scalar) -> String {
     // A list stored as a PostgreSQL array of scalars also takes the array operators.
-    if let Type::Array(element) = &scalar.ty {
-        if !matches!(**element, Type::Array(_)) && !element.is_composite() {
-            return format!("rt.ListFilter<{}>", ts_type(element, true));
-        }
+    if let Type::Array(element) = &scalar.ty
+        && !matches!(**element, Type::Array(_))
+        && !element.is_composite()
+    {
+        return format!("rt.ListFilter<{}>", ts_type(element, true));
     }
     let wrapper = match &scalar.ty {
         Type::Text | Type::Varchar(_) => "TextFilter",

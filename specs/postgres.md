@@ -1023,6 +1023,15 @@ Run on 2026-12-08 against `postgres:17-alpine` (17.10) in Docker:
   with `UDB_GO_DRIVER=pgx` (pgx v5.13 stdlib) and `UDB_GO_DRIVER=postgres` (lib/pq v1.12.3),
   including round trips of decimals, times of day, intervals, nested and NULL-holding arrays,
   timestamp, bytea and jsonb arrays, and declared types.
+- Run on 2026-12-18 against `pgvector/pgvector:pg19` (PostgreSQL 19.0), Go 1.26.5 and Node
+  24.17: `go test ./...` in `clients/go` with `UDB_GO_DRIVER=pgx` and `postgres` passes
+  `TestAggregatesGroupsConditionsAndNestedCreatesOnPostgres` (aggregates, groups with
+  `Having`, list and JSON conditions, nested creates all-or-nothing, inside `Tx` too),
+  the client-checked rules of aggregates, groups and nested creates in
+  `TestAsAppliesClientCheckedRules`, and `TestNestedCreatesFillCompositeAndNullableKeys` in
+  `clients/go/relations`. `node --test test/client.test.ts test/list.test.ts` passes through
+  node-postgres and postgres-js (list operators, `having`, `Int` and `Float` member
+  filters). Not run then: the Citus, standby and Bun suites, and `examples/store/run.sh`.
 
 - Run on 2026-12-12 against two `postgres:17` containers (17.12), a primary and a standby
   streaming from it through a physical slot: `UDB_PG_URL=... UDB_PG_REPLICA_URL=... cargo test
