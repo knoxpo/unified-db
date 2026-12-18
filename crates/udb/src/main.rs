@@ -196,6 +196,17 @@ static APP: App = App {
             "Each datasource is its own database: one transaction and one history each.",
         ]),
         Command::new(
+            "adopt",
+            "[FILE]",
+            "Take over a database another tool made, marking what already matches FILE",
+        )
+        .examples(&["udb adopt schema.udb"])
+        .notes(&[
+            "What FILE declares and the database already holds, proven the same by the server, is",
+            "marked as udb's, in one transaction recorded in the history. Anything that would create,",
+            "drop or change an object is listed instead and nothing is changed.",
+        ]),
+        Command::new(
             "partitions",
             "[FILE] [--accept-data-loss]",
             "Make the range partitions the date now needs",
@@ -1033,6 +1044,13 @@ fn run(args: &[String]) -> Result<()> {
             for part in redis.iter().chain(&parts) {
                 heading(&parts, part);
                 open(part)?.diff(part, &options)?;
+            }
+        }
+        ["adopt", file] => {
+            let (source, parts) = load_parts(file, only, one_url)?;
+            for part in &parts {
+                heading(&parts, part);
+                udb::adopt::adopt(&mut connect(Some(part))?, part, &source)?;
             }
         }
         ["explain", rest @ ..] if !rest.is_empty() && rest.len() <= 2 => {

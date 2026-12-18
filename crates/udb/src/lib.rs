@@ -5,6 +5,7 @@
 //! [`diff::plan`] turns the difference into SQL that runs in one transaction. Constructs
 //! PostgreSQL cannot honor exactly are rejected, never approximated.
 pub mod access;
+pub mod adopt;
 pub mod advise;
 pub mod backend;
 pub mod cluster;

@@ -2123,3 +2123,86 @@ fn generated_columns_push_index_and_then_plan_nothing() {
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn adopt_marks_a_database_another_tool_made_and_then_nothing_is_left_to_plan() {
+    let Some((mut client, drop)) = database("adopt") else {
+        return;
+    };
+    // As Prisma's migrations and hand-written SQL would leave it.
+    client
+        .batch_execute(
+            "CREATE TABLE \"Task\" (
+               id serial PRIMARY KEY,
+               state text NOT NULL,
+               title text NOT NULL,
+               labels text[] NOT NULL,
+               code text NOT NULL DEFAULT ('run_'::text || replace((gen_random_uuid())::text, '-'::text, ''::text)),
+               \"updatedAt\" timestamp(3) NOT NULL,
+               search_document tsvector GENERATED ALWAYS AS (to_tsvector('simple', title)) STORED);
+             CREATE UNIQUE INDEX one_active ON \"Task\"(state) WHERE state='active';
+             CREATE INDEX task_labels ON \"Task\" USING gin(labels);
+             CREATE INDEX task_search ON \"Task\" USING gin(search_document);
+             CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.\"updatedAt\" := now(); RETURN NEW; END $$;
+             CREATE TRIGGER task_stamp BEFORE UPDATE ON \"Task\" FOR EACH ROW EXECUTE FUNCTION stamp();
+             INSERT INTO \"Task\" (state, title, labels, \"updatedAt\") VALUES ('active', 'bolt', '{a}', now());",
+        )
+        .unwrap();
+    let source = "model Task {
+  id        Int       @id @default(sequence: \"Task_id_seq\") @db(Int32)
+  state     Text
+  title     Text
+  labels    Text[]
+  code      Text      @default(sql: \"'run_' || replace(gen_random_uuid()::text, '-', '')\")
+  updatedAt Timestamp(3) @db(NoTimeZone)
+  @@generated(column: \"search_document\", type: \"tsvector\", sql: \"to_tsvector('simple', title)\")
+  @@index([state], name: \"one_active\", unique: true, where: \"state = 'active'\")
+  @@index([labels], name: \"task_labels\", type: Gin)
+  @@index(expressions: [\"search_document\"], name: \"task_search\", type: Gin)
+}
+
+sql $$
+CREATE OR REPLACE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN NEW.\"updatedAt\" := now(); RETURN NEW; END $b$
+$$
+
+sql $$ CREATE TRIGGER task_stamp BEFORE UPDATE ON \"Task\" FOR EACH ROW EXECUTE FUNCTION stamp() $$
+";
+    let desired = state(source);
+    // A column the database lacks is refused, and nothing changes.
+    let more = state(&source.replace("  title     Text\n", "  title     Text\n  extra Text?\n"));
+    let mut tx = client.transaction().unwrap();
+    let refused = udb::adopt::plan(&mut tx, &more).unwrap().unwrap_err();
+    assert!(
+        refused.iter().any(|s| s.contains("ADD COLUMN \"extra\"")),
+        "{refused:?}"
+    );
+    tx.rollback().unwrap();
+
+    let mut tx = client.transaction().unwrap();
+    let marks = udb::adopt::plan(&mut tx, &desired)
+        .unwrap()
+        .unwrap_or_else(|refused| panic!("refused: {refused:#?}"));
+    for statement in &marks {
+        tx.batch_execute(statement).unwrap();
+    }
+    tx.commit().unwrap();
+    assert!(
+        marks
+            .iter()
+            .all(|s| !s.starts_with("CREATE INDEX") && !s.starts_with("DROP")),
+        "{marks:#?}"
+    );
+    let again = diff::plan(&desired, &introspect::state(&mut client).unwrap(), false).unwrap();
+    assert_eq!(
+        again.statements,
+        Vec::<String>::new(),
+        "adopted, nothing is left to plan"
+    );
+    let rows: i64 = client
+        .query_one("SELECT count(*) FROM \"Task\"", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1);
+    std::mem::drop(client);
+    drop();
+}

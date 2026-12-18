@@ -60,6 +60,27 @@ and `studio` read it, and the other commands skip it.
 `typescript` and `go` clients, `mermaid` and `drawio` diagrams. The Go client is PostgreSQL
 only.
 
+## Adopting a database
+
+`udb adopt [FILE]` takes over a database another tool made (Prisma's migrations, SQL by hand)
+without rewriting it. A push compares what it made through `udb:` comments; objects made
+elsewhere carry none, so a push would drop and make them again. Adopt settles that:
+
+- An index, a SQL or sequence default, a generated column or a trigger that the schema
+  declares under the name the database uses is made again on an empty copy of its table, or
+  in a savepoint that is rolled back, and compared with the live one as the server prints
+  both. When they are the same, only its comment is written.
+- What is left must be marking only: comments, `CREATE OR REPLACE` of the schema's
+  functions, set defaults, sequences that already exist. Anything that would create, drop or
+  change a table, column, key, index or check is printed, and nothing is changed.
+- It runs in one transaction, recorded in the history like a push. Afterwards `udb diff`
+  plans nothing.
+- Not compared: check constraints made elsewhere (their names differ from the schema's) and
+  foreign keys whose `ON UPDATE` is not the default (the schema has no `onUpdate`; the key
+  keeps it). Source: `crates/udb/src/adopt.rs`;
+  `adopt_marks_a_database_another_tool_made_and_then_nothing_is_left_to_plan` in
+  `crates/udb/tests/pg.rs`.
+
 ## Migration files
 
 `push` makes one database match the file. `migrate` writes each change down first, so the
