@@ -21,6 +21,7 @@ Every command, with the summary `udb help` prints for it. Each entry gives the s
 | [`udb explain`](/docs/cli/explain#udb-explain) | Show what a routine becomes: its call, its statements, the text pushed | no |
 | [`udb generate`](/docs/cli/generate-diagram#udb-generate) | Write the clients the file's generator blocks name | no |
 | [`udb diagram`](/docs/cli/generate-diagram#udb-diagram) | Write diagrams of the schema into a directory | no |
+| `udb import prisma` | Convert Prisma schema files (PostgreSQL) into one udb schema; see `specs/postgres.md`, Moving from Prisma | no |
 | [`udb diff`](/docs/cli/diff-push#udb-diff) | Print the SQL that push would run | reads |
 | [`udb push`](/docs/cli/diff-push#udb-push) | Make the database match the file, one transaction per datasource | writes |
 | [`udb migrate dev`](/docs/cli/migrate#udb-migrate-dev) | Write the migration that takes the files to the schema, and apply it | writes |

@@ -111,6 +111,26 @@ const MIGRATE: &[Command] = &[
     .flags(&[("--accept-data-loss", "Required: reset deletes all data")]),
 ];
 
+/// What `udb import` reads.
+const IMPORT: &[Command] = &[Command::new(
+    "prisma",
+    "FILE... [--out FILE]",
+    "Convert Prisma schema files (PostgreSQL) into one udb schema",
+)
+.flags(&[(
+    "--out FILE",
+    "Write the schema to FILE instead of standard output",
+)])
+.examples(&[
+    "udb import prisma prisma/schema.prisma --out schema.udb",
+    "udb import prisma schema.prisma domain.prisma > schema.udb",
+])
+.notes(&[
+    "Every file of a multi-file Prisma schema is named. Nothing connects to a database.",
+    "What udb cannot hold as Prisma's migrations made it is refused, each as file:line:col,",
+    "and nothing is written. Notes on standard error say what converts but behaves otherwise.",
+])];
+
 static APP: App = App {
     bin: "udb",
     logo: "UNIFIED DB\nORM",
@@ -358,6 +378,12 @@ static APP: App = App {
         ])
         .examples(&["udb diagram schema.udb --format mermaid --out docs --diagrams er,class"])
         .notes(&["A generator block named mermaid or drawio does the same from generate."]),
+        Command::new(
+            "import",
+            "prisma FILE... [--out FILE]",
+            "Convert another tool's schema into a udb schema",
+        )
+        .subcommands(IMPORT),
         Command::new(
             "completions",
             "bash|zsh|fish",
@@ -953,6 +979,53 @@ fn run(args: &[String]) -> Result<()> {
                 write_generated(&dir, files, format)?;
                 place_owned(&dir, &owned_files, upgrade, replace)?;
             }
+        }
+        ["import", "prisma", files @ ..] if !files.is_empty() => {
+            let mut sources = Vec::new();
+            for file in files {
+                let text = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                sources.push((file.to_string(), text));
+            }
+            // A message quotes the files' text: control characters are shown escaped.
+            let shown = |line: &str| -> String {
+                line.chars()
+                    .map(|c| match c.is_control() && c != '\n' {
+                        true => c.escape_default().to_string(),
+                        false => c.to_string(),
+                    })
+                    .collect()
+            };
+            match udb_schema::prisma::import(&sources) {
+                Ok(done) => {
+                    for note in &done.notes {
+                        eprintln!("{}", shown(note));
+                    }
+                    match &out {
+                        Some(path) => {
+                            fs::write(path, &done.schema).map_err(|e| format!("{path}: {e}"))?
+                        }
+                        None => print!("{}", done.schema),
+                    }
+                }
+                Err(refused) => {
+                    for line in &refused {
+                        eprintln!("{}", shown(line));
+                    }
+                    return Err(format!(
+                        "{} refused; nothing was written",
+                        match refused.len() {
+                            1 => "1 construct".to_string(),
+                            n => format!("{n} constructs"),
+                        }
+                    )
+                    .into());
+                }
+            }
+        }
+        ["import", ..] => {
+            return Err(usage(
+                "import needs a format and files: udb import prisma FILE... [--out FILE]",
+            ));
         }
         ["diagram", file] => {
             let (Some(format), Some(out)) = (&format, &out) else {

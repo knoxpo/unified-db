@@ -1150,7 +1150,7 @@ udb diagram schema.udb --format mermaid|drawio --out docs [--diagrams er,class,u
 
 The connection URL is `--url`, else the variable the datasource names with `url
 env("NAME")`, else `DATABASE_URL`. The other commands (`info`, `migrate`, `partitions`, `tenants`,
-`advise`, `stats`, `studio`, `completions`, `help`) are in [postgres.md](postgres.md); `outbox` is
+`advise`, `stats`, `studio`, `import`, `completions`, `help`) are in [postgres.md](postgres.md); `outbox` is
 under Actions.
 
 - **push** plans against the live database and runs the whole plan in one transaction,
