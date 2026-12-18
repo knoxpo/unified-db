@@ -1076,17 +1076,9 @@ impl<'a> Ctx<'a> {
                         .filter(|n| crate::valid_name(n));
                     match sequence {
                         Some(name) if int => Some(format!("sequence: \"{name}\"")),
-                        Some(_) => {
-                            self.refuse(
-                                file,
-                                *at,
-                                format!(
-                                    "a sequence default on a {} field: udb's sequence defaults are Int fields",
-                                    field.ty
-                                ),
-                            );
-                            None
-                        }
+                        // On another type the sequence is the database's own: the default
+                        // is its SQL, exactly.
+                        Some(_) => sql(self, *at, expr),
                         None if expr.starts_with("nextval(") => {
                             self.refuse(
                                 file,
@@ -1115,9 +1107,29 @@ impl<'a> Ctx<'a> {
                     None
                 }
             },
-            Expr::List(_, pos) => {
-                self.refuse(file, pos, "a list default has no udb equivalent");
-                None
+            // An array literal the column's type takes, as Prisma Migrate writes it.
+            Expr::List(items, pos) => {
+                let mut parts = Vec::new();
+                for item in &items {
+                    match item {
+                        Expr::Num(n, _) => parts.push(n.clone()),
+                        Expr::Ident(v, _) => parts.push(v.clone()),
+                        Expr::Str(s, _) => parts.push(format!(
+                            "\"{}\"",
+                            s.replace('\\', "\\\\").replace('"', "\\\"")
+                        )),
+                        _ => {
+                            self.refuse(
+                                file,
+                                pos,
+                                "a list default holds numbers, strings, booleans or enum values",
+                            );
+                            return None;
+                        }
+                    }
+                }
+                let literal = format!("'{{{}}}'", parts.join(",").replace('\'', "''"));
+                sql(self, pos, &literal)
             }
             Expr::Num(n, pos) => match sc.ty.as_str() {
                 "Int" if n.parse::<i64>().is_ok() => Some(n),
@@ -1783,12 +1795,12 @@ impl<'a> Ctx<'a> {
             None if field.optional => "SetNull".to_string(),
             None => "Restrict".to_string(),
             Some(Expr::Ident(a, pos)) => match a.as_str() {
-                "Cascade" | "Restrict" | "SetNull" => a,
-                "NoAction" | "SetDefault" => {
+                "Cascade" | "Restrict" | "SetNull" | "NoAction" => a,
+                "SetDefault" => {
                     self.refuse(
                         file,
                         pos,
-                        format!("onDelete: {a} has no udb equivalent; udb takes Cascade, Restrict and SetNull"),
+                        format!("onDelete: {a} has no udb equivalent; udb takes Cascade, Restrict, SetNull and NoAction"),
                     );
                     return None;
                 }

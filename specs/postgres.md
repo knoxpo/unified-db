@@ -206,9 +206,11 @@ Refused, with the reason at the place:
   most 38), `@db.Json` (udb's `Json` is jsonb);
 - `Unsupported(…)` without `@default(dbgenerated("SQL"))`, a required one (a generated column
   may be null), and a second one in a model (udb takes one `@@generated` per model);
-- list defaults (`@default([])`), `uuid(7)`, `dbgenerated()` without its text, a sequence on a
-  field that is not `Int`, string defaults on `DateTime` and `Bytes` fields;
-- `onDelete: NoAction` and `SetDefault`; a foreign key `map:` other than
+- list defaults holding other than numbers, strings, booleans and enum values (a plain list default
+  is `sql: "'{…}'"`, and a `nextval` default on a field that is not `Int` is `sql:`), `uuid(7)`,
+  `dbgenerated()` without its text,
+  string defaults on `DateTime` and `Bytes` fields;
+- `onDelete: SetDefault` (`NoAction` is kept as `NoAction`); a foreign key `map:` other than
   `<table>_<columns>_fkey`, which is udb's name for it;
 - an implicit many-to-many relation (two list fields, no join model): Prisma keeps its rows in
   a table of its own, so declare the join model;

@@ -107,15 +107,9 @@ fn an_imported_prisma_schema_keeps_the_tables_prismas_migration_made() {
             "{statement}\n\n{all}"
         );
     }
-    // The one change reported as data loss is the same type spelled two ways:
-    // `timestamptz(6)` is PostgreSQL's default precision, which udb writes `Timestamp`.
-    assert_eq!(
-        plan.destructive,
-        vec![
-            "change users.seenAt from timestamp(6) with time zone to timestamp with time zone"
-                .to_string()
-        ]
-    );
+    // Nothing is reported as data loss: `timestamptz(6)` is read as `timestamp with time zone`,
+    // six digits being the most a time keeps.
+    assert_eq!(plan.destructive, Vec::<String>::new());
 
     // Pushed, the plan leaves every column type, index and constraint as Prisma made it.
     let mut transaction = client.transaction().unwrap();

@@ -273,16 +273,15 @@ fn every_construct_udb_cannot_hold_is_refused_at_its_place() {
             "Unsupported",
             "a required Unsupported",
         ),
-        ("  x String[] @default([])", "[])", "a list default"),
+        (
+            "  x String[] @default([now()])",
+            "[now()]",
+            "a list default holds",
+        ),
         (
             "  x String @db.Uuid @default(uuid(7))",
             "uuid(7)",
             "version 7",
-        ),
-        (
-            "  x Float @default(dbgenerated(\"nextval('s'::regclass)\"))",
-            "\"nextval",
-            "udb's sequence defaults are Int fields",
         ),
         (
             "  x Int @default(dbgenerated())",
@@ -363,13 +362,15 @@ fn relations_udb_cannot_hold_are_refused() {
             "{DS}model A {{\n  id Int @id\n{back}\n}}\nmodel B {{\n  id Int @id\n  aId Int?\n{owner}\n}}\n"
         )
     };
-    for action in ["NoAction", "SetDefault"] {
-        let text = pair(
-            &format!("  a A? @relation(fields: [aId], references: [id], onDelete: {action})"),
-            "  bs B[]",
-        );
-        refused(&text, action, "udb takes Cascade, Restrict and SetNull");
-    }
+    let text = pair(
+        "  a A? @relation(fields: [aId], references: [id], onDelete: SetDefault)",
+        "  bs B[]",
+    );
+    refused(
+        &text,
+        "SetDefault",
+        "udb takes Cascade, Restrict, SetNull and NoAction",
+    );
     let mapped = pair(
         "  a A? @relation(fields: [aId], references: [id], map: \"b_a\")",
         "  bs B[]",
@@ -420,4 +421,20 @@ fn every_refusal_of_every_file_is_reported_and_nothing_is_produced() {
     let errors = one(broken).unwrap_err();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].starts_with("s.prisma:3:1: "), "{errors:?}");
+}
+
+#[test]
+fn no_action_list_defaults_and_other_sequences_convert_exactly() {
+    let text = format!(
+        "{DS}model A {{\n  id Int @id\n  tags String[] @default([\"a\", \"b'c\"])\n  days Int[] @default([1, 2])\n  rank Float @default(dbgenerated(\"nextval('ranks'::regclass)\"))\n  bs B[]\n}}\nmodel B {{\n  id Int @id\n  aId Int\n  a A @relation(fields: [aId], references: [id], onDelete: NoAction)\n}}\n"
+    );
+    let schema = one(&text).unwrap().schema;
+    for part in [
+        "@default(sql: \"'{\\\"a\\\",\\\"b''c\\\"}'\")",
+        "@default(sql: \"'{1,2}'\")",
+        "@default(sql: \"nextval('ranks'::regclass)\")",
+        "onDelete: NoAction",
+    ] {
+        assert!(schema.contains(part), "{part}\n{schema}");
+    }
 }

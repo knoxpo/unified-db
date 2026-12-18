@@ -127,7 +127,14 @@ build.
 
 ## Limits
 
-- Experimental: formats, commands and generated code may change without migration.
+- Experimental: formats, commands and generated code may change without migration. What
+  would lift that, decided 2026-12-18: an existing Prisma application (Knoxpo Planner) moved
+  over on a branch of its own repository, with its endpoints on the generated clients, and
+  every check above green. So far its database, made by 32 Prisma migrations, is read by
+  `udb pull` (one table left out: an unbounded `numeric` column) and taken over by
+  `udb adopt` with nothing left to plan; the application itself is not moved yet.
+- Moving from Prisma: `udb import prisma`, `udb pull` and `udb adopt` (see
+  [postgres.md](specs/postgres.md), Adopting a database and Moving from Prisma).
 - Not built: a hosted Studio, row editing in the Studio, host-level metrics.
 - No continuous integration has run on a hosted runner for this layout yet; the checks
   above are the ones to run locally.
