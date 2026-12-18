@@ -2206,3 +2206,64 @@ sql $$ CREATE TRIGGER task_stamp BEFORE UPDATE ON \"Task\" FOR EACH ROW EXECUTE 
     std::mem::drop(client);
     drop();
 }
+
+#[test]
+fn pull_writes_a_schema_that_adopts_the_database_it_was_read_from() {
+    let Some((mut client, drop)) = database("pull") else {
+        return;
+    };
+    client
+        .batch_execute(
+            "CREATE TYPE \"Role\" AS ENUM ('ADMIN', 'MEMBER');
+             CREATE TABLE \"User\" (id serial PRIMARY KEY, email text NOT NULL, role \"Role\" NOT NULL DEFAULT 'MEMBER',
+               \"createdAt\" timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);
+             CREATE UNIQUE INDEX \"User_email_key\" ON \"User\"(email);
+             CREATE TABLE \"Task\" (id text PRIMARY KEY DEFAULT (gen_random_uuid())::text, \"ownerId\" integer NOT NULL
+               REFERENCES \"User\"(id) ON DELETE CASCADE, state text NOT NULL, labels text[] NOT NULL DEFAULT '{}',
+               price numeric(10,2), body text NOT NULL,
+               search_document tsvector GENERATED ALWAYS AS (to_tsvector('simple', body)) STORED,
+               CHECK (price >= 0));
+             CREATE INDEX task_open ON \"Task\"(\"ownerId\") WHERE state <> 'done';
+             CREATE INDEX task_labels ON \"Task\" USING gin(labels);
+             CREATE INDEX task_search ON \"Task\" USING gin(search_document);
+             CREATE TABLE odd (id int PRIMARY KEY, x money);
+             CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+             CREATE TRIGGER task_stamp BEFORE UPDATE ON \"Task\" FOR EACH ROW EXECUTE FUNCTION stamp();",
+        )
+        .unwrap();
+    let pulled = udb::pull::pull(&mut client).unwrap();
+    for part in [
+        "@db(Int32)",
+        "@default(sequence: \"User_id_seq\")",
+        "@db(NoTimeZone)",
+        "where: \"state <> 'done'::text\"",
+        "type: Gin",
+        "@@generated(column: \"search_document\"",
+        "onDelete: Cascade",
+        "CREATE OR REPLACE FUNCTION public.stamp()",
+    ] {
+        assert!(pulled.text.contains(part), "{part}:\n{}", pulled.text);
+    }
+    // A table it cannot write exactly is left out and said so; the check's name differs.
+    assert!(
+        pulled.skipped.iter().any(|s| s.contains("\"odd\"")),
+        "{:?}",
+        pulled.skipped
+    );
+    let schema = udb_schema::parse(&pulled.text).unwrap();
+    let desired = desired(&schema).unwrap();
+    let mut tx = client.transaction().unwrap();
+    match udb::adopt::plan(&mut tx, &desired).unwrap() {
+        Ok(marks) => {
+            for s in &marks {
+                tx.batch_execute(s).unwrap();
+            }
+        }
+        Err(refused) => panic!("refused: {refused:#?}\n{}", pulled.text),
+    }
+    tx.commit().unwrap();
+    let again = diff::plan(&desired, &introspect::state(&mut client).unwrap(), false).unwrap();
+    assert_eq!(again.statements, Vec::<String>::new());
+    std::mem::drop(client);
+    drop();
+}

@@ -332,6 +332,15 @@ pub fn check_version(schema: &udb_schema::Schema, caps: &Caps) -> Result<()> {
     ))
 }
 
+/// The columns of a plain index definition, `("a", "b")`.
+pub fn plain_columns(def: &str) -> Vec<String> {
+    let inner = def.trim().trim_start_matches('(').trim_end_matches(')');
+    inner
+        .split("\", \"")
+        .map(|c| c.trim_matches('"').replace("\"\"", "\""))
+        .filter(|c| !c.is_empty())
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,6 +17,7 @@ pub mod introspect;
 pub mod logic;
 pub mod migrate;
 pub mod outbox;
+pub mod pull;
 pub mod push;
 pub mod redis;
 pub mod redis_fn;

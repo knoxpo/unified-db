@@ -81,6 +81,21 @@ elsewhere carry none, so a push would drop and make them again. Adopt settles th
   `adopt_marks_a_database_another_tool_made_and_then_nothing_is_left_to_plan` in
   `crates/udb/tests/pg.rs`.
 
+`udb pull [--out FILE]` writes a schema file from the database at `--url` or
+`DATABASE_URL` (`--out` names a new file; without it the schema is printed). Tables become
+models (a table name that is not a model name is mapped), columns fields with their exact
+type and `@db` storage, foreign keys relations with their back-references (named by the
+key when two models share more than one), defaults (`now()`, `uuid()`, literals, enum values,
+`sequence:`, else `sql:`), generated columns `@@generated`, indexes `@@index` with their
+method, operator classes, condition or expressions, checks `@@check`, and the functions in
+`public` and the models' triggers `sql` blocks. What has no exact form is left out and listed
+as `skipped: …`, and the exit status is 2: a table without a primary key, a column type the
+language lacks (`json`, unbounded `numeric`, `money`, extension types), partitioned, sharded
+and tenant tables, descending or collated index columns, overloaded functions. A foreign key
+`ON DELETE NO ACTION` is written as `Restrict` and listed. Then `udb adopt` takes the database
+over (above). Source: `crates/udb/src/pull.rs`;
+`pull_writes_a_schema_that_adopts_the_database_it_was_read_from` in `crates/udb/tests/pg.rs`.
+
 ## Migration files
 
 `push` makes one database match the file. `migrate` writes each change down first, so the
@@ -700,7 +715,6 @@ in `crates/udb/tests/cli.rs`.
 - The client generators behind the `Dialect` interface
   ([schema-language.md](schema-language.md), Several datasources), and one directory per
   engine: the PostgreSQL and Redis modules are where they were.
-- `udb pull` (database to schema file).
 - Turning an existing table into a partitioned or sharded one (a copy and swap), shard keys
   in `udb advise`, and a check for unscoped queries in the Go client.
 - Shard scoping of `search`, `nearest` and traversals in the TypeScript client, and of

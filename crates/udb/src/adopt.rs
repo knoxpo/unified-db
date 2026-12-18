@@ -108,6 +108,46 @@ pub fn plan(
                 ));
             }
         }
+        // A check of another name whose condition the server prints the same: renamed to
+        // the schema's name, which carries a hash of the condition.
+        let live_checks: Vec<(String, String)> = sql(tx.query(
+            "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_constraint \
+             WHERE conrelid = $1::text::regclass AND contype = 'c'",
+            &[&on],
+        ))?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+        for check in &table.checks {
+            if current.checks.iter().any(|c| c.name == check.name) {
+                continue;
+            }
+            let made = probe(
+                tx,
+                &on,
+                &format!(
+                    "ALTER TABLE udb_probe ADD CONSTRAINT udb_probe_check CHECK ({})",
+                    check.expr
+                ),
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE conrelid = 'udb_probe'::regclass AND conname = 'udb_probe_check'",
+            )?;
+            let wanted = |n: &String| table.checks.iter().any(|c| &c.name == n);
+            let Some((old, _)) = live_checks
+                .iter()
+                .find(|(n, d)| Some(d) == made.as_ref() && !wanted(n))
+            else {
+                continue;
+            };
+            marks.push(format!(
+                "ALTER TABLE {on} RENAME CONSTRAINT {} TO {}",
+                ident(old),
+                ident(&check.name)
+            ));
+            if let Some(c) = current.checks.iter_mut().find(|c| &c.name == old) {
+                c.name = check.name.clone();
+            }
+        }
         // A trigger of the same name that the schema's statement makes the same.
         for (trigger, (definition, create)) in &table.triggers {
             if current.triggers.contains_key(trigger) {

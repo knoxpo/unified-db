@@ -196,6 +196,17 @@ static APP: App = App {
             "Each datasource is its own database: one transaction and one history each.",
         ]),
         Command::new(
+            "pull",
+            "[--out FILE]",
+            "Write a schema file from the database at --url or DATABASE_URL",
+        )
+        .examples(&["udb pull --out schema.udb"])
+        .notes(&[
+            "Every table, key, index, default, function and trigger with an exact form is written;",
+            "anything else is left out and listed as skipped, and the exit status is 2.",
+            "--out names a new file; without it the schema is printed.",
+        ]),
+        Command::new(
             "adopt",
             "[FILE]",
             "Take over a database another tool made, marking what already matches FILE",
@@ -788,6 +799,7 @@ fn run(args: &[String]) -> Result<()> {
                 | "explain"
                 | "stats"
                 | "studio"
+                | "adopt"
                 | "push"
                 | "partitions"
         ),
@@ -1044,6 +1056,26 @@ fn run(args: &[String]) -> Result<()> {
             for part in redis.iter().chain(&parts) {
                 heading(&parts, part);
                 open(part)?.diff(part, &options)?;
+            }
+        }
+        ["pull"] => {
+            let pulled = udb::pull::pull(&mut connect(None)?)?;
+            match &out {
+                Some(path) if Path::new(path).exists() => {
+                    return Err(format!("{path} exists; pull writes a new file only").into());
+                }
+                Some(path) => {
+                    fs::write(path, &pulled.text)?;
+                    println!("wrote {path}");
+                }
+                None => print!("{}", pulled.text),
+            }
+            for what in &pulled.skipped {
+                eprintln!("skipped: {}", udb::printable(what));
+            }
+            if !pulled.skipped.is_empty() {
+                // Written, but not the whole database: what was left out is listed above.
+                std::process::exit(2);
             }
         }
         ["adopt", file] => {
