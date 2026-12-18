@@ -74,6 +74,15 @@ model Visit {
   id Int @id
   @@shard(key: id)
 }
+model Ledger {
+  id Int @id @default(autoincrement()) @db(Int32)
+  rank Int @default(sequence: "ledger_rank", start: 1024, step: 1024)
+  code Text @default(sql: "gen_random_uuid()::text")
+  tags Text[]
+  touched Timestamp @updatedAt
+  @@index([tags], type: Gin, ops: [tags: "array_ops"], where: "code <> ''")
+  @@index(expressions: ["lower(code)"], name: "ledger_code_ci")
+}
 role reader
 auth {
   userId Int
@@ -228,7 +237,9 @@ fn completion_follows_the_position_in_the_file() {
     let found = labels(&format!("{base}model User {{\n  id Uuid @|\n}}"));
     has(
         &found,
-        &["id", "unique", "default", "map", "was", "relation", "edge"],
+        &[
+            "id", "unique", "default", "map", "was", "db", "relation", "edge",
+        ],
     );
     assert!(!found.contains(&"index".to_string()));
     let found = labels(&format!("{base}model User {{\n  id Uuid @id\n  @@|\n}}"));

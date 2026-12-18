@@ -114,9 +114,9 @@ fn model(schema: &Schema, m: &Model) -> Result<String> {
             Some(DefaultValue::Literal(v)) => {
                 let _ = write!(f, ", d = {}", text(&literal(&s.ty, v, &what)?));
             }
-            Some(DefaultValue::Call(_)) => {
+            Some(DefaultValue::Call(_) | DefaultValue::Sql(_) | DefaultValue::Sequence { .. }) => {
                 return Err(format!(
-                    "{what}: a function default is not supported on redis"
+                    "{what}: a function, SQL or sequence default is not supported on redis"
                 ));
             }
         }

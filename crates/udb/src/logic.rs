@@ -922,7 +922,7 @@ fn declared(body: &[Stmt], out: &mut Vec<(String, Holds)>) {
 }
 
 /// A dollar-quote tag that does not occur in `body`.
-fn tag(body: &str) -> String {
+pub(crate) fn tag(body: &str) -> String {
     let mut n = 0;
     loop {
         let tag = if n == 0 {

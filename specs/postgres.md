@@ -413,19 +413,23 @@ Source: `crates/udb/src/studio.rs`.
 | `Int`, `Float`, `Bool`, `Text`, `Varchar(n)`, `Bytes`, `Uuid` | `bigint`, `double precision`, `boolean`, `text`, `character varying(n)`, `bytea`, `uuid` |
 | `Decimal(p, s)` | `numeric(p,s)` |
 | `Timestamp`, `Timestamp(p)` | `timestamp with time zone`, with precision |
+| `@db(Int32)`, `@db(Int16)`, `@db(Float32)`, `@db(NoTimeZone)` | `integer`, `smallint`, `real`, `timestamp without time zone` (with precision), for the field or its list's items |
 | `Date`, `Time`, `Time(p)`, `Interval` | `date`, `time without time zone`, `interval` |
 | `Json`, a declared `type`, lists of a declared `type` | `jsonb` |
 | a declared `type` | also a `CHECK` that the value has the declared shape |
 | `T[]` | `T[]`; nested lists are the same PostgreSQL type |
 | `enum` | `CREATE TYPE ... AS ENUM` in `public` |
 | `@default(uuid())`, `@default(now())`, literal | column `DEFAULT` |
+| `@default(sql: "…")` | column `DEFAULT` with the text as written; PostgreSQL rewrites it, so the text is also the column's comment `udb:default …`, which a push compares |
+| `@default(autoincrement())`, `@default(sequence: …)` | `CREATE SEQUENCE IF NOT EXISTS … START WITH … INCREMENT BY …`, `DEFAULT nextval(…)`, and `ALTER SEQUENCE … OWNED BY` the column. Changing `start` or `step` of an existing sequence is not planned |
+| `@updatedAt` | a `BEFORE UPDATE` trigger `<table>_touch` and its function, which set the columns to `now()` |
 | `@relation`, `@edge` ends | foreign keys with `ON DELETE` |
-| `@unique`, `@@unique`, `@@index` | unique and plain indexes |
+| `@unique`, `@@unique`, `@@index` | unique and plain indexes; with `type`, `ops`, `where` or `expressions`, `CREATE INDEX … USING method (…) WHERE (…)`, its definition kept as the index's comment |
 | `@@check` | `CHECK`, text passed as written |
 | `@@jsonIndex` | index on `JSON_VALUE(column, path RETURNING type)` |
 | `@@search` | GIN index on a weighted `tsvector` expression |
 | `Vector(n)` | `vector(n)` of the pgvector extension, which the push creates |
-| `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | HNSW index with the metric's operator class |
+| `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | HNSW index with the metric's operator class, `WHERE (…)` with `where` |
 | `@@namespace` | schema |
 | `@@storage(MemoryOnly)` | `UNLOGGED` table |
 | `@@partition(range \| list \| hash: f, …)` | `PARTITION BY RANGE \| LIST \| HASH`, pieces named `<table>_p2026_12` (range), `<table>_<group>` (list), `<table>_h0`… (hash), and `<table>_default` for range and list |

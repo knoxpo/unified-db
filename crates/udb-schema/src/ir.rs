@@ -473,6 +473,51 @@ pub struct Scalar {
     pub was: Option<String>,
     #[serde(default, skip_serializing)]
     pub deny: Vec<Deny>,
+    /// `@db(…)`: a narrower PostgreSQL storage type for the same schema type. Clients see the
+    /// schema type; the database refuses a value the storage cannot hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<DbType>,
+    /// `@updatedAt`: the database sets the column to `now()` on every update of the row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub updated_at: bool,
+}
+/// The storage `@db(…)` picks for an `Int`, `Float` or `Timestamp` field, or a list of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DbType {
+    /// `integer`, for an `Int`.
+    Int32,
+    /// `smallint`, for an `Int`.
+    Int16,
+    /// `real`, for a `Float`: the database rounds to single precision.
+    Float32,
+    /// `timestamp without time zone`, for a `Timestamp`: the UTC time, as Prisma's `DateTime`
+    /// and most ORMs store it.
+    NoTimeZone,
+}
+impl DbType {
+    pub const ALL: [(&'static str, DbType); 4] = [
+        ("Int32", DbType::Int32),
+        ("Int16", DbType::Int16),
+        ("Float32", DbType::Float32),
+        ("NoTimeZone", DbType::NoTimeZone),
+    ];
+    /// The schema file's spelling.
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, d)| *d == self)
+            .map_or("Int32", |(n, _)| n)
+    }
+    /// Whether it applies to `ty`, or to the items of a list of `ty`.
+    pub fn fits(self, ty: &Type) -> bool {
+        match ty {
+            Type::Array(inner) => self.fits(inner),
+            Type::Int => matches!(self, DbType::Int32 | DbType::Int16),
+            Type::Float => self == DbType::Float32,
+            Type::Timestamp | Type::TimestampP(_) => self == DbType::NoTimeZone,
+            _ => false,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Type {
@@ -512,6 +557,26 @@ pub enum DefaultValue {
     /// `@default(name())`: a function of the schema without parameters, run by the database
     /// for each new row. PostgreSQL only.
     Call(String),
+    /// `@default(sql: "…")`: one SQL expression the database runs for each new row; it names
+    /// no column. PostgreSQL only.
+    Sql(String),
+    /// `@default(autoincrement())` or `@default(sequence: "name", start: n, step: n)`: the
+    /// next number of a sequence the column owns; without a name, `<table>_<column>_seq`.
+    /// PostgreSQL only.
+    Sequence {
+        name: Option<String>,
+        start: i64,
+        step: i64,
+    },
+}
+impl DefaultValue {
+    /// Filled by the database, never by a client.
+    pub fn is_database(&self) -> bool {
+        matches!(
+            self,
+            DefaultValue::Call(_) | DefaultValue::Sql(_) | DefaultValue::Sequence { .. }
+        )
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Arity {
@@ -551,8 +616,61 @@ impl Paging {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Index {
     pub name: String,
+    /// Indexed fields, in order. Empty when `expressions` holds the elements instead.
     pub fields: Vec<String>,
     pub unique: bool,
+    /// `type:`; PostgreSQL's access method.
+    #[serde(default, skip_serializing_if = "IndexMethod::is_btree")]
+    pub method: IndexMethod,
+    /// `ops: [field: "opclass"]`: an operator class for some of the fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<(String, String)>,
+    /// `expressions: ["lower(email)"]`: SQL expressions over the model's own columns,
+    /// indexed instead of fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expressions: Vec<String>,
+    /// `where: "…"`: a partial index over the rows the SQL condition holds for.
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
+}
+impl Index {
+    /// An ordered index over plain fields of every row: the only kind a unique index
+    /// makes a key of, and the only kind a redis datasource keeps.
+    pub fn is_plain(&self) -> bool {
+        self.method == IndexMethod::Btree
+            && self.ops.is_empty()
+            && self.expressions.is_empty()
+            && self.predicate.is_none()
+    }
+}
+/// The access method of an `@@index`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexMethod {
+    #[default]
+    Btree,
+    Hash,
+    Gin,
+    Gist,
+    Brin,
+}
+impl IndexMethod {
+    pub const ALL: [(&'static str, IndexMethod); 5] = [
+        ("Btree", IndexMethod::Btree),
+        ("Hash", IndexMethod::Hash),
+        ("Gin", IndexMethod::Gin),
+        ("Gist", IndexMethod::Gist),
+        ("Brin", IndexMethod::Brin),
+    ];
+    pub fn is_btree(&self) -> bool {
+        *self == IndexMethod::Btree
+    }
+    /// The schema file's spelling.
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, m)| *m == self)
+            .map_or("Btree", |(n, _)| n)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonIndex {
@@ -568,6 +686,9 @@ pub struct VectorIndex {
     pub field: String,
     /// `cosine`, `l2` or `ip` (inner product).
     pub metric: String,
+    /// `where: "…"`: index only the rows the SQL condition holds for.
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Search {
@@ -710,7 +831,10 @@ impl Model {
     pub fn is_unique(&self, fields: &[String]) -> bool {
         self.primary_key == fields
             || self.unique.iter().any(|u| u == fields)
-            || self.indexes.iter().any(|i| i.unique && i.fields == fields)
+            || self
+                .indexes
+                .iter()
+                .any(|i| i.unique && i.is_plain() && i.fields == fields)
     }
 }
 pub fn canonical(namespace: &str, table: &str) -> String {
@@ -1194,6 +1318,12 @@ impl Schema {
                     self.validate_default(&s.ty, d)
                         .map_err(|e| at(&format!("`{}`: {}", f.name, e.message)))?;
                 }
+                if s.updated_at && !matches!(s.ty, Type::Timestamp | Type::TimestampP(_)) {
+                    return Err(at(&format!(
+                        "`{}`: @updatedAt needs a Timestamp field",
+                        f.name
+                    )));
+                }
             }
         }
         let scalars =
@@ -1215,12 +1345,47 @@ impl Schema {
         }
         let mut index_names = BTreeSet::new();
         for i in &m.indexes {
-            if !valid_name(&i.name)
-                || !index_names.insert(&i.name)
-                || !scalars(&i.fields)
-                || !distinct(&i.fields)
-            {
+            let elements_ok = match i.expressions.is_empty() {
+                true => scalars(&i.fields) && distinct(&i.fields),
+                false => i.fields.is_empty() && i.expressions.iter().all(|e| !e.trim().is_empty()),
+            };
+            if !valid_name(&i.name) || !index_names.insert(&i.name) || !elements_ok {
                 return Err(at(&format!("index `{}` is invalid or repeated", i.name)));
+            }
+            let what = format!("index `{}`", i.name);
+            if i.unique && i.method != IndexMethod::Btree {
+                return Err(at(&format!("{what}: only a Btree index can be unique")));
+            }
+            let mut opped = BTreeSet::new();
+            for (field, class) in &i.ops {
+                if !i.fields.contains(field) || !opped.insert(field) {
+                    return Err(at(&format!(
+                        "{what}: `ops` names each of the index's fields at most once, and `{field}` is not one"
+                    )));
+                }
+                if class.is_empty()
+                    || !class
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(at(&format!(
+                        "{what}: operator class `{class}` is lowercase letters, digits and underscores"
+                    )));
+                }
+            }
+            // GIN has no default operator class for a plain scalar: PostgreSQL would refuse it.
+            if i.method == IndexMethod::Gin {
+                let bare = i.fields.iter().find(|f| {
+                    !opped.contains(f)
+                        && m.scalar(f).is_some_and(|s| {
+                            !matches!(s.ty, Type::Array(_) | Type::Json) && !s.ty.is_composite()
+                        })
+                });
+                if let Some(f) = bare {
+                    return Err(at(&format!(
+                        "{what}: a Gin index takes list and Json fields; `{f}` needs `ops: [{f}: \"…\"]`"
+                    )));
+                }
             }
         }
         for i in &m.json_indexes {
@@ -1398,6 +1563,18 @@ impl Schema {
         for check in &m.checks {
             check_expression(check, &columns)
                 .map_err(|e| at(&format!("@@check `{check}`: {e}")))?;
+        }
+        for i in &m.indexes {
+            for e in i.expressions.iter().chain(&i.predicate) {
+                check_expression(e, &columns)
+                    .map_err(|err| at(&format!("index `{}`: `{e}` {err}", i.name)))?;
+            }
+        }
+        for i in &m.vector_indexes {
+            if let Some(e) = &i.predicate {
+                check_expression(e, &columns)
+                    .map_err(|err| at(&format!("vector index `{}`: `{e}` {err}", i.name)))?;
+            }
         }
         if let Some(e) = &m.edge {
             if !matches!(
@@ -1784,6 +1961,14 @@ impl Schema {
             (DefaultValue::Literal(Value::Bool(_)), Type::Bool) => true,
             (DefaultValue::Literal(Value::Text(v)), Type::Enum(name)) => {
                 self.enum_def(name).is_some_and(|e| e.values.contains(v))
+            }
+            // The database checks the expression's functions and type at push.
+            (DefaultValue::Sql(sql), _) => {
+                return check_expression(sql, &[])
+                    .or_else(|e| err(format!("@default(sql: …): {e}")));
+            }
+            (DefaultValue::Sequence { name, step, .. }, Type::Int) => {
+                *step != 0 && name.as_deref().is_none_or(valid_name)
             }
             _ => false,
         };

@@ -231,6 +231,20 @@ pub fn print(schema: &Schema) -> String {
                             DefaultValue::Literal(Value::Float(v)) => format!("{v:?}"),
                             DefaultValue::Literal(Value::Bool(b)) => b.to_string(),
                             DefaultValue::Literal(_) => String::new(),
+                            DefaultValue::Sql(sql) => format!("sql: {}", quote(sql)),
+                            DefaultValue::Sequence { name, start, step } => {
+                                let mut v = match name {
+                                    Some(n) => format!("sequence: {}", quote(n)),
+                                    None => "autoincrement()".into(),
+                                };
+                                if *start != 1 {
+                                    let _ = write!(v, ", start: {start}");
+                                }
+                                if *step != 1 {
+                                    let _ = write!(v, ", step: {step}");
+                                }
+                                v
+                            }
                         };
                         let _ = write!(line, " @default({value})");
                     }
@@ -239,6 +253,12 @@ pub fn print(schema: &Schema) -> String {
                     }
                     if let Some(was) = &s.was {
                         let _ = write!(line, " @was({})", quote(was));
+                    }
+                    if let Some(db) = s.db {
+                        let _ = write!(line, " @db({})", db.name());
+                    }
+                    if s.updated_at {
+                        line += " @updatedAt";
                     }
                     for d in &s.deny {
                         let _ = write!(line, " @deny({}, {})", ops(&d.ops), one_or_list(&d.roles));
@@ -299,12 +319,32 @@ pub fn print(schema: &Schema) -> String {
         }
         attrs.extend(m.unique.iter().map(|u| format!("@@unique({})", list(u))));
         for i in &m.indexes {
-            let mut attr = format!("@@index({}", list(&i.fields));
-            if i.name != default_index_name(m, &i.fields) {
+            let mut attr = match i.expressions.is_empty() {
+                true => format!("@@index({}", list(&i.fields)),
+                false => {
+                    let e: Vec<String> = i.expressions.iter().map(|e| quote(e)).collect();
+                    format!("@@index(expressions: [{}]", e.join(", "))
+                }
+            };
+            if !i.expressions.is_empty() || i.name != default_index_name(m, &i.fields) {
                 let _ = write!(attr, ", name: {}", quote(&i.name));
             }
             if i.unique {
                 attr += ", unique: true";
+            }
+            if !i.method.is_btree() {
+                let _ = write!(attr, ", type: {}", i.method.name());
+            }
+            if !i.ops.is_empty() {
+                let ops: Vec<String> = i
+                    .ops
+                    .iter()
+                    .map(|(f, c)| format!("{f}: {}", quote(c)))
+                    .collect();
+                let _ = write!(attr, ", ops: [{}]", ops.join(", "));
+            }
+            if let Some(p) = &i.predicate {
+                let _ = write!(attr, ", where: {}", quote(p));
             }
             attrs.push(attr + ")");
         }
@@ -318,8 +358,12 @@ pub fn print(schema: &Schema) -> String {
             ));
         }
         for i in &m.vector_indexes {
+            let filter = i
+                .predicate
+                .as_ref()
+                .map_or(String::new(), |p| format!(", where: {}", quote(p)));
             attrs.push(format!(
-                "@@vectorIndex({}, metric: {}, name: {})",
+                "@@vectorIndex({}, metric: {}, name: {}{filter})",
                 i.field,
                 i.metric,
                 quote(&i.name)

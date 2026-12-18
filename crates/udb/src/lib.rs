@@ -137,7 +137,15 @@ pub struct Column {
     pub default: Option<String>,
     /// Desired only: an earlier column name.
     pub was: Option<String>,
+    /// The default is SQL text PostgreSQL would rewrite, so it travels as the column's comment
+    /// `udb:default <text>` and is read back from there.
+    pub noted: bool,
+    /// Desired only: the sequence a `@default(autoincrement())` or `sequence:` default draws
+    /// from, with its start and step; created before the column and owned by it.
+    pub sequence: Option<(Name, i64, i64)>,
 }
+/// The comment that carries a column default PostgreSQL would rewrite.
+pub const NOTED_DEFAULT: &str = "udb:default ";
 #[derive(Debug, Clone)]
 pub struct ForeignKey {
     pub name: String,
@@ -240,11 +248,37 @@ pub(crate) fn pg_type(ty: &Type) -> Result<String> {
     })
 }
 
+/// A column's type: the schema type, or the storage `@db(…)` narrows it to.
+pub(crate) fn column_type(scalar: &udb_schema::Scalar) -> Result<String> {
+    use udb_schema::DbType;
+    let Some(db) = scalar.db else {
+        return pg_type(&scalar.ty);
+    };
+    // PostgreSQL arrays have no fixed depth: the items' type decides.
+    let mut item = &scalar.ty;
+    while let Type::Array(inner) = item {
+        item = inner;
+    }
+    let base = match (db, item) {
+        (DbType::Int32, _) => "integer".to_string(),
+        (DbType::Int16, _) => "smallint".to_string(),
+        (DbType::Float32, _) => "real".to_string(),
+        (DbType::NoTimeZone, Type::TimestampP(p)) => format!("timestamp({p}) without time zone"),
+        (DbType::NoTimeZone, _) => "timestamp without time zone".to_string(),
+    };
+    Ok(match scalar.ty {
+        Type::Array(_) => format!("{base}[]"),
+        _ => base,
+    })
+}
+
 fn default_sql(default: &DefaultValue) -> Result<String> {
     Ok(match default {
         DefaultValue::Uuid => "gen_random_uuid()".into(),
         DefaultValue::Now => "now()".into(),
         DefaultValue::Call(name) => format!("{}()", qualified(&("public".into(), name.clone()))),
+        DefaultValue::Sql(sql) => sql.clone(),
+        DefaultValue::Sequence { .. } => return Err("a sequence default needs its table".into()),
         DefaultValue::Literal(value) => match value {
             Value::Bool(v) => v.to_string(),
             Value::Int(v) => v.to_string(),
@@ -397,6 +431,40 @@ fn on_delete(action: ReferentialAction) -> char {
         ReferentialAction::Cascade => 'c',
         ReferentialAction::SetNull => 'n',
     }
+}
+
+/// What follows `ON table` for an `@@index`: the column list of a plain index, else
+/// `USING method (elements) WHERE (condition)`, which travels as the index's comment.
+fn index_def(model: &Model, i: &udb_schema::Index) -> Result<String> {
+    let columns = model
+        .columns(&i.fields)
+        .ok_or_else(|| format!("index {} names an unknown field", i.name))?;
+    if i.is_plain() {
+        return Ok(idents(&columns));
+    }
+    let elements: Vec<String> = match i.expressions.is_empty() {
+        true => i
+            .fields
+            .iter()
+            .zip(&columns)
+            .map(
+                |(field, column)| match i.ops.iter().find(|(f, _)| f == field) {
+                    Some((_, class)) => format!("{} {}", ident(column), ident(class)),
+                    None => ident(column),
+                },
+            )
+            .collect(),
+        false => i.expressions.iter().map(|e| format!("({e})")).collect(),
+    };
+    let mut def = format!(
+        "USING {} ({})",
+        i.method.name().to_ascii_lowercase(),
+        elements.join(", ")
+    );
+    if let Some(p) = &i.predicate {
+        def += &format!(" WHERE ({p})");
+    }
+    Ok(def)
 }
 
 /// `@@search` as a GIN expression index. Field weights become the classes A to D in
@@ -713,17 +781,36 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
     };
     for (field, scalar) in model.scalars() {
         let context = |e: String| format!("{what}.{field}: {e}");
-        table.columns.push(Column {
-            name: scalar.column.clone(),
-            ty: pg_type(&scalar.ty).map_err(context)?,
-            nullable: scalar.nullable,
-            default: scalar
+        let sequence = match &scalar.default {
+            Some(DefaultValue::Sequence {
+                name: seq,
+                start,
+                step,
+            }) => {
+                let seq = seq
+                    .clone()
+                    .unwrap_or_else(|| format!("{}_{}_seq", model.table, scalar.column));
+                Some(((model.namespace.clone(), seq), *start, *step))
+            }
+            _ => None,
+        };
+        let default = match &sequence {
+            Some((seq, _, _)) => Some(format!("nextval({}::regclass)", literal(&qualified(seq)))),
+            None => scalar
                 .default
                 .as_ref()
                 .map(default_sql)
                 .transpose()
                 .map_err(context)?,
+        };
+        table.columns.push(Column {
+            name: scalar.column.clone(),
+            ty: column_type(scalar).map_err(context)?,
+            nullable: scalar.nullable,
+            noted: sequence.is_some() || matches!(scalar.default, Some(DefaultValue::Sql(_))),
+            default,
             was: scalar.was.clone(),
+            sequence,
         });
     }
     let mut foreign_key = |own: Vec<String>, parent: &Model, parent_columns, action| {
@@ -800,11 +887,7 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
         )?;
     }
     for i in &model.indexes {
-        index(
-            i.name.clone(),
-            i.unique,
-            idents(&columns(model, &i.fields)?),
-        )?;
+        index(i.name.clone(), i.unique, index_def(model, i)?)?;
     }
     for i in &model.json_indexes {
         let column = &model.scalar(&i.field).ok_or_else(missing)?.column;
@@ -823,7 +906,10 @@ fn table(schema: &Schema, model: &Model) -> Result<Table> {
             "ip" => "vector_ip_ops",
             _ => "vector_cosine_ops",
         };
-        let def = format!("USING hnsw ({} {ops})", ident(column));
+        let mut def = format!("USING hnsw ({} {ops})", ident(column));
+        if let Some(p) = &i.predicate {
+            def += &format!(" WHERE ({p})");
+        }
         index(i.name.clone(), false, def)?;
     }
     for search in &model.search {
@@ -978,6 +1064,57 @@ pub fn desired_for(schema: &Schema, tenant: Option<&str>) -> Result<State> {
         };
         state.functions.insert(routine.name.clone(), function);
     }
+    // `@updatedAt`: one trigger per table sets every such column to now() before an update.
+    for model in &placed.models {
+        let touched: Vec<&str> = (model.scalars())
+            .filter(|(_, s)| s.updated_at)
+            .map(|(_, s)| s.column.as_str())
+            .collect();
+        if touched.is_empty() {
+            continue;
+        }
+        let on = (model.namespace.clone(), model.table.clone());
+        let name = match model.namespace.as_str() {
+            "public" => format!("{}_touch", model.table),
+            ns => format!("{ns}_{}_touch", model.table),
+        };
+        let sets: String = touched
+            .iter()
+            .map(|c| format!("  NEW.{} := now();\n", ident(c)))
+            .collect();
+        let source = format!("\nBEGIN\n{sets}  RETURN NEW;\nEND\n");
+        let tag = logic::tag(&source);
+        let function = qualified(&("public".into(), name.clone()));
+        let create = format!(
+            "CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS {tag}{source}{tag}"
+        );
+        let trigger = format!(
+            "CREATE TRIGGER {} BEFORE UPDATE ON {} FOR EACH ROW EXECUTE FUNCTION {function}()",
+            ident(&name),
+            qualified(&on)
+        );
+        if state.functions.contains_key(&name) {
+            return Err(format!(
+                "{name}: a routine has the name `@updatedAt` gives {}'s trigger",
+                model.name
+            ));
+        }
+        if let Some(table) = state.tables.get_mut(&on) {
+            table
+                .triggers
+                .insert(name.clone(), (hash(&trigger), trigger));
+        }
+        let function = Function {
+            kind: 't',
+            args: String::new(),
+            signature: hash("t()trigger"),
+            definition: hash(&create),
+            create,
+            early: false,
+            rows: Vec::new(),
+        };
+        state.functions.insert(name, function);
+    }
     // Index names share one namespace per schema.
     let mut seen = BTreeSet::new();
     for ((namespace, table_name), table) in &state.tables {
@@ -1105,6 +1242,39 @@ mod tests {
         );
         assert!(products.checks.iter().any(|c| c.expr == "price >= 0"));
         assert!(state.enums.contains_key("OrderStatus"));
+    }
+
+    #[test]
+    fn shaped_indexes_lower_to_method_opclass_and_condition() {
+        let file = "model T {\n  id Int @id\n  state Text\n  tags Text[]\n  email Text\n  @@map(\"t\")\n  @@index([state], name: \"t_active\", unique: true, where: \"state = 'active'\")\n  @@index([tags], name: \"t_tags\", type: Gin, ops: [tags: \"array_ops\"])\n  @@index(expressions: [\"lower(email)\"], name: \"t_email\")\n}";
+        let state = state(file).unwrap();
+        let t = &state.tables[&("public".to_string(), "t".to_string())];
+        assert_eq!(
+            t.indexes["t_active"].def,
+            "USING btree (\"state\") WHERE (state = 'active')"
+        );
+        assert!(t.indexes["t_active"].unique);
+        assert_eq!(
+            t.indexes["t_tags"].def,
+            "USING gin (\"tags\" \"array_ops\")"
+        );
+        assert_eq!(t.indexes["t_email"].def, "USING btree ((lower(email)))");
+        // Each is read back by its comment: none of them is a plain column list.
+        assert!(t.indexes.values().all(|i| i.is_expression()));
+    }
+
+    #[test]
+    fn storage_types_lower_to_narrow_columns() {
+        let file = "model T {\n  id Int @id @db(Int32)\n  small Int @db(Int16)\n  ratio Float @db(Float32)\n  at Timestamp(3) @db(NoTimeZone)\n  plain Timestamp @db(NoTimeZone)\n  counts Int[] @db(Int32)\n  @@map(\"t\")\n}";
+        let state = state(file).unwrap();
+        let t = &state.tables[&("public".to_string(), "t".to_string())];
+        let ty = |n: &str| t.columns.iter().find(|c| c.name == n).unwrap().ty.clone();
+        assert_eq!(ty("id"), "integer");
+        assert_eq!(ty("small"), "smallint");
+        assert_eq!(ty("ratio"), "real");
+        assert_eq!(ty("at"), "timestamp(3) without time zone");
+        assert_eq!(ty("plain"), "timestamp without time zone");
+        assert_eq!(ty("counts"), "integer[]");
     }
 
     #[test]

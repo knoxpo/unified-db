@@ -3691,3 +3691,161 @@ fn every_provider_answers_through_its_dialect() {
         "{refused}"
     );
 }
+
+const SHAPED: &str = r#"
+model Task {
+  id        Int       @id
+  state     Text
+  dueDate   Date?
+  email     Text
+  labels    Text[]
+  fields    Json
+  @@index([state], name: "one_active", unique: true, where: "state = 'active'")
+  @@index([dueDate], where: "due_date IS NOT NULL")
+  @@index([labels], type: Gin)
+  @@index([fields], type: Gin, ops: [fields: "jsonb_path_ops"])
+  @@index(expressions: ["lower(email)"], name: "task_email_ci")
+}
+"#;
+
+#[test]
+fn shaped_indexes_parse_print_and_are_never_keys() {
+    let s =
+        parse(&SHAPED.replace("dueDate   Date?", "dueDate   Date? @map(\"due_date\")")).unwrap();
+    let task = s.model("Task").unwrap();
+    let by = |n: &str| task.indexes.iter().find(|i| i.name == n).unwrap();
+    assert_eq!(
+        by("one_active").predicate.as_deref(),
+        Some("state = 'active'")
+    );
+    assert_eq!(by("Task_labels_idx").method, IndexMethod::Gin);
+    assert_eq!(
+        by("Task_fields_idx").ops,
+        [("fields".to_string(), "jsonb_path_ops".to_string())]
+    );
+    assert_eq!(by("task_email_ci").expressions, ["lower(email)"]);
+    // A partial unique index holds one row per value only among some rows: never a key.
+    assert!(!task.is_unique(&["state".to_string()]));
+    assert!(!crate::redis::uniques(task).contains(&vec!["state".to_string()]));
+    // Printing keeps every argument, so the file means the same after a format.
+    let printed = print(&s);
+    assert_eq!(parse(&printed).unwrap(), s, "{printed}");
+}
+
+#[test]
+fn shaped_indexes_postgres_would_refuse_are_refused_here() {
+    let base = "model T {\n  id Int @id\n  name Text\n  tags Text[]\n  ATTR\n}\n";
+    for (attr, message) in [
+        ("@@index([name], type: Gin)", "needs `ops: [name:"),
+        (
+            "@@index([tags], type: Gin, unique: true)",
+            "only a Btree index can be unique",
+        ),
+        (
+            "@@index([name], ops: [tags: \"array_ops\"])",
+            "`tags` is not one",
+        ),
+        (
+            "@@index([name], ops: [name: \"Bad Class\"])",
+            "lowercase letters",
+        ),
+        (
+            "@@index([name], where: \"nope > 1\")",
+            "unknown column `nope`",
+        ),
+        (
+            "@@index([name], where: \"(SELECT 1) = 1\")",
+            "names only this model's columns",
+        ),
+        ("@@index(expressions: [\"lower(name)\"])", "needs `name`"),
+        (
+            "@@index([name], expressions: [\"lower(name)\"], name: \"x\")",
+            "fields or expressions, not both",
+        ),
+        (
+            "@@index([name], type: Hashy)",
+            "Btree, Hash, Gin, Gist or Brin",
+        ),
+    ] {
+        let err = parse(&base.replace("ATTR", attr)).unwrap_err().to_string();
+        assert!(err.contains(message), "{attr}: {err}");
+    }
+}
+
+#[test]
+fn storage_types_narrow_a_column_and_print_back() {
+    let source = "model T {\n  id Int @id @db(Int32)\n  rank Int? @db(Int16)\n  ratio Float @db(Float32)\n  at Timestamp(3) @db(NoTimeZone)\n  counts Int[] @db(Int32)\n}\n";
+    let s = parse(source).unwrap();
+    let t = s.model("T").unwrap();
+    assert_eq!(t.scalar("id").unwrap().db, Some(DbType::Int32));
+    assert_eq!(t.scalar("at").unwrap().db, Some(DbType::NoTimeZone));
+    assert_eq!(parse(&print(&s)).unwrap(), s);
+    for (field, message) in [
+        ("name Text @db(Int32)", "stores Int (Int32, Int16)"),
+        ("at Timestamp @db(Int32)", "stores Int (Int32, Int16)"),
+        ("n Int @db(Int64)", "Int32, Int16, Float32 or NoTimeZone"),
+    ] {
+        let file = format!("model T {{\n  id Int @id\n  {field}\n}}\n");
+        let err = parse(&file).unwrap_err().to_string();
+        assert!(err.contains(message), "{field}: {err}");
+    }
+    let redis = TWO_SOURCES.replace(
+        "  tier Tier\n\n  @@ttl",
+        "  tier Tier\n  n Int @db(Int32)\n\n  @@ttl",
+    );
+    let err = parse(&redis).unwrap_err().to_string();
+    assert!(
+        err.contains("@db is not supported on datasource `cache`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn database_defaults_parse_print_and_are_checked() {
+    let source = "model T {\n  id Int @id @default(autoincrement())\n  rank Int @default(sequence: \"t_rank\", start: 1024, step: 1024)\n  code Text @default(sql: \"'run_' || replace(gen_random_uuid()::text, '-', '')\")\n}\n";
+    let s = parse(source).unwrap();
+    let t = s.model("T").unwrap();
+    assert_eq!(
+        t.scalar("rank").unwrap().default,
+        Some(DefaultValue::Sequence {
+            name: Some("t_rank".into()),
+            start: 1024,
+            step: 1024
+        })
+    );
+    assert!(
+        t.scalars()
+            .all(|(_, s)| s.default.as_ref().unwrap().is_database())
+    );
+    assert_eq!(parse(&print(&s)).unwrap(), s);
+    for (field, message) in [
+        ("n Text @default(autoincrement())", "does not fit"),
+        ("n Int @default(sequence: \"s\", step: 0)", "does not fit"),
+        (
+            "n Text @default(sql: \"upper(name)\")",
+            "unknown column `name`",
+        ),
+        (
+            "n Text @default(sql: \"1; DROP TABLE t\")",
+            "more than one expression",
+        ),
+    ] {
+        let file = format!("model T {{\n  id Int @id\n  {field}\n}}\n");
+        let err = parse(&file).unwrap_err().to_string();
+        assert!(err.contains(message), "{field}: {err}");
+    }
+}
+
+#[test]
+fn updated_at_marks_a_timestamp_and_prints_back() {
+    let s = parse("model T {\n  id Int @id\n  at Timestamp(3) @updatedAt @db(NoTimeZone)\n}\n")
+        .unwrap();
+    assert!(s.model("T").unwrap().scalar("at").unwrap().updated_at);
+    assert_eq!(parse(&print(&s)).unwrap(), s);
+    let err = parse("model T {\n  id Int @id\n  at Text @updatedAt\n}\n").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("@updatedAt needs a Timestamp field"),
+        "{err}"
+    );
+}

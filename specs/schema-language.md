@@ -260,8 +260,12 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@id` | single-field primary key |
 | `@unique` | unique constraint on the field |
 | `@default(uuid() \| now() \| literal)` | value of the column when a create leaves it out (see Limits) |
+| `@default(autoincrement())`, `@default(sequence: "name", start: n, step: n)` | the next number of a sequence the column owns (`<table>_<column>_seq` without a name); an `Int` field; PostgreSQL only |
+| `@default(sql: "expression")` | one SQL expression the database runs for each new row; it names no column, checked like `@@check`; PostgreSQL only |
+| `@updatedAt` | the database sets this `Timestamp` to `now()` on every update of the row, by a managed `BEFORE UPDATE` trigger `<table>_touch`; PostgreSQL only |
 | `@map("column")` | column name when it differs from the field name |
 | `@was("old_column")` | the column's earlier name; plans a rename instead of add and drop |
+| `@db(Int32 \| Int16 \| Float32 \| NoTimeZone)` | a narrower storage for an `Int`, `Float` or `Timestamp` field or list: `integer`, `smallint`, `real`, `timestamp without time zone`. Clients see the schema type; the database refuses a value the storage cannot hold and rounds a `Float32`. A `NoTimeZone` column holds the UTC time, as Prisma's `DateTime` does. PostgreSQL only |
 | `@relation(["name",] fields: […], references: […], onDelete: Restrict \| Cascade \| SetNull)` | foreign key on this model |
 | `@edge(from \| to, fields: […], references: […], onDelete: Restrict \| Cascade)` | an end of an edge model (see Edges) |
 | `@edge(Edge.end)` on a `Model[]` field | a traversal: the records one edge away, walking towards that end |
@@ -272,8 +276,10 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@@id([a, b])` | composite primary key |
 | `@@unique([a, b])` | unique constraint |
 | `@@index([a, b], name: "…", unique: true)` | ordered index; the default name is `<collection>_<columns>_idx` |
+| `@@index([a], type: Btree \| Hash \| Gin \| Gist \| Brin, ops: [a: "opclass"], where: "SQL")` | an index of another method, with operator classes, or partial (see Index shapes); PostgreSQL only |
+| `@@index(expressions: ["lower(email)"], name: "…")` | an index over SQL expressions of the model's own columns; needs `name`; PostgreSQL only |
 | `@@jsonIndex(field, "$.path", type: Int \| Text \| Bool, name: "…")` | JSON path index |
-| `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…")` | nearest-neighbor index over a `Vector` field; PostgreSQL only |
+| `@@vectorIndex(field, metric: cosine \| l2 \| ip, name: "…", where: "SQL")` | nearest-neighbor index over a `Vector` field, partial with `where`; PostgreSQL only |
 | `@@search(name: "…", fields: [a: 2.0, b], k1: …, b: …, analyzer: "…", stopWords: […], …)` | full-text index over `Text` fields; query-time arguments below |
 | `@@map("collection")`, `@@namespace("ns")` | collection name and namespace (default `public`) |
 | `@@check("age >= 0")` | a condition every row satisfies: one SQL expression over the model's own column names; repeatable |
@@ -290,6 +296,26 @@ A relation field holds no column. The side with `fields` owns the foreign key an
 `Model` or `Model?` (optional exactly when a key field is nullable). The other side
 is a back-reference, `Model[]` or `Model?`, and needs exactly one matching owner.
 Two relations between the same pair of models need distinct names.
+
+### Index shapes
+
+```
+@@index([state], name: "one_active_sprint", unique: true, where: "state = 'active'")
+@@index([dueDate], where: "due_date IS NOT NULL")
+@@index([labelIds], type: Gin)
+@@index([customFields], type: Gin, ops: [customFields: "jsonb_path_ops"])
+@@index(expressions: ["lower(email)"], name: "users_email_ci")
+```
+
+- `where` and each of `expressions` is one SQL expression over the model's own columns, as
+  SQL names them, checked like `@@check`: no subquery, no other table, no second
+  expression. PostgreSQL checks functions and types at push.
+- An index lists `fields` or `expressions`, not both. Only a `Btree` index can be unique.
+  `ops` names each field at most once; a class is lowercase letters, digits and underscores.
+  A `Gin` index takes list and `Json` fields; another field needs an operator class.
+- A partial or expression unique index is not a key: clients find a record by the primary
+  key, `@unique`, `@@unique` and plain unique indexes only.
+- A redis datasource refuses every shape but the plain one.
 
 ### JSON types
 

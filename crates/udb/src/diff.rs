@@ -28,6 +28,38 @@ fn column_sql(column: &crate::Column) -> String {
     sql
 }
 
+/// What a column's default needs before the column exists: its sequence.
+fn default_before(column: &crate::Column) -> Vec<String> {
+    let Some((seq, start, step)) = &column.sequence else {
+        return Vec::new();
+    };
+    vec![format!(
+        "CREATE SEQUENCE IF NOT EXISTS {} START WITH {start} INCREMENT BY {step}",
+        qualified(seq)
+    )]
+}
+
+/// What a column's default needs once the column exists: the sequence owned by it, so it
+/// goes with the column, and the text of a default PostgreSQL would rewrite, kept as the
+/// column's comment.
+fn default_after(on: &str, column: &crate::Column) -> Vec<String> {
+    let mut sql = Vec::new();
+    if let Some((seq, _, _)) = &column.sequence {
+        sql.push(format!(
+            "ALTER SEQUENCE {} OWNED BY {on}.{}",
+            qualified(seq),
+            ident(&column.name)
+        ));
+    }
+    if let (true, Some(default)) = (column.noted, &column.default) {
+        sql.push(format!(
+            "COMMENT ON COLUMN {on}.{} IS {}",
+            ident(&column.name),
+            literal(&format!("{}{default}", crate::NOTED_DEFAULT))
+        ));
+    }
+    sql
+}
 fn create_table(name: &Name, table: &Table) -> String {
     let mut lines: Vec<String> = table.columns.iter().map(column_sql).collect();
     if !table.primary_key.is_empty() {
@@ -452,7 +484,9 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
     for (name, table) in &desired.tables {
         let on = qualified(name);
         let Some(current) = live.tables.get(name) else {
+            sql.extend(table.columns.iter().flat_map(default_before));
             sql.push(create_table(name, table));
+            sql.extend(table.columns.iter().flat_map(|c| default_after(&on, c)));
             sql.extend(partition_changes(name, table, None, live.today.as_deref())?);
             continue;
         };
@@ -465,10 +499,12 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
         for column in &table.columns {
             let quoted = ident(&column.name);
             let Some(old) = current.columns.iter().find(|c| c.name == column.name) else {
+                sql.extend(default_before(column));
                 sql.push(format!(
                     "ALTER TABLE {on} ADD COLUMN {}",
                     column_sql(column)
                 ));
+                sql.extend(default_after(&on, column));
                 continue;
             };
             if old.ty != column.ty {
@@ -491,12 +527,17 @@ pub fn plan(desired: &State, live: &State, prune: bool) -> Result<Plan> {
             }
             let normal = |d: &Option<String>| d.as_deref().map(normal_default);
             if normal(&old.default) != normal(&column.default) {
+                sql.extend(default_before(column));
                 sql.push(match &column.default {
                     Some(default) => {
                         format!("ALTER TABLE {on} ALTER COLUMN {quoted} SET DEFAULT {default}")
                     }
                     None => format!("ALTER TABLE {on} ALTER COLUMN {quoted} DROP DEFAULT"),
                 });
+                sql.extend(default_after(&on, column));
+                if old.noted && !column.noted {
+                    sql.push(format!("COMMENT ON COLUMN {on}.{quoted} IS NULL"));
+                }
             }
         }
         for old in &current.columns {

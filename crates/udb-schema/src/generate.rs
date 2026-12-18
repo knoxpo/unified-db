@@ -662,11 +662,12 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
 
         // Unique keys: the primary key, then each distinct unique set.
         let mut sets: Vec<&Vec<String>> = vec![&m.primary_key];
-        for set in m
-            .unique
-            .iter()
-            .chain(m.indexes.iter().filter(|i| i.unique).map(|i| &i.fields))
-        {
+        for set in m.unique.iter().chain(
+            m.indexes
+                .iter()
+                .filter(|i| i.unique && i.is_plain())
+                .map(|i| &i.fields),
+        ) {
             if !sets.contains(&set) {
                 sets.push(set);
             }

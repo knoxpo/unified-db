@@ -104,7 +104,8 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
            CASE WHEN et.typtype = 'e' \
                 THEN '\"' || et.typname || '\"' || CASE WHEN t.typcategory = 'A' THEN '[]' ELSE '' END \
                 ELSE format_type(a.atttypid, a.atttypmod) END, \
-           a.attnotnull, pg_get_expr(d.adbin, d.adrelid), c.relpersistence = 'u' \
+           a.attnotnull, pg_get_expr(d.adbin, d.adrelid), c.relpersistence = 'u', \
+           col_description(c.oid, a.attnum) \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
          LEFT JOIN pg_type t ON t.oid = a.atttypid \
@@ -116,12 +117,20 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
         let table = state.tables.entry((row.get(0), row.get(1))).or_default();
         table.unlogged = row.get(6);
         if let Some(name) = row.get::<_, Option<String>>(2) {
+            let default: Option<String> = row.get(5);
+            // A default this crate wrote as SQL text is compared as written, from the comment.
+            let written = row
+                .get::<_, Option<String>>(7)
+                .and_then(|c| c.strip_prefix(crate::NOTED_DEFAULT).map(str::to_string))
+                .filter(|_| default.is_some());
             table.columns.push(Column {
                 name,
                 ty: row.get(3),
                 nullable: !row.get::<_, bool>(4),
-                default: row.get(5),
+                noted: written.is_some(),
+                default: written.or(default),
                 was: None,
+                sequence: None,
             });
         }
     }
@@ -164,7 +173,8 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
     }
     let indexes = format!(
         "SELECT n.nspname::text, c.relname::text, ic.relname::text, i.indisunique, {}, \
-           0 = ANY(i.indkey::int2[]) OR i.indpred IS NOT NULL OR am.amname <> 'btree', \
+           0 = ANY(i.indkey::int2[]) OR i.indpred IS NOT NULL OR am.amname <> 'btree' \
+             OR EXISTS (SELECT 1 FROM unnest(i.indclass::oid[]) k JOIN pg_opclass o ON o.oid = k WHERE NOT o.opcdefault), \
            obj_description(ic.oid, 'pg_class'), pg_get_indexdef(ic.oid), \
            EXISTS (SELECT 1 FROM pg_constraint x WHERE x.conindid = ic.oid AND x.contype IN ('u', 'x')) \
          FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam \

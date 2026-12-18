@@ -1847,3 +1847,155 @@ fn a_batch_gives_what_the_row_loop_gives() {
     drop_rows();
     drop_set();
 }
+
+#[test]
+fn shaped_indexes_push_and_then_plan_nothing() {
+    let Some((mut client, drop)) = database("shaped_indexes") else {
+        return;
+    };
+    let source = "model Task {
+  id      Int   @id
+  state   Text
+  dueDate Date? @map(\"due_date\")
+  email   Text
+  labels  Text[]
+  fields  Json
+  @@map(\"tasks\")
+  @@index([state], name: \"tasks_one_active\", unique: true, where: \"state = 'active'\")
+  @@index([dueDate], where: \"due_date IS NOT NULL\")
+  @@index([labels], type: Gin)
+  @@index([fields], type: Gin, ops: [fields: \"jsonb_path_ops\"])
+  @@index([email], name: \"tasks_email_pattern\", ops: [email: \"text_pattern_ops\"])
+  @@index(expressions: [\"lower(email)\"], name: \"tasks_email_ci\")
+}";
+    push(&mut client, &state(source));
+    // The partial unique index is the database's: a second active row is refused, a
+    // second closed one is not.
+    let insert =
+        "INSERT INTO tasks (id, state, email, labels, fields) VALUES ($1, $2, 'a', '{}', '{}')";
+    client.execute(insert, &[&1i64, &"active"]).unwrap();
+    client.execute(insert, &[&2i64, &"closed"]).unwrap();
+    client.execute(insert, &[&3i64, &"closed"]).unwrap();
+    let second = client.execute(insert, &[&4i64, &"active"]).unwrap_err();
+    assert_eq!(
+        second.code(),
+        Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
+    );
+    let methods: Vec<(String, String)> = client
+        .query(
+            "SELECT ic.relname::text, am.amname::text FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
+             JOIN pg_am am ON am.oid = ic.relam WHERE i.indrelid = 'tasks'::regclass AND NOT i.indisprimary ORDER BY 1",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert!(
+        methods.contains(&("tasks_labels_idx".into(), "gin".into())),
+        "{methods:?}"
+    );
+    std::mem::drop(client);
+    drop();
+}
+
+#[test]
+fn storage_types_push_and_the_database_enforces_them() {
+    let Some((mut client, drop)) = database("storage_types") else {
+        return;
+    };
+    let source = "model T {
+  id Int @id @db(Int32)
+  small Int @db(Int16)
+  ratio Float @db(Float32)
+  at Timestamp(3) @db(NoTimeZone)
+  counts Int[] @db(Int32)
+  @@map(\"t\")
+}";
+    push(&mut client, &state(source));
+    let insert =
+        "INSERT INTO t VALUES ($1::text::bigint, 1, 0.5, '2026-01-02 03:04:05.678+05:30', '{1}')";
+    client.execute(insert, &[&"7"]).unwrap();
+    // Out of `integer`'s range: the database refuses, it does not wrap.
+    let big = client.execute(insert, &[&"4294967296"]).unwrap_err();
+    assert_eq!(
+        big.code(),
+        Some(&postgres::error::SqlState::NUMERIC_VALUE_OUT_OF_RANGE)
+    );
+    // A time without zone keeps the wall time written, offset ignored: clients write UTC.
+    let at: String = client
+        .query_one("SELECT at::text FROM t WHERE id = 7", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(at, "2026-01-02 03:04:05.678");
+    std::mem::drop(client);
+    drop();
+}
+
+#[test]
+fn sql_and_sequence_defaults_push_fill_rows_and_then_plan_nothing() {
+    let Some((mut client, drop)) = database("database_defaults") else {
+        return;
+    };
+    let source = "model T {
+  id   Int  @id @default(autoincrement())
+  rank Int  @default(sequence: \"t_rank\", start: 1024, step: 1024)
+  code Text @default(sql: \"'run_' || replace(gen_random_uuid()::text, '-', '')\")
+  @@map(\"t\")
+}";
+    push(&mut client, &state(source));
+    client
+        .batch_execute("INSERT INTO t DEFAULT VALUES; INSERT INTO t DEFAULT VALUES")
+        .unwrap();
+    let rows: Vec<(i64, i64, String)> = client
+        .query("SELECT id, rank, code FROM t ORDER BY id", &[])
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!((rows[0].0, rows[0].1), (1, 1024));
+    assert_eq!((rows[1].0, rows[1].1), (2, 2048));
+    assert!(
+        rows[0].2.starts_with("run_") && rows[0].2.len() == 36,
+        "{rows:?}"
+    );
+    // The sequences belong to their columns: dropping the table drops them.
+    client.batch_execute("DROP TABLE t").unwrap();
+    let left: i64 = client
+        .query_one("SELECT count(*) FROM pg_class WHERE relkind = 'S'", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0);
+    std::mem::drop(client);
+    drop();
+}
+
+#[test]
+fn updated_at_is_set_by_the_database_on_every_update() {
+    let Some((mut client, drop)) = database("updated_at") else {
+        return;
+    };
+    let source = "model T {
+  id    Int       @id
+  name  Text
+  at    Timestamp @default(now()) @updatedAt
+  @@map(\"t\")
+}";
+    push(&mut client, &state(source));
+    client
+        .batch_execute("INSERT INTO t (id, name, at) VALUES (1, 'a', '2000-01-01Z')")
+        .unwrap();
+    client
+        .batch_execute("UPDATE t SET name = 'b' WHERE id = 1")
+        .unwrap();
+    let recent: bool = client
+        .query_one("SELECT at > now() - interval '1 minute' FROM t", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        recent,
+        "an update sets the column whatever the statement says"
+    );
+    std::mem::drop(client);
+    drop();
+}

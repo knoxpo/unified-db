@@ -212,6 +212,15 @@ fn cast(ty: &Type) -> Result<String> {
     }
 }
 
+/// `cast`, for a column: with `@db(…)`, the storage type, so a time without zone is not moved
+/// by the session's zone on its way in.
+fn cast_column(scalar: &udb_schema::Scalar) -> Result<String> {
+    match scalar.db {
+        Some(_) => crate::column_type(scalar),
+        None => cast(&scalar.ty),
+    }
+}
+
 /// A parameter of a generated call: its declaration, and the argument it is sent as.
 fn parameter(routine: &str, name: &str, ty: &Type, taken: &[&str]) -> Result<(String, String)> {
     let rust = field_ident(name);
@@ -579,7 +588,7 @@ fn relations(schema: &Schema, m: &Model, methods: &mut String, free: &mut String
         let arrays: Vec<String> = (remote.iter().enumerate())
             .map(|(i, f)| {
                 let scalar = target.scalar(f).ok_or_else(missing)?;
-                Ok(format!("${}::{}[]", i + 1, cast(&scalar.ty)?))
+                Ok(format!("${}::{}[]", i + 1, cast_column(scalar)?))
             })
             .collect::<Result<_>>()?;
         let target_key = target.columns(&target.primary_key).unwrap_or_default();
@@ -798,7 +807,7 @@ fn action(
         let columns = model
             .scalars()
             .enumerate()
-            .map(|(i, (_, s))| Ok(format!("(e->>{i})::{}", cast(&s.ty)?)))
+            .map(|(i, (_, s))| Ok(format!("(e->>{i})::{}", cast_column(s)?)))
             .collect::<Result<Vec<_>>>()?;
         let select = format!(
             "SELECT {} FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY AS t(e, n) ORDER BY n",

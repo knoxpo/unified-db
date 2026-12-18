@@ -37,7 +37,7 @@ pub fn uniques(m: &Model) -> Vec<Vec<String>> {
     out.extend(
         m.indexes
             .iter()
-            .filter(|x| x.unique)
+            .filter(|x| x.unique && x.is_plain())
             .map(|x| x.fields.clone()),
     );
     out
@@ -199,6 +199,18 @@ pub(crate) fn check_model(schema: &Schema, source: &str, m: &Model) -> Result<()
     if !m.vector_indexes.is_empty() {
         return Err(no("@@vectorIndex"));
     }
+    if let Some((field, _)) = m.scalars().find(|(_, s)| s.db.is_some()) {
+        return Err(no(&format!("`{field}`: @db")));
+    }
+    if let Some((field, _)) = m.scalars().find(|(_, s)| s.updated_at) {
+        return Err(no(&format!("`{field}`: @updatedAt")));
+    }
+    if let Some(i) = m.indexes.iter().find(|i| !i.is_plain()) {
+        return Err(no(&format!(
+            "index `{}` (`type`, `ops`, `expressions` or `where`)",
+            i.name
+        )));
+    }
     if m.edge.is_some() || !m.traversals.is_empty() {
         return Err(no("@edge"));
     }
@@ -208,7 +220,7 @@ pub(crate) fn check_model(schema: &Schema, source: &str, m: &Model) -> Result<()
             m.name
         ));
     }
-    if (m.scalars()).any(|(_, s)| matches!(s.default, Some(DefaultValue::Call(_)))) {
+    if (m.scalars()).any(|(_, s)| s.default.as_ref().is_some_and(DefaultValue::is_database)) {
         return Err(no("@default with a function"));
     }
     let sets = [

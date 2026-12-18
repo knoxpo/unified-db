@@ -221,7 +221,11 @@ impl Parser {
                 }
                 _ => None,
             };
-            if matches!(key.as_deref(), Some("where" | "check")) {
+            // A lone quoted string is SQL text (`@@index(…, where: "…")`), never a condition:
+            // a condition must be Bool.
+            let lone_string = matches!(self.peek(), Some(Tok::Str(_)))
+                && matches!(self.toks.get(self.i + 1), Some((Tok::Sym(c), _)) if *c == ',' || *c == close);
+            if matches!(key.as_deref(), Some("where" | "check")) && !lone_string {
                 // To the `,` or closing bracket that ends this argument.
                 let (start, mut depth) = (self.i, 0usize);
                 while let Some(tok) = self.peek() {
@@ -412,6 +416,12 @@ fn number<T: std::str::FromStr>(arg: &Arg) -> Result<T> {
     match &arg.val {
         Val::Num(n) => n.parse().or_else(|_| at(arg.pos, "number is out of range")),
         _ => at(arg.pos, "expected a number"),
+    }
+}
+fn strings(arg: Arg) -> Result<Vec<String>> {
+    match arg.val {
+        Val::List(items) => items.into_iter().map(string).collect(),
+        _ => at(arg.pos, "expected a list of quoted strings"),
     }
 }
 fn names(arg: Arg) -> Result<Vec<String>> {
@@ -726,6 +736,11 @@ fn default_value(arg: Arg) -> Result<DefaultValue> {
     Ok(match arg.val {
         Val::Call(f) if f == "uuid" => DefaultValue::Uuid,
         Val::Call(f) if f == "now" => DefaultValue::Now,
+        Val::Call(f) if f == "autoincrement" => DefaultValue::Sequence {
+            name: None,
+            start: 1,
+            step: 1,
+        },
         Val::Call(f) => DefaultValue::Call(f),
         Val::Str(s) => DefaultValue::Literal(Value::Text(s)),
         Val::Ident(b) if b == "true" || b == "false" => {
@@ -1042,6 +1057,8 @@ fn build_model(
             default: None,
             was: None,
             deny: Vec::new(),
+            db: None,
+            updated_at: false,
         };
         for attr in field.attrs {
             let attr_pos = attr.pos;
@@ -1060,7 +1077,48 @@ fn build_model(
                 "unique" => model.unique.push(vec![field.name.clone()]),
                 "map" => scalar.column = string(args.need("name")?)?,
                 "was" => scalar.was = Some(string(args.need("name")?)?),
-                "default" => scalar.default = Some(default_value(args.need("value")?)?),
+                "updatedAt" => scalar.updated_at = true,
+                "db" => {
+                    let arg = args.need("type")?;
+                    let p = arg.pos;
+                    let ty = name(arg)?;
+                    let Some(&(_, db)) = DbType::ALL.iter().find(|(n, _)| *n == ty) else {
+                        return at(p, "a storage type is Int32, Int16, Float32 or NoTimeZone");
+                    };
+                    if !db.fits(&scalar.ty) {
+                        return at(
+                            p,
+                            format!(
+                                "@db({ty}) stores Int (Int32, Int16), Float (Float32) or Timestamp (NoTimeZone) values"
+                            ),
+                        );
+                    }
+                    scalar.db = Some(db);
+                }
+                "default" => {
+                    let default = if let Some(sql) = args.named("sql") {
+                        DefaultValue::Sql(string(sql)?)
+                    } else if let Some(sequence) = args.named("sequence") {
+                        DefaultValue::Sequence {
+                            name: Some(string(sequence)?),
+                            start: 1,
+                            step: 1,
+                        }
+                    } else {
+                        default_value(args.need("value")?)?
+                    };
+                    scalar.default = Some(match default {
+                        DefaultValue::Sequence { name, .. } => {
+                            let whole = |a: Arg| number::<i64>(&a);
+                            DefaultValue::Sequence {
+                                name,
+                                start: args.named("start").map(whole).transpose()?.unwrap_or(1),
+                                step: args.named("step").map(whole).transpose()?.unwrap_or(1),
+                            }
+                        }
+                        other => other,
+                    });
+                }
                 "deny" => {
                     let ops = op_names(&name_list(args.need("ops")?)?)?;
                     if ops.iter().any(|o| !matches!(o, Op::Read | Op::Update)) {
@@ -1135,13 +1193,57 @@ fn build_model(
             }
             "unique" => model.unique.push(names(args.need("fields")?)?),
             "index" => {
-                let fields = names(args.need("fields")?)?;
+                let expressions = args
+                    .named("expressions")
+                    .map(strings)
+                    .transpose()?
+                    .unwrap_or_default();
+                let fields = match (args.take("fields"), expressions.is_empty()) {
+                    (Some(arg), true) => names(arg)?,
+                    (None, false) => Vec::new(),
+                    (Some(arg), false) => {
+                        return at(arg.pos, "an index lists fields or expressions, not both");
+                    }
+                    (None, true) => return at(pos, "`index` needs `fields` or `expressions`"),
+                };
                 let unique = match args.named("unique").map(name).transpose()?.as_deref() {
                     None | Some("false") => false,
                     Some("true") => true,
                     Some(_) => return at(pos, "unique is true or false"),
                 };
-                pending_indexes.push((args.named("name").map(string).transpose()?, fields, unique));
+                let method = match args.named("type") {
+                    None => IndexMethod::Btree,
+                    Some(arg) => {
+                        let p = arg.pos;
+                        let ty = name(arg)?;
+                        match IndexMethod::ALL.iter().find(|(n, _)| *n == ty) {
+                            Some((_, m)) => *m,
+                            None => {
+                                return at(p, "an index type is Btree, Hash, Gin, Gist or Brin");
+                            }
+                        }
+                    }
+                };
+                let ops = match args.named("ops") {
+                    None => Vec::new(),
+                    Some(Arg {
+                        val: Val::List(items),
+                        ..
+                    }) => items
+                        .into_iter()
+                        .map(|item| match (item.key, item.val) {
+                            (Some(field), Val::Str(class)) => Ok((field, class)),
+                            _ => at(item.pos, "expected `field: \"operator_class\"`"),
+                        })
+                        .collect::<Result<_>>()?,
+                    Some(arg) => return at(arg.pos, "ops is a list like [tags: \"array_ops\"]"),
+                };
+                let predicate = args.named("where").map(string).transpose()?;
+                let name = args.named("name").map(string).transpose()?;
+                if name.is_none() && !expressions.is_empty() {
+                    return at(pos, "an index over expressions needs `name`");
+                }
+                pending_indexes.push((name, fields, unique, method, ops, expressions, predicate));
             }
             "jsonIndex" => {
                 let field = name(args.need("field")?)?;
@@ -1163,10 +1265,12 @@ fn build_model(
             "vectorIndex" => {
                 let field = name(args.need("field")?)?;
                 let metric = args.named("metric").map(name).transpose()?;
+                let predicate = args.named("where").map(string).transpose()?;
                 model.vector_indexes.push(VectorIndex {
                     name: string(args.need("name")?)?,
                     field,
                     metric: metric.unwrap_or_else(|| "cosine".into()),
+                    predicate,
                 });
             }
             "search" => {
@@ -1294,12 +1398,16 @@ fn build_model(
         }
         args.finish()?;
     }
-    for (index_name, fields, unique) in pending_indexes {
+    for (index_name, fields, unique, method, ops, expressions, predicate) in pending_indexes {
         let name = index_name.unwrap_or_else(|| default_index_name(&model, &fields));
         model.indexes.push(Index {
             name,
             fields,
             unique,
+            method,
+            ops,
+            expressions,
+            predicate,
         });
     }
     if let Some((field, pos)) = denied.iter().find(|(f, _)| model.primary_key.contains(f)) {

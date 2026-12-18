@@ -615,7 +615,14 @@ const fn attribute(
         doc,
     }
 }
-const ATTRIBUTES: [Attribute; 25] = [
+const ATTRIBUTES: [Attribute; 27] = [
+    attribute(
+        "updatedAt",
+        false,
+        "updatedAt",
+        &[],
+        "The database sets this Timestamp to now() on every update of the row.",
+    ),
     attribute(
         "paging",
         true,
@@ -664,9 +671,10 @@ const ATTRIBUTES: [Attribute; 25] = [
         "default",
         false,
         "default($1)",
-        &[],
-        "Value a generated client supplies on create: `uuid()`, `now()` or a literal. The \
-         database stores no column defaults, so other writers and raw SQL do not get it.",
+        &["sql", "sequence", "start", "step"],
+        "The column's value when a create leaves it out: `uuid()`, `now()`, a literal, a \
+         function of the schema, `autoincrement()`, `sequence: \"name\", start: n, step: n`, \
+         or `sql: \"expression\"`. On PostgreSQL it is the column's DEFAULT.",
     ),
     attribute(
         "map",
@@ -681,6 +689,13 @@ const ATTRIBUTES: [Attribute; 25] = [
         "was(\"$1\")",
         &[],
         "The column's earlier name; a push renames it instead of dropping and adding.",
+    ),
+    attribute(
+        "db",
+        false,
+        "db(${1:Int32})",
+        &[],
+        "A narrower PostgreSQL storage: `Int32` or `Int16` for an Int, `Float32` for a Float, `NoTimeZone` for a Timestamp.",
     ),
     attribute(
         "relation",
@@ -753,8 +768,8 @@ const ATTRIBUTES: [Attribute; 25] = [
         "index",
         true,
         "index([$1])",
-        &["name", "unique"],
-        "Ordered index. The default name is `<collection>_<columns>_idx`.",
+        &["name", "unique", "type", "ops", "where", "expressions"],
+        "Index; ordered (Btree) unless `type` says otherwise. `where: \"SQL\"` makes it partial, `ops` sets operator classes, `expressions` indexes SQL expressions instead of fields. The default name is `<collection>_<columns>_idx`.",
     ),
     attribute(
         "jsonIndex",
@@ -1344,6 +1359,7 @@ fn complete_in(
             ""
         };
         return match (attr, key) {
+            ("index", "ops") => fields(block),
             ("relation" | "edge", "references") => blocks
                 .iter()
                 .find(|b| b.model && b.name.text == field_type)
@@ -1370,6 +1386,7 @@ fn complete_in(
             ("partition", "every") => entries(["day", "month", "year"], VALUE),
             ("shard", "key") => fields(block),
             ("jsonIndex", "type") => entries(["Int", "Text", "Bool"], KEYWORD),
+            ("index", "type") => entries(["Btree", "Hash", "Gin", "Gist", "Brin"], VALUE),
             ("index", "unique") | ("search", "typo") => entries(["true", "false"], VALUE),
             ("search", "prefix") => entries(["None", "Last", "All"], VALUE),
             ("search", "distinct") => fields(block),
