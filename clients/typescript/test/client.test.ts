@@ -136,9 +136,9 @@ test("members of a declared type are filtered through a path the schema declares
   assert.ok(
     query.endsWith(
       `WHERE (JSON_VALUE(t0."contact", '$.phone' RETURNING TEXT) = $1 ` +
-        `AND JSON_VALUE(t0."contact", '$.visits' RETURNING INTEGER) > $2 ` +
+        `AND JSON_VALUE(t0."contact", '$.visits' RETURNING BIGINT) > $2 ` +
         `AND JSON_VALUE(t0."contact", '$.vip' RETURNING BOOLEAN) IS NULL ` +
-        `AND CAST(JSON_VALUE(t0."contact", '$.home.lat') AS DOUBLE) >= $3) ORDER BY t0."id" ASC`,
+        `AND JSON_VALUE(t0."contact", '$.home.lat' RETURNING DOUBLE PRECISION) >= $3) ORDER BY t0."id" ASC`,
     ),
     query,
   );
@@ -270,6 +270,15 @@ test(`the generated client works over PostgreSQL through ${adapterName}`, { skip
       { by: { views: 0n }, count: 1 },
       { by: { views: 7n }, count: 3 },
     ]);
+    // HAVING keeps groups by their aggregates; values are parameters.
+    const kept = await db.post.groupBy({
+      by: ["authorId"],
+      count: true,
+      sum: ["views"],
+      having: { OR: [{ sum: { views: { gt: 20 } } }, { count: { gte: 99 } }], NOT: { max: { id: 2 } } },
+    });
+    assert.deepEqual(kept, [{ by: { authorId: bob.id }, count: 3, sum: { views: 21n } }]);
+    assert.deepEqual(await db.post.groupBy({ by: ["authorId"], count: true, having: { avg: { views: { lt: 0 } } } }), []);
 
     // Update with nested writes, upsert, and typed unique keys.
     const moved = await db.user.update({
@@ -317,6 +326,11 @@ test(`the generated client works over PostgreSQL through ${adapterName}`, { skip
     assert.deepEqual(await member({ role: "ADMIN", visits: { gte: 3 } }), [1n]);
     assert.deepEqual(await member({ visits: { gt: 3 } }), []);
     assert.deepEqual(await member({ phone: null }), [1n]);
+    // Int members compare as 64-bit integers, Float members as double precision.
+    await db.profile.update({ where: { id: 1 }, data: { contact: { ...contact, home: { lat: 48.6, lon: 2 } } } });
+    assert.deepEqual(await member({ home: { lat: { gte: 48.5 } } }), [1n]);
+    assert.deepEqual(await member({ home: { lat: { gt: 48.6 } } }), []);
+    assert.deepEqual(await member({ visits: { lt: 2n ** 40n } }), [1n]);
 
     // A failed transaction leaves no rows, the database's error is reported by name,
     // and the connection stays usable.

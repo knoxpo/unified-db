@@ -328,6 +328,12 @@ fn ts_field(scalar: &Scalar, input: bool) -> String {
 /// The condition type of a scalar. Object-shaped values have no equality shorthand, because
 /// the runtime reads a plain object as a set of operators.
 fn ts_filter(scalar: &Scalar) -> String {
+    // A list stored as a PostgreSQL array of scalars also takes the array operators.
+    if let Type::Array(element) = &scalar.ty {
+        if !matches!(**element, Type::Array(_)) && !element.is_composite() {
+            return format!("rt.ListFilter<{}>", ts_type(element, true));
+        }
+    }
     let wrapper = match &scalar.ty {
         Type::Text | Type::Varchar(_) => "TextFilter",
         Type::Decimal { .. } | Type::Interval | Type::Json | Type::File => "Ops",
@@ -1010,4 +1016,28 @@ pub fn typescript_at(schema: &Schema, runtime: &str) -> Result<String> {
         format!("{call_exports}{action_exports}").trim_end()
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod list_filter_tests {
+    /// A list stored as a PostgreSQL array of scalars takes the array operators by its
+    /// element type; a list of lists or of a declared type (one JSON value) does not.
+    #[test]
+    fn only_lists_of_scalars_take_the_array_operators() {
+        let schema = crate::parse(
+            "type Geo {\n  lat Float\n}\nmodel Note {\n  id Int @id\n  tags Text[]\n  scores Int[]?\n  grid Int[][]\n  spots Geo[]\n}",
+        )
+        .unwrap();
+        let ts = super::typescript(&schema).unwrap();
+        for expected in [
+            "tags?: rt.ListFilter<string>;",
+            "scores?: rt.ListFilter<rt.IntInput>;",
+        ] {
+            assert!(ts.contains(expected), "{expected}\n{ts}");
+        }
+        assert!(
+            !ts.contains("grid?: rt.ListFilter") && !ts.contains("spots?: rt.ListFilter"),
+            "{ts}"
+        );
+    }
 }

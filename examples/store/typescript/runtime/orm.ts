@@ -1,4 +1,4 @@
-// udb:owned 15185a737bb70a32 — written by `udb generate`; this file is yours to edit.
+// udb:owned 272dbef52f3e8732 — written by `udb generate`; this file is yours to edit.
 // `udb generate --upgrade-runtime` replaces it only while it is unedited.
 // Object-relational runtime. Every statement goes to the server as parameterized SQL, so
 // authorization, policies, constraints and index maintenance are the database's. Values
@@ -59,7 +59,7 @@ interface ScalarDef {
   column: string;
   ty: Type;
   nullable: boolean;
-  default: "Uuid" | "Now" | { Literal: Value } | { Call: string } | { Sql: string } | { Sequence: { name: string | null; start: number; step: number } } | null;
+  default: "Uuid" | "Now" | { Literal: Value } | { Call: string } | null;
 }
 interface RelationDef {
   model: string;
@@ -151,6 +151,9 @@ type Cond =
   /** A member inside a declared JSON type; `cast` is how it is read before comparing. */
   | { field: string; path: string[]; cast: string; op: string; value: Value }
   | { field: string; values: Value[]; negated: boolean }
+  /** An array operator on a list stored as a PostgreSQL array: `&&` for hasSome, `@>` otherwise. */
+  | { field: string; list: "has" | "hasSome" | "hasEvery"; value: Value }
+  | { field: string; empty: boolean }
   | { field: string; mode: string; text: string; insensitive: boolean }
   | { relation: string; quantifier: string; filter: Cond };
 interface Query {
@@ -177,6 +180,7 @@ const MAX_IN = 1000;
 const MAX_RELATION_DEPTH = 8;
 const SIGNS: Record<string, string> = { equals: "=", not: "<>", lt: "<", lte: "<=", gt: ">", gte: ">=" };
 const PATTERNS = ["contains", "startsWith", "endsWith"];
+const LIST_OPS = ["has", "hasSome", "hasEvery", "isEmpty"];
 const QUANTIFIERS = ["some", "every", "none", "is", "isNot"];
 const AGGREGATES = ["sum", "avg", "min", "max"] as const;
 
@@ -958,6 +962,23 @@ export class Orm {
       } else if (PATTERNS.includes(op)) {
         if (typeof operand !== "string") throw invalid(`${what}: \`${op}\` takes a string`);
         parts.push({ field, mode: op, text: operand, insensitive });
+      } else if (LIST_OPS.includes(op)) {
+        // Only a list PostgreSQL stores as an array of scalars: a list of a declared type is
+        // one JSON value, and a list of lists compares its elements flattened.
+        const element = typeof type === "object" && "Array" in type ? type.Array : undefined;
+        if (element === undefined || typeof element === "object" && ("Array" in element || "Composite" in element)) {
+          throw invalid(`${what}: \`${op}\` applies to a list of scalars`);
+        }
+        if (op === "isEmpty") {
+          if (typeof operand !== "boolean") throw invalid(`${what}: \`isEmpty\` takes true or false`);
+          parts.push({ field, empty: operand });
+        } else if (op === "has") {
+          if (operand === null) throw invalid(`${what}: \`has\` takes a value, not null`);
+          parts.push({ field, list: op, value: encode(type, [operand], what) });
+        } else {
+          if (!Array.isArray(operand) || operand.includes(null)) throw invalid(`${what}: \`${op}\` takes a list of values`);
+          parts.push({ field, list: op as "hasSome" | "hasEvery", value: encode(type, operand, what) });
+        }
       } else {
         throw invalid(`${what}: unknown operator \`${op}\``);
       }
@@ -983,7 +1004,7 @@ export class Orm {
         continue;
       }
       const cast =
-        ty === "Bool" ? "BOOLEAN" : ty === "Int" ? "INTEGER" : ty === "Float" ? "DOUBLE" : ty === "Text" || (typeof ty === "object" && "Enum" in ty) ? "TEXT" : undefined;
+        ty === "Bool" ? "BOOLEAN" : ty === "Int" ? "BIGINT" : ty === "Float" ? "DOUBLE PRECISION" : ty === "Text" || (typeof ty === "object" && "Enum" in ty) ? "TEXT" : undefined;
       if (!cast) throw invalid(`${at}: only Bool, Int, Float, Text and enum members can be filtered`);
       const ops = isPlain(operand) ? operand : { equals: operand };
       for (const [op, item] of Object.entries(ops)) {
@@ -1085,10 +1106,13 @@ export class Orm {
     }
     let name = column(info, alias, filter.field);
     if ("path" in filter) {
-      // A JSON number reads as an integer or exact decimal, so a float member is cast.
+      // Read as the member's type: an Int member is 64-bit, a Float member double precision.
       const json = `'$.${filter.path.join(".")}'`;
-      name = filter.cast === "DOUBLE" ? `CAST(JSON_VALUE(${name}, ${json}) AS DOUBLE)` : `JSON_VALUE(${name}, ${json} RETURNING ${filter.cast})`;
+      name = `JSON_VALUE(${name}, ${json} RETURNING ${filter.cast})`;
     }
+    // The array operators a GIN index on the column serves; a NULL list matches none.
+    if ("list" in filter) return `${name} ${filter.list === "hasSome" ? "&&" : "@>"} ${bind(filter.value)}`;
+    if ("empty" in filter) return `${name} ${filter.empty ? "=" : "<>"} '{}'`;
     if ("values" in filter) {
       if (filter.values.length > MAX_IN) throw invalid(`\`${filter.field}\`: an IN list holds at most ${MAX_IN} values`);
       if (filter.values.length === 0) return filter.negated ? "1 = 1" : "1 = 0";
@@ -1361,7 +1385,7 @@ export class Orm {
   groupBy(model: string, args: unknown): Promise<(AggregateResult & { by: Rec })[]> {
     return this.reading(model, async () => {
       const info = this.info(model);
-      const a = options(args, ["by", "where", "count", ...AGGREGATES], model);
+      const a = options(args, ["by", "where", "having", "count", ...AGGREGATES], model);
       const by: string[] = a.by ?? [];
       const calls: [string, string | null][] = a.count ? [["count", null]] : [];
       for (const call of AGGREGATES) for (const field of a[call] ?? []) calls.push([call, field]);
@@ -1378,7 +1402,9 @@ export class Orm {
       let text = `SELECT ${outputs.join(", ")} FROM ${this.from(info, "read")} AS t0`;
       const where = this.scopeWhere(info, a.where);
       if (where !== undefined) text += ` WHERE ${this.sql(info, "t0", this.filter(info, where), 0, params)}`;
-      if (keys.length > 0) text += ` GROUP BY ${keys.join(", ")} ORDER BY ${keys.join(", ")}`;
+      if (keys.length > 0) text += ` GROUP BY ${keys.join(", ")}`;
+      if (a.having !== undefined) text += ` HAVING ${this.having(info, a.having, params)}`;
+      if (keys.length > 0) text += ` ORDER BY ${keys.join(", ")}`;
       const { rows } = await this.run(text, params);
       return rows.map((row) => {
         const result: Rec = { by: Object.fromEntries(by.map((f, i) => [f, decode(row[i])])) };
@@ -1394,6 +1420,51 @@ export class Orm {
         return result as AggregateResult & { by: Rec };
       });
     });
+  }
+
+  /**
+   * A `having` condition over aggregates, shaped as groupBy's results are: `count`, and
+   * `sum`, `avg`, `min`, `max` by field, each a value or comparison operators, combined with
+   * `AND`, `OR` and `NOT`. Values are parameters; `avg` compares as a Float (a Decimal's
+   * as a Decimal), the others as the field's type.
+   */
+  private having(info: Info, having: unknown, params: Value[]): string {
+    if (!isPlain(having)) throw invalid(`\`${info.def.name}\`: having is an object`);
+    const parts: string[] = [];
+    const compare = (expression: string, type: Type, ops: unknown, what: string) => {
+      for (const [op, item] of Object.entries(isPlain(ops) ? ops : { equals: ops })) {
+        if (item === undefined) continue;
+        if (!Object.hasOwn(SIGNS, op)) throw invalid(`${what}: unknown operator \`${op}\``);
+        if (item === null) {
+          if (op !== "equals" && op !== "not") throw invalid(`${what}: only equality compares with NULL`);
+          parts.push(`${expression} IS ${op === "not" ? "NOT " : ""}NULL`);
+        } else {
+          parts.push(`${expression} ${SIGNS[op]} $${params.push(encode(type, item, what))}`);
+        }
+      }
+    };
+    for (const [name, value] of Object.entries(having)) {
+      if (value === undefined) continue;
+      if (name === "AND" || name === "OR") {
+        if (!Array.isArray(value)) throw invalid(`having.${name} takes a list of conditions`);
+        const all = value.map((part) => this.having(info, part, params));
+        parts.push(all.length === 0 ? (name === "AND" ? "1 = 1" : "1 = 0") : `(${all.join(` ${name} `)})`);
+      } else if (name === "NOT") {
+        parts.push(`NOT ${this.having(info, value, params)}`);
+      } else if (name === "count") {
+        compare("COUNT(*)", "Int", value, "having.count");
+      } else if ((AGGREGATES as readonly string[]).includes(name)) {
+        for (const [field, ops] of Object.entries(options(value, [...info.scalars.keys()], `having.${name}`))) {
+          if (ops === undefined) continue;
+          const ty = scalar(info, field).ty;
+          const type: Type = name === "avg" && !(typeof ty === "object" && "Decimal" in ty) ? "Float" : ty;
+          compare(`${name.toUpperCase()}(${column(info, "t0", field)})`, type, ops, `having.${name}.${field}`);
+        }
+      } else {
+        throw invalid(`having: unknown aggregate \`${name}\``);
+      }
+    }
+    return parts.length === 0 ? "1 = 1" : `(${parts.join(" AND ")})`;
   }
 
   // ---- writes ----
@@ -1532,7 +1603,7 @@ export class Orm {
       if (Object.hasOwn(values, field)) continue;
       if (def.default === "Uuid") values[field] = randomUuid();
       else if (def.default === "Now") values[field] = { Timestamp: BigInt(Date.now()) * 1000n };
-      else if (def.default && ("Call" in def.default || "Sql" in def.default || "Sequence" in def.default)) continue; // The database fills it.
+      else if (def.default && "Call" in def.default) continue; // The database runs the function.
       else if (def.default) values[field] = def.default.Literal;
       else if (def.nullable) values[field] = "Null";
       else throw invalid(`\`${info.def.name}.${field}\` is required`);
@@ -1819,6 +1890,18 @@ export interface TextOps<T> extends Ops<T> {
   mode?: "default" | "insensitive";
 }
 export type TextFilter<T> = T | TextOps<T>;
+/** A list stored as a PostgreSQL array, `E` its element: the array operators a GIN index serves. */
+export interface ListOps<E> extends Ops<E[] | null> {
+  /** The list holds this value. */
+  has?: E;
+  /** The list holds at least one of these; none matches nothing. */
+  hasSome?: E[];
+  /** The list holds every one of these; none matches every list. */
+  hasEvery?: E[];
+  /** The list is empty (`true`) or not (`false`); a null list is neither. */
+  isEmpty?: boolean;
+}
+export type ListFilter<E> = E[] | null | ListOps<E>;
 export interface ManyFilter<W> {
   /** At least one related record matches. */
   some?: W;
@@ -1864,6 +1947,17 @@ export interface AggregateArgs<T extends ModelTypes> {
   avg?: T["field"][];
   min?: T["field"][];
   max?: T["field"][];
+}
+/** A groupBy `having`: conditions over the aggregates of each group, shaped as its results. */
+export interface Having<F extends string> {
+  count?: Filter<number | bigint>;
+  sum?: { [K in F]?: Filter<unknown> };
+  avg?: { [K in F]?: Filter<unknown> };
+  min?: { [K in F]?: Filter<unknown> };
+  max?: { [K in F]?: Filter<unknown> };
+  AND?: Having<F>[];
+  OR?: Having<F>[];
+  NOT?: Having<F>;
 }
 
 /** The typed operations of one model. Generated clients hold one per model. */
@@ -1925,7 +2019,7 @@ export class Delegate<T extends ModelTypes> {
   aggregate(args: AggregateArgs<T>): Promise<AggregateResult> {
     return this.orm.aggregate(this.model, args);
   }
-  groupBy(args: AggregateArgs<T> & { by: T["field"][] }): Promise<(AggregateResult & { by: Record<string, unknown> })[]> {
+  groupBy(args: AggregateArgs<T> & { by: T["field"][]; having?: Having<T["field"]> }): Promise<(AggregateResult & { by: Record<string, unknown> })[]> {
     return this.orm.groupBy(this.model, args);
   }
   /** Full-text matches in one of this model's `@@search` indexes, best first. */
