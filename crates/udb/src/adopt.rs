@@ -3,6 +3,7 @@
 //! proven the same by the server itself, is only marked as this tool's (`udb:` comments);
 //! anything that would create, drop or change an object is refused and listed instead.
 use crate::introspect::{self, sql};
+use crate::pull::respelled;
 use crate::{NOTED_DEFAULT, Result, State, diff, ident, literal, push, qualified};
 use postgres::{Client, Transaction};
 
@@ -61,7 +62,7 @@ pub fn plan(
             ))?
             .get(0);
             if made.is_some_and(|m| {
-                after_using(&m) == after_using(&live_def)
+                respelled(after_using(&m)) == respelled(after_using(&live_def))
                     && m.starts_with("CREATE UNIQUE") == live_def.starts_with("CREATE UNIQUE")
             }) {
                 let old = current.indexes.get_mut(index_name).expect("found above");
@@ -99,7 +100,7 @@ pub fn plan(
                  WHERE d.adrelid = 'udb_probe'::regclass AND a.attname = {}",
                 literal(&column.name)
             );
-            if probe(tx, &on, &change, &read)?.as_deref() == Some(have.as_str()) {
+            if probe(tx, &on, &change, &read)?.map(|m| respelled(&m)) == Some(respelled(have)) {
                 old.default = Some(want.clone());
                 old.noted = true;
                 marks.push(format!(
@@ -118,24 +119,38 @@ pub fn plan(
         .iter()
         .map(|r| (r.get(0), r.get(1)))
         .collect();
+        // A printed condition need not print the same once read again (PostgreSQL flattens
+        // `(a AND b) AND c`), so both sides are compared after one more read.
+        let reprint = |tx: &mut Transaction<'_>, condition: &str| {
+            probe(
+                tx,
+                &on,
+                &format!(
+                    "ALTER TABLE udb_probe ADD CONSTRAINT udb_probe_check CHECK ({condition})"
+                ),
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE conrelid = 'udb_probe'::regclass AND conname = 'udb_probe_check'",
+            )
+            .map(|m| m.map(|m| respelled(&m)))
+        };
+        let mut live_reprinted = Vec::new();
+        for (n, d) in &live_checks {
+            let condition = d.strip_prefix("CHECK (").and_then(|d| d.strip_suffix(')'));
+            let again = match condition {
+                Some(c) => reprint(tx, c)?,
+                None => None,
+            };
+            live_reprinted.push((n.clone(), again));
+        }
         for check in &table.checks {
             if current.checks.iter().any(|c| c.name == check.name) {
                 continue;
             }
-            let made = probe(
-                tx,
-                &on,
-                &format!(
-                    "ALTER TABLE udb_probe ADD CONSTRAINT udb_probe_check CHECK ({})",
-                    check.expr
-                ),
-                "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
-                 WHERE conrelid = 'udb_probe'::regclass AND conname = 'udb_probe_check'",
-            )?;
+            let made = reprint(tx, &check.expr)?;
             let wanted = |n: &String| table.checks.iter().any(|c| &c.name == n);
-            let Some((old, _)) = live_checks
+            let Some((old, _)) = live_reprinted
                 .iter()
-                .find(|(n, d)| Some(d) == made.as_ref() && !wanted(n))
+                .find(|(n, d)| made.is_some() && *d == made && !wanted(n))
             else {
                 continue;
             };

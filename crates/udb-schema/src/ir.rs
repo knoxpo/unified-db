@@ -2021,7 +2021,7 @@ impl Schema {
 
 /// A `@@check` is one SQL expression over the model's own columns. The database checks
 /// the rest (function names, types) when the schema is pushed.
-fn check_expression(sql: &str, columns: &[String]) -> std::result::Result<(), String> {
+pub fn check_expression(sql: &str, columns: &[String]) -> std::result::Result<(), String> {
     use sqlparser::{
         ast::{Expr, visit_expressions},
         dialect::PostgreSqlDialect,

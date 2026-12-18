@@ -437,6 +437,7 @@ fn on_delete(action: ReferentialAction) -> char {
         ReferentialAction::Restrict => 'r',
         ReferentialAction::Cascade => 'c',
         ReferentialAction::SetNull => 'n',
+        ReferentialAction::NoAction => 'a',
     }
 }
 

@@ -88,6 +88,7 @@ fn default(text: &str, ty: &str) -> String {
     if let Some(seq) = t
         .strip_prefix("nextval('")
         .and_then(|r| r.strip_suffix("'::regclass)"))
+        .filter(|_| ty == "Int")
     {
         let seq = seq.trim_matches('"').replace("\"\"", "\"");
         return format!("@default(sequence: {})", quote(&seq));
@@ -120,7 +121,31 @@ fn default(text: &str, ty: &str) -> String {
     {
         return format!("@default({})", quote(inner));
     }
-    format!("@default(sql: {})", quote(t))
+    format!(
+        "@default(sql: {})",
+        quote(&readable(t, &[]).unwrap_or_else(|| t.to_string()))
+    )
+}
+
+/// SQL text as the schema's checker reads it: PostgreSQL prints `btrim`, `ltrim` and `rtrim`
+/// as `TRIM(BOTH|LEADING|TRAILING FROM …)`, which the checker's parser lacks, so they are
+/// written as the calls they stand for. `None` when the text still cannot be read.
+pub(crate) fn respelled(sql: &str) -> String {
+    sql.replace("TRIM(BOTH FROM ", "btrim(")
+        .replace("TRIM(LEADING FROM ", "ltrim(")
+        .replace("TRIM(TRAILING FROM ", "rtrim(")
+}
+
+fn readable(sql: &str, columns: &[String]) -> Option<String> {
+    let text = respelled(sql);
+    udb_schema::check_expression(&text, columns)
+        .ok()
+        .map(|()| text)
+}
+
+/// A check constraint's condition from `CHECK (…)`.
+fn check_condition(def: &str) -> Option<&str> {
+    def.strip_prefix("CHECK (")?.strip_suffix(')')
 }
 
 /// The parts of an index definition from `USING` on: method, elements, condition.
@@ -163,13 +188,14 @@ fn index_parts(def: &str) -> Option<(String, Vec<String>, Option<String>)> {
     elements.push(inside[start..].trim().to_string());
     let predicate = match after {
         "" => None,
-        w => Some(
-            w.strip_prefix("WHERE ")?
-                .trim()
-                .strip_prefix('(')?
-                .strip_suffix(')')?
-                .to_string(),
-        ),
+        w => Some({
+            // PostgreSQL parenthesizes a condition unless it is a bare column.
+            let c = w.strip_prefix("WHERE ")?.trim();
+            c.strip_prefix('(')
+                .and_then(|c| c.strip_suffix(')'))
+                .unwrap_or(c)
+                .to_string()
+        }),
     };
     Some((method.to_string(), elements, predicate))
 }
@@ -335,17 +361,13 @@ pub fn pull(client: &mut impl GenericClient) -> Result<Pulled> {
                 'c' => "Cascade",
                 'n' => "SetNull",
                 'r' => "Restrict",
+                'a' => "NoAction",
                 _ => {
                     skipped.push(format!(
-                        "foreign key {}: ON DELETE {}; written as Restrict",
-                        key.name,
-                        if key.on_delete == 'a' {
-                            "NO ACTION"
-                        } else {
-                            "SET DEFAULT"
-                        }
+                        "foreign key {}: ON DELETE SET DEFAULT has no form in the language",
+                        key.name
                     ));
-                    "Restrict"
+                    continue;
                 }
             };
             let pair = if model <= parent {
@@ -438,8 +460,20 @@ pub fn pull(client: &mut impl GenericClient) -> Result<Pulled> {
         if single.is_none() {
             let _ = writeln!(out, "  @@id([{}])", table.primary_key.join(", "));
         }
+        let own: Vec<String> = (table.columns.iter())
+            .filter(|c| !c.generated)
+            .map(|c| c.name.clone())
+            .collect();
+        let every: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         for c in table.columns.iter().filter(|c| c.generated) {
-            let expr = c.default.clone().unwrap_or_default();
+            let raw = c.default.clone().unwrap_or_default();
+            let Some(expr) = readable(&raw, &own) else {
+                skipped.push(format!(
+                    "generated column {}: `{raw}` cannot be checked",
+                    c.name
+                ));
+                continue;
+            };
             let _ = writeln!(
                 out,
                 "  @@generated(column: {}, type: {}, sql: {})",
@@ -481,8 +515,11 @@ pub fn pull(client: &mut impl GenericClient) -> Result<Pulled> {
                         (_, true) => format!(
                             "@@index(expressions: [{}]",
                             read.iter()
-                                .map(|(_, _, e)| quote(e.as_deref().unwrap_or_default()))
-                                .collect::<Vec<_>>()
+                                .map(|(_, _, e)| {
+                                    readable(e.as_deref().unwrap_or_default(), &every)
+                                        .map(|e| quote(&e))
+                                })
+                                .collect::<Option<Vec<_>>>()?
                                 .join(", ")
                         ),
                         _ => return None,
@@ -504,6 +541,7 @@ pub fn pull(client: &mut impl GenericClient) -> Result<Pulled> {
                         let _ = write!(attr, ", ops: [{}]", ops.join(", "));
                     }
                     if let Some(p) = predicate {
+                        let p = readable(&p, &every)?;
                         let _ = write!(attr, ", where: {}", quote(&p));
                     }
                     Some(attr + ")")
@@ -533,14 +571,14 @@ pub fn pull(client: &mut impl GenericClient) -> Result<Pulled> {
             .iter()
             .filter(|(n, t, _)| (n, t) == (&name.0, &name.1))
         {
-            match def
-                .strip_prefix("CHECK (")
-                .and_then(|d| d.strip_suffix(')'))
-            {
+            match check_condition(def).and_then(|e| readable(e, &own)) {
                 Some(expr) => {
-                    let _ = writeln!(out, "  @@check({})", quote(expr));
+                    let _ = writeln!(out, "  @@check({})", quote(&expr));
                 }
-                None => skipped.push(format!("check on {}: {def}", crate::qualified(name))),
+                None => skipped.push(format!(
+                    "check on {}: `{def}` cannot be checked",
+                    crate::qualified(name)
+                )),
             }
         }
         let _ = writeln!(out, "}}\n");

@@ -14,6 +14,7 @@ fn action(action: ReferentialAction) -> &'static str {
         ReferentialAction::Restrict => "Restrict",
         ReferentialAction::Cascade => "Cascade",
         ReferentialAction::SetNull => "SetNull",
+        ReferentialAction::NoAction => "NoAction",
     }
 }
 pub fn type_name(ty: &Type) -> String {

@@ -475,7 +475,8 @@ fn action(arg: Arg) -> Result<ReferentialAction> {
         "Restrict" => Ok(ReferentialAction::Restrict),
         "Cascade" => Ok(ReferentialAction::Cascade),
         "SetNull" => Ok(ReferentialAction::SetNull),
-        _ => at(pos, "onDelete is Restrict, Cascade or SetNull"),
+        "NoAction" => Ok(ReferentialAction::NoAction),
+        _ => at(pos, "onDelete is Restrict, Cascade, SetNull or NoAction"),
     }
 }
 

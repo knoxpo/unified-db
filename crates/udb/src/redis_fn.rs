@@ -144,6 +144,8 @@ fn model(schema: &Schema, m: &Model) -> Result<String> {
                     ReferentialAction::Restrict => "Restrict",
                     ReferentialAction::Cascade => "Cascade",
                     ReferentialAction::SetNull => "SetNull",
+                    // Redis checks a delete as one step: no end of statement to defer to.
+                    ReferentialAction::NoAction => "Restrict",
                 };
                 kids.push(format!(
                     "{{m = {}, f = {}, on = \"{on}\"}}",

@@ -125,7 +125,11 @@ pub fn state(client: &mut impl postgres::GenericClient) -> Result<State> {
                 .filter(|_| default.is_some());
             table.columns.push(Column {
                 name,
-                ty: row.get(3),
+                // Six digits is the most a time keeps: `timestamp(6)` is `timestamp`.
+                ty: row
+                    .get::<_, String>(3)
+                    .replace("timestamp(6)", "timestamp")
+                    .replace("time(6)", "time"),
                 nullable: !row.get::<_, bool>(4),
                 noted: written.is_some(),
                 default: written.or(default),

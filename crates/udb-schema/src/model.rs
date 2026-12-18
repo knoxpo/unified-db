@@ -51,6 +51,9 @@ pub enum ReferentialAction {
     Restrict,
     Cascade,
     SetNull,
+    /// `NO ACTION`: refused like Restrict, but checked at the end of the statement, so a
+    /// statement that deletes the parent and its children together passes. PostgreSQL's default.
+    NoAction,
 }
 
 /// Query-time behavior of a search index. The default value changes nothing.

@@ -1388,7 +1388,9 @@ fn complete_in(
     }
     if last == ":" {
         return match (attr, before[before.len() - 2].text) {
-            ("relation", "onDelete") => entries(["Restrict", "Cascade", "SetNull"], VALUE),
+            ("relation", "onDelete") => {
+                entries(["Restrict", "Cascade", "SetNull", "NoAction"], VALUE)
+            }
             ("edge", "onDelete") => entries(["Restrict", "Cascade"], VALUE),
             ("partition", "range" | "list" | "hash") => fields(block),
             ("partition", "every") => entries(["day", "month", "year"], VALUE),

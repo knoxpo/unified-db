@@ -266,7 +266,7 @@ digits and underscore, at most 128 bytes. A source file is at most 1 MiB.
 | `@map("column")` | column name when it differs from the field name |
 | `@was("old_column")` | the column's earlier name; plans a rename instead of add and drop |
 | `@db(Int32 \| Int16 \| Float32 \| NoTimeZone)` | a narrower storage for an `Int`, `Float` or `Timestamp` field or list: `integer`, `smallint`, `real`, `timestamp without time zone`. Clients see the schema type; the database refuses a value the storage cannot hold and rounds a `Float32`. A `NoTimeZone` column holds the UTC time, as Prisma's `DateTime` does. PostgreSQL only |
-| `@relation(["name",] fields: […], references: […], onDelete: Restrict \| Cascade \| SetNull)` | foreign key on this model |
+| `@relation(["name",] fields: […], references: […], onDelete: Restrict \| Cascade \| SetNull \| NoAction)` | foreign key on this model; `NoAction` is PostgreSQL's `NO ACTION`, checked at the end of the statement (a redis datasource treats it as `Restrict`) |
 | `@edge(from \| to, fields: […], references: […], onDelete: Restrict \| Cascade)` | an end of an edge model (see Edges) |
 | `@edge(Edge.end)` on a `Model[]` field | a traversal: the records one edge away, walking towards that end |
 | `@deny(read \| update, roles)` | those roles may not read or change this column (see Access) |

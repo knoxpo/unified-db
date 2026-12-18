@@ -314,7 +314,7 @@ fn completion_follows_the_position_in_the_file() {
     let found = labels(&format!(
         "{base}{own} @relation(fields: [postId], onDelete: |)\n}}"
     ));
-    assert_eq!(found, ["Restrict", "Cascade", "SetNull"]);
+    assert_eq!(found, ["Restrict", "Cascade", "SetNull", "NoAction"]);
     let found = labels(&format!(
         "{base}{pin} @edge(to, fields: [postId], references: [id], onDelete: |\n}}"
     ));
